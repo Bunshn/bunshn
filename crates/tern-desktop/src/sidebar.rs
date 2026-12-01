@@ -918,6 +918,8 @@ impl TernApp {
             .child(small(match t.provider {
                 Provider::ClaudeCode => "sparkles",
                 Provider::OpenCode => "code",
+                Provider::Codex => "terminal",
+                Provider::Grok => "zap",
             }))
             .when(t.chip != Chip::None, |d| {
                 d.child(tag_icon(

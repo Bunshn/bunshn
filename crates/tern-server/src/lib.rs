@@ -4,7 +4,9 @@ mod acp;
 mod acp_adapter;
 mod checkpoint;
 mod claude;
+mod codex;
 mod git;
+mod grok;
 mod identity;
 mod opencode;
 mod provider;
@@ -21,6 +23,7 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use claude::ClaudeAdapter;
+use codex::CodexAdapter;
 use provider::ProviderAdapter;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use store::{Store, lock};
@@ -42,6 +45,10 @@ pub struct Config {
     pub claude_bin: Option<PathBuf>,
     /// The `opencode` executable; defaults to `TERN_OPENCODE_BIN`, then a lookup on `PATH`.
     pub opencode_bin: Option<PathBuf>,
+    /// The `codex` executable; defaults to `TERN_CODEX_BIN`, then a lookup on `PATH`.
+    pub codex_bin: Option<PathBuf>,
+    /// The `grok` executable; defaults to `TERN_GROK_BIN`, then a lookup on `PATH`.
+    pub grok_bin: Option<PathBuf>,
     /// The `gh` executable used for pull requests; defaults to `TERN_GH_BIN`, then `gh` on `PATH`.
     pub gh_bin: Option<PathBuf>,
     /// GitHub REST API base for pull requests when `gh` is unavailable; `None` means
@@ -60,6 +67,8 @@ struct Core {
     store: Arc<Mutex<Store>>,
     claude: ClaudeAdapter,
     opencode: AcpAdapter,
+    codex: CodexAdapter,
+    grok: AcpAdapter,
     claude_bin: std::ffi::OsString,
     pr: workspace::PrTools,
 }
@@ -114,6 +123,8 @@ impl Core {
                 match ctx.thread.provider {
                     Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
                     Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
+                    Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
+                    Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
                 }
                 Ok(Response::Ok)
             }
@@ -122,6 +133,8 @@ impl Core {
                 match ctx.thread.provider {
                     Provider::ClaudeCode => self.claude.interrupt(&thread_id).await?,
                     Provider::OpenCode => self.opencode.interrupt(&thread_id).await?,
+                    Provider::Codex => self.codex.interrupt(&thread_id).await?,
+                    Provider::Grok => self.grok.interrupt(&thread_id).await?,
                 }
                 Ok(Response::Ok)
             }
@@ -132,6 +145,14 @@ impl Core {
             } => {
                 if self.opencode.has_approval(&approval_id) {
                     self.opencode
+                        .answer_approval(&approval_id, decision, message)
+                        .await?;
+                } else if self.codex.has_approval(&approval_id) {
+                    self.codex
+                        .answer_approval(&approval_id, decision, message)
+                        .await?;
+                } else if self.grok.has_approval(&approval_id) {
+                    self.grok
                         .answer_approval(&approval_id, decision, message)
                         .await?;
                 } else {
@@ -226,6 +247,14 @@ impl Server {
                 store.clone(),
                 opencode::spec(config.opencode_bin.map(PathBuf::into_os_string)),
             ),
+            codex: CodexAdapter::new(
+                store.clone(),
+                codex::resolve(config.codex_bin.map(PathBuf::into_os_string)),
+            ),
+            grok: AcpAdapter::new(
+                store.clone(),
+                grok::spec(config.grok_bin.map(PathBuf::into_os_string)),
+            ),
             store,
         });
         let ep = endpoint.clone();
@@ -259,6 +288,8 @@ impl Server {
     pub async fn shutdown(self) {
         self.core.claude.shutdown().await;
         self.core.opencode.shutdown().await;
+        self.core.codex.shutdown().await;
+        self.core.grok.shutdown().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
     }

@@ -184,6 +184,8 @@ impl Core {
                 // The agent may hold the directory open (and Windows will not delete it).
                 self.claude.end_session(&thread_id).await;
                 self.opencode.end_session(&thread_id).await;
+                self.codex.end_session(&thread_id).await;
+                self.grok.end_session(&thread_id).await;
                 self.blocking_ok(move |store| {
                     remove_worktree(store, &thread_id, delete_branch, force)
                 })

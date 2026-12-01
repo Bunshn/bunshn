@@ -1,8 +1,10 @@
-//! Fake ACP agent (stands in for `opencode acp`) for the integration tests.
+//! Fake ACP agent (stands in for `opencode acp` and `grok agent stdio`) for the integration
+//! tests.
 //!
-//! Replays the transcripts in `tests/fixtures/opencode`, picking the scenario from a tag in the
-//! prompt: `[tool]`, `[allow]`, `[deny]`, `[cancel]`, `[cancel_pending]` or `[crash]`; anything
-//! else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
+//! Replays the transcripts in `tests/fixtures/opencode` (or `tests/fixtures/grok` when started
+//! as `agent ... stdio`), picking the scenario from a tag in the prompt: `[tool]`, `[allow]`,
+//! `[deny]`, `[cancel]`, `[cancel_pending]`, `[plan]` or `[crash]`; anything else is a plain
+//! text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
 //! in the working directory.
@@ -15,9 +17,18 @@ use std::{
 
 use serde_json::{Value, json};
 
+fn agent() -> &'static str {
+    if std::env::args().any(|a| a == "stdio") {
+        "grok"
+    } else {
+        "opencode"
+    }
+}
+
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/opencode")
+        .join("tests/fixtures")
+        .join(agent())
         .join(name)
 }
 
@@ -135,10 +146,20 @@ fn main() {
                 }
                 fake.reply(&id, fake.handshake["session_load"].clone());
             }
+            // Grok has no `mode` config option; its modes go through `session/set_mode`.
+            "session/set_config_option" if agent() == "grok" && p["configId"] == "mode" => {
+                fake.send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32602, "message": "Invalid params"}}));
+            }
             "session/set_config_option" => {
                 log(&format!("set {}={}", p["configId"], p["value"]));
                 fake.reply(&id, json!({"configOptions": []}));
             }
+            "session/set_mode" => {
+                log(&format!("mode {}", p["modeId"]));
+                fake.reply(&id, json!({}));
+            }
+            "_x.ai/yolo_mode_changed" => log(&format!("notify yolo {p}")),
             "session/prompt" => {
                 let text = p["prompt"][0]["text"].as_str().unwrap_or_default();
                 log(&format!("prompt: {text}"));
@@ -152,6 +173,7 @@ fn main() {
                     t if t.contains("[deny]") => fake.play("approval_deny", &id),
                     t if t.contains("[cancel_pending]") => fake.play("cancel_pending", &id),
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
+                    t if t.contains("[plan]") => fake.play("plan_exit", &id),
                     _ => fake.play("text_turn", &id),
                 }
             }

@@ -904,11 +904,35 @@ fn edit_texts(v: &Value) -> (String, String) {
         };
         return (join("old_string"), join("new_string"));
     }
+    // Codex sends a unified diff.
+    if let Some(d) = field(v, &["diff"]) {
+        return unified_texts(d);
+    }
     let g = |keys: &[&str]| field(v, keys).unwrap_or_default().to_owned();
     (
         g(&["old_string", "oldString"]),
         g(&["new_string", "newString", "content"]),
     )
+}
+
+/// The old and new sides of a unified diff body (hunk headers dropped).
+fn unified_texts(diff: &str) -> (String, String) {
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for l in diff.lines() {
+        if ["@@", "\\", "---", "+++"].iter().any(|p| l.starts_with(p)) {
+            continue;
+        }
+        match l.split_at_checked(1) {
+            Some(("-", rest)) => old.push(rest),
+            Some(("+", rest)) => new.push(rest),
+            Some((_, rest)) => {
+                old.push(rest);
+                new.push(rest);
+            }
+            None => {}
+        }
+    }
+    (old.join("\n"), new.join("\n"))
 }
 
 const DIFF_MAX: usize = 12;

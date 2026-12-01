@@ -20,6 +20,8 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin,
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
+        grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: None,
         github_api: None,
     })
@@ -440,6 +442,10 @@ impl Rig {
 
     fn acp_log(&self) -> String {
         std::fs::read_to_string(self.dir.join("fake-acp.log")).unwrap_or_default()
+    }
+
+    fn codex_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-codex.log")).unwrap_or_default()
     }
 
     fn kinds(&self) -> Vec<&'static str> {
@@ -1123,6 +1129,8 @@ async fn opencode_failures_complete_the_turn() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: Some(dir.join("no-such-opencode")),
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
         gh_bin: None,
         github_api: None,
     })
@@ -1149,6 +1157,492 @@ async fn opencode_failures_complete_the_turn() {
     server.shutdown().await;
 }
 
+// ---- Codex through `codex app-server`, against tests/support/fake_codex.rs ----
+
+async fn provider_rig(pairing: &Pairing, dir: &Path, provider: Provider, model: &str) -> Rig {
+    let mut rig = Rig::new(pairing, dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider,
+            model: Some(model.into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig
+}
+
+fn tools_started(rig: &Rig) -> Vec<(String, String)> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                name,
+                input_summary,
+                ..
+            } => Some((name.clone(), input_summary.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tools_finished(rig: &Rig) -> Vec<bool> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallFinished { ok, .. } => Some(*ok),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assistant_texts(rig: &Rig) -> Vec<(String, Option<String>)> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                message_id,
+                ..
+            } => Some((text.clone(), message_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_turns_and_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.last().unwrap().text, "Switched to Codex");
+
+    // Streamed text: deltas, one message with the item id, usage summed over model calls.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    assert!(usage.is_some_and(|u| u.input_tokens == 16008 && u.output_tokens == 20));
+    assert_eq!(rig.deltas.len(), 16);
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].0, "`echo tern` ran, and `a.txt` now contains `hi`.");
+    assert_eq!(msgs[0].1.as_deref(), Some(rig.deltas[0].0.as_str()));
+    let log = rig.codex_log();
+    assert!(log.contains(r#""approvalsReviewer":"user""#), "{log}");
+    assert!(log.contains(r#""approvalPolicy":"untrusted""#));
+    assert!(log.contains(r#""sandbox":"read-only""#));
+    assert!(log.contains(r#""model":"gpt-6-luna""#));
+
+    // Two command approvals in one turn: allow once, then for the session.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (tool_name.as_str(), input_summary.as_str()),
+        ("shell", "echo tern")
+    );
+    assert!(call_id.as_deref().is_some_and(|c| c.starts_with("exec-")));
+    let kinds = rig.kinds();
+    assert!(
+        kinds.iter().position(|k| *k == "tool_started")
+            < kinds.iter().position(|k| *k == "approval_requested")
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(|e| {
+            matches!(e, Event::ApprovalRequested { input_summary, .. }
+                if input_summary.starts_with("Set-Content"))
+        })
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(tools_finished(&rig), vec![true, true]);
+    let log = rig.codex_log();
+    assert!(log.contains(r#"{"decision":"accept"}"#), "{log}");
+    assert!(log.contains(r#"{"decision":"acceptForSession"}"#));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // Declining a command does not end the turn; the tool fails.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(tools_finished(&rig), vec![false]);
+    assert!(rig.codex_log().contains(r#"{"decision":"decline"}"#));
+
+    // A file change is a `patch` tool with its path.
+    rig.prompt("[edit_deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, input_json, .. }
+        if tool_name == "patch" && input_summary.ends_with("a.txt") && input_json.contains("+ok"))
+    );
+    let started = tools_started(&rig);
+    assert_eq!(started[0].0, "patch");
+    assert!(started[0].1.ends_with("a.txt"), "{started:?}");
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // One app-server, one Codex thread for all of it.
+    let log = rig.codex_log();
+    assert_eq!(log.matches("start thr_").count(), 1, "{log}");
+    assert_eq!(log.matches("resume ").count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_interrupt_failures_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+
+    // Interrupt a running command: the open tool is closed as failed.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { .. }))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert_eq!(tools_finished(&rig), vec![false]);
+    assert!(rig.codex_log().contains("turn/interrupt"));
+
+    // A failed turn carries Codex's error.
+    rig.prompt("[fail]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("not supported"));
+
+    // Permission and model changes go with the next turn, without a restart.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gpt-5.6-terra".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.codex_log();
+    let last = log.lines().rev().find(|l| l.starts_with("turn ")).unwrap();
+    assert!(
+        last.contains(r#""sandboxPolicy":{"type":"dangerFullAccess"}"#),
+        "{last}"
+    );
+    assert!(last.contains(r#""approvalPolicy":"never""#));
+    assert!(last.contains(r#""model":"gpt-5.6-terra""#));
+    assert_eq!(log.matches("args:").count(), 1);
+
+    // The process dies mid-turn; the next turn starts a new one and resumes the thread.
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("boom"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.codex_log().matches("resume thr_").count(), 1);
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // After a server restart the stored Codex thread is resumed.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.codex_log();
+    assert_eq!(log.matches("resume thr_").count(), 2, "{log}");
+    assert!(log.contains(r#""excludeTurns":true"#));
+    server.shutdown().await;
+
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+    })
+    .await
+    .unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("failed to start codex"));
+    server.shutdown().await;
+}
+
+// ---- Grok Build through the generic ACP adapter, against fake-acp (tests/fixtures/grok) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_turns_approvals_and_plan() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Grok,
+        "grok-4.7-build-fast",
+    )
+    .await;
+
+    // Text with no message ids: one synthesised id; usage and cost from `_meta`.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (19765, 133));
+    assert!((u.cost_usd - 0.076048).abs() < 1e-9, "{u:?}");
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert!(!rig.deltas.is_empty());
+    assert!(
+        rig.deltas
+            .iter()
+            .all(|(id, _)| Some(id) == msgs[0].1.as_ref())
+    );
+    let log = rig.acp_log();
+    assert!(log.contains("args: agent --no-leader stdio"), "{log}");
+    assert!(log.contains(r#""permission_mode":"ask""#) && log.contains(r#""yolo_mode":false"#));
+    assert!(log.contains(r#"mode "default""#));
+    assert!(log.contains(r#"set "model"="grok-4.7-build-fast""#));
+
+    // An edit approval, allowed once.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
+        if tool_name == "edit" && input_summary.ends_with("c.txt"))
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"allow-once""#));
+
+    // Rejecting ends Grok's turn as `cancelled`, reported as completed.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(matches!(&req, Event::ApprovalRequested { tool_name, .. } if tool_name == "execute"));
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"reject-once""#));
+
+    // Plan mode: the plan comes as an ExitPlanMode approval, then the work asks as usual.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("grok-4.7-build-fast".into()),
+            permission_mode: PermissionMode::Plan,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[plan]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "ExitPlanMode");
+    assert!(input_json.contains("d.txt"), "{input_json}");
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(
+            |e| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "write"),
+        )
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains(r#"mode "plan""#), "{log}");
+    assert!(log.contains(r#"{"outcome":"approved"}"#));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_cancel_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Grok,
+        "grok-4.7-build-fast",
+    )
+    .await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("grok-4.7-build-fast".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+
+    // Cancel a running command: Grok leaves it in progress, Tern closes it as failed.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "execute"))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert_eq!(tools_finished(&rig), vec![true, false]);
+    let log = rig.acp_log();
+    assert!(log.contains(r#""yolo_mode":true"#), "{log}");
+    assert!(log.contains("session/cancel"));
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server: the session is loaded and its replayed history is not new events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains("load ses_fake"));
+    assert_eq!(assistant_texts(&rig).len(), 1);
+    server.shutdown().await;
+}
+
+/// Needs the real `codex` CLI (logged in) and costs a little. Run with
+/// `cargo test -p tern-server --test integration -- --ignored real_codex`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_codex_smoke() {
+    real_provider_smoke(Provider::Codex, "gpt-6-luna").await;
+}
+
+/// Needs the real `grok` CLI (logged in) and costs a little. Run with
+/// `cargo test -p tern-server --test integration -- --ignored real_grok`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_grok_smoke() {
+    real_provider_smoke(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// A text turn, a command approval (allowed), and a resume after a server restart.
+async fn real_provider_smoke(provider: Provider, model: &str) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let real = |data: &Path| Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+    };
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
+    rig.prompt("Reply with exactly the word: pelican").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.to_lowercase().contains("pelican"))
+    );
+
+    rig.prompt("Create a file named tern.txt containing hi, using a tool. Then reply done.")
+        .await;
+    loop {
+        let e = rig
+            .wait_event(|e| {
+                matches!(
+                    e,
+                    Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+                )
+            })
+            .await;
+        match &e {
+            Event::ApprovalRequested { .. } => {
+                let id = approval_id(&e);
+                rig.events.retain(|(_, x)| x != &e);
+                rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+            }
+            _ => break,
+        }
+    }
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
+        .await;
+    assert_eq!(read(&dir, "tern.txt").trim(), "hi");
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("What was the word I asked you to reply with? Reply with just the word.")
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.to_lowercase().contains("pelican"))
+    );
+    server.shutdown().await;
+}
+
 /// Needs the real `opencode` CLI (logged in) and costs a little. Run with
 /// `cargo test -p tern-server --test integration -- --ignored real_opencode`.
 #[tokio::test(flavor = "multi_thread")]
@@ -1160,6 +1654,8 @@ async fn real_opencode_smoke() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
         gh_bin: None,
         github_api: None,
     };
@@ -1642,6 +2138,8 @@ async fn start_offline(data: &Path) -> Server {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
+        grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: Some(data.join("no-such-gh")),
         github_api: Some(String::new()),
     })
