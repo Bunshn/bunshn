@@ -842,8 +842,10 @@ fn tokens(n: u64) -> String {
 
 impl Render for TernApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Shortcuts need a focused element under the root; take focus back when one was removed.
-        if !self.renaming && !self.focus.contains_focused(window, cx) {
+        // Shortcuts need a focused element; take focus back when the focused one was removed.
+        // Only when nothing has focus: a select's open list lives in an overlay outside the root,
+        // and pulling focus from it closed the select at once.
+        if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
         let pal = theme::palette(cx);

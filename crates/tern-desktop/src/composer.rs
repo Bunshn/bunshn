@@ -545,7 +545,7 @@ impl TernApp {
                 ))
                 .child(self.compact_menu(
                     "c-harness",
-                    "sparkles",
+                    crate::providers::glyph(view.provider),
                     format!("Harness: {}", provider_label(view.provider)),
                     harness_items,
                     !live || working,
@@ -602,7 +602,7 @@ impl TernApp {
                     Select::new(&self.project_sel).disabled(!live || !view.draft),
                 ))
                 .child(ghost(
-                    "sparkles",
+                    crate::providers::glyph(view.provider),
                     fit(provider_label(view.provider)),
                     200.,
                     Select::new(&self.harness_sel).disabled(!live || working),
