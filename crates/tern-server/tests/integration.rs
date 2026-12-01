@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use tern_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use tern_protocol::{
-    ApprovalDecision, ClientMsg, EphemeralEvent, Event, Pairing, PermissionMode, Project, Provider,
-    Request, Response, Role, ServerMsg, ThreadId, ThreadStatus,
+    ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
+    FileStatus, Pairing, PermissionMode, Project, Provider, Request, Response, Role, ServerMsg,
+    ThreadId, ThreadStatus,
 };
 use tern_server::{Config, Server};
 
@@ -447,6 +448,7 @@ impl Rig {
                 Event::ApprovalRequested { .. } => "approval_requested",
                 Event::ApprovalResolved { .. } => "approval_resolved",
                 Event::TurnCompleted { .. } => "turn_completed",
+                Event::TurnCheckpointed { .. } => "turn_checkpointed",
                 Event::ThreadUpdated(_) => "thread",
                 _ => "other",
             })
@@ -488,6 +490,7 @@ async fn streamed_text_turn() {
             "thread",
             "message",
             "turn_completed",
+            "turn_checkpointed",
             "thread"
         ]
     );
@@ -1246,5 +1249,341 @@ async fn real_claude_smoke() {
     });
     assert!(text.is_some_and(|t| t.contains("pong")));
     assert!(!rig.deltas.is_empty(), "expected streamed deltas");
+    server.shutdown().await;
+}
+
+// ---- Checkpoints (M3): diffs, revert, rewind ----
+
+impl Rig {
+    async fn turns(&mut self) -> Vec<tern_protocol::TurnInfo> {
+        match self
+            .call(Request::GetTurns {
+                thread_id: self.thread.clone(),
+            })
+            .await
+        {
+            Response::Turns(t) => t,
+            other => panic!("expected turns, got {other:?}"),
+        }
+    }
+
+    async fn diff(&mut self, scope: DiffScope) -> Vec<FileDiff> {
+        match self
+            .call(Request::GetDiff {
+                thread_id: self.thread.clone(),
+                scope,
+            })
+            .await
+        {
+            Response::Diff(d) => d
+                .into_iter()
+                // The fake provider logs into the project directory.
+                .filter(|f| f.path != "fake-claude.log")
+                .collect(),
+            other => panic!("expected diff, got {other:?}"),
+        }
+    }
+
+    /// Send a prompt and wait for the turn, its checkpoint and the Idle flip.
+    async fn turn(&mut self, text: &str) -> tern_protocol::TurnInfo {
+        self.prompt(text).await;
+        self.wait_idle_after_turn().await;
+        let Event::TurnCheckpointed { turn, .. } = self
+            .wait_event(|e| matches!(e, Event::TurnCheckpointed { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        turn
+    }
+}
+
+fn read(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap()
+}
+
+fn file<'a>(files: &'a [FileDiff], path: &str) -> &'a FileDiff {
+    files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not in {files:#?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_diff_revert_and_rewind() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // A plain folder: no git repository of its own.
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(dir.join("keep.txt"), "original\n").unwrap();
+    std::fs::write(dir.join("del.txt"), "doomed\n").unwrap();
+    std::fs::write(dir.join("ignored.log"), "mine\n").unwrap();
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("old.txt"), &body).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    let t1 = rig
+        .turn(
+            "[fs write keep.txt=changed; write new/sub/new.txt=fresh; rm del.txt; \
+             mv old.txt renamed.txt; bin pic.bin; write noise.log=x] [text]",
+        )
+        .await;
+    assert!(t1.has_checkpoint && t1.ok == Some(true) && !t1.reverted);
+    assert_eq!((t1.files_changed, t1.deletions > 0), (5, true));
+
+    let d1 = rig.diff(DiffScope::Turn(t1.turn_id.clone())).await;
+    let mut paths: Vec<_> = d1.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    // noise.log is gitignored, so it is not part of any checkpoint.
+    assert_eq!(
+        paths,
+        [
+            "del.txt",
+            "keep.txt",
+            "new/sub/new.txt",
+            "pic.bin",
+            "renamed.txt"
+        ]
+    );
+    assert_eq!(file(&d1, "keep.txt").status, FileStatus::Modified);
+    assert_eq!(file(&d1, "new/sub/new.txt").status, FileStatus::Added);
+    assert_eq!(file(&d1, "del.txt").status, FileStatus::Deleted);
+    let renamed = file(&d1, "renamed.txt");
+    assert_eq!(renamed.status, FileStatus::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
+    let pic = file(&d1, "pic.bin");
+    assert!(pic.binary && pic.hunks.is_empty());
+    let keep = file(&d1, "keep.txt");
+    assert_eq!((keep.additions, keep.deletions), (1, 1));
+
+    let t2 = rig
+        .turn("[fs write keep.txt=second; write extra.txt=e] [text]")
+        .await;
+    let turns = rig.turns().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].turn_id, t2.turn_id);
+
+    // Thread diff spans both turns: keep.txt goes original -> second.
+    let all = rig.diff(DiffScope::Thread).await;
+    let keep = file(&all, "keep.txt");
+    let texts: Vec<_> = keep.hunks[0]
+        .lines
+        .iter()
+        .map(|l| (l.kind, l.text.as_str()))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            (DiffLineKind::Del, "original"),
+            (DiffLineKind::Add, "second")
+        ]
+    );
+    assert_eq!(file(&all, "extra.txt").status, FileStatus::Added);
+
+    // Revert one file for a turn, and one added file for the whole thread.
+    let r = rig
+        .call(Request::RevertFile {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Turn(t2.turn_id.clone()),
+            path: "keep.txt".into(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert_eq!(read(&dir, "keep.txt"), "changed\n");
+    rig.wait_event(|e| matches!(e, Event::FilesReverted { paths, .. } if paths == &["keep.txt"]))
+        .await;
+    rig.call(Request::RevertFile {
+        thread_id: rig.thread.clone(),
+        scope: DiffScope::Thread,
+        path: "new/sub/new.txt".into(),
+    })
+    .await;
+    assert!(!dir.join("new").exists());
+    assert!(
+        rig.try_call(Request::RevertFile {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Thread,
+            path: "../escape".into(),
+        })
+        .await
+        .is_err()
+    );
+
+    // Rewinding is refused while a turn runs.
+    rig.prompt("[slow]").await;
+    let slow = loop {
+        let turns = rig.turns().await;
+        if turns.len() == 3 {
+            break turns[2].turn_id.clone();
+        }
+    };
+    assert!(
+        rig.try_call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t1.turn_id.clone(),
+        })
+        .await
+        .is_err()
+    );
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    let turns = rig.turns().await;
+    assert_eq!(turns[2].turn_id, slow);
+    assert_eq!(turns[2].ok, Some(false));
+    assert!(
+        turns[2].has_checkpoint,
+        "interrupted turns are checkpointed"
+    );
+
+    // Rewind to turn 2: extra.txt goes, keep.txt is back to its state before turn 2.
+    let r = rig
+        .call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t2.turn_id.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert!(!dir.join("extra.txt").exists());
+    assert_eq!(read(&dir, "keep.txt"), "changed\n");
+    let flags: Vec<_> = rig.turns().await.iter().map(|t| t.reverted).collect();
+    assert_eq!(flags, [false, true, true]);
+    rig.wait_event(|e| matches!(e, Event::ThreadRewound { turn_id, .. } if *turn_id == t2.turn_id))
+        .await;
+    // An already reverted turn cannot be the target.
+    assert!(
+        rig.try_call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t2.turn_id.clone(),
+        })
+        .await
+        .is_err()
+    );
+
+    // Rewind to turn 1: everything is as it was; ignored files were never touched.
+    rig.call(Request::RewindToTurn {
+        thread_id: rig.thread.clone(),
+        turn_id: t1.turn_id.clone(),
+    })
+    .await;
+    assert_eq!(read(&dir, "keep.txt"), "original\n");
+    assert_eq!(read(&dir, "del.txt"), "doomed\n");
+    assert_eq!(read(&dir, "old.txt"), body);
+    assert!(!dir.join("renamed.txt").exists() && !dir.join("pic.bin").exists());
+    assert_eq!(read(&dir, "ignored.log"), "mine\n");
+    assert_eq!(read(&dir, "noise.log"), "x\n");
+    assert!(rig.turns().await.iter().all(|t| t.reverted));
+    // Nothing live is left, so there is no thread diff.
+    assert!(
+        rig.try_call(Request::GetDiff {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Thread,
+        })
+        .await
+        .is_err()
+    );
+
+    // The next prompt carries the rewind note to the provider (not into the timeline).
+    let t4 = rig.turn("after rewind [fs write again.txt=1] [text]").await;
+    let log = rig.fake_log();
+    assert!(
+        log.contains("rewound to before turn 1; files changed after that point were reverted"),
+        "{log}"
+    );
+    let tl = rig.timeline().await;
+    assert!(
+        tl.messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .all(|m| !m.text.contains("rewound"))
+    );
+    assert_eq!(rig.diff(DiffScope::Thread).await.len(), 1);
+    assert!(t4.files_changed >= 1);
+    // The note is sent once.
+    rig.turn("[text]").await;
+    assert_eq!(
+        rig.fake_log().matches("rewound to before turn 1").count(),
+        1
+    );
+    server.shutdown().await;
+}
+
+/// Git snapshots live in the server's data dir; the user's own repository is not touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_leave_the_users_repo_alone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=u", "-c", "user.email=u@x"])
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let state = || {
+        (
+            git(&["rev-parse", "HEAD"]),
+            git(&["for-each-ref"]),
+            std::fs::read(dir.join(".git/index")).unwrap(),
+        )
+    };
+    let before = state();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig
+        .turn("[fs write a.txt=two; write b.txt=new] [text]")
+        .await;
+    assert!(t.has_checkpoint);
+    let files = rig.diff(DiffScope::Turn(t.turn_id)).await;
+    assert_eq!(files.len(), 2);
+    assert_eq!(state(), before);
+    assert!(data.join("checkpoints").is_dir());
+    assert!(!dir.join(".git/refs/tern").exists());
+    server.shutdown().await;
+}
+
+/// Needs the real, authenticated `claude` CLI and costs a little. Run with
+/// `cargo test -p tern-server --test integration -- --ignored real_claude_checkpoint`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_claude_checkpoint_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let turn = rig
+        .turn("Create a file named hello.txt containing exactly the line: hello from claude. Then reply done.")
+        .await;
+    assert!(turn.has_checkpoint && turn.ok == Some(true), "{turn:?}");
+    let files = rig.diff(DiffScope::Turn(turn.turn_id)).await;
+    println!("{files:#?}");
+    let hello = file(&files, "hello.txt");
+    assert_eq!(hello.status, FileStatus::Added);
+    assert!(
+        hello.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.text.contains("hello from claude"))
+    );
     server.shutdown().await;
 }

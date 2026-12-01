@@ -4,18 +4,26 @@
 //! broadcasts them while still holding the store lock, so subscribers see events
 //! in seq order with no gaps.
 
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
-    Approval, ApprovalId, EphemeralEvent, ErrorCode, Event, Message, PermissionMode, Project,
-    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
+    Approval, ApprovalId, DiffScope, EphemeralEvent, ErrorCode, Event, Message, PermissionMode,
+    Project, ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
 };
 use tokio::sync::broadcast;
 
+use crate::checkpoint::{Checkpoints, Range, Target};
+
 pub type SeqEvent = (u64, Event);
+
+/// (turn_id, before commit, after commit, reverted)
+type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
 pub fn lock(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|p| p.into_inner())
@@ -25,6 +33,7 @@ pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
+    checkpoints: Arc<Checkpoints>,
 }
 
 /// What a provider adapter needs to run a turn.
@@ -34,6 +43,8 @@ pub struct ThreadCtx {
     pub cwd: String,
     /// The provider's own session id, once the first turn has started.
     pub session_id: Option<String>,
+    /// Set by `begin_turn` when the workspace was rewound since the last prompt.
+    pub rewind_note: Option<String>,
 }
 
 /// Everything a new connection needs, captured atomically.
@@ -90,6 +101,11 @@ CREATE TABLE IF NOT EXISTS approvals(
     tool_name TEXT NOT NULL, input_summary TEXT NOT NULL, input_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS plans(thread_id TEXT PRIMARY KEY, entries BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS turns(
+    turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
+    started_at INTEGER NOT NULL, finished_at INTEGER, before_commit TEXT, after_commit TEXT,
+    ok INTEGER, reverted INTEGER NOT NULL DEFAULT 0, files_changed INTEGER NOT NULL DEFAULT 0,
+    additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -101,6 +117,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "parent_id", "TEXT"),
     ("threads", "origin", "INTEGER"),
     ("threads", "session_id", "TEXT"),
+    ("threads", "rewind_note", "TEXT"),
     ("messages", "message_id", "TEXT"),
     ("tool_calls", "started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("tool_calls", "finished_at", "INTEGER"),
@@ -250,7 +267,14 @@ impl Store {
         }
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
-        let mut store = Self { db, bus, eph };
+        let data_dir = path.parent().unwrap_or(Path::new("."));
+        let checkpoints = Arc::new(Checkpoints::new(data_dir));
+        let mut store = Self {
+            db,
+            bus,
+            eph,
+            checkpoints,
+        };
         store.recover()?;
         Ok(store)
     }
@@ -270,6 +294,11 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            tx.execute(
+                "UPDATE turns SET finished_at = ?1, ok = 0 WHERE finished_at IS NULL",
+                [now_ms()],
+            )
+            .map_err(internal)?;
             for (project_id, name) in missing {
                 let thread = insert_thread(
                     tx,
@@ -398,9 +427,16 @@ impl Store {
                 model,
             } => self.set_provider(thread_id, provider, model),
             Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
+            Request::GetTurns { thread_id } => self
+                .thread_exists(&thread_id)
+                .and_then(|()| self.turns(&thread_id))
+                .map(Response::Turns),
             Request::SendPrompt { .. }
             | Request::Interrupt { .. }
-            | Request::AnswerApproval { .. } => Err(bad("request needs a provider")),
+            | Request::AnswerApproval { .. }
+            | Request::GetDiff { .. }
+            | Request::RevertFile { .. }
+            | Request::RewindToTurn { .. } => Err(bad("request needs a provider")),
         }
     }
 
@@ -678,7 +714,7 @@ impl Store {
         self.db
             .query_row(
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
-                        t.model, t.permission_mode, t.parent_id, t.origin, p.path, t.session_id
+                        t.model, t.permission_mode, t.parent_id, t.origin, p.path, t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
@@ -686,6 +722,7 @@ impl Store {
                         thread: thread_row(r)?,
                         cwd: r.get(11)?,
                         session_id: r.get(12)?,
+                        rewind_note: r.get(13)?,
                     })
                 },
             )
@@ -718,10 +755,21 @@ impl Store {
                 turn_id: turn_id.clone(),
             };
             record(tx, events, started)?;
+            tx.execute(
+                "INSERT INTO turns(turn_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
+                params![turn_id.0, thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET rewind_note = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
             set_status(tx, events, thread_id, ThreadStatus::Working)
         })?;
-        let ctx = self.ctx(thread_id)?;
-        Ok((ctx, turn_id))
+        let mut fresh = self.ctx(thread_id)?;
+        fresh.rewind_note = ctx.rewind_note;
+        Ok((fresh, turn_id))
     }
 
     /// Persist and broadcast provider events for a thread, optionally changing its status,
@@ -740,6 +788,200 @@ impl Store {
                 Some(s) => set_status(tx, events, thread_id, s),
                 None => Ok(()),
             }
+        })
+    }
+
+    pub fn checkpoints(&self) -> Arc<Checkpoints> {
+        self.checkpoints.clone()
+    }
+
+    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str) {
+        let res = self.db.execute(
+            "UPDATE turns SET before_commit = ?2 WHERE turn_id = ?1",
+            params![turn_id.0, commit],
+        );
+        if let Err(e) = res {
+            eprintln!("checkpoint: recording before snapshot: {e}");
+        }
+    }
+
+    pub fn turn_before(&self, turn_id: &TurnId) -> Option<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT before_commit FROM turns WHERE turn_id = ?1",
+                [&turn_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Settle a turn: its outcome, after snapshot and change summary. `None` if there is no row.
+    pub fn finish_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        ok: bool,
+        after: Option<&str>,
+        (files, adds, dels): (u32, u32, u32),
+    ) -> Result<Option<TurnInfo>, ProtoError> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
+                                  additions = ?6, deletions = ?7
+                 WHERE turn_id = ?1",
+                params![turn_id.0, now_ms(), ok, after, files, adds, dels],
+            )
+            .map_err(internal)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .turns(thread_id)?
+            .into_iter()
+            .find(|t| t.turn_id == *turn_id))
+    }
+
+    fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
+                        files_changed, additions, deletions
+                 FROM turns WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok(TurnInfo {
+                    turn_id: TurnId(r.get(0)?),
+                    thread_id: thread_id.clone(),
+                    started_at: r.get(1)?,
+                    finished_at: r.get(2)?,
+                    ok: r.get(3)?,
+                    has_checkpoint: r.get::<_, Option<String>>(4)?.is_some()
+                        && r.get::<_, Option<String>>(5)?.is_some(),
+                    reverted: r.get(6)?,
+                    files_changed: r.get(7)?,
+                    additions: r.get(8)?,
+                    deletions: r.get(9)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    fn target(&self, thread_id: &ThreadId) -> Result<Target, ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        Ok(Target {
+            project_id: ctx.thread.project_id.0,
+            path: PathBuf::from(ctx.cwd),
+        })
+    }
+
+    /// (turn_id, before, after, reverted) of the thread's turns, oldest first.
+    fn turn_commits(&self, thread_id: &ThreadId) -> Result<Vec<TurnCommits>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT turn_id, before_commit, after_commit, reverted FROM turns
+                 WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok((TurnId(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    /// The commits bounding a diff scope: a turn's before to after, or for the thread the first
+    /// live turn's before to the latest live turn's after.
+    pub fn range(&self, thread_id: &ThreadId, scope: &DiffScope) -> Result<Range, ProtoError> {
+        let target = self.target(thread_id)?;
+        let turns = self.turn_commits(thread_id)?;
+        let none = || bad("no checkpoint for this turn");
+        let (from, to) = match scope {
+            DiffScope::Turn(id) => {
+                let t = turns
+                    .iter()
+                    .find(|t| t.0 == *id)
+                    .ok_or_else(|| not_found("turn"))?;
+                (t.1.clone().ok_or_else(none)?, t.2.clone().ok_or_else(none)?)
+            }
+            DiffScope::Thread => {
+                let live = || turns.iter().filter(|t| !t.3);
+                let from = live().find_map(|t| t.1.clone());
+                let to = live().rev().find_map(|t| t.2.clone());
+                (
+                    from.ok_or_else(|| bad("no checkpoints in this thread"))?,
+                    to.ok_or_else(|| bad("no checkpoints in this thread"))?,
+                )
+            }
+        };
+        Ok(Range { target, from, to })
+    }
+
+    /// Validate a rewind and return what to restore: the project and the turn's before commit.
+    pub fn rewind_target(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(Target, String), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        let turns = self.turn_commits(thread_id)?;
+        let t = turns
+            .iter()
+            .find(|t| t.0 == *turn_id)
+            .ok_or_else(|| not_found("turn"))?;
+        if t.3 {
+            return Err(bad("turn is already reverted"));
+        }
+        let commit =
+            t.1.clone()
+                .ok_or_else(|| bad("no checkpoint for this turn"))?;
+        Ok((self.target(thread_id)?, commit))
+    }
+
+    /// After the work tree was restored: mark the turn and all later ones reverted, leave a note
+    /// for the next prompt, and broadcast `ThreadRewound`.
+    pub fn finish_rewind(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), ProtoError> {
+        let n = self
+            .turn_commits(thread_id)?
+            .iter()
+            .position(|t| t.0 == *turn_id)
+            .ok_or_else(|| not_found("turn"))?
+            + 1;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE turns SET reverted = 1 WHERE thread_id = ?1
+                 AND rowid >= (SELECT rowid FROM turns WHERE turn_id = ?2)",
+                params![thread_id.0, turn_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+                params![thread_id.0, format!(
+                    "Note: the workspace was rewound to before turn {n}; files changed after that point were reverted."
+                )],
+            )
+            .map_err(internal)?;
+            record(
+                tx,
+                events,
+                Event::ThreadRewound {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                },
+            )
         })
     }
 

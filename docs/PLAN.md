@@ -85,6 +85,12 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 
 Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, issues/PR watching, usage panel. (The agent-facing `delegate_task` tool moved into scope for thread nesting, §9.)
 
+### M3 checkpoints (server half done)
+
+- A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/tern/<thread>/<turn>/{before,after}`. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`).
+- `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/tern/<thread>/rewound-<ms>`.
+- **Limitation:** the provider conversation cannot be truncated generically, so the provider session is kept. The next prompt after a rewind is prefixed server-side with "Note: the workspace was rewound to before turn N; files changed after that point were reverted." (the timeline shows the original text). The model still remembers the reverted turns. Fork (§9) can later start a fresh provider session from a checkpoint.
+
 ## 7. Open decisions
 
 1. ~~M1 first provider~~ → decided: Claude Code; then OpenCode, Codex, Grok Build (xAI).

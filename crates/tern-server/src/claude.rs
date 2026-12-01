@@ -237,7 +237,7 @@ impl ClaudeAdapter {
     }
 
     fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
-        if let Err(e) = lock(&self.0.store).emit(thread_id, status, events) {
+        if let Err(e) = crate::checkpoint::emit(&self.0.store, thread_id, status, events) {
             eprintln!("claude: failed to record events: {}", e.message);
         }
     }

@@ -224,6 +224,28 @@ pub enum Request {
         thread_id: ThreadId,
         title: String,
     },
+    /// Turns of a thread, oldest first, with their checkpoint summary.
+    GetTurns {
+        thread_id: ThreadId,
+    },
+    /// Structured diff of a turn (before to after) or of the whole thread.
+    GetDiff {
+        thread_id: ThreadId,
+        scope: DiffScope,
+    },
+    /// Restore one file to its state before the turn (or before the thread's first turn); a file
+    /// added in that range is deleted. `path` is project-relative with `/` separators.
+    RevertFile {
+        thread_id: ThreadId,
+        scope: DiffScope,
+        path: String,
+    },
+    /// Restore the whole work tree to its state before `turn_id` and mark that turn and later
+    /// ones reverted. Refused while the thread is Working.
+    RewindToTurn {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +256,8 @@ pub enum Response {
     Thread(Thread),
     Messages(Vec<Message>),
     Timeline(Timeline),
+    Turns(Vec<TurnInfo>),
+    Diff(Vec<FileDiff>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +330,20 @@ pub enum Event {
         thread_id: ThreadId,
         entries: Vec<PlanEntry>,
     },
+    /// Emitted with `TurnCompleted`, once the turn's after-snapshot is taken. `has_checkpoint`
+    /// is false when snapshotting failed.
+    TurnCheckpointed {
+        thread_id: ThreadId,
+        turn: TurnInfo,
+    },
+    FilesReverted {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+    },
+    ThreadRewound {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,4 +413,84 @@ pub struct Pairing {
     /// Lowercase hex SHA-256 of the server certificate (DER).
     pub cert_sha256: String,
     pub token: String,
+}
+
+/// A turn and the summary of what it changed on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnInfo {
+    pub turn_id: TurnId,
+    pub thread_id: ThreadId,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    /// `None` while the turn is running.
+    pub finished_at: Option<i64>,
+    /// `None` while the turn is running.
+    pub ok: Option<bool>,
+    /// Both snapshots exist, so `GetDiff` and `RevertFile` work for this turn.
+    pub has_checkpoint: bool,
+    /// Rewound away: this turn and everything after it was undone by `RewindToTurn`.
+    pub reverted: bool,
+    pub files_changed: u32,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffScope {
+    /// One turn: its before snapshot to its after snapshot.
+    Turn(TurnId),
+    /// All changes: the first live turn's before to the latest live turn's after.
+    Thread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Del,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    /// Line number in the old file; `None` for added lines.
+    pub old_line: Option<u32>,
+    /// Line number in the new file; `None` for deleted lines.
+    pub new_line: Option<u32>,
+    /// Without the +/-/space marker or line ending.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hunk {
+    /// The full `@@ -a,b +c,d @@ ...` line.
+    pub header: String,
+    pub old_start: u32,
+    pub new_start: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    /// Project-relative, `/` separated (the new path for renames).
+    pub path: String,
+    /// The previous path, for renames.
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    /// Counted over the whole file, even when `truncated`.
+    pub additions: u32,
+    pub deletions: u32,
+    /// No hunks are given for binary files.
+    pub binary: bool,
+    /// Hunks cut short (about 2000 lines per file, about 4 MB per response).
+    pub truncated: bool,
+    pub hunks: Vec<Hunk>,
 }

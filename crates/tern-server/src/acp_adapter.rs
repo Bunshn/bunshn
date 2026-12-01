@@ -151,7 +151,7 @@ impl AcpAdapter {
         if events.is_empty() && status.is_none() {
             return;
         }
-        if let Err(e) = lock(&self.0.store).emit(thread_id, status, events) {
+        if let Err(e) = crate::checkpoint::emit(&self.0.store, thread_id, status, events) {
             eprintln!(
                 "{}: failed to record events: {}",
                 self.0.spec.name, e.message
