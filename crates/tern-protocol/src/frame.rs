@@ -1,0 +1,143 @@
+use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use serde::{Serialize, de::DeserializeOwned};
+
+/// Maximum payload size of one frame (16 MiB).
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("frame of {0} bytes exceeds the {MAX_FRAME} byte limit")]
+    TooLarge(usize),
+    #[error("truncated or inconsistent frame")]
+    Malformed,
+    #[error("codec: {0}")]
+    Codec(#[from] postcard::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Encode `msg` as a complete frame (length prefix + payload).
+pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
+    let mut buf = postcard::to_extend(msg, vec![0u8; 4])?;
+    let len = buf.len() - 4;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    buf[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(buf)
+}
+
+/// Decode one complete frame produced by [`encode`].
+pub fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, FrameError> {
+    let (prefix, payload) = frame
+        .split_first_chunk::<4>()
+        .ok_or(FrameError::Malformed)?;
+    let len = u32::from_le_bytes(*prefix) as usize;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    if payload.len() != len {
+        return Err(FrameError::Malformed);
+    }
+    Ok(postcard::from_bytes(payload)?)
+}
+
+pub async fn write_frame<T, W>(w: &mut W, msg: &T) -> Result<(), FrameError>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let frame = encode(msg)?;
+    w.write_all(&frame).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<T, R>(r: &mut R) -> Result<T, FrameError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
+    let mut prefix = [0u8; 4];
+    r.read_exact(&mut prefix).await?;
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok(postcard::from_bytes(&payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClientMsg, Request, ThreadId};
+    use futures_lite::future::block_on;
+    use futures_lite::io::Cursor;
+
+    fn sample() -> ClientMsg {
+        ClientMsg::Request {
+            id: 7,
+            req: Request::SendPrompt {
+                thread_id: ThreadId("t1".into()),
+                text: "hi".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn sync_round_trip() {
+        let frame = encode(&sample()).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize,
+            frame.len() - 4
+        );
+        assert_eq!(decode::<ClientMsg>(&frame).unwrap(), sample());
+    }
+
+    #[test]
+    fn async_round_trip() {
+        block_on(async {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &sample()).await.unwrap();
+            write_frame(&mut buf, &sample()).await.unwrap();
+            let mut r = Cursor::new(buf);
+            assert_eq!(read_frame::<ClientMsg, _>(&mut r).await.unwrap(), sample());
+            assert_eq!(read_frame::<ClientMsg, _>(&mut r).await.unwrap(), sample());
+            assert!(read_frame::<ClientMsg, _>(&mut r).await.is_err());
+        });
+    }
+
+    #[test]
+    fn rejects_oversize_on_read() {
+        block_on(async {
+            let mut buf = ((MAX_FRAME + 1) as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(&[0; 8]);
+            let err = read_frame::<ClientMsg, _>(&mut Cursor::new(buf)).await;
+            assert!(matches!(err, Err(FrameError::TooLarge(_))));
+        });
+    }
+
+    #[test]
+    fn rejects_oversize_on_encode() {
+        let big = Request::AddProject {
+            path: "x".repeat(MAX_FRAME + 1),
+        };
+        assert!(matches!(encode(&big), Err(FrameError::TooLarge(_))));
+    }
+
+    #[test]
+    fn rejects_malformed() {
+        assert!(matches!(
+            decode::<ClientMsg>(&[1, 0]),
+            Err(FrameError::Malformed)
+        ));
+        let mut frame = encode(&sample()).unwrap();
+        frame.pop();
+        assert!(matches!(
+            decode::<ClientMsg>(&frame),
+            Err(FrameError::Malformed)
+        ));
+    }
+}
