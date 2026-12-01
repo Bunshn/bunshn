@@ -1,0 +1,182 @@
+//! Pure layout rules: how wide the right dock may be, when the sidebar gives way, when the
+//! composer footer collapses, and what the sidebar's second line keeps when it is tight.
+
+/// The chat column never gets narrower than this (px).
+pub const MIN_CHAT: f32 = 480.;
+/// Below this chat width the composer's selects become icon-only buttons.
+pub const COMPACT_BELOW: f32 = 560.;
+/// A dock is never squeezed below this, even when the chat column then goes under `MIN_CHAT`.
+pub const DOCK_FLOOR: f32 = 240.;
+
+/// A right dock (diff or details) and the range it may be dragged in.
+#[derive(Clone, Copy)]
+pub struct Dock {
+    pub min: f32,
+    pub max: f32,
+}
+
+/// What the window can afford.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plan {
+    /// The sidebar is shown (it is open and was not auto-collapsed).
+    pub sidebar: bool,
+    /// Widest the dock may be right now.
+    pub dock_max: f32,
+}
+
+/// Keep `MIN_CHAT` for the chat column: the dock shrinks first (down to its own minimum), then
+/// the sidebar auto-collapses; only after that does the dock go below its minimum.
+pub fn plan(window_w: f32, sidebar_w: f32, sidebar_open: bool, dock: Option<Dock>) -> Plan {
+    let Some(d) = dock else {
+        return Plan {
+            sidebar: sidebar_open,
+            dock_max: 0.,
+        };
+    };
+    let with_sidebar = window_w - if sidebar_open { sidebar_w } else { 0. } - MIN_CHAT;
+    if with_sidebar >= d.min || !sidebar_open {
+        return Plan {
+            sidebar: sidebar_open,
+            dock_max: with_sidebar.clamp(DOCK_FLOOR, d.max),
+        };
+    }
+    Plan {
+        sidebar: false,
+        dock_max: (window_w - MIN_CHAT).clamp(DOCK_FLOOR, d.max),
+    }
+}
+
+/// Width of the chat column given what is shown beside it (the chat itself caps at `chat_max`).
+pub fn chat_width(window_w: f32, sidebar: f32, dock: f32, chat_max: f32) -> f32 {
+    (window_w - sidebar - dock).min(chat_max)
+}
+
+/// Whether the composer footer shows icon-only buttons.
+pub fn composer_compact(chat_w: f32) -> bool {
+    chat_w < COMPACT_BELOW
+}
+
+/// Rough glyph width of the 11px sidebar text.
+const CH: f32 = 5.8;
+const ICON: f32 = 11.;
+const GAP: f32 = 5.;
+
+/// What the sidebar's second line shows of the branch and the pull request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line2 {
+    /// The "#N" next to the PR icon. Dropped before the branch is shortened.
+    pub pr_number: bool,
+    /// The branch text is cut with an ellipsis to this width.
+    pub branch_px: f32,
+}
+
+/// `room` is what is left of the line after its fixed parts (icons, project chip, gaps).
+/// Truncation order: the PR number goes first, the branch name last. The branch keeps at
+/// least 40px.
+pub fn line2(room: f32, branch_chars: usize, pr_chars: Option<usize>) -> Line2 {
+    let branch = branch_chars as f32 * CH;
+    // branch icon + gap, then the branch text.
+    let after_icon = room - ICON - GAP;
+    let Some(pr) = pr_chars else {
+        return Line2 {
+            pr_number: false,
+            branch_px: branch.min(after_icon.max(40.)),
+        };
+    };
+    let badge_full = ICON + 2. + pr as f32 * CH;
+    let left_with_number = after_icon - badge_full - GAP;
+    if branch <= left_with_number || left_with_number >= 60. {
+        return Line2 {
+            pr_number: true,
+            branch_px: branch.min(left_with_number.max(40.)),
+        };
+    }
+    let left_icon_only = after_icon - ICON - GAP;
+    Line2 {
+        pr_number: false,
+        branch_px: branch.min(left_icon_only.max(40.)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIFF: Dock = Dock {
+        min: 380.,
+        max: 960.,
+    };
+
+    #[core::prelude::v1::test]
+    fn dock_shrinks_before_the_sidebar_collapses() {
+        // Wide window: the dock may grow to its own maximum.
+        assert_eq!(
+            plan(2000., 256., true, Some(DIFF)),
+            Plan {
+                sidebar: true,
+                dock_max: 960.
+            }
+        );
+        // 1440: 1440 - 256 - 480 = 704 left for the dock; the sidebar stays.
+        assert_eq!(
+            plan(1440., 256., true, Some(DIFF)),
+            Plan {
+                sidebar: true,
+                dock_max: 704.
+            }
+        );
+        // 1100: 364 < 380 minimum, so the sidebar goes and the dock gets 620.
+        assert_eq!(
+            plan(1100., 256., true, Some(DIFF)),
+            Plan {
+                sidebar: false,
+                dock_max: 620.
+            }
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn dock_never_goes_below_its_floor_and_closed_dock_keeps_the_sidebar() {
+        assert_eq!(plan(600., 256., true, Some(DIFF)).dock_max, DOCK_FLOOR);
+        let p = plan(600., 256., true, None);
+        assert!(p.sidebar);
+        // A hand-collapsed sidebar stays collapsed.
+        assert!(!plan(1440., 256., false, Some(DIFF)).sidebar);
+    }
+
+    #[core::prelude::v1::test]
+    fn chat_column_is_at_least_min_when_there_is_room() {
+        for w in [1000., 1200., 1440., 1920.] {
+            let p = plan(w, 256., true, Some(DIFF));
+            let side = if p.sidebar { 256. } else { 0. };
+            let dock = p.dock_max.min(640.);
+            assert!(chat_width(w, side, dock, 736.) >= MIN_CHAT - 0.01, "{w}");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn composer_collapses_below_the_threshold() {
+        assert!(composer_compact(559.));
+        assert!(!composer_compact(560.));
+        assert!(!composer_compact(736.));
+    }
+
+    #[core::prelude::v1::test]
+    fn line2_drops_the_pr_number_before_shortening_the_branch() {
+        // Plenty of room: everything shows.
+        let l = line2(220., 12, Some(3));
+        assert!(l.pr_number);
+        assert_eq!(l.branch_px, 12. * CH);
+        // Tight: the number goes while the branch still fits whole.
+        let l = line2(100., 12, Some(3));
+        assert!(!l.pr_number);
+        assert!(l.branch_px >= 40.);
+        // Very tight: the branch is cut, never below 40px.
+        let l = line2(40., 30, Some(3));
+        assert!(!l.pr_number);
+        assert_eq!(l.branch_px, 40.);
+        // No PR: only the branch shrinks.
+        let l = line2(60., 30, None);
+        assert!(!l.pr_number && l.branch_px < 30. * CH);
+    }
+}

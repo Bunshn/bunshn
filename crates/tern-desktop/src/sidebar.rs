@@ -14,7 +14,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{
-    Project, Provider, Request, Response, Thread, ThreadId, ThreadOrigin, ThreadStatus,
+    PrInfo, Project, Provider, Request, Response, Thread, ThreadId, ThreadOrigin, ThreadStatus,
+    Workspace,
 };
 
 use crate::TernApp;
@@ -75,6 +76,9 @@ struct ThreadRow {
     chip: Chip,
     project: SharedString,
     is_default: bool,
+    branch: Option<String>,
+    worktree: bool,
+    pr: Option<PrInfo>,
 }
 
 enum Row {
@@ -238,6 +242,9 @@ impl Emit<'_> {
                 .unwrap_or_default()
                 .into(),
             is_default: self.defaults.contains(&t.id),
+            branch: t.branch.clone(),
+            worktree: matches!(t.workspace, Workspace::Worktree { .. }),
+            pr: t.pr.clone(),
         })));
         if collapsed {
             return;
@@ -845,6 +852,53 @@ impl TernApp {
                 .with_size(Size::Size(px(11.)))
                 .text_color(pal.muted_fg)
         };
+        // Width left for the branch and PR badge after the fixed parts of the line.
+        let fixed = 20.
+            + t.origin.map_or(0., |_| 16.)
+            + 16.
+            + if t.chip == Chip::None {
+                0.
+            } else {
+                (t.project.chars().count() as f32 * 5.5 + 16.).min(110.) + 5.
+            }
+            + if t.is_default {
+                14. + 12. * 5.8 + 5.
+            } else {
+                0.
+            };
+        let row_w = self.sidebar_width(cx) - lp - 8. - 1.;
+        let l2 = t.branch.as_deref().filter(|_| !t.is_default).map(|b| {
+            crate::layout::line2(
+                row_w - fixed - 5.,
+                b.chars().count(),
+                t.pr.as_ref()
+                    .and_then(|p| p.number)
+                    .map(|n| n.to_string().len() + 1),
+            )
+        });
+        let pr_badge = t.pr.clone().map(|pr| {
+            let (glyph, tone) = crate::git::pr_badge(pr.state);
+            let col = tone.color(pal);
+            let show_n = l2.is_none_or(|l| l.pr_number);
+            let url = pr.url.clone();
+            div()
+                .id(("pr", ix))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .cursor_pointer()
+                .text_color(col)
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon(glyph).with_size(Size::Size(px(11.))).text_color(col))
+                .when_some(pr.number.filter(|_| show_n), |d, n| {
+                    d.child(format!("#{n}"))
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                })
+        });
         let line2 = div()
             .flex()
             .items_center()
@@ -881,7 +935,20 @@ impl TernApp {
                         .child(small("pin"))
                         .child("project chat"),
                 )
-            });
+            })
+            .when_some(t.branch.clone().filter(|_| !t.is_default), |d, b| {
+                let px_w = l2.map_or(120., |l| l.branch_px);
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .min_w_0()
+                        .child(small(crate::git::branch_glyph(t.worktree)))
+                        .child(div().min_w_0().max_w(px(px_w)).truncate().child(b)),
+                )
+            })
+            .children(pr_badge);
         wrap.child(
             div()
                 .flex()
