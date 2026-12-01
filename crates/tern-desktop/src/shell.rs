@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{Thread, ThreadOrigin, ThreadStatus};
+use tern_protocol::{Thread, ThreadOrigin, ThreadStatus, Workspace};
 
 use crate::TernApp;
 use crate::composer::{mode_label, model_label, provider_label};
@@ -44,6 +44,7 @@ impl TernApp {
         let parent = thread
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
+        let branch = thread.and_then(|t| self.branch_of(t));
         let chip = |glyph: &str, text: String| {
             div()
                 .flex_none()
@@ -162,12 +163,14 @@ impl TernApp {
                 )
             })
             .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
+            .when_some(branch, |d, b| d.child(chip("git-branch", b)))
             .child(div().flex_1())
             .child(soon(
                 "toggle-terminal",
                 "terminal",
                 "Terminal (coming soon)",
             ))
+            .child(self.render_git_button(cx))
             .child(
                 Button::new("toggle-diff")
                     .icon(icon("diff"))
@@ -260,6 +263,66 @@ impl TernApp {
                     .child(div().text_color(pal.muted_fg).child(label.to_owned()))
                     .child(div().font_weight(FontWeight::MEDIUM).child(value))
             };
+            let worktree = matches!(t.workspace, Workspace::Worktree { .. });
+            let git = self.git.get(&t.id);
+            let branch_el = self.branch_of(t).map(|b| {
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        icon(crate::git::branch_glyph(worktree))
+                            .with_size(Size::Size(px(14.)))
+                            .text_color(pal.foreground),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(crate::theme::MONO)
+                            .text_size(px(12.))
+                            .child(b),
+                    );
+                if let Some(g) = git
+                    && (g.ahead > 0 || g.behind > 0)
+                {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(pal.muted_fg)
+                            .child(format!("· {}", crate::git::sync_label(g.ahead, g.behind))),
+                    );
+                }
+                if worktree {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(pal.input)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted_fg)
+                            .child("worktree"),
+                    );
+                }
+                let mut col = div().flex().flex_col().gap(px(4.)).child(row);
+                if let Some(g) = git {
+                    let n = g.dirty_files.len();
+                    col = col.child(sub(if n == 0 {
+                        "Working tree clean".to_owned()
+                    } else {
+                        format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" })
+                    }));
+                }
+                section("Branch", col.into_any_element())
+            });
             let mut c = div()
                 .flex()
                 .flex_col()
@@ -286,9 +349,15 @@ impl TernApp {
                         .flex_col()
                         .gap(px(4.))
                         .child(lead("folder-git-2", path))
-                        .child(sub("Local environment".to_owned()))
+                        .child(sub(if worktree {
+                            "Git worktree"
+                        } else {
+                            "Local environment"
+                        }
+                        .to_owned()))
                         .into_any_element(),
                 ))
+                .children(branch_el)
                 .child(section(
                     "Status",
                     div()

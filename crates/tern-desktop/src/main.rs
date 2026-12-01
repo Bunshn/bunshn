@@ -1,7 +1,9 @@
 mod cards;
 mod composer;
 mod diff;
+mod git;
 mod keymap;
+mod layout;
 mod net;
 mod palette;
 mod prefs;
@@ -18,10 +20,11 @@ use std::{
 };
 
 use async_channel::Sender;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, ThemeMode,
     input::{InputEvent, InputState, TextareaState},
-    resizable::{h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel},
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
 };
@@ -31,8 +34,8 @@ use net::{Cmd, NetEvent, Reply, Status};
 use settings::{Group, Settings, ThemeChoice};
 use sidebar::Filter;
 use tern_protocol::{
-    ApprovalDecision, EphemeralEvent, Event, PermissionMode, Project, ProjectId, Provider, Request,
-    Response, Snapshot, Thread, ThreadId, ThreadStatus, TurnInfo, Usage,
+    ApprovalDecision, EphemeralEvent, Event, GitStatus, PermissionMode, Project, ProjectId,
+    Provider, Request, Response, Snapshot, Thread, ThreadId, ThreadStatus, TurnInfo, Usage,
 };
 use timeline::TimelineState;
 
@@ -105,6 +108,18 @@ struct TernApp {
     turn_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
+    /// Git status by thread, from `GetGitStatus` and `GitStatusChanged`.
+    git: HashMap<ThreadId, GitStatus>,
+    /// The composer's workspace choice (new worktree and its base) for the thread to start.
+    ws: git::WsDraft,
+    /// Branches for the base picker.
+    branches: Vec<String>,
+    ws_sel: Entity<Choice>,
+    base_sel: Entity<Choice>,
+    /// Resizable shell panels, kept to read the sidebar width.
+    shell: Entity<ResizableState>,
+    /// Estimated width of the chat column from the last render.
+    chat_w: f32,
 }
 
 fn choice(
@@ -244,6 +259,25 @@ impl TernApp {
             }
         })
         .detach();
+        let ws_sel = choice(opts([git::LOCAL]), window, cx);
+        cx.subscribe_in(
+            &ws_sel,
+            window,
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.set_new_worktree(v.as_ref() == git::NEW_WORKTREE, window, cx);
+                }
+            },
+        )
+        .detach();
+        let base_sel = choice(opts([]), window, cx);
+        cx.subscribe_in(&base_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.set_base(v.as_ref(), cx);
+            }
+        })
+        .detach();
+        let shell = cx.new(|_| ResizableState::default());
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
         cx.subscribe_in(
@@ -321,6 +355,13 @@ impl TernApp {
             diff: diff::DiffPanel::new(),
             turn_sel,
             latest: None,
+            git: HashMap::new(),
+            ws: git::WsDraft::default(),
+            branches: Vec::new(),
+            ws_sel,
+            base_sel,
+            shell,
+            chat_w: layout::MIN_CHAT,
             settings,
             data_dir,
             collapsed: HashSet::new(),
@@ -429,9 +470,11 @@ impl TernApp {
         self.turns.clear();
         self.latest = None;
         self.diff.reset();
+        self.ws = git::WsDraft::default();
         self.sync_selects(window, cx);
         self.load(cx);
         self.fetch_turns(window, cx);
+        self.fetch_git(cx);
         cx.notify();
     }
 
@@ -474,6 +517,32 @@ impl TernApp {
         let host = SharedString::from(composer::HOST);
         self.host_sel
             .update(cx, |s, cx| s.set_selected_value(&host, window, cx));
+        let ws_items = if self.can_new_worktree() {
+            opts([git::LOCAL, git::NEW_WORKTREE])
+        } else if v.worktree {
+            opts([git::WORKTREE])
+        } else {
+            opts([git::LOCAL])
+        };
+        let ws_cur = SharedString::from(if self.ws.new_worktree {
+            git::NEW_WORKTREE
+        } else if v.worktree {
+            git::WORKTREE
+        } else {
+            git::LOCAL
+        });
+        self.ws_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(ws_items), window, cx);
+            s.set_selected_value(&ws_cur, window, cx);
+        });
+        let base = self.base_label();
+        let items = git::branch_opts(&self.branches, base.as_deref());
+        self.base_sel.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            if let Some(b) = base {
+                s.set_selected_value(&SharedString::from(b), window, cx);
+            }
+        });
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -509,12 +578,8 @@ impl TernApp {
         if text.is_empty() || !self.connected() {
             return;
         }
-        let on_reply = |app: &mut Self, reply: Option<Reply>, cx: &mut Context<Self>| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        };
+        // A new worktree is created before the first prompt (`Some(base)`).
+        let wt = (self.ws.new_worktree && self.can_new_worktree()).then(|| self.ws.base.clone());
         if let Some(d) = &self.draft {
             // Create the thread now, then send the first message into it.
             let title = title_from_prompt(&text);
@@ -531,16 +596,9 @@ impl TernApp {
                     let id = t.id.clone();
                     upsert(&mut app.threads, t, |t| &t.id);
                     app.select(id.clone(), window, cx);
-                    app.request(
-                        Request::SendPrompt {
-                            thread_id: id,
-                            text,
-                        },
-                        cx,
-                        on_reply,
-                    );
+                    app.start_turn(id, wt, text, window, cx);
                 }
-                other => on_reply(app, other, cx),
+                other => app.on_reply(other, cx),
             });
             return;
         }
@@ -552,7 +610,59 @@ impl TernApp {
             return;
         }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.request(Request::SendPrompt { thread_id, text }, cx, on_reply);
+        self.start_turn(thread_id, wt, text, window, cx);
+    }
+
+    fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
+        if let Some(Err(e)) = reply {
+            self.error = Some(e);
+            cx.notify();
+        }
+    }
+
+    /// Send the prompt, first moving the thread to a new worktree when asked to. If that fails,
+    /// the text goes back into the composer.
+    fn start_turn(
+        &mut self,
+        thread_id: ThreadId,
+        worktree: Option<Option<String>>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = worktree else {
+            self.request(
+                Request::SendPrompt { thread_id, text },
+                cx,
+                |app, reply, cx| app.on_reply(reply, cx),
+            );
+            return;
+        };
+        let req = Request::CreateWorktree {
+            thread_id: thread_id.clone(),
+            base,
+        };
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(Response::Thread(t))) => {
+                upsert(&mut app.threads, t, |t| &t.id);
+                app.sync_selects(window, cx);
+                app.request(
+                    Request::SendPrompt { thread_id, text },
+                    cx,
+                    |app, reply, cx| app.on_reply(reply, cx),
+                );
+            }
+            Some(Err(e)) => {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(format!(
+                        "Could not create the worktree: {e}"
+                    )),
+                    cx,
+                );
+                app.input.update(cx, |i, cx| i.set_value(text, window, cx));
+            }
+            _ => {}
+        });
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -576,6 +686,7 @@ impl TernApp {
                     self.error = None;
                     self.load(cx);
                     self.fetch_turns(window, cx);
+                    self.fetch_git(cx);
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {
@@ -602,6 +713,9 @@ impl TernApp {
                 if is_selected {
                     self.sync_selects(window, cx);
                 }
+            }
+            NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
+                self.git.insert(thread_id, status);
             }
             NetEvent::Event(
                 ev @ (Event::TurnCheckpointed { .. }
@@ -704,6 +818,39 @@ impl Render for TernApp {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
         let pal = theme::palette(cx);
+        // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
+        let win_w = window.viewport_size().width.as_f32();
+        let sidebar_w = self.sidebar_width(cx);
+        let dock_kind = if self.diff.open {
+            Some(layout::Dock {
+                min: 380.,
+                max: 960.,
+            })
+        } else if self.settings.details_open {
+            Some(layout::Dock {
+                min: 220.,
+                max: 520.,
+            })
+        } else {
+            None
+        };
+        let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
+        let dock_w = match dock_kind {
+            Some(d) => (if self.diff.open {
+                theme::layout::DIFF
+            } else {
+                theme::layout::DETAILS
+            })
+            .min(plan.dock_max)
+            .max(d.min.min(plan.dock_max)),
+            None => 0.,
+        };
+        self.chat_w = layout::chat_width(
+            win_w,
+            if plan.sidebar { sidebar_w } else { 0. },
+            dock_w,
+            theme::layout::CHAT_MAX,
+        ) - 24.;
         let selected = self.selected_thread().cloned();
         let usage = selected
             .as_ref()
@@ -763,20 +910,29 @@ impl Render for TernApp {
             View::Settings => self.render_settings(cx),
             View::Chat => {
                 let sidebar = self.render_sidebar(cx);
+                let range = |min: f32, max: f32| {
+                    let top = plan.dock_max.min(max);
+                    px(min.min(top))..px(top)
+                };
                 h_resizable("shell")
+                    .with_state(&self.shell)
                     .child(
                         resizable_panel()
                             .size(px(theme::layout::SIDEBAR))
                             .size_range(px(200.)..px(420.))
                             .fixed()
-                            .visible(self.settings.sidebar_open)
+                            .visible(plan.sidebar)
                             .child(sidebar),
                     )
-                    .child(resizable_panel().child(main))
+                    .child(
+                        resizable_panel()
+                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
+                            .child(main),
+                    )
                     .child(
                         resizable_panel()
                             .size(px(theme::layout::DETAILS))
-                            .size_range(px(220.)..px(520.))
+                            .size_range(range(220., 520.))
                             .fixed()
                             .visible(self.settings.details_open && !self.diff.open)
                             .child(details),
@@ -784,7 +940,7 @@ impl Render for TernApp {
                     .child(
                         resizable_panel()
                             .size(px(theme::layout::DIFF))
-                            .size_range(px(380.)..px(960.))
+                            .size_range(range(380., 960.))
                             .fixed()
                             .visible(self.diff.open)
                             .child(diff_panel),
@@ -836,6 +992,17 @@ impl Render for TernApp {
 }
 
 impl TernApp {
+    /// Current sidebar width (the user can drag it); the default until it has been measured.
+    fn sidebar_width(&self, cx: &App) -> f32 {
+        self.shell
+            .read(cx)
+            .sizes()
+            .first()
+            .map(|s| s.as_f32())
+            .filter(|w| (200.0..=420.0).contains(w))
+            .unwrap_or(theme::layout::SIDEBAR)
+    }
+
     fn save_settings(&self) {
         self.settings.save(&self.data_dir);
     }

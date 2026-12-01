@@ -46,6 +46,7 @@ enum Act {
     SetModel(Option<String>),
     SetHarness(Provider),
     SetGroup(Group),
+    Git(crate::git::GitCmd),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -401,6 +402,42 @@ impl TernApp {
                     );
                     cmd("Switch model…", "cpu", Right::None, Act::Pick(Mode::Models));
                 }
+                let thread = self.selected_thread();
+                let has_git = thread.is_some_and(|t| self.git.contains_key(&t.id));
+                if has_git {
+                    use crate::git::GitCmd;
+                    cmd(
+                        "Commit…",
+                        "git-commit-horizontal",
+                        Right::None,
+                        Act::Git(GitCmd::Commit),
+                    );
+                    cmd("Push", "upload", Right::None, Act::Git(GitCmd::Push));
+                    cmd(
+                        "Create pull request…",
+                        "git-pull-request-create",
+                        Right::None,
+                        Act::Git(GitCmd::PullRequest),
+                    );
+                }
+                if self.can_new_worktree() {
+                    cmd(
+                        "New worktree…",
+                        "folder-git-2",
+                        Right::None,
+                        Act::Git(crate::git::GitCmd::NewWorktree),
+                    );
+                }
+                if thread.is_some_and(|t| {
+                    matches!(t.workspace, tern_protocol::Workspace::Worktree { .. })
+                }) {
+                    cmd(
+                        "Remove worktree…",
+                        "trash-2",
+                        Right::None,
+                        Act::Git(crate::git::GitCmd::RemoveWorktree),
+                    );
+                }
                 cmd("Add project…", "folder-plus", Right::None, Act::AddProject);
                 cmd(
                     "Open settings",
@@ -646,6 +683,7 @@ impl TernApp {
             Act::SetModel(m) => self.set_options(Some(m), None, cx),
             Act::SetHarness(p) => self.set_harness(p, window, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
+            Act::Git(c) => self.run_git(c, window, cx),
             Act::Pick(_) => {}
         }
     }

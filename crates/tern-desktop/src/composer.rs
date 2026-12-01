@@ -2,10 +2,13 @@
 //! permission mode. A draft (a new thread that does not exist yet) can change all of them;
 //! an existing thread locks host and project, and keeps the rest editable.
 
+use std::rc::Rc;
+
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::Textarea,
+    menu::{DropdownMenu as _, PopupMenuItem},
     select::{Select, SelectItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -60,6 +63,8 @@ pub fn mode_label(mode: PermissionMode) -> &'static str {
         .find(|(_, m)| *m == mode)
         .map_or("Default", |(l, _)| l)
 }
+
+type PickFn = dyn Fn(&mut TernApp, &str, &mut Window, &mut Context<TernApp>);
 
 /// A row of a composer select.
 #[derive(Clone)]
@@ -118,6 +123,8 @@ pub struct CView {
     pub status: ThreadStatus,
     /// The thread already has messages: host and project are read-only.
     pub started: bool,
+    /// The thread runs in its own git worktree.
+    pub worktree: bool,
 }
 
 impl TernApp {
@@ -131,6 +138,7 @@ impl TernApp {
                 mode: d.mode,
                 status: ThreadStatus::Idle,
                 started: false,
+                worktree: false,
             });
         }
         let t = self.selected_thread()?;
@@ -144,6 +152,7 @@ impl TernApp {
             started: self.tl.items.iter().any(
                 |i| matches!(i, Item::Msg { role, .. } if *role != tern_protocol::Role::System),
             ),
+            worktree: matches!(t.workspace, tern_protocol::Workspace::Worktree { .. }),
         })
     }
 
@@ -197,7 +206,177 @@ impl TernApp {
                         .child(select.small().appearance(false).menu_width(px(menu))),
                 )
         };
-        let branch = None::<&str>;
+        let compact = crate::layout::composer_compact(self.chat_w);
+        let ws_label = if self.ws.new_worktree {
+            crate::git::NEW_WORKTREE
+        } else if view.worktree {
+            crate::git::WORKTREE
+        } else {
+            crate::git::LOCAL
+        };
+        let can_ws = self.can_new_worktree();
+        let thread = self.selected_thread();
+        let branch = match (&self.draft, thread) {
+            (_, Some(t)) => self.branch_of(t),
+            (Some(_), None) => self.current_git().and_then(|g| g.branch.clone()),
+            _ => None,
+        };
+        let pick_project: Rc<PickFn> = Rc::new(|a, l, _, cx| a.set_project(l, cx));
+        let pick_harness: Rc<PickFn> = Rc::new(|a, l, window, cx| {
+            if let Some((_, p)) = PROVIDERS.iter().find(|(n, _)| *n == l) {
+                a.set_harness(*p, window, cx);
+            }
+        });
+        let pick_model: Rc<PickFn> = Rc::new(|a, l, _, cx| {
+            a.set_options(Some((l != DEFAULT_MODEL).then(|| l.to_owned())), None, cx)
+        });
+        let pick_mode: Rc<PickFn> = Rc::new(|a, l, _, cx| {
+            if let Some((_, m)) = MODES.iter().find(|(n, _)| *n == l) {
+                a.set_options(None, Some(*m), cx);
+            }
+        });
+        let footer = if compact {
+            // Icon-only buttons with tooltips; each opens a menu of the same choices.
+            let project_items: Vec<(String, bool)> = self
+                .projects
+                .iter()
+                .map(|p| (p.name.clone(), p.id == view.project_id))
+                .collect();
+            let harness_items: Vec<(String, bool)> = self
+                .enabled_providers(Some(view.provider))
+                .iter()
+                .map(|(l, p)| ((*l).to_owned(), *p == view.provider))
+                .collect();
+            let model_items: Vec<(String, bool)> = models_for(view.provider)
+                .iter()
+                .map(|m| ((*m).to_owned(), *m == model_label(&view.model)))
+                .collect();
+            let mode_items: Vec<(String, bool)> = MODES
+                .iter()
+                .map(|(l, m)| ((*l).to_owned(), *m == view.mode))
+                .collect();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .ml(px(-8.))
+                .child(self.compact_menu(
+                    "c-project",
+                    "folder",
+                    format!("Project: {project}"),
+                    project_items,
+                    !live || !view.draft,
+                    pick_project,
+                    cx,
+                ))
+                .child(self.compact_menu(
+                    "c-harness",
+                    "sparkles",
+                    format!("Harness: {}", provider_label(view.provider)),
+                    harness_items,
+                    !live || working,
+                    pick_harness,
+                    cx,
+                ))
+                .child(self.compact_menu(
+                    "c-model",
+                    "cpu",
+                    format!("Model: {}", model_label(&view.model)),
+                    model_items,
+                    !live,
+                    pick_model,
+                    cx,
+                ))
+                .child(self.compact_menu(
+                    "c-mode",
+                    "shield-check",
+                    format!("Permissions: {}", mode_label(view.mode)),
+                    mode_items,
+                    !live,
+                    pick_mode,
+                    cx,
+                ))
+                .child(div().flex_1())
+                .child(action)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .ml(px(-8.))
+                .child(ghost(
+                    "monitor",
+                    fit(HOST),
+                    200.,
+                    Select::new(&self.host_sel).disabled(!live || view.started),
+                ))
+                .child(ghost(
+                    "folder",
+                    fit(project),
+                    220.,
+                    Select::new(&self.project_sel).disabled(!live || !view.draft),
+                ))
+                .child(ghost(
+                    "sparkles",
+                    fit(provider_label(view.provider)),
+                    200.,
+                    Select::new(&self.harness_sel).disabled(!live || working),
+                ))
+                .child(ghost(
+                    "cpu",
+                    fit(model_label(&view.model)).min(260.),
+                    280.,
+                    Select::new(&self.model_sel).disabled(!live),
+                ))
+                .child(ghost(
+                    "shield-check",
+                    fit(mode_label(view.mode)),
+                    200.,
+                    Select::new(&self.mode_sel).disabled(!live),
+                ))
+                .child(div().flex_1())
+                .child(action)
+        };
+        let base = self.base_label().unwrap_or_default();
+        let ws_row = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .text_size(px(12.))
+            .text_color(pal.muted_fg)
+            .child(ghost(
+                if view.worktree || self.ws.new_worktree {
+                    "folder-git-2"
+                } else {
+                    "laptop"
+                },
+                fit(ws_label),
+                200.,
+                Select::new(&self.ws_sel).disabled(!live || !can_ws),
+            ))
+            .when(self.ws.new_worktree, |d| {
+                d.child(div().px(px(4.)).child("from")).child(ghost(
+                    "git-branch",
+                    fit(&base).min(300.),
+                    300.,
+                    Select::new(&self.base_sel).disabled(!live),
+                ))
+            })
+            .when_some(branch.filter(|_| !self.ws.new_worktree), |d, b| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .px(px(6.))
+                        .child(
+                            icon(crate::git::branch_glyph(view.worktree))
+                                .with_size(Size::Size(px(13.))),
+                        )
+                        .child(div().min_w_0().truncate().child(b)),
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -220,73 +399,41 @@ impl TernApp {
                             .bordered(false)
                             .disabled(!live),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .ml(px(-8.))
-                            .child(ghost(
-                                "monitor",
-                                fit(HOST),
-                                200.,
-                                Select::new(&self.host_sel).disabled(!live || view.started),
-                            ))
-                            .child(ghost(
-                                "folder",
-                                fit(project),
-                                220.,
-                                Select::new(&self.project_sel).disabled(!live || !view.draft),
-                            ))
-                            .child(ghost(
-                                "sparkles",
-                                fit(provider_label(view.provider)),
-                                200.,
-                                Select::new(&self.harness_sel).disabled(!live || working),
-                            ))
-                            .child(ghost(
-                                "cpu",
-                                fit(model_label(&view.model)).min(260.),
-                                280.,
-                                Select::new(&self.model_sel).disabled(!live),
-                            ))
-                            .child(ghost(
-                                "shield-check",
-                                fit(mode_label(view.mode)),
-                                200.,
-                                Select::new(&self.mode_sel).disabled(!live),
-                            ))
-                            .child(div().flex_1())
-                            .child(action),
-                    ),
+                    .child(footer),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(8.))
-                    .text_size(px(12.))
-                    .text_color(pal.muted_fg)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(icon("laptop").with_size(Size::Size(px(13.))))
-                            .child(crate::composer::HOST),
-                    )
-                    .when_some(branch, |d, b| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(icon("git-branch").with_size(Size::Size(px(13.))))
-                                .child(b.to_owned()),
-                        )
-                    }),
-            )
+            .child(ws_row)
+            .into_any_element()
+    }
+
+    /// An icon-only composer button that opens a menu of choices (`items`: label, current).
+    #[allow(clippy::too_many_arguments)]
+    fn compact_menu(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        tip: String,
+        items: Vec<(String, bool)>,
+        disabled: bool,
+        pick: Rc<PickFn>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let app = cx.entity();
+        Button::new(id)
+            .icon(icon(glyph))
+            .ghost()
+            .small()
+            .disabled(disabled)
+            .tooltip(tip)
+            .dropdown_menu(move |menu, _, _| {
+                items.iter().fold(menu, |m, (label, on)| {
+                    let (app, pick, name) = (app.clone(), pick.clone(), label.clone());
+                    m.item(PopupMenuItem::new(label.clone()).checked(*on).on_click(
+                        move |_, window, cx| {
+                            app.update(cx, |a, cx| pick(a, &name, window, cx));
+                        },
+                    ))
+                })
+            })
             .into_any_element()
     }
 
@@ -460,7 +607,9 @@ impl TernApp {
             model,
             mode: PermissionMode::Default,
         });
+        self.ws = crate::git::WsDraft::default();
         self.sync_selects(window, cx);
+        self.fetch_git(cx);
         self.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
     }
