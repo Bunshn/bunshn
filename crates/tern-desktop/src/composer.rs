@@ -24,9 +24,11 @@ pub const MODES: [(&str, PermissionMode); 4] = [
     ("Plan", PermissionMode::Plan),
     ("Bypass", PermissionMode::BypassPermissions),
 ];
-pub const PROVIDERS: [(&str, Provider); 2] = [
+pub const PROVIDERS: [(&str, Provider); 4] = [
     ("Claude Code", Provider::ClaudeCode),
     ("OpenCode", Provider::OpenCode),
+    ("Codex", Provider::Codex),
+    ("Grok Build", Provider::Grok),
 ];
 pub const HOST: &str = "Local";
 pub const ADD_HOST: &str = "Add environment…";
@@ -42,6 +44,14 @@ pub fn models_for(p: Provider) -> &'static [&'static str] {
             "opencode/claude-haiku-5-5",
             "opencode/claude-sonnet-5-5",
             "opencode/gpt-6-luna",
+        ],
+        Provider::Codex => &[DEFAULT_MODEL, "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
+        Provider::Grok => &[
+            DEFAULT_MODEL,
+            "grok-4.7",
+            "grok-4.7-build-fast",
+            "grok-4.6",
+            "grok-4.5",
         ],
     }
 }

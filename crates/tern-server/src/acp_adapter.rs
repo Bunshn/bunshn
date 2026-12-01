@@ -22,9 +22,9 @@ use crate::{
     store::{Store, ThreadCtx, lock},
 };
 
-const OUTPUT_EXCERPT_MAX: usize = 4096;
-const INPUT_JSON_MAX: usize = 32 * 1024;
-const SUMMARY_MAX: usize = 160;
+pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
+pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
+pub(crate) const SUMMARY_MAX: usize = 160;
 
 /// Everything that differs between ACP agents.
 pub struct AcpSpec {
@@ -33,8 +33,11 @@ pub struct AcpSpec {
     pub args: Vec<OsString>,
     /// Extra environment for the process, derived from the thread (permission policy).
     pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
-    /// The agent's session mode for a Tern permission mode, set through the `mode` config option.
+    /// The agent's session mode for a Tern permission mode, set through the `mode` config option
+    /// or, if the agent has none, `session/set_mode`.
     pub mode: fn(PermissionMode) -> Option<&'static str>,
+    /// Notifications sent once the session is open (vendor permission controls).
+    pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
 
 /// First match of `names` on `PATH` (the Windows launcher extensions are the caller's job), or
@@ -60,6 +63,8 @@ struct Pending {
     rpc_id: Value,
     /// `(kind, optionId)` as offered by the agent.
     options: Vec<(String, String)>,
+    /// Grok's `_x.ai/exit_plan_mode` (answered with an outcome, not an option).
+    exit_plan: bool,
 }
 
 struct Tool {
@@ -231,6 +236,9 @@ impl AcpAdapter {
             eprintln!("{}: failed to store session id: {e}", spec.name);
         }
 
+        for (method, params) in (spec.after_open)(ctx) {
+            proc.notify(method, params);
+        }
         let set = |id: &'static str, value: String| {
             proc.request(
                 "session/set_config_option",
@@ -238,7 +246,13 @@ impl AcpAdapter {
             )
         };
         if let Some(mode) = (spec.mode)(ctx.thread.permission_mode)
-            && let Err(e) = set("mode", mode.to_owned()).await
+            && set("mode", mode.to_owned()).await.is_err()
+            && let Err(e) = proc
+                .request(
+                    "session/set_mode",
+                    json!({"sessionId": session_id, "modeId": mode}),
+                )
+                .await
         {
             eprintln!("{}: could not set mode {mode}: {e}", spec.name);
         }
@@ -349,7 +363,17 @@ impl AcpAdapter {
         let denied = std::mem::take(&mut st.denied);
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
-        st.tools.clear();
+        // Grok leaves a tool cut off by a cancel in progress.
+        for (call_id, t) in st.tools.drain() {
+            if t.started && !t.finished {
+                events.push(Event::ToolCallFinished {
+                    thread_id: s.thread_id.clone(),
+                    call_id,
+                    ok: false,
+                    output_excerpt: String::new(),
+                });
+            }
+        }
         let (ok, error, usage) = match &res {
             Ok(v) => {
                 let (ok, error) = match v["stopReason"].as_str().unwrap_or("end_turn") {
@@ -359,15 +383,28 @@ impl AcpAdapter {
                     "cancelled" if denied => (true, None),
                     other => (false, Some(other.to_owned())),
                 };
-                let u = &v["usage"];
-                let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 let cost = (st.cost_seen - st.cost_base).max(0.0);
                 st.cost_base = st.cost_seen;
-                let usage = u.is_object().then(|| Usage {
-                    input_tokens: n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens"),
-                    output_tokens: n("outputTokens"),
-                    cost_usd: cost,
-                });
+                let u = &v["usage"];
+                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
+                // Grok reports usage in `_meta`: input already includes cache reads, and the
+                // cost is in ticks of 1e-10 USD.
+                let grok = &v["_meta"]["usage"];
+                let usage = if u.is_object() {
+                    Some(Usage {
+                        input_tokens: n(u, "inputTokens")
+                            + n(u, "cachedReadTokens")
+                            + n(u, "cachedWriteTokens"),
+                        output_tokens: n(u, "outputTokens"),
+                        cost_usd: cost,
+                    })
+                } else {
+                    grok.is_object().then(|| Usage {
+                        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
+                        output_tokens: n(grok, "outputTokens"),
+                        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
+                    })
+                };
                 (ok, error, usage)
             }
             Err(e) => (false, Some(e.message.clone()), None),
@@ -428,6 +465,7 @@ impl AcpAdapter {
             },
             Incoming::Request { id, method, params } => match method.as_str() {
                 "session/request_permission" => self.handle_permission(s, id, &params),
+                "_x.ai/exit_plan_mode" => self.handle_exit_plan(s, id, &params),
                 _ => s
                     .proc()
                     .respond_error(&id, -32601, "method not supported by client"),
@@ -474,7 +512,14 @@ impl AcpAdapter {
         match u["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
                 let text = u["content"]["text"].as_str().unwrap_or_default();
-                let id = u["messageId"].as_str().unwrap_or_default().to_owned();
+                // Grok sends no message ids: the message runs until a tool, plan or turn end.
+                let id = match u["messageId"].as_str() {
+                    Some(id) => id.to_owned(),
+                    None => st
+                        .msg
+                        .as_ref()
+                        .map_or_else(|| uuid::Uuid::now_v7().to_string(), |(cur, _)| cur.clone()),
+                };
                 if st.msg.as_ref().is_some_and(|(cur, _)| *cur != id) {
                     events.extend(flush_msg(&mut st, thread_id));
                 }
@@ -599,8 +644,14 @@ impl AcpAdapter {
             summarize(&tool.name, &tool.title, &tool.input),
             input_json(&tool.input),
         );
-        st.pending
-            .insert(approval_id.clone(), Pending { rpc_id, options });
+        st.pending.insert(
+            approval_id.clone(),
+            Pending {
+                rpc_id,
+                options,
+                exit_plan: false,
+            },
+        );
         drop(st);
         lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         events.push(Event::ApprovalRequested {
@@ -610,6 +661,39 @@ impl AcpAdapter {
             input_summary: summary,
             input_json: input,
             call_id: Some(call_id),
+        });
+        self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+
+    /// Grok asks to leave plan mode with the plan for review; it is shown as an approval of
+    /// the plan (like Claude's ExitPlanMode tool).
+    fn handle_exit_plan(&self, s: &Arc<Session>, rpc_id: Value, params: &Value) {
+        let plan = params["planContent"].as_str().unwrap_or_default();
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let mut st = s.state();
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        st.pending.insert(
+            approval_id.clone(),
+            Pending {
+                rpc_id,
+                options: Vec::new(),
+                exit_plan: true,
+            },
+        );
+        drop(st);
+        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        events.push(Event::ApprovalRequested {
+            thread_id: s.thread_id.clone(),
+            approval_id,
+            tool_name: "ExitPlanMode".to_owned(),
+            input_summary: truncate(
+                plan.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("Exit plan mode"),
+                SUMMARY_MAX,
+            ),
+            input_json: input_json(&json!({"plan": plan})),
+            call_id: params["toolCallId"].as_str().map(str::to_owned),
         });
         self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
     }
@@ -636,7 +720,9 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
     if let Some(n) = u["name"].as_str().filter(|n| !n.is_empty()) {
         t.name = n.to_owned();
     } else if t.name.is_empty()
-        && let Some(k) = u["kind"].as_str()
+        && let Some(k) = u["kind"]
+            .as_str()
+            .or(u["_meta"]["x.ai/tool"]["kind"].as_str())
     {
         t.name = k.to_owned();
     }
@@ -681,7 +767,7 @@ fn content_text(content: &Value) -> String {
 }
 
 /// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
     }
@@ -698,11 +784,19 @@ fn input_json(input: &Value) -> String {
 
 /// One-line description of a tool call for cards and approval prompts.
 fn summarize(name: &str, title: &str, input: &Value) -> String {
-    let text = ["command", "filePath", "path", "pattern", "url", "query"]
-        .iter()
-        .find_map(|k| input[k].as_str())
-        .or((!title.is_empty()).then_some(title))
-        .unwrap_or(name);
+    let text = [
+        "command",
+        "filePath",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+    ]
+    .iter()
+    .find_map(|k| input[k].as_str())
+    .or((!title.is_empty()).then_some(title))
+    .unwrap_or(name);
     truncate(text.lines().next().unwrap_or_default(), SUMMARY_MAX)
 }
 
@@ -740,7 +834,7 @@ impl ProviderAdapter for AcpAdapter {
         &self,
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
-        _message: Option<String>,
+        message: Option<String>,
     ) -> Result<(), ProtoError> {
         let thread_id = lock_map(&self.0.approvals)
             .remove(approval_id)
@@ -771,13 +865,19 @@ impl ProviderAdapter for AcpAdapter {
                 .find(|(k, _)| k == kind)
                 .map(|(_, id)| id.clone())
         });
-        session.proc().respond(
-            &pending.rpc_id,
+        let answer = if pending.exit_plan {
+            match (decision, message) {
+                (ApprovalDecision::Deny, Some(m)) => json!({"outcome": "cancelled", "feedback": m}),
+                (ApprovalDecision::Deny, None) => json!({"outcome": "cancelled"}),
+                _ => json!({"outcome": "approved"}),
+            }
+        } else {
             match option {
                 Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
                 None => json!({"outcome": {"outcome": "cancelled"}}),
-            },
-        );
+            }
+        };
+        session.proc().respond(&pending.rpc_id, answer);
         self.emit(
             &thread_id,
             Some(if remaining == 0 {

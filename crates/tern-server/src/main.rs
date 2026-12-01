@@ -27,6 +27,8 @@ async fn main() -> Result<()> {
         addr,
         claude_bin: None,
         opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
         gh_bin: None,
         github_api: None,
     })

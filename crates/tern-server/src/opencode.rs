@@ -23,6 +23,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         args: vec!["acp".into()],
         env,
         mode,
+        after_open: |_| Vec::new(),
     }
 }
 

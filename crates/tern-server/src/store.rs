@@ -208,6 +208,8 @@ fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "Claude Code",
         Provider::OpenCode => "OpenCode",
+        Provider::Codex => "Codex",
+        Provider::Grok => "Grok Build",
     }
 }
 
@@ -215,12 +217,16 @@ fn provider_to_i(p: Provider) -> i64 {
     match p {
         Provider::ClaudeCode => 0,
         Provider::OpenCode => 1,
+        Provider::Codex => 2,
+        Provider::Grok => 3,
     }
 }
 
 fn provider_from_i(i: i64) -> Provider {
     match i {
         1 => Provider::OpenCode,
+        2 => Provider::Codex,
+        3 => Provider::Grok,
         _ => Provider::ClaudeCode,
     }
 }

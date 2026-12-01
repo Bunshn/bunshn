@@ -175,6 +175,11 @@ impl AcpProcess {
         self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
     }
 
+    /// Whether stdout closed (the process exited or was killed).
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     pub fn kill(&self) {
         let _ = lock(&self.child).start_kill();
     }

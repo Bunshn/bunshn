@@ -8,7 +8,7 @@ use std::{ffi::OsString, path::PathBuf};
 
 use tern_protocol::Provider;
 
-/// One row of the Providers page. Codex and Grok Build are listed but not wired up yet.
+/// One row of the Providers page.
 pub struct Harness {
     pub name: &'static str,
     pub provider: Option<Provider>,
@@ -34,17 +34,17 @@ pub static HARNESSES: [Harness; 4] = [
     },
     Harness {
         name: "Codex",
-        provider: None,
+        provider: Some(Provider::Codex),
         key: "codex",
         bin: "codex",
-        env: "",
+        env: "TERN_CODEX_BIN",
     },
     Harness {
         name: "Grok Build",
-        provider: None,
+        provider: Some(Provider::Grok),
         key: "grok",
         bin: "grok",
-        env: "",
+        env: "TERN_GROK_BIN",
     },
 ];
 
@@ -52,6 +52,8 @@ pub fn key(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "claude",
         Provider::OpenCode => "opencode",
+        Provider::Codex => "codex",
+        Provider::Grok => "grok",
     }
 }
 

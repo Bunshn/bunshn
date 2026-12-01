@@ -58,6 +58,8 @@ pub enum ThreadStatus {
 pub enum Provider {
     ClaudeCode,
     OpenCode,
+    Codex,
+    Grok,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

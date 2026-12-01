@@ -27,3 +27,9 @@ test = false
 name = "fake-acp"
 path = "tests/support/fake_acp.rs"
 test = false
+
+# Test double for `codex app-server`: replays tests/fixtures/codex.
+[[bin]]
+name = "fake-codex"
+path = "tests/support/fake_codex.rs"
+test = false
