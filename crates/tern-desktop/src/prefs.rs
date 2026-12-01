@@ -1,0 +1,945 @@
+//! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
+//! implemented; the other pages say "Coming soon". Layout follows `docs/design/settings-*.png`.
+
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    radio::{Radio, RadioGroup},
+    select::{Select, SelectEvent},
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::composer::{DEFAULT_MODEL, models_for};
+use crate::keymap::KEYMAP;
+use crate::providers::{Detect, HARNESSES};
+use crate::settings::{Density, Group, InboxMode, NewOpens, ThemeChoice};
+use crate::sidebar::icon;
+use crate::theme::{self, Palette, palette};
+use crate::{Choice, TernApp, choice, opts};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Appearance,
+    Providers,
+    Models,
+    Keybindings,
+    Environments,
+    Git,
+    Advanced,
+}
+
+impl Page {
+    const ALL: [Page; 8] = [
+        Page::General,
+        Page::Appearance,
+        Page::Providers,
+        Page::Models,
+        Page::Keybindings,
+        Page::Environments,
+        Page::Git,
+        Page::Advanced,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Providers => "Providers",
+            Page::Models => "Models",
+            Page::Keybindings => "Keybindings",
+            Page::Environments => "Environments",
+            Page::Git => "Git & worktrees",
+            Page::Advanced => "Advanced",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Page::General => "settings",
+            Page::Appearance => "palette",
+            Page::Providers => "plug",
+            Page::Models => "globe",
+            Page::Keybindings => "keyboard",
+            Page::Environments => "server",
+            Page::Git => "git-branch",
+            Page::Advanced => "sliders-horizontal",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Page::General => "Connection, panels and shortcuts.",
+            Page::Appearance => "Theme, fonts and density for the Tern window.",
+            Page::Providers => "Coding-agent harnesses on this machine.",
+            _ => "",
+        }
+    }
+}
+
+const INBOX_LABELS: [&str; 2] = [
+    "Most urgent section only (default)",
+    "Every matching section",
+];
+const OPENS_LABELS: [&str; 2] = ["Default thread", "Fresh thread"];
+
+/// Select entities of the settings screen.
+pub struct PrefSelects {
+    inbox: Entity<Choice>,
+    group: Entity<Choice>,
+    opens_project: Entity<Choice>,
+    opens_mode: Entity<Choice>,
+    /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
+    models: Vec<Option<Entity<Choice>>>,
+}
+
+impl PrefSelects {
+    pub fn new(window: &mut Window, cx: &mut Context<TernApp>, app: &TernSettings) -> Self {
+        let inbox = choice(opts(INBOX_LABELS), window, cx);
+        inbox.update(cx, |s, cx| {
+            let ix = (app.inbox_mode == InboxMode::Every) as usize;
+            s.set_selected_value(&SharedString::from(INBOX_LABELS[ix]), window, cx)
+        });
+        cx.subscribe_in(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.settings.inbox_mode = if v.as_ref() == INBOX_LABELS[1] {
+                    InboxMode::Every
+                } else {
+                    InboxMode::Urgent
+                };
+                this.save_settings();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let group = choice(opts(Group::ALL.map(Group::label)), window, cx);
+        group.update(cx, |s, cx| {
+            s.set_selected_value(&SharedString::from(app.group.label()), window, cx)
+        });
+        cx.subscribe_in(
+            &group,
+            window,
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev
+                    && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
+                {
+                    this.set_group(*g, window, cx);
+                }
+            },
+        )
+        .detach();
+
+        let opens_project = choice(opts([]), window, cx);
+        cx.subscribe_in(
+            &opens_project,
+            window,
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev
+                    && let Some(p) = this.projects.iter().find(|p| p.name == v.as_ref())
+                {
+                    this.opens_project = Some(p.id.clone());
+                    this.sync_opens_mode(window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        let opens_mode = choice(opts(OPENS_LABELS), window, cx);
+        cx.subscribe_in(
+            &opens_mode,
+            window,
+            |this, _, ev: &SelectEvent<_>, _, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev
+                    && let Some(id) = this.opens_project.clone()
+                {
+                    let mode = if v.as_ref() == OPENS_LABELS[0] {
+                        NewOpens::Default
+                    } else {
+                        NewOpens::Fresh
+                    };
+                    this.settings.new_opens.insert(id.0, mode);
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        let models = HARNESSES
+            .iter()
+            .map(|h| {
+                let p = h.provider?;
+                let sel = choice(opts(models_for(p).iter().copied()), window, cx);
+                let cur = app
+                    .default_models
+                    .get(h.key)
+                    .map_or(DEFAULT_MODEL.to_owned(), Clone::clone);
+                sel.update(cx, |s, cx| {
+                    s.set_selected_value(&SharedString::from(cur), window, cx)
+                });
+                let key = h.key;
+                cx.subscribe_in(&sel, window, move |this, _, ev: &SelectEvent<_>, _, cx| {
+                    if let SelectEvent::Confirm(Some(v)) = ev {
+                        if v.as_ref() == DEFAULT_MODEL {
+                            this.settings.default_models.remove(key);
+                        } else {
+                            this.settings
+                                .default_models
+                                .insert(key.to_owned(), v.to_string());
+                        }
+                        this.save_settings();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                Some(sel)
+            })
+            .collect();
+        Self {
+            inbox,
+            group,
+            opens_project,
+            opens_mode,
+            models,
+        }
+    }
+}
+
+type TernSettings = crate::settings::Settings;
+
+fn card(pal: &Palette, rows: Vec<AnyElement>) -> Div {
+    let mut d = div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(pal.border)
+        .bg(pal.background)
+        .overflow_hidden();
+    for (i, r) in rows.into_iter().enumerate() {
+        d = d.child(
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(pal.border))
+                .child(r),
+        );
+    }
+    d
+}
+
+fn heading(text: &str, pal: &Palette) -> Div {
+    div()
+        .mt(px(22.))
+        .mb(px(8.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.foreground)
+        .child(text.to_owned())
+}
+
+fn row(pal: &Palette, title: &str, desc: Option<&str>, control: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .min_h(px(46.))
+        .px(px(16.))
+        .py(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.to_owned()),
+                )
+                .when_some(desc, |d, t| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.muted_fg)
+                            .child(t.to_owned()),
+                    )
+                }),
+        )
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+fn pick(sel: &Entity<Choice>, w: f32) -> Div {
+    div()
+        .w(px(w))
+        .child(Select::new(sel).small().menu_width(px(w.max(220.))))
+}
+
+impl TernApp {
+    pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.view = crate::View::Settings;
+        self.page = page;
+        cx.notify();
+    }
+
+    pub(crate) fn set_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.group = g;
+        self.save_settings();
+        let label = SharedString::from(g.label());
+        self.group_sel
+            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        self.prefs
+            .group
+            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        cx.notify();
+    }
+
+    /// Fill the "New thread opens" project list and select its first project.
+    pub(crate) fn sync_prefs_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names = opts(self.projects.iter().map(|p| p.name.as_str()));
+        let cur = self
+            .opens_project
+            .clone()
+            .filter(|id| self.projects.iter().any(|p| &p.id == id))
+            .or_else(|| self.projects.first().map(|p| p.id.clone()));
+        self.opens_project = cur.clone();
+        let name = cur
+            .and_then(|id| self.projects.iter().find(|p| p.id == id))
+            .map(|p| SharedString::from(p.name.clone()));
+        self.prefs.opens_project.update(cx, |s, cx| {
+            s.set_items(
+                gpui_kit::component::searchable_list::SearchableVec::new(names),
+                window,
+                cx,
+            );
+            if let Some(n) = &name {
+                s.set_selected_value(n, window, cx);
+            }
+        });
+        self.sync_opens_mode(window, cx);
+    }
+
+    fn sync_opens_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = &self.opens_project else {
+            return;
+        };
+        let ix = (self.settings.new_opens(&id.0) == NewOpens::Fresh) as usize;
+        let label = SharedString::from(OPENS_LABELS[ix]);
+        self.prefs
+            .opens_mode
+            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+    }
+
+    pub(crate) fn apply_font_size(&self, cx: &mut App) {
+        gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+    }
+
+    pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let nav_item = |p: Page, cx: &mut Context<Self>| {
+            let active = self.page == p;
+            div()
+                .id(p.label())
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(30.))
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(if active { pal.foreground } else { pal.muted_fg })
+                .when(active, |d| d.bg(pal.accent).font_weight(FontWeight::MEDIUM))
+                .when(!active, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
+                .child(icon(p.glyph()).with_size(Size::Size(px(15.))))
+                .child(p.label())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.page = p;
+                    cx.notify();
+                }))
+        };
+        let nav = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(theme::layout::SIDEBAR))
+            .h_full()
+            .bg(pal.sidebar)
+            .border_r_1()
+            .border_color(pal.border)
+            .text_size(px(13.))
+            .child(
+                div()
+                    .id("back")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(44.))
+                    .px_3()
+                    .cursor_pointer()
+                    .text_color(pal.muted_fg)
+                    .hover(|s| s.text_color(pal.foreground))
+                    .child(icon("arrow-left").with_size(Size::Size(px(14.))))
+                    .child("Back to threads")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.view = crate::View::Chat;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p_2()
+                    .children(Page::ALL.map(|p| nav_item(p, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .h(px(36.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .text_size(px(11.5))
+                    .text_color(pal.muted_fg)
+                    .child(format!("Tern {}", env!("CARGO_PKG_VERSION"))),
+            );
+        let body = match self.page {
+            Page::General => self.page_general(&pal, cx),
+            Page::Appearance => self.page_appearance(&pal, cx),
+            Page::Providers => self.page_providers(&pal, cx),
+            p => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .pt(px(120.))
+                .text_color(pal.muted_fg)
+                .child(icon(p.glyph()).with_size(Size::Size(px(28.))))
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.foreground)
+                        .child(p.label()),
+                )
+                .child(div().text_size(px(13.)).child("Coming soon"))
+                .into_any_element(),
+        };
+        let head = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when(self.page.blurb().is_empty(), |d| d.hidden())
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.foreground)
+                    .child(self.page.label()),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(pal.muted_fg)
+                    .child(self.page.blurb()),
+            );
+        div()
+            .flex()
+            .size_full()
+            .child(nav)
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_w(px(720.))
+                            .mx_auto()
+                            .px_4()
+                            .pt(px(28.))
+                            .pb(px(40.))
+                            .child(head)
+                            .child(body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn switch(
+        &self,
+        id: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Switch {
+        Switch::new(id)
+            .checked(on)
+            .on_click(cx.listener(move |app, v: &bool, window, cx| {
+                f(app, *v, window, cx);
+                app.save_settings();
+                cx.notify();
+            }))
+    }
+
+    fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let status = match (&self.status, &self.error) {
+            (crate::net::Status::Connected, None) => "Local · Connected".to_owned(),
+            (crate::net::Status::Connected, Some(e)) => format!("Local · Connected: {e}"),
+            (crate::net::Status::Connecting, _) => "Local · Connecting…".to_owned(),
+            (crate::net::Status::Disconnected(r), _) => format!("Local · Disconnected: {r}"),
+        };
+        let mono = |t: String| {
+            div()
+                .max_w(px(360.))
+                .truncate()
+                .font_family(theme::MONO)
+                .text_size(px(12.))
+                .text_color(pal.muted_fg)
+                .child(t)
+        };
+        let details = self.switch(
+            "set-details",
+            self.settings.details_open,
+            cx,
+            |a, v, _, _| a.settings.details_open = v,
+        );
+        let sidebar = self.switch(
+            "set-sidebar",
+            self.settings.sidebar_open,
+            cx,
+            |a, v, _, _| a.settings.sidebar_open = v,
+        );
+        let data = crate::palette::short_path(&self.data_dir.to_string_lossy());
+        let keys = KEYMAP
+            .iter()
+            .map(|(c, _, label)| {
+                let name = match c {
+                    crate::keymap::Cmd::NewThread => "New thread",
+                    crate::keymap::Cmd::Palette => "Command palette",
+                    crate::keymap::Cmd::Settings => "Open settings",
+                    crate::keymap::Cmd::ToggleTheme => "Toggle theme",
+                    crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
+                    crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
+                };
+                row(
+                    pal,
+                    name,
+                    None,
+                    div()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(pal.input)
+                        .text_size(px(11.))
+                        .text_color(pal.muted_fg)
+                        .child(*label),
+                )
+            })
+            .collect();
+        div()
+            .child(heading("Workspace", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
+                    row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
+                    row(pal, "Connection", None, mono(status)),
+                    row(pal, "Data directory", None, mono(data)),
+                ],
+            ))
+            .child(heading("Shortcuts", pal))
+            .child(card(pal, keys))
+            .into_any_element()
+    }
+
+    fn theme_card(
+        &self,
+        pal: &Palette,
+        id: &'static str,
+        c: ThemeChoice,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (latte, mocha) = theme::palettes();
+        let sel = self.settings.theme == c;
+        let mini = |p: Palette| {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .bg(p.background)
+                .child(div().w(px(34.)).h_full().bg(p.sidebar))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .p(px(10.))
+                        .child(
+                            div()
+                                .h(px(5.))
+                                .w(px(70.))
+                                .rounded_full()
+                                .bg(p.foreground.opacity(0.6)),
+                        )
+                        .child(
+                            div()
+                                .h(px(5.))
+                                .w(px(46.))
+                                .rounded_full()
+                                .bg(p.muted_fg.opacity(0.5)),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .h(px(12.))
+                                .rounded(px(6.))
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .pr(px(3.))
+                                .child(div().size(px(6.)).rounded_full().bg(p.primary)),
+                        ),
+                )
+        };
+        let preview = match c {
+            ThemeChoice::Latte => div().flex().size_full().child(mini(latte)),
+            ThemeChoice::Mocha => div().flex().size_full().child(mini(mocha)),
+            // Half light, half dark.
+            ThemeChoice::System => div()
+                .flex()
+                .size_full()
+                .child(div().flex_1().overflow_hidden().child(mini(latte)))
+                .child(div().flex_1().overflow_hidden().child(mini(mocha))),
+        };
+        let label = match c {
+            ThemeChoice::Latte => "Catppuccin Latte",
+            ThemeChoice::Mocha => "Catppuccin Mocha",
+            ThemeChoice::System => "System",
+        };
+        div()
+            .id(id)
+            .flex_1()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .border_2()
+            .border_color(if sel { pal.primary } else { pal.border })
+            .bg(pal.card)
+            .child(div().h(px(84.)).child(preview))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(38.))
+                    .px(px(12.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if sel { pal.primary } else { pal.muted_fg })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(sel, |d| {
+                                d.child(div().size(px(8.)).rounded_full().bg(pal.primary))
+                            }),
+                    )
+                    .child(label),
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.settings.theme = c;
+                theme::apply(c, cx);
+                app.save_settings();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn page_appearance(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let size = self.settings.ui_font_size;
+        let step = |id: &'static str, glyph: &'static str, delta: f32, cx: &mut Context<Self>| {
+            Button::new(id)
+                .icon(icon(glyph))
+                .ghost()
+                .xsmall()
+                .disabled((delta < 0. && size <= 12.) || (delta > 0. && size >= 18.))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.settings.ui_font_size = (app.settings.ui_font_size + delta).clamp(12., 18.);
+                    app.apply_font_size(cx);
+                    app.save_settings();
+                    cx.notify();
+                }))
+        };
+        let stepper = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(32.))
+            .px(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(pal.input)
+            .child(step("fs-minus", "minus", -1., cx))
+            .child(
+                div()
+                    .min_w(px(44.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .child(format!("{size:.0} px")),
+            )
+            .child(step("fs-plus", "plus", 1., cx));
+        let motion = self.switch(
+            "set-motion",
+            self.settings.reduce_motion,
+            cx,
+            |a, v, _, cx| {
+                a.settings.reduce_motion = v;
+                crate::theme::set_reduce_motion(v);
+                let _ = cx;
+            },
+        );
+        let stamps = self.switch(
+            "set-stamps",
+            self.settings.show_timestamps,
+            cx,
+            |a, v, _, _| a.settings.show_timestamps = v,
+        );
+        let density = RadioGroup::horizontal("density")
+            .child(Radio::new("d-compact").label("Compact"))
+            .child(Radio::new("d-comfy").label("Comfortable"))
+            .selected_index(Some(
+                (self.settings.density == Density::Comfortable) as usize,
+            ))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.density = if *ix == 0 {
+                    Density::Compact
+                } else {
+                    Density::Comfortable
+                };
+                app.save_settings();
+                cx.notify();
+            }));
+        let orchestrator = self.switch(
+            "set-global",
+            self.settings.global_thread,
+            cx,
+            |a, v, _, _| a.settings.global_thread = v,
+        );
+        let has_projects = !self.projects.is_empty();
+        let mut sidebar_rows = vec![
+            row(
+                pal,
+                "Global orchestrator thread",
+                Some("Pin a single thread across all projects at the top of the sidebar"),
+                orchestrator,
+            ),
+            row(
+                pal,
+                "Inbox: show a thread in",
+                Some("A thread whose child needs you appears once, under Needs you"),
+                pick(&self.prefs.inbox, 270.),
+            ),
+            row(pal, "Default grouping", None, pick(&self.prefs.group, 270.)),
+        ];
+        if has_projects {
+            sidebar_rows.push(
+                div()
+                    .px(px(16.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .bg(pal.muted)
+                    .text_size(px(11.))
+                    .text_color(pal.muted_fg)
+                    .child("PROJECTS")
+                    .into_any_element(),
+            );
+            sidebar_rows.push(row(
+                pal,
+                "New thread opens",
+                Some("Ctrl+N in this project"),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(pick(&self.prefs.opens_project, 150.))
+                    .child(pick(&self.prefs.opens_mode, 150.)),
+            ));
+        }
+        div()
+            .child(heading("Theme", pal))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(self.theme_card(pal, "th-latte", ThemeChoice::Latte, cx))
+                    .child(self.theme_card(pal, "th-mocha", ThemeChoice::Mocha, cx))
+                    .child(self.theme_card(pal, "th-system", ThemeChoice::System, cx)),
+            )
+            .child(heading("Display", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(pal, "UI font size", Some("Messages and controls"), stepper),
+                    row(
+                        pal,
+                        "Reduce motion",
+                        Some("Stops the spinner and text fade-in"),
+                        motion,
+                    ),
+                    row(
+                        pal,
+                        "Show timestamps",
+                        Some("Relative times in the sidebar"),
+                        stamps,
+                    ),
+                    row(pal, "Density", Some("Sidebar row height"), density),
+                ],
+            ))
+            .child(heading("Sidebar", pal))
+            .child(card(pal, sidebar_rows))
+            .into_any_element()
+    }
+
+    fn page_providers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = Vec::new();
+        for (i, h) in HARNESSES.iter().enumerate() {
+            let wired = h.provider.is_some();
+            let status: AnyElement = match (&self.detect[i], wired) {
+                (_, false) => div().child("Coming soon").into_any_element(),
+                (Detect::Checking, _) => div().child("Checking…").into_any_element(),
+                (Detect::Installed(v), _) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_color(pal.success_fg)
+                    .child(icon("check").with_size(Size::Size(px(13.))))
+                    .child(format!("Installed · v{v}"))
+                    .into_any_element(),
+                (Detect::NotFound, _) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_color(pal.warning_fg)
+                    .child(icon("circle-alert").with_size(Size::Size(px(13.))))
+                    .child("Not found")
+                    .into_any_element(),
+            };
+            let key = h.key;
+            let on = wired && self.settings.harness_enabled(key);
+            let switch = Switch::new(("harness", i))
+                .checked(on)
+                .disabled(!wired)
+                .on_click(cx.listener(move |app, v: &bool, window, cx| {
+                    app.settings.disabled_harnesses.retain(|k| k != key);
+                    if !*v {
+                        app.settings.disabled_harnesses.push(key.to_owned());
+                    }
+                    app.save_settings();
+                    app.sync_selects(window, cx);
+                    cx.notify();
+                }));
+            let model = self.prefs.models[i]
+                .as_ref()
+                .filter(|_| wired)
+                .map(|m| pick(m, 220.).into_any_element())
+                .unwrap_or_else(|| div().w(px(220.)).into_any_element());
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .min_h(px(56.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(32.))
+                            .rounded(px(8.))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                icon(if h.key == "opencode" {
+                                    "code"
+                                } else {
+                                    "sparkles"
+                                })
+                                .with_size(Size::Size(px(16.)))
+                                .text_color(pal.muted_fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(h.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.muted_fg)
+                                    .child(status),
+                            ),
+                    )
+                    .when(wired, |d| {
+                        d.child(div().flex().flex_col().items_end().child(model))
+                    })
+                    .child(switch)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .child(heading("Harnesses", pal))
+            .child(card(pal, rows))
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(12.))
+                    .text_color(pal.muted_fg)
+                    .child(
+                        "Detected on this computer. Harnesses run where the server runs, so \
+                         this will come from the server later. Disabled harnesses are hidden \
+                         from the composer.",
+                    ),
+            )
+            .into_any_element()
+    }
+}

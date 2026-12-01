@@ -3,7 +3,6 @@
 use gpui_kit::component::{
     Sizable as _, Size,
     clipboard::Clipboard,
-    spinner::Spinner,
     text::{TextView, TextViewStyle},
 };
 use gpui_kit::*;
@@ -63,6 +62,9 @@ pub struct TimelineState {
     pub turn_error: Option<String>,
     /// The agent's latest plan.
     pub plan: Option<Vec<PlanEntry>>,
+    /// Item index where the plan was first emitted, known only for plans seen live. The server
+    /// keeps just the latest plan with no position, so a loaded plan renders at the end.
+    pub plan_at: Option<usize>,
     /// Work-log groups the user toggled, by first call id (default: open while a call runs).
     pub group_open: std::collections::HashMap<String, bool>,
 }
@@ -243,7 +245,12 @@ impl TimelineState {
                 self.live = None;
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
-            Event::PlanUpdated { entries, .. } => self.plan = Some(entries),
+            Event::PlanUpdated { entries, .. } => {
+                if self.plan.is_none() {
+                    self.plan_at = Some(self.items.len());
+                }
+                self.plan = Some(entries);
+            }
             _ => {}
         }
     }
@@ -321,11 +328,22 @@ impl TernApp {
         let root = self.project_root();
         let items = &self.tl.items;
         let mut children: Vec<AnyElement> = Vec::new();
+        let plan = self.tl.plan.as_ref().filter(|p| !p.is_empty());
+        let mut plan_done = false;
         let mut ix = 0;
         while ix < items.len() {
+            if let Some(p) = plan
+                && !plan_done
+                && self.tl.plan_at == Some(ix)
+            {
+                plan_done = true;
+                children.push(self.render_plan(p, cx));
+            }
             if matches!(items[ix], Item::Tool(_)) {
                 let start = ix;
-                while matches!(items.get(ix), Some(Item::Tool(_))) {
+                while matches!(items.get(ix), Some(Item::Tool(_)))
+                    && (ix == start || self.tl.plan_at != Some(ix))
+                {
                     ix += 1;
                 }
                 children.push(self.render_work_group(start..ix, &root, cx));
@@ -373,12 +391,14 @@ impl TernApp {
         if let Some(live) = &self.tl.live {
             children.push(
                 markdown("live", &live.text, &pal)
-                    .stream_fade(true)
+                    .stream_fade(!theme::reduce_motion())
                     .into_any_element(),
             );
         }
-        if let Some(plan) = self.tl.plan.as_ref().filter(|p| !p.is_empty()) {
-            children.push(self.render_plan(plan, cx));
+        if let Some(p) = plan
+            && !plan_done
+        {
+            children.push(self.render_plan(p, cx));
         }
         if working {
             let secs = self
@@ -392,12 +412,7 @@ impl TernApp {
                     .gap(px(8.))
                     .text_size(px(13.))
                     .text_color(pal.muted_fg)
-                    .child(
-                        Spinner::new()
-                            .icon(icon("loader-circle"))
-                            .color(pal.primary)
-                            .with_size(Size::Size(px(14.))),
-                    )
+                    .child(crate::sidebar::spinner(&pal, 14.))
                     .child(format!("Working for {}", crate::cards::fmt_secs(secs)))
                     .into_any_element(),
             );
@@ -531,7 +546,7 @@ impl TernApp {
                     .text_size(px(12.))
                     .child(key("Ctrl+N", "New thread"))
                     .child(key("Enter", "Send, Shift+Enter for a new line"))
-                    .child(key("Ctrl+K", "Command palette (coming soon)")),
+                    .child(key("Ctrl+K", "Command palette")),
             )
             .into_any_element()
     }

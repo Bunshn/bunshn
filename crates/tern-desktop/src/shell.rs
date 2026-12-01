@@ -3,6 +3,7 @@
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
+    input::Input,
     status_bar::StatusBar,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,6 +12,7 @@ use tern_protocol::{Thread, ThreadOrigin, ThreadStatus};
 
 use crate::TernApp;
 use crate::composer::{mode_label, model_label, provider_label};
+use crate::keymap::{Cmd, hint};
 use crate::net::Status;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
@@ -24,14 +26,21 @@ impl TernApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let project = thread
+        let project_row = thread
             .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id))
             .or_else(|| {
                 self.draft
                     .as_ref()
                     .and_then(|d| self.projects.iter().find(|p| p.id == d.project_id))
-            })
-            .map(|p| p.name.clone());
+            });
+        // A default thread is titled with its project name: show a "default" tag instead of
+        // repeating the name in a chip.
+        let is_default = thread
+            .zip(project_row)
+            .is_some_and(|(t, p)| p.default_thread_id == t.id);
+        let project = project_row
+            .map(|p| p.name.clone())
+            .filter(|name| !(is_default && *name == title));
         let parent = thread
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
@@ -74,6 +83,20 @@ impl TernApp {
             .border_b_1()
             .border_color(pal.border)
             .text_size(px(14.))
+            .when(!self.settings.sidebar_open, |d| {
+                d.child(
+                    Button::new("show-sidebar")
+                        .icon(icon("panel-left"))
+                        .ghost()
+                        .tooltip(format!(
+                            "Show sidebar ({})",
+                            hint(Cmd::ToggleSidebar).unwrap_or("")
+                        ))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.run(Cmd::ToggleSidebar, window, cx)
+                        })),
+                )
+            })
             .when_some(parent, |d, p| {
                 d.child(
                     div()
@@ -96,13 +119,48 @@ impl TernApp {
                     .text_color(pal.foreground),
                 )
             })
-            .child(
+            .child(if self.renaming && thread.is_some() {
                 div()
+                    .w(px(320.))
+                    .child(Input::new(&self.rename_input).small())
+                    .into_any_element()
+            } else {
+                div()
+                    .id("thread-title")
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
+                    .when(thread.is_some(), |d| {
+                        d.tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
+                                .build(window, cx)
+                        })
+                    })
+                    .on_click(cx.listener(|app, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() == 2 {
+                            app.start_rename(window, cx);
+                        }
+                    }))
+                    .child(title)
+                    .into_any_element()
+            })
+            .when(is_default, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(pal.input)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted_fg)
+                        .child("default"),
+                )
+            })
             .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
             .child(div().flex_1())
             .child(soon(
@@ -116,28 +174,30 @@ impl TernApp {
                     .icon(icon("panel-right"))
                     .ghost()
                     .selected(self.settings.details_open)
-                    .tooltip("Toggle details panel")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.settings.details_open = !app.settings.details_open;
-                        app.save_settings();
-                        cx.notify();
-                    })),
+                    .tooltip(format!(
+                        "Toggle details panel ({})",
+                        hint(Cmd::ToggleDetails).unwrap_or("")
+                    ))
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.run(Cmd::ToggleDetails, window, cx)),
+                    ),
             )
             .into_any_element()
     }
 
-    /// Right dock: basic thread info until the details panel is built.
+    /// Right dock: provider, workspace, status and usage of the selected thread. Branch and
+    /// "Changes this turn" are left out until the protocol carries git and diff data (M3).
     pub(crate) fn render_details(
         &self,
         thread: Option<&Thread>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let kv = |label: &str, value: String, sub: Option<String>| {
+        let section = |label: &str, body: AnyElement| {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -145,52 +205,105 @@ impl TernApp {
                         .text_color(pal.muted_fg)
                         .child(label.to_uppercase()),
                 )
+                .child(body)
+        };
+        let lead = |glyph: &str, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
                 .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(value),
+                    icon(glyph)
+                        .with_size(Size::Size(px(15.)))
+                        .text_color(pal.muted_fg),
                 )
-                .when_some(sub, |d, s| {
-                    d.child(div().text_size(px(12.)).text_color(pal.muted_fg).child(s))
-                })
+                .child(div().min_w_0().truncate().whitespace_nowrap().child(text))
+        };
+        let sub = |text: String| {
+            div()
+                .text_size(px(12.))
+                .text_color(pal.muted_fg)
+                .truncate()
+                .child(text)
         };
         let body = thread.map(|t| {
             let project = self.projects.iter().find(|p| p.id == t.project_id);
-            let status = match t.status {
-                ThreadStatus::Idle => "Idle",
-                ThreadStatus::Working => "Working",
-                ThreadStatus::NeedsYou => "Needs you",
+            let (dot, status) = match t.status {
+                ThreadStatus::Idle => (pal.muted_fg, "Idle"),
+                ThreadStatus::Working => (pal.primary, "Working"),
+                ThreadStatus::NeedsYou => (pal.warning_fg, "Needs you"),
+            };
+            let path = project.map_or_else(String::new, |p| {
+                ellipsize_middle(&crate::palette::short_path(&p.path), 30)
+            });
+            let stat = |label: &str, value: String| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(13.))
+                    .child(div().text_color(pal.muted_fg).child(label.to_owned()))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(value))
             };
             let mut c = div()
                 .flex()
                 .flex_col()
                 .gap(px(18.))
                 .p_4()
-                .child(kv(
+                .child(section(
                     "Provider",
-                    provider_label(t.provider).to_owned(),
-                    Some(format!(
-                        "{} · {}",
-                        model_label(&t.model),
-                        mode_label(t.permission_mode)
-                    )),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(lead("sparkles", provider_label(t.provider).to_owned()))
+                        .child(sub(format!(
+                            "{} · {}",
+                            model_label(&t.model),
+                            mode_label(t.permission_mode)
+                        )))
+                        .into_any_element(),
                 ))
-                .child(kv(
+                .child(section(
                     "Workspace",
-                    project.map_or_else(String::new, |p| p.path.clone()),
-                    Some("Local environment".to_owned()),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(lead("folder-git-2", path))
+                        .child(sub("Local environment".to_owned()))
+                        .into_any_element(),
                 ))
-                .child(kv("Status", status.to_owned(), None));
-            if let Some(u) = self.usage.get(&t.id) {
-                c = c.child(kv(
+                .child(section(
+                    "Status",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(div().size(px(7.)).rounded_full().bg(dot))
+                        .child(status)
+                        .into_any_element(),
+                ));
+            if let Some((u, turns)) = self.usage_sum.get(&t.id) {
+                c = c.child(section(
                     "Usage",
-                    format!(
-                        "{} in · {} out",
-                        crate::tokens(u.input_tokens),
-                        crate::tokens(u.output_tokens)
-                    ),
-                    Some(format!("${:.4}", u.cost_usd)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(stat("Input tokens", crate::tokens(u.input_tokens)))
+                        .child(stat("Output tokens", crate::tokens(u.output_tokens)))
+                        .child(stat("Cost", cost(u.cost_usd)))
+                        .child(sub(format!(
+                            "{turns} turn{} this session",
+                            if *turns == 1 { "" } else { "s" }
+                        )))
+                        .into_any_element(),
                 ));
             }
             c
@@ -254,5 +367,40 @@ impl TernApp {
             bar = bar.right(u);
         }
         bar.into_any_element()
+    }
+}
+
+fn cost(usd: f64) -> String {
+    if usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+/// Shorten `s` to about `max` chars by cutting out the middle ("D:\Proj…\Tern").
+pub fn ellipsize_middle(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_owned();
+    }
+    let tail = max * 2 / 3;
+    let head = max - tail - 1;
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ellipsize_middle;
+
+    #[core::prelude::v1::test]
+    fn middle_ellipsis_keeps_ends() {
+        assert_eq!(ellipsize_middle("short", 30), "short");
+        let long = "D:\\Projects\\Some\\Very\\Deep\\Folder\\Tern";
+        let e = ellipsize_middle(long, 20);
+        assert_eq!(e.chars().count(), 20);
+        assert!(e.starts_with("D:\\") && e.ends_with("Tern") && e.contains('…'));
     }
 }
