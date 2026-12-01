@@ -1,0 +1,214 @@
+//! Generic JSON-RPC 2.0 client over a child process's stdio, as used by the Agent Client
+//! Protocol (newline-delimited JSON). It knows nothing about ACP methods: it correlates
+//! requests with responses and hands everything the agent sends (notifications and requests)
+//! to a synchronous handler, in order, before any later response is delivered.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, oneshot},
+};
+
+/// A message from the agent that is not a response to one of our requests.
+pub enum Incoming {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    /// The agent expects an answer through [`AcpProcess::respond`] or [`AcpProcess::respond_error`].
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    /// stdout closed: the process exited or was killed.
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
+impl RpcError {
+    fn closed() -> Self {
+        Self {
+            code: -1,
+            message: "agent process closed".to_owned(),
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+pub struct AcpProcess {
+    out: mpsc::UnboundedSender<String>,
+    pending: Pending,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    child: Mutex<Child>,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AcpProcess {
+    /// Spawn `cmd` (stdio is configured here) and start the reader. `handler` runs on the
+    /// reader task, so it must not block.
+    pub fn spawn(
+        mut cmd: Command,
+        handler: impl Fn(Incoming) + Send + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd.spawn()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let mut stderr = child.stderr.take().expect("piped");
+
+        let (out, mut rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut buf = lock(&tail);
+                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                let keep = buf.len().saturating_sub(2048);
+                let keep = (keep..=buf.len())
+                    .find(|&i| buf.is_char_boundary(i))
+                    .unwrap_or(0);
+                buf.drain(..keep);
+            }
+        });
+
+        let pending: Pending = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let (p, c) = (pending.clone(), closed.clone());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    eprintln!("acp: unparseable line: {line:.120}");
+                    continue;
+                };
+                dispatch(v, &p, &handler);
+            }
+            c.store(true, Ordering::SeqCst);
+            lock(&p).clear(); // waiting requests see the closed channel
+            handler(Incoming::Closed);
+        });
+
+        Ok(Arc::new(Self {
+            out,
+            pending,
+            next_id: 1.into(),
+            closed,
+            child: Mutex::new(child),
+            stderr_tail,
+        }))
+    }
+
+    fn send(&self, v: Value) {
+        let _ = self.out.send(v.to_string());
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        lock(&self.pending).insert(id, tx);
+        if self.closed.load(Ordering::SeqCst) {
+            lock(&self.pending).remove(&id);
+            return Err(RpcError::closed());
+        }
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    pub fn respond(&self, id: &Value, result: Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    pub fn respond_error(&self, id: &Value, code: i64, message: &str) {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
+    }
+
+    pub fn kill(&self) {
+        let _ = lock(&self.child).start_kill();
+    }
+
+    /// The last couple of KB the process wrote to stderr.
+    pub fn stderr_tail(&self) -> String {
+        lock(&self.stderr_tail).clone()
+    }
+}
+
+fn dispatch(v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {
+    let method = v["method"].as_str().map(str::to_owned);
+    match (method, v.get("id").filter(|i| !i.is_null())) {
+        (Some(method), Some(id)) => handler(Incoming::Request {
+            id: id.clone(),
+            method,
+            params: v["params"].clone(),
+        }),
+        (Some(method), None) => handler(Incoming::Notification {
+            method,
+            params: v["params"].clone(),
+        }),
+        (None, Some(id)) => {
+            let Some(tx) = id.as_u64().and_then(|id| lock(pending).remove(&id)) else {
+                return;
+            };
+            let _ = tx.send(match v.get("error") {
+                Some(e) => Err(RpcError {
+                    code: e["code"].as_i64().unwrap_or(0),
+                    message: e["message"].as_str().unwrap_or("error").to_owned(),
+                }),
+                None => Ok(v["result"].clone()),
+            });
+        }
+        (None, None) => {}
+    }
+}

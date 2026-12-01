@@ -1,0 +1,47 @@
+//! OpenCode as an ACP agent: `opencode acp`.
+
+use std::ffi::OsString;
+
+use serde_json::json;
+use tern_protocol::PermissionMode;
+
+use crate::{
+    acp_adapter::{AcpSpec, resolve_bin},
+    store::ThreadCtx,
+};
+
+/// `TERN_OPENCODE_BIN`, else `opencode` on `PATH`.
+pub fn spec(bin: Option<OsString>) -> AcpSpec {
+    let names: &[&str] = if cfg!(windows) {
+        &["opencode.exe", "opencode.cmd", "opencode.bat"]
+    } else {
+        &["opencode"]
+    };
+    AcpSpec {
+        name: "opencode",
+        bin: bin.unwrap_or_else(|| resolve_bin("TERN_OPENCODE_BIN", names)),
+        args: vec!["acp".into()],
+        env,
+        mode,
+    }
+}
+
+/// OpenCode has no per-session permission setting, so the policy goes in through its inline
+/// config (merged over the user's own). Without it OpenCode allows edits and commands, and
+/// no permission request ever reaches Tern.
+fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
+    let (edit, bash) = match ctx.thread.permission_mode {
+        PermissionMode::Default | PermissionMode::Plan => ("ask", "ask"),
+        PermissionMode::AcceptEdits => ("allow", "ask"),
+        PermissionMode::BypassPermissions => ("allow", "allow"),
+    };
+    let config = json!({"permission": {"edit": edit, "bash": bash}});
+    vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
+}
+
+fn mode(m: PermissionMode) -> Option<&'static str> {
+    Some(match m {
+        PermissionMode::Plan => "plan",
+        _ => "build",
+    })
+}

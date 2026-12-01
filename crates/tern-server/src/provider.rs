@@ -21,6 +21,9 @@ pub trait ProviderAdapter {
         message: Option<String>,
     ) -> Result<(), ProtoError>;
 
+    /// Whether this adapter holds the pending approval.
+    fn has_approval(&self, approval_id: &ApprovalId) -> bool;
+
     /// Stop all agent processes.
     async fn shutdown(&self);
 }

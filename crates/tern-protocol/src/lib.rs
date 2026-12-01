@@ -57,6 +57,7 @@ pub enum ThreadStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provider {
     ClaudeCode,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,6 +105,8 @@ pub struct Snapshot {
 pub enum Role {
     User,
     Assistant,
+    /// Server-generated note shown muted in the timeline (e.g. a harness switch).
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +206,13 @@ pub enum Request {
     GetTimeline {
         thread_id: ThreadId,
     },
+    /// Switch the thread's harness (and model, which is provider specific). Takes effect on the
+    /// next turn with a fresh provider session; context does not carry over.
+    SetThreadProvider {
+        thread_id: ThreadId,
+        provider: Provider,
+        model: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +290,24 @@ pub enum Event {
         error: Option<String>,
         usage: Option<Usage>,
     },
+    /// The agent's plan, replacing the previous one.
+    PlanUpdated {
+        thread_id: ThreadId,
+        entries: Vec<PlanEntry>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: PlanStatus,
 }
 
 /// Live-only events: never logged, no `seq`, not replayed on reconnect.

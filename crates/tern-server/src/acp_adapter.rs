@@ -1,0 +1,830 @@
+//! Generic Agent Client Protocol provider adapter (see docs/providers/opencode-acp.md): one
+//! agent process per active thread, spoken to through [`crate::acp`]. An agent is described by
+//! an [`AcpSpec`]; OpenCode is the first.
+
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
+};
+
+use serde_json::{Value, json};
+use tern_protocol::{
+    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode, PlanEntry,
+    PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+};
+use tokio::process::Command;
+
+use crate::{
+    acp::{AcpProcess, Incoming, RpcError},
+    provider::ProviderAdapter,
+    store::{Store, ThreadCtx, lock},
+};
+
+const OUTPUT_EXCERPT_MAX: usize = 4096;
+const INPUT_JSON_MAX: usize = 32 * 1024;
+const SUMMARY_MAX: usize = 160;
+
+/// Everything that differs between ACP agents.
+pub struct AcpSpec {
+    pub name: &'static str,
+    pub bin: OsString,
+    pub args: Vec<OsString>,
+    /// Extra environment for the process, derived from the thread (permission policy).
+    pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
+    /// The agent's session mode for a Tern permission mode, set through the `mode` config option.
+    pub mode: fn(PermissionMode) -> Option<&'static str>,
+}
+
+/// First match of `names` on `PATH` (the Windows launcher extensions are the caller's job), or
+/// the override in `env_var`.
+pub fn resolve_bin(env_var: &str, names: &[&str]) -> OsString {
+    if let Some(bin) = std::env::var_os(env_var).filter(|b| !b.is_empty()) {
+        return bin;
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in names {
+                let candidate: PathBuf = dir.join(name);
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+    names[0].trim_end_matches(".exe").into()
+}
+
+struct Pending {
+    rpc_id: Value,
+    /// `(kind, optionId)` as offered by the agent.
+    options: Vec<(String, String)>,
+}
+
+struct Tool {
+    started: bool,
+    finished: bool,
+    name: String,
+    title: String,
+    input: Value,
+}
+
+#[derive(Default)]
+struct SessionState {
+    session_id: Option<String>,
+    /// `session/load` replays history as updates; they are not new events.
+    loading: bool,
+    turn: Option<TurnId>,
+    interrupting: bool,
+    denied: bool,
+    pending: HashMap<ApprovalId, Pending>,
+    tools: HashMap<String, Tool>,
+    /// The assistant message being streamed: `(message id, text so far)`.
+    msg: Option<(String, String)>,
+    /// Cumulative cost reported by `usage_update`, and its value at the last turn end.
+    cost_seen: f64,
+    cost_base: f64,
+}
+
+struct Session {
+    generation: u64,
+    thread_id: ThreadId,
+    model: Option<String>,
+    permission_mode: PermissionMode,
+    proc: OnceLock<Arc<AcpProcess>>,
+    state: Mutex<SessionState>,
+}
+
+impl Session {
+    fn proc(&self) -> &Arc<AcpProcess> {
+        self.proc.get().expect("process set at spawn")
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[derive(Default)]
+struct ThreadState {
+    session: Option<Arc<Session>>,
+    /// A turn was accepted but its session is still starting.
+    starting: bool,
+    interrupt_requested: bool,
+}
+
+struct Inner {
+    store: Arc<Mutex<Store>>,
+    spec: AcpSpec,
+    threads: Mutex<HashMap<ThreadId, ThreadState>>,
+    approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
+    next_generation: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct AcpAdapter(Arc<Inner>);
+
+fn bad(msg: impl Into<String>) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::BadRequest,
+        message: msg.into(),
+    }
+}
+
+fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AcpAdapter {
+    pub fn new(store: Arc<Mutex<Store>>, spec: AcpSpec) -> Self {
+        Self(Arc::new(Inner {
+            store,
+            spec,
+            threads: Mutex::default(),
+            approvals: Mutex::default(),
+            next_generation: 1.into(),
+        }))
+    }
+
+    fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
+        if events.is_empty() && status.is_none() {
+            return;
+        }
+        if let Err(e) = lock(&self.0.store).emit(thread_id, status, events) {
+            eprintln!(
+                "{}: failed to record events: {}",
+                self.0.spec.name, e.message
+            );
+        }
+    }
+
+    fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
+        f(lock_map(&self.0.threads).entry(id.clone()).or_default())
+    }
+
+    /// Start the process, handshake, and open or resume the ACP session.
+    async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+        let spec = &self.0.spec;
+        let mut cmd = Command::new(&spec.bin);
+        cmd.args(&spec.args).current_dir(&ctx.cwd);
+        for (k, v) in (spec.env)(ctx) {
+            cmd.env(k, v);
+        }
+        let session = Arc::new(Session {
+            generation: self
+                .0
+                .next_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            thread_id: ctx.thread.id.clone(),
+            model: ctx.thread.model.clone(),
+            permission_mode: ctx.thread.permission_mode,
+            proc: OnceLock::new(),
+            state: Mutex::default(),
+        });
+        let (this, s) = (self.clone(), session.clone());
+        let proc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&s, inc))?;
+        let _ = session.proc.set(proc.clone());
+
+        let init = proc
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    // No fs or terminal capabilities: the agent uses its own tools.
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "tern", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+        let can_load = init["agentCapabilities"]["loadSession"]
+            .as_bool()
+            .unwrap_or(false);
+        let params = |extra: Option<&str>| {
+            let mut p = json!({"cwd": ctx.cwd, "mcpServers": []});
+            if let Some(id) = extra {
+                p["sessionId"] = json!(id);
+            }
+            p
+        };
+        let session_id = match ctx.session_id.as_deref().filter(|_| can_load) {
+            Some(id) => {
+                {
+                    let mut st = session.state();
+                    st.session_id = Some(id.to_owned());
+                    st.loading = true;
+                }
+                let res = proc.request("session/load", params(Some(id))).await;
+                session.state().loading = false;
+                match res {
+                    Ok(_) => id.to_owned(),
+                    // The agent forgot the session (e.g. its store was wiped): start over.
+                    Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
+                    Err(e) => anyhow::bail!("session/load: {e}"),
+                }
+            }
+            None => self.new_session(&proc, params(None)).await?,
+        };
+        session.state().session_id = Some(session_id.clone());
+        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
+            eprintln!("{}: failed to store session id: {e}", spec.name);
+        }
+
+        let set = |id: &'static str, value: String| {
+            proc.request(
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": id, "value": value}),
+            )
+        };
+        if let Some(mode) = (spec.mode)(ctx.thread.permission_mode)
+            && let Err(e) = set("mode", mode.to_owned()).await
+        {
+            eprintln!("{}: could not set mode {mode}: {e}", spec.name);
+        }
+        if let Some(model) = &ctx.thread.model {
+            set("model", model.clone())
+                .await
+                .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
+        }
+        Ok(session)
+    }
+
+    async fn new_session(&self, proc: &AcpProcess, params: Value) -> anyhow::Result<String> {
+        let res = proc
+            .request("session/new", params)
+            .await
+            .map_err(|e| anyhow::anyhow!("session/new: {e}"))?;
+        res["sessionId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("session/new returned no sessionId"))
+    }
+
+    /// The live session for the thread if its start-up options still match, else a new one.
+    async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+        let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
+        if let Some(s) = existing {
+            if s.model == ctx.thread.model && s.permission_mode == ctx.thread.permission_mode {
+                return Ok(s);
+            }
+            s.proc().kill();
+            self.thread_state(&ctx.thread.id, |t| t.session = None);
+        }
+        let s = self.start_session(ctx).await?;
+        self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
+        Ok(s)
+    }
+
+    async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
+        let thread_id = ctx.thread.id.clone();
+        let started = self.ensure_session(&ctx).await;
+        let interrupted = self.thread_state(&thread_id, |t| {
+            t.starting = false;
+            std::mem::take(&mut t.interrupt_requested)
+        });
+        let session = match started {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("failed to start {}: {e}", self.0.spec.name);
+                self.fail_turn(&thread_id, turn_id, msg);
+                return;
+            }
+        };
+        let session_id = {
+            let mut st = session.state();
+            st.turn = Some(turn_id);
+            st.interrupting = interrupted;
+            st.session_id.clone().unwrap_or_default()
+        };
+        if interrupted {
+            self.finish_turn(&session, Ok(json!({"stopReason": "cancelled"})));
+            return;
+        }
+        let res = session
+            .proc()
+            .request(
+                "session/prompt",
+                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+            )
+            .await;
+        self.finish_turn(&session, res);
+    }
+
+    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
+        self.emit(
+            thread_id,
+            Some(ThreadStatus::Idle),
+            vec![Event::TurnCompleted {
+                thread_id: thread_id.clone(),
+                turn_id,
+                ok: false,
+                error: Some(error),
+                usage: None,
+            }],
+        );
+    }
+
+    fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
+        let mut approvals = lock_map(&self.0.approvals);
+        st.pending
+            .drain()
+            .map(|(id, _)| {
+                approvals.remove(&id);
+                Event::ApprovalResolved {
+                    approval_id: id,
+                    decision: ApprovalDecision::Deny,
+                    thread_id: thread_id.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn finish_turn(&self, s: &Arc<Session>, res: Result<Value, RpcError>) {
+        let mut st = s.state();
+        let Some(turn_id) = st.turn.take() else {
+            return; // already completed by on_exit
+        };
+        let interrupted = std::mem::take(&mut st.interrupting);
+        let denied = std::mem::take(&mut st.denied);
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
+        st.tools.clear();
+        let (ok, error, usage) = match &res {
+            Ok(v) => {
+                let (ok, error) = match v["stopReason"].as_str().unwrap_or("end_turn") {
+                    "end_turn" => (true, None),
+                    // Rejecting a permission ends the turn with `cancelled`.
+                    "cancelled" if interrupted => (false, Some("interrupted".to_owned())),
+                    "cancelled" if denied => (true, None),
+                    other => (false, Some(other.to_owned())),
+                };
+                let u = &v["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                let cost = (st.cost_seen - st.cost_base).max(0.0);
+                st.cost_base = st.cost_seen;
+                let usage = u.is_object().then(|| Usage {
+                    input_tokens: n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens"),
+                    output_tokens: n("outputTokens"),
+                    cost_usd: cost,
+                });
+                (ok, error, usage)
+            }
+            Err(e) => (false, Some(e.message.clone()), None),
+        };
+        events.push(Event::TurnCompleted {
+            thread_id: s.thread_id.clone(),
+            turn_id,
+            ok,
+            error,
+            usage,
+        });
+        drop(st);
+        self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+    }
+
+    /// The process closed: it exited, was killed, or crashed.
+    fn on_exit(&self, s: &Arc<Session>) {
+        self.thread_state(&s.thread_id, |t| {
+            if t.session
+                .as_ref()
+                .is_some_and(|c| c.generation == s.generation)
+            {
+                t.session = None;
+            }
+        });
+        let mut st = s.state();
+        let mut events = self.deny_all_pending(&mut st, &s.thread_id);
+        let turn = st.turn.take();
+        if let Some(turn_id) = turn {
+            let tail = s.proc().stderr_tail();
+            let tail = tail.trim();
+            events.push(Event::TurnCompleted {
+                thread_id: s.thread_id.clone(),
+                turn_id,
+                ok: false,
+                error: Some(if tail.is_empty() {
+                    format!("{} exited", self.0.spec.name)
+                } else {
+                    format!("{} exited: {tail}", self.0.spec.name)
+                }),
+                usage: None,
+            });
+        }
+        drop(st);
+        if !events.is_empty() {
+            self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+        }
+    }
+
+    fn handle_incoming(&self, s: &Arc<Session>, inc: Incoming) {
+        match inc {
+            Incoming::Closed => self.on_exit(s),
+            Incoming::Notification { method, params } => match method.as_str() {
+                "session/update" => self.handle_update(s, &params),
+                // The agent gave up on a request it sent (e.g. a permission prompt).
+                "$/cancel_request" => self.cancel_request(s, &params["requestId"]),
+                _ => {}
+            },
+            Incoming::Request { id, method, params } => match method.as_str() {
+                "session/request_permission" => self.handle_permission(s, id, &params),
+                _ => s
+                    .proc()
+                    .respond_error(&id, -32601, "method not supported by client"),
+            },
+        }
+    }
+
+    fn cancel_request(&self, s: &Arc<Session>, rpc_id: &Value) {
+        let mut st = s.state();
+        let found = st
+            .pending
+            .iter()
+            .find(|(_, p)| &p.rpc_id == rpc_id)
+            .map(|(id, _)| id.clone());
+        let Some(id) = found else { return };
+        st.pending.remove(&id);
+        lock_map(&self.0.approvals).remove(&id);
+        let status = if st.pending.is_empty() {
+            ThreadStatus::Working
+        } else {
+            ThreadStatus::NeedsYou
+        };
+        drop(st);
+        self.emit(
+            &s.thread_id,
+            Some(status),
+            vec![Event::ApprovalResolved {
+                approval_id: id,
+                decision: ApprovalDecision::Deny,
+                thread_id: s.thread_id.clone(),
+            }],
+        );
+    }
+
+    fn handle_update(&self, s: &Arc<Session>, params: &Value) {
+        let thread_id = &s.thread_id;
+        let mut st = s.state();
+        // Replayed history, and updates of sub-sessions the agent spawned, are not ours.
+        if st.loading || st.session_id.as_deref() != params["sessionId"].as_str() {
+            return;
+        }
+        let u = &params["update"];
+        let mut events = Vec::new();
+        match u["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                let text = u["content"]["text"].as_str().unwrap_or_default();
+                let id = u["messageId"].as_str().unwrap_or_default().to_owned();
+                if st.msg.as_ref().is_some_and(|(cur, _)| *cur != id) {
+                    events.extend(flush_msg(&mut st, thread_id));
+                }
+                if !text.is_empty() {
+                    st.msg
+                        .get_or_insert_with(|| (id.clone(), String::new()))
+                        .1
+                        .push_str(text);
+                    drop(st);
+                    lock(&self.0.store).ephemeral(EphemeralEvent::TextDelta {
+                        thread_id: thread_id.clone(),
+                        message_id: id,
+                        text: text.to_owned(),
+                    });
+                    st = s.state();
+                }
+            }
+            Some("tool_call") => {
+                events.extend(flush_msg(&mut st, thread_id));
+                if let Some(call_id) = u["toolCallId"].as_str() {
+                    st.tools.insert(
+                        call_id.to_owned(),
+                        Tool {
+                            started: false,
+                            finished: false,
+                            name: String::new(),
+                            title: String::new(),
+                            input: Value::Null,
+                        },
+                    );
+                    merge_tool(&mut st, call_id, u);
+                }
+            }
+            Some("tool_call_update") => {
+                if let Some(call_id) = u["toolCallId"].as_str() {
+                    merge_tool(&mut st, call_id, u);
+                    let status = u["status"].as_str().unwrap_or_default();
+                    if matches!(status, "in_progress" | "completed" | "failed") {
+                        events.extend(start_tool(&mut st, thread_id, call_id));
+                    }
+                    if matches!(status, "completed" | "failed")
+                        && let Some(t) = st.tools.get_mut(call_id)
+                        && !t.finished
+                    {
+                        t.finished = true;
+                        events.push(Event::ToolCallFinished {
+                            thread_id: thread_id.clone(),
+                            call_id: call_id.to_owned(),
+                            ok: status == "completed",
+                            output_excerpt: truncate(
+                                &content_text(&u["content"]),
+                                OUTPUT_EXCERPT_MAX,
+                            ),
+                        });
+                    }
+                }
+            }
+            Some("plan") => {
+                events.extend(flush_msg(&mut st, thread_id));
+                events.push(Event::PlanUpdated {
+                    thread_id: thread_id.clone(),
+                    entries: u["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|e| PlanEntry {
+                            content: e["content"].as_str().unwrap_or_default().to_owned(),
+                            status: match e["status"].as_str() {
+                                Some("completed") => PlanStatus::Completed,
+                                Some("in_progress") => PlanStatus::InProgress,
+                                _ => PlanStatus::Pending,
+                            },
+                        })
+                        .collect(),
+                });
+            }
+            Some("usage_update") => {
+                if let Some(c) = u["cost"]["amount"].as_f64() {
+                    st.cost_seen = c;
+                }
+            }
+            _ => {}
+        }
+        drop(st);
+        self.emit(thread_id, None, events);
+    }
+
+    fn handle_permission(&self, s: &Arc<Session>, rpc_id: Value, params: &Value) {
+        let tc = &params["toolCall"];
+        let call_id = tc["toolCallId"].as_str().unwrap_or_default().to_owned();
+        let options: Vec<(String, String)> = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                Some((
+                    o["kind"].as_str()?.to_owned(),
+                    o["optionId"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let mut st = s.state();
+        if !st.tools.contains_key(&call_id) {
+            st.tools.insert(
+                call_id.clone(),
+                Tool {
+                    started: false,
+                    finished: false,
+                    name: String::new(),
+                    title: String::new(),
+                    input: Value::Null,
+                },
+            );
+        }
+        merge_tool(&mut st, &call_id, tc);
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        events.extend(start_tool(&mut st, &s.thread_id, &call_id));
+        let tool = &st.tools[&call_id];
+        let (name, summary, input) = (
+            tool.name.clone(),
+            summarize(&tool.name, &tool.title, &tool.input),
+            input_json(&tool.input),
+        );
+        st.pending
+            .insert(approval_id.clone(), Pending { rpc_id, options });
+        drop(st);
+        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        events.push(Event::ApprovalRequested {
+            thread_id: s.thread_id.clone(),
+            approval_id,
+            tool_name: name,
+            input_summary: summary,
+            input_json: input,
+            call_id: Some(call_id),
+        });
+        self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+}
+
+/// Finish the streaming assistant message, if any.
+fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
+    let (id, text) = st.msg.take()?;
+    (!text.trim().is_empty()).then(|| Event::MessageAppended {
+        thread_id: thread_id.clone(),
+        role: Role::Assistant,
+        text,
+        message_id: (!id.is_empty()).then_some(id),
+    })
+}
+
+/// Fold a `tool_call` / `tool_call_update` (or the tool call inside a permission request) into
+/// the tracked tool.
+fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
+    let Some(t) = st.tools.get_mut(call_id) else {
+        return;
+    };
+    // `name` is OpenCode's own tool name; ACP's `kind` is only the fallback.
+    if let Some(n) = u["name"].as_str().filter(|n| !n.is_empty()) {
+        t.name = n.to_owned();
+    } else if t.name.is_empty()
+        && let Some(k) = u["kind"].as_str()
+    {
+        t.name = k.to_owned();
+    }
+    if let Some(title) = u["title"].as_str() {
+        t.title = title.to_owned();
+    }
+    if u["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
+        t.input = u["rawInput"].clone();
+    }
+}
+
+/// Emit `ToolCallStarted` once. It waits for the first `in_progress` update (or permission
+/// request) because the initial `tool_call` carries no input yet.
+fn start_tool(st: &mut SessionState, thread_id: &ThreadId, call_id: &str) -> Option<Event> {
+    let t = st.tools.get_mut(call_id)?;
+    if t.started {
+        return None;
+    }
+    t.started = true;
+    let name = if t.name.is_empty() { "tool" } else { &t.name };
+    Some(Event::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        input_summary: summarize(name, &t.title, &t.input),
+        input_json: input_json(&t.input),
+    })
+}
+
+fn content_text(content: &Value) -> String {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| match c["type"].as_str() {
+            Some("content") => c["content"]["text"].as_str().map(str::to_owned),
+            Some("diff") => Some(format!("diff: {}", c["path"].as_str().unwrap_or_default())),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{}…", &s[..end])
+}
+
+fn input_json(input: &Value) -> String {
+    truncate(&input.to_string(), INPUT_JSON_MAX)
+}
+
+/// One-line description of a tool call for cards and approval prompts.
+fn summarize(name: &str, title: &str, input: &Value) -> String {
+    let text = ["command", "filePath", "path", "pattern", "url", "query"]
+        .iter()
+        .find_map(|k| input[k].as_str())
+        .or((!title.is_empty()).then_some(title))
+        .unwrap_or(name);
+    truncate(text.lines().next().unwrap_or_default(), SUMMARY_MAX)
+}
+
+impl ProviderAdapter for AcpAdapter {
+    async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
+        // Starting the process and the session takes a while; the request returns now.
+        self.thread_state(&ctx.thread.id, |t| t.starting = true);
+        let this = self.clone();
+        tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
+    }
+
+    async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let (session, starting) = self.thread_state(thread_id, |t| (t.session.clone(), t.starting));
+        if starting {
+            self.thread_state(thread_id, |t| t.interrupt_requested = true);
+            return Ok(());
+        }
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let mut st = session.state();
+        if st.turn.is_none() {
+            return Ok(());
+        }
+        st.interrupting = true;
+        let sid = st.session_id.clone().unwrap_or_default();
+        drop(st);
+        session
+            .proc()
+            .notify("session/cancel", json!({"sessionId": sid}));
+        Ok(())
+    }
+
+    async fn answer_approval(
+        &self,
+        approval_id: &ApprovalId,
+        decision: ApprovalDecision,
+        _message: Option<String>,
+    ) -> Result<(), ProtoError> {
+        let thread_id = lock_map(&self.0.approvals)
+            .remove(approval_id)
+            .ok_or_else(|| bad("no such pending approval"))?;
+        let session = self
+            .thread_state(&thread_id, |t| t.session.clone())
+            .ok_or_else(|| bad("approval is no longer pending"))?;
+        let (pending, remaining) = {
+            let mut st = session.state();
+            let p = st
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| bad("approval is no longer pending"))?;
+            if decision == ApprovalDecision::Deny {
+                st.denied = true;
+            }
+            (p, st.pending.len())
+        };
+        let prefer: [&str; 2] = match decision {
+            ApprovalDecision::AllowOnce => ["allow_once", "allow_always"],
+            ApprovalDecision::AllowAlways => ["allow_always", "allow_once"],
+            ApprovalDecision::Deny => ["reject_once", "reject_always"],
+        };
+        let option = prefer.iter().find_map(|kind| {
+            pending
+                .options
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map(|(_, id)| id.clone())
+        });
+        session.proc().respond(
+            &pending.rpc_id,
+            match option {
+                Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+                None => json!({"outcome": {"outcome": "cancelled"}}),
+            },
+        );
+        self.emit(
+            &thread_id,
+            Some(if remaining == 0 {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::NeedsYou
+            }),
+            vec![Event::ApprovalResolved {
+                approval_id: approval_id.clone(),
+                decision,
+                thread_id: thread_id.clone(),
+            }],
+        );
+        Ok(())
+    }
+
+    fn has_approval(&self, approval_id: &ApprovalId) -> bool {
+        lock_map(&self.0.approvals).contains_key(approval_id)
+    }
+
+    async fn shutdown(&self) {
+        let sessions: Vec<_> = lock_map(&self.0.threads)
+            .values_mut()
+            .filter_map(|t| t.session.take())
+            .collect();
+        for s in sessions {
+            s.proc().kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_tools() {
+        assert_eq!(summarize("shell", "t", &json!({"command": "ls\nx"})), "ls");
+        assert_eq!(summarize("write", "t", &json!({"path": "a.rs"})), "a.rs");
+        assert_eq!(summarize("read", "title", &Value::Null), "title");
+        assert_eq!(summarize("read", "", &Value::Null), "read");
+    }
+
+    #[test]
+    fn content_text_joins_blocks() {
+        let c = json!([{"type":"content","content":{"type":"text","text":"a"}},
+                       {"type":"diff","path":"p","newText":"x"}]);
+        assert_eq!(content_text(&c), "a\ndiff: p");
+    }
+}

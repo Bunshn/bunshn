@@ -1,7 +1,10 @@
 //! Tern server: QUIC listener, SQLite state, event log with broadcast.
 
+mod acp;
+mod acp_adapter;
 mod claude;
 mod identity;
+mod opencode;
 mod provider;
 mod store;
 
@@ -12,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use claude::ClaudeAdapter;
 use provider::ProviderAdapter;
@@ -33,6 +37,8 @@ pub struct Config {
     pub addr: SocketAddr,
     /// The `claude` executable; defaults to `TERN_CLAUDE_BIN`, then a lookup on `PATH`.
     pub claude_bin: Option<PathBuf>,
+    /// The `opencode` executable; defaults to `TERN_OPENCODE_BIN`, then a lookup on `PATH`.
+    pub opencode_bin: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -45,6 +51,7 @@ pub struct Server {
 struct Core {
     store: Arc<Mutex<Store>>,
     claude: ClaudeAdapter,
+    opencode: AcpAdapter,
 }
 
 impl Core {
@@ -54,6 +61,7 @@ impl Core {
                 let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
                 match ctx.thread.provider {
                     Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
+                    Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
                 }
                 Ok(Response::Ok)
             }
@@ -61,6 +69,7 @@ impl Core {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
                 match ctx.thread.provider {
                     Provider::ClaudeCode => self.claude.interrupt(&thread_id).await?,
+                    Provider::OpenCode => self.opencode.interrupt(&thread_id).await?,
                 }
                 Ok(Response::Ok)
             }
@@ -69,9 +78,15 @@ impl Core {
                 decision,
                 message,
             } => {
-                self.claude
-                    .answer_approval(&approval_id, decision, message)
-                    .await?;
+                if self.opencode.has_approval(&approval_id) {
+                    self.opencode
+                        .answer_approval(&approval_id, decision, message)
+                        .await?;
+                } else {
+                    self.claude
+                        .answer_approval(&approval_id, decision, message)
+                        .await?;
+                }
                 Ok(Response::Ok)
             }
             other => {
@@ -111,6 +126,10 @@ impl Server {
                 store.clone(),
                 config.claude_bin.map(PathBuf::into_os_string),
             ),
+            opencode: AcpAdapter::new(
+                store.clone(),
+                opencode::spec(config.opencode_bin.map(PathBuf::into_os_string)),
+            ),
             store,
         });
         let ep = endpoint.clone();
@@ -143,6 +162,7 @@ impl Server {
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
         self.core.claude.shutdown().await;
+        self.core.opencode.shutdown().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
     }

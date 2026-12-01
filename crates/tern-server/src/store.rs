@@ -150,11 +150,37 @@ fn role_to_i(r: Role) -> i64 {
     match r {
         Role::User => 0,
         Role::Assistant => 1,
+        Role::System => 2,
     }
 }
 
 fn role_from_i(i: i64) -> Role {
-    if i == 0 { Role::User } else { Role::Assistant }
+    match i {
+        0 => Role::User,
+        2 => Role::System,
+        _ => Role::Assistant,
+    }
+}
+
+fn provider_name(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "Claude Code",
+        Provider::OpenCode => "OpenCode",
+    }
+}
+
+fn provider_to_i(p: Provider) -> i64 {
+    match p {
+        Provider::ClaudeCode => 0,
+        Provider::OpenCode => 1,
+    }
+}
+
+fn provider_from_i(i: i64) -> Provider {
+    match i {
+        1 => Provider::OpenCode,
+        _ => Provider::ClaudeCode,
+    }
 }
 
 fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
@@ -174,7 +200,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         status: status_from_i(r.get(3)?),
         created_at: r.get(4)?,
         updated_at: r.get(5)?,
-        provider: Provider::ClaudeCode,
+        provider: provider_from_i(r.get(6)?),
         model: r.get(7)?,
         permission_mode: permission_from_i(r.get(8)?),
         parent_id: r.get::<_, Option<String>>(9)?.map(ThreadId),
@@ -363,6 +389,11 @@ impl Store {
                 model,
                 permission_mode,
             } => self.set_options(thread_id, model, permission_mode),
+            Request::SetThreadProvider {
+                thread_id,
+                provider,
+                model,
+            } => self.set_provider(thread_id, provider, model),
             Request::SendPrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. } => Err(bad("request needs a provider")),
@@ -569,6 +600,37 @@ impl Store {
         })
     }
 
+    fn set_provider(
+        &mut self,
+        thread_id: ThreadId,
+        provider: Provider,
+        model: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let ctx = self.ctx(&thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if ctx.thread.provider == provider {
+            return self.set_options(thread_id, model, ctx.thread.permission_mode);
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL WHERE id = ?1",
+                params![thread_id.0, provider_to_i(provider), model],
+            )
+            .map_err(internal)?;
+            let note = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::System,
+                text: format!("Switched to {}", provider_name(provider)),
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
     pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
         self.db
             .query_row(
@@ -686,7 +748,7 @@ fn insert_thread_row(
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
                              permission_mode, parent_id, origin)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6, ?7, NULL, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?8, ?6, ?7, NULL, NULL)",
         params![
             thread.id.0,
             thread.project_id.0,
@@ -695,6 +757,7 @@ fn insert_thread_row(
             now,
             thread.model,
             permission_to_i(thread.permission_mode),
+            provider_to_i(thread.provider),
         ],
     )
     .map_err(internal)?;

@@ -21,3 +21,9 @@ uuid = { version = "1.29.3", features = ["v4", "v7"] }
 name = "fake-claude"
 path = "tests/support/fake_claude.rs"
 test = false
+
+# Test double for `opencode acp`: replays tests/fixtures/opencode.
+[[bin]]
+name = "fake-acp"
+path = "tests/support/fake_acp.rs"
+test = false

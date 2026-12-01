@@ -18,6 +18,7 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         data_dir: data_dir.to_path_buf(),
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin,
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
     })
     .await
     .unwrap()
@@ -431,6 +432,10 @@ impl Rig {
         std::fs::read_to_string(self.dir.join("fake-claude.log")).unwrap_or_default()
     }
 
+    fn acp_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-acp.log")).unwrap_or_default()
+    }
+
     fn kinds(&self) -> Vec<&'static str> {
         self.events
             .iter()
@@ -807,6 +812,401 @@ async fn provider_failures_complete_the_turn() {
     rig.prompt("[text]").await;
     let done = rig.wait_idle_after_turn().await;
     assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    server.shutdown().await;
+}
+
+// ---- OpenCode through the generic ACP adapter, against the fake agent (tests/support/fake_acp.rs) ----
+
+async fn opencode_rig(pairing: &Pairing, dir: &Path) -> Rig {
+    let mut rig = Rig::new(pairing, dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig
+}
+
+fn completed(e: &Event) -> (bool, Option<String>) {
+    let Event::TurnCompleted { ok, error, .. } = e else {
+        panic!("expected TurnCompleted, got {e:?}")
+    };
+    (*ok, error.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_streamed_and_tool_turns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    // Switching harness leaves a visible marker and a ThreadUpdated with the new provider.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::OpenCode))
+        .await;
+    let tl = rig.timeline().await;
+    assert!(
+        tl.messages
+            .iter()
+            .any(|m| m.role == Role::System && m.text == "Switched to OpenCode")
+    );
+
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    assert!(usage.is_some_and(|u| u.output_tokens == 3 && u.input_tokens > 19000));
+    assert_eq!(rig.deltas.len(), 1);
+    assert_eq!(rig.deltas[0].1, "hi");
+    let msg = rig
+        .events
+        .iter()
+        .find_map(|(_, e)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                message_id,
+                ..
+            } => Some((text.clone(), message_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(msg.0, "hi");
+    assert_eq!(msg.1.as_deref(), Some(rig.deltas[0].0.as_str()));
+    let log = rig.acp_log();
+    assert!(
+        log.contains("set \"model\"=\"opencode-go/glm-5.3-flash\""),
+        "{log}"
+    );
+    assert!(log.contains("set \"mode\"=\"build\""));
+    assert!(log.contains(r#""edit":"ask""#) && log.contains(r#""bash":"ask""#));
+
+    // Tool calls: started once with the real input, finished ok or failed.
+    rig.prompt("[tool]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let started: Vec<_> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                name,
+                input_summary,
+                ..
+            } => Some((name.clone(), input_summary.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert_eq!(started[0].0, "execute");
+    assert_eq!(started[1], ("read".to_owned(), "acp.txt".to_owned()));
+    let finished: Vec<bool> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallFinished { ok, .. } => Some(*ok),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 2);
+    assert!(finished.contains(&true) && finished.contains(&false));
+    let tl = rig.timeline().await;
+    assert_eq!(tl.tool_calls.len(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Allow once, twice in one turn (a shell command, then a file write).
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "shell");
+    assert_eq!(input_summary, "echo tern");
+    assert!(call_id.is_some());
+    // The tool call is announced before its approval.
+    let kinds = rig.kinds();
+    assert!(
+        kinds.iter().position(|k| *k == "tool_started")
+            < kinds.iter().position(|k| *k == "approval_requested")
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(
+            |e| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "write"),
+        )
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains(r#""optionId":"once""#), "{log}");
+    assert!(log.contains(r#""optionId":"always""#));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // Deny: OpenCode ends the turn as `cancelled`, which Tern reports as a completed turn.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"reject""#));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: false, .. }))
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_cancel() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Cancel a running tool.
+    rig.prompt("[cancel]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.acp_log().contains("session/cancel"));
+
+    // Cancel while a permission prompt is open: it resolves as denied.
+    rig.prompt("[cancel_pending]").await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::Deny,
+            ..
+        }
+    )));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // The same process takes the next turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.acp_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_resume_and_switching() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.acp_log();
+    assert!(log.contains("new cwd="));
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server, same data dir: the stored session is loaded, and its replayed history is
+    // not turned into events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains("load ses_fake"), "{log}");
+    let assistant = rig
+        .events
+        .iter()
+        .filter(|(_, e)| {
+            matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(assistant, 1);
+    assert!(rig.deltas.len() == 1);
+
+    // A model change restarts the process, which resumes the session.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("opencode/claude-haiku-5-5".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.acp_log();
+    assert_eq!(log.matches("load ").count(), 2, "{log}");
+    assert!(log.contains(r#""edit":"allow""#) && log.contains(r#""bash":"allow""#));
+    assert!(log.contains("set \"model\"=\"opencode/claude-haiku-5-5\""));
+
+    // Switching harness starts over: no session carries across, and the marker is recorded.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::ClaudeCode,
+            model: None,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.last().unwrap().text, "Switched to Claude Code");
+    assert_eq!(tl.messages.last().unwrap().role, Role::System);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_failures_complete_the_turn() {
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: Some(dir.join("no-such-opencode")),
+    })
+    .await
+    .unwrap();
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("failed to start opencode"));
+    server.shutdown().await;
+
+    // The process dies mid-turn.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("boom"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    server.shutdown().await;
+}
+
+/// Needs the real `opencode` CLI (logged in) and costs a little. Run with
+/// `cargo test -p tern-server --test integration -- --ignored real_opencode`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_opencode_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let real = |data: &Path| Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+    };
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("Reply with exactly: pong").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok, "{error:?}");
+    assert!(usage.is_some_and(|u| u.output_tokens > 0));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(text.is_some_and(|t| t.contains("pong")));
+    assert!(!rig.deltas.is_empty(), "expected streamed deltas");
+
+    // Resume in a second process: the model remembers the first turn.
+    rig.prompt("Remember the word 'kumquat'. Reply: ok").await;
+    rig.wait_idle_after_turn().await;
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("Which word did I ask you to remember? Reply with that word only.")
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(
+        text.is_some_and(|t| t.contains("kumquat")),
+        "resume lost context"
+    );
     server.shutdown().await;
 }
 

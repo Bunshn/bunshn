@@ -637,6 +637,10 @@ impl ProviderAdapter for ClaudeAdapter {
         Ok(())
     }
 
+    fn has_approval(&self, approval_id: &ApprovalId) -> bool {
+        lock_map(&self.0.approvals).contains_key(approval_id)
+    }
+
     async fn shutdown(&self) {
         let sessions: Vec<_> = lock_map(&self.0.threads)
             .values_mut()
