@@ -168,7 +168,19 @@ impl TernApp {
                 "terminal",
                 "Terminal (coming soon)",
             ))
-            .child(soon("toggle-diff", "diff", "Diff (coming soon)"))
+            .child(
+                Button::new("toggle-diff")
+                    .icon(icon("diff"))
+                    .ghost()
+                    .selected(self.diff.open)
+                    .tooltip(format!(
+                        "Toggle diff panel ({})",
+                        hint(Cmd::ToggleDiff).unwrap_or("")
+                    ))
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.run(Cmd::ToggleDiff, window, cx)),
+                    ),
+            )
             .child(
                 Button::new("toggle-details")
                     .icon(icon("panel-right"))
@@ -289,6 +301,9 @@ impl TernApp {
                         .child(status)
                         .into_any_element(),
                 ));
+            if let Some(block) = self.render_changes_block(cx) {
+                c = c.child(block);
+            }
             if let Some((u, turns)) = self.usage_sum.get(&t.id) {
                 c = c.child(section(
                     "Usage",

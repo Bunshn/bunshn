@@ -372,6 +372,14 @@ impl TernApp {
                     key(Cmd::ToggleDetails),
                     Act::Run(Cmd::ToggleDetails),
                 );
+                if view.is_some() {
+                    cmd(
+                        "Toggle diff",
+                        "diff",
+                        key(Cmd::ToggleDiff),
+                        Act::Run(Cmd::ToggleDiff),
+                    );
+                }
                 cmd(
                     "Toggle sidebar",
                     "panel-left",

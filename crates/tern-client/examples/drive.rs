@@ -49,9 +49,28 @@ fn main() -> Result<()> {
     let pairing = load_pairing(&dir)?;
     smol::block_on(async {
         let (mut tx, mut rx, _) = connect(&pairing, None).await?;
-        let Response::Project(p) = call(&mut tx, &mut rx, 1, Request::AddProject { path }).await?
-        else {
-            bail!("unexpected response")
+        let p = match call(
+            &mut tx,
+            &mut rx,
+            1,
+            Request::AddProject { path: path.clone() },
+        )
+        .await
+        {
+            Ok(Response::Project(p)) => p,
+            // Already added: reuse it, so several turns can run on one thread.
+            _ => {
+                let Response::Projects(ps) =
+                    call(&mut tx, &mut rx, 9, Request::ListProjects).await?
+                else {
+                    bail!("unexpected response")
+                };
+                let norm = |s: &str| s.replace('\\', "/").to_lowercase();
+                let Some(p) = ps.into_iter().find(|p| norm(&p.path) == norm(&path)) else {
+                    bail!("project not found")
+                };
+                p
+            }
         };
         let thread_id = p.default_thread_id;
         call(
