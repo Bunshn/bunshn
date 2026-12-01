@@ -12,17 +12,21 @@ tern-desktop ──QUIC (or SSH stdio) / postcard frames──▶ tern-server �
 
 | Crate | Role |
 |---|---|
-| `crates/tern-protocol` | `ClientMsg` / `ServerMsg` serde enums (`#[serde(tag = "type", rename_all = "snake_case")]`), `DEFAULT_ADDR` |
-| `crates/tern-server` | tokio + tokio-tungstenite; owns and spawns agent processes |
-| `crates/tern-desktop` | native UI on GPUI via `gpui-kit` |
+| `crates/tern-protocol` | wire types (`ClientMsg` / `ServerMsg` / `Request` / `Event`, plain externally tagged serde enums), `postcard` frame helpers (`encode`/`decode`, async `read_frame`/`write_frame`), `PROTOCOL_VERSION`, `DEFAULT_ADDR`, `ALPN` |
+| `crates/tern-client` | runtime-agnostic QUIC client (quinn): fingerprint-pinned TLS, token hello, `connect` -> `ClientTx`/`ClientRx`. Feature `smol` (desktop) or `tokio` (server, tests) |
+| `crates/tern-server` | tokio + quinn QUIC server; SQLite (`rusqlite`) state and event log; owns and spawns agent processes. `tern-server [--data-dir DIR] [--addr HOST:PORT]` |
+| `crates/tern-desktop` | native UI on GPUI via `gpui-kit`; quinn `runtime-smol` client on GPUI's background executor. `tern-desktop [--data-dir DIR]` |
+
+Wire: one bidirectional QUIC stream per connection (ALPN `tern/1`), frames are `u32` LE length + `postcard` bytes (max 16 MiB). The server keeps its cert, token, `pairing.json` (`{addr, cert_sha256, token}`) and `tern.db` in the data dir (`%APPDATA%	ern` on Windows); the client pins the cert by SHA-256. Every mutation appends to the `events` table and is broadcast; `Hello { last_seq }` replays missed events, otherwise sends a snapshot.
 
 ## Commands
 
 ```sh
-cargo build
-cargo run -p tern-server     # ws://127.0.0.1:7878 today; moving to QUIC (docs/PLAN.md §5)
-cargo run -p tern-desktop
-cargo clippy --workspace --all-targets
+cargo build --workspace
+cargo run -p tern-server     # QUIC on udp 127.0.0.1:7878; writes pairing.json to the data dir
+cargo run -p tern-desktop    # reads pairing.json from the same data dir
+cargo test --workspace       # includes the QUIC integration test in tern-server
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
@@ -31,16 +35,17 @@ cargo fmt --all
 - Toolchain is pinned to 1.100.1 by `rust-toolchain.toml` (gpui-kit needs it). Don't change the global toolchain.
 - Edition 2024, workspace resolver 3.
 - Every wire message lives in `tern-protocol`, and both sides use it. Don't define message types locally.
-- Protocol changes are additive. Add new enum variants and don't rename existing tags.
+- Protocol changes are append-only: postcard encodes variants and fields by position, so add new variants and fields at the end only. Never reorder, rename or remove. Internally tagged enums (`#[serde(tag = ...)]`) are unsupported by postcard. Bump `PROTOCOL_VERSION` for breaking changes.
 - The server holds all state and process ownership. The desktop is a thin view.
 - Use `anyhow` in binaries. If a library error type is needed, use `thiserror`.
-- Async goes in the server only. GPUI has its own executor, so don't put tokio in the desktop crate.
+- Tokio is for the server only. The desktop uses quinn's `runtime-smol` on GPUI's background executor, with no tokio runtime (quinn still compiles `tokio` with only the `sync` feature; nothing else).
 - Prefer gpui-kit components over hand-built `div()` widgets.
 - Keep dependencies minimal and check memory cost before adding one.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK, and CMake on PATH.
 
 ## Status
 
-- The server echoes prompts. Provider integration is still TODO.
-- The desktop doesn't connect to the server yet.
-- Next: desktop↔server connection, then agent spawning and delta streaming, then the thread list and chat UI.
+- M0 (foundation) done: protocol v1, QUIC transport with pinned cert + token, SQLite event log with snapshot/replay, desktop sidebar of projects and threads with live updates, auto-reconnect.
+- The server echoes prompts. Provider integration is still TODO (M1).
+- The desktop has no composer or actions yet; it only views server state. The pairing UI comes in M5 (the local desktop reads `pairing.json` directly).
+- Next: M1, Claude Code end-to-end (streamed chat, stop, approvals).
