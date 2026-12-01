@@ -223,6 +223,11 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    /// Tokens in the model's context after the turn (its last model call), when the harness
+    /// says.
+    pub context_used: Option<u64>,
+    /// The model's context window, when the harness says.
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

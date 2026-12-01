@@ -390,6 +390,7 @@ impl TernApp {
                         .child(stat("Input tokens", crate::tokens(u.input_tokens)))
                         .child(stat("Output tokens", crate::tokens(u.output_tokens)))
                         .child(stat("Cost", cost(u.cost_usd)))
+                        .children(self.render_context_bar(&t.id, cx))
                         .child(sub(format!(
                             "{turns} turn{} this session",
                             if *turns == 1 { "" } else { "s" }
@@ -444,6 +445,47 @@ impl TernApp {
                 )
             })
             .into_any_element()
+    }
+
+    /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
+    fn render_context_bar(&self, thread: &tern_protocol::ThreadId, cx: &App) -> Option<AnyElement> {
+        let pal = palette(cx);
+        let u = self.usage.get(thread)?;
+        let (used, window) = (u.context_used?, u.context_window.filter(|w| *w > 0)?);
+        let frac = (used as f32 / window as f32).clamp(0., 1.);
+        let colour = if frac > 0.85 {
+            pal.error_fg
+        } else if frac > 0.6 {
+            pal.warning_fg
+        } else {
+            pal.primary
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pt(px(2.))
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(pal.border)
+                        .child(div().h_full().w(relative(frac)).rounded_full().bg(colour)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(pal.muted_fg)
+                        .child(format!(
+                            "Context {} / {}",
+                            crate::tokens(used),
+                            crate::tokens(window)
+                        )),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 24px status bar: connection state on the left, usage on the right.

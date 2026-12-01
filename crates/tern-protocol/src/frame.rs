@@ -134,6 +134,8 @@ mod tests {
                     input_tokens: 1,
                     output_tokens: 2,
                     cost_usd: 0.5,
+                    context_used: Some(3),
+                    context_window: None,
                 }),
             },
             Event::ApprovalRequested {

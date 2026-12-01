@@ -93,6 +93,8 @@ struct SessionState {
     /// Cumulative cost reported by `usage_update`, and its value at the last turn end.
     cost_seen: f64,
     cost_base: f64,
+    /// Context use from the latest `usage_update` (`used`, `size`).
+    context: Option<(u64, u64)>,
     /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
     agents: Vec<AgentInfo>,
     agent: Option<String>,
@@ -468,12 +470,16 @@ impl AcpAdapter {
                             + n(u, "cachedWriteTokens"),
                         output_tokens: n(u, "outputTokens"),
                         cost_usd: cost,
+                        context_used: st.context.map(|c| c.0),
+                        context_window: st.context.map(|c| c.1),
                     })
                 } else {
                     grok.is_object().then(|| Usage {
                         input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
                         output_tokens: n(grok, "outputTokens"),
                         cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
+                        context_used: None,
+                        context_window: None,
                     })
                 };
                 (ok, error, usage)
@@ -673,6 +679,9 @@ impl AcpAdapter {
             Some("usage_update") => {
                 if let Some(c) = u["cost"]["amount"].as_f64() {
                     st.cost_seen = c;
+                }
+                if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                    st.context = Some((used, size));
                 }
             }
             _ => {}

@@ -544,9 +544,16 @@ impl CodexAdapter {
                     input_tokens: 0,
                     output_tokens: 0,
                     cost_usd: 0.0,
+                    context_used: None,
+                    context_window: None,
                 });
                 u.input_tokens += n("inputTokens") + n("cacheWriteInputTokens");
                 u.output_tokens += n("outputTokens");
+                // The last call's total is what the context holds now.
+                u.context_used = last["totalTokens"].as_u64().or(u.context_used);
+                u.context_window = p["tokenUsage"]["modelContextWindow"]
+                    .as_u64()
+                    .or(u.context_window);
             }
             "error" if !p["willRetry"].as_bool().unwrap_or(false) => {
                 r.error = p["error"]["message"].as_str().map(str::to_owned);
