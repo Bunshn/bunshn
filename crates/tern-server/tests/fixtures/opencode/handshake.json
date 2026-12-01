@@ -1,0 +1,190 @@
+{
+ "initialize": {
+  "protocolVersion": 1,
+  "agentCapabilities": {
+   "loadSession": true,
+   "mcpCapabilities": {
+    "http": true,
+    "sse": false
+   },
+   "promptCapabilities": {
+    "embeddedContext": true,
+    "image": true
+   },
+   "sessionCapabilities": {
+    "additionalDirectories": {},
+    "close": {},
+    "delete": {},
+    "fork": {},
+    "list": {},
+    "resume": {}
+   },
+   "_meta": {
+    "opencode/child-session-updates": true
+   }
+  },
+  "authMethods": [
+   {
+    "description": "Run `opencode auth login` in the terminal",
+    "name": "Login with opencode",
+    "id": "opencode-login"
+   }
+  ],
+  "_meta": {
+   "steering": {
+    "supported": true
+   }
+  },
+  "agentInfo": {
+   "name": "OpenCode",
+   "version": "2.4.3"
+  }
+ },
+ "session_new": {
+  "sessionId": "ses_FIXTURE",
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "opencode-go/hy4-flash",
+    "options": [
+     {
+      "value": "opencode/claude-haiku-5-5",
+      "name": "Example / OpenCode / Claude Haiku 5.5"
+     },
+     {
+      "value": "opencode-go/glm-5.3-flash",
+      "name": "OpenCode Go / GLM-5.3-Flash"
+     },
+     {
+      "value": "opencode-go/hy4-flash",
+      "name": "OpenCode Go / Hy4 flash"
+     }
+    ]
+   },
+   {
+    "id": "effort",
+    "name": "Effort",
+    "description": "Available effort levels for this model",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "none",
+      "name": "None"
+     },
+     {
+      "value": "high",
+      "name": "High"
+     },
+     {
+      "value": "default",
+      "name": "Default"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Session Mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "orchestrator",
+    "options": [
+     {
+      "value": "orchestrator",
+      "name": "orchestrator",
+      "description": "AI coding orchestrator that delegates tasks to specialist agents for optimal quality, speed, and cost"
+     },
+     {
+      "value": "build",
+      "name": "Build",
+      "description": "The default agent. Executes tools based on configured permissions."
+     },
+     {
+      "value": "plan",
+      "name": "Plan",
+      "description": "Read-only agent for exploring the codebase and planning work before implementation."
+     }
+    ]
+   }
+  ]
+ },
+ "session_load": {
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "opencode-go/glm-5.3-flash",
+    "options": [
+     {
+      "value": "opencode/claude-haiku-5-5",
+      "name": "Example / OpenCode / Claude Haiku 5.5"
+     },
+     {
+      "value": "opencode-go/glm-5.3-flash",
+      "name": "OpenCode Go / GLM-5.3-Flash"
+     },
+     {
+      "value": "opencode-go/hy4-flash",
+      "name": "OpenCode Go / Hy4 flash"
+     }
+    ]
+   },
+   {
+    "id": "effort",
+    "name": "Effort",
+    "description": "Available effort levels for this model",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "low",
+      "name": "Low"
+     },
+     {
+      "value": "high",
+      "name": "High"
+     },
+     {
+      "value": "max",
+      "name": "Max"
+     },
+     {
+      "value": "default",
+      "name": "Default"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Session Mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "build",
+    "options": [
+     {
+      "value": "orchestrator",
+      "name": "orchestrator",
+      "description": "AI coding orchestrator that delegates tasks to specialist agents for optimal quality, speed, and cost"
+     },
+     {
+      "value": "build",
+      "name": "Build",
+      "description": "The default agent. Executes tools based on configured permissions."
+     },
+     {
+      "value": "plan",
+      "name": "Plan",
+      "description": "Read-only agent for exploring the codebase and planning work before implementation."
+     }
+    ]
+   }
+  ]
+ }
+}
