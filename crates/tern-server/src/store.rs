@@ -397,6 +397,7 @@ impl Store {
                 provider,
                 model,
             } => self.set_provider(thread_id, provider, model),
+            Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
             Request::SendPrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. } => Err(bad("request needs a provider")),
@@ -613,6 +614,31 @@ impl Store {
                 return Err(not_found("thread"));
             }
             touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn rename_thread(
+        &mut self,
+        thread_id: ThreadId,
+        title: String,
+    ) -> Result<Response, ProtoError> {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err(bad("title is empty"));
+        }
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET title = ?2 WHERE id = ?1",
+                    params![thread_id.0, title],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            let thread = thread_by_id(tx, &thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))?;
             Ok(Response::Ok)
         })
     }
@@ -970,6 +996,41 @@ mod tests {
         assert_eq!(tl.plan, Some(entries));
         let c = &tl.tool_calls[0];
         assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rename_thread_updates_title_and_broadcasts() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let mut rx = s.bus.subscribe();
+        let rename = |s: &mut Store, title: &str| {
+            s.handle(Request::RenameThread {
+                thread_id: t.clone(),
+                title: title.into(),
+            })
+        };
+        assert!(matches!(rename(&mut s, "  New name "), Ok(Response::Ok)));
+        let Ok((_, Event::ThreadUpdated(th))) = rx.try_recv() else {
+            panic!("no ThreadUpdated")
+        };
+        assert_eq!(th.title, "New name");
+        assert!(rename(&mut s, "   ").is_err());
+        let missing = s.handle(Request::RenameThread {
+            thread_id: ThreadId("nope".into()),
+            title: "x".into(),
+        });
+        assert!(missing.is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 }

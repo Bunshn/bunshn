@@ -219,6 +219,11 @@ pub enum Request {
         provider: Provider,
         model: Option<String>,
     },
+    /// Rename a thread; broadcast as `ThreadUpdated`.
+    RenameThread {
+        thread_id: ThreadId,
+        title: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
