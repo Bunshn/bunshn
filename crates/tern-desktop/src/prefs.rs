@@ -1,5 +1,5 @@
 //! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
-//! implemented; the other pages say "Coming soon". Layout follows `docs/design/settings-*.png`.
+//! implemented; Models, Keybindings, Environments and Git & worktrees are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -74,9 +74,28 @@ impl Page {
             Page::General => "Connection, panels and shortcuts.",
             Page::Appearance => "Theme, fonts and density for the Tern window.",
             Page::Providers => "Coding-agent harnesses on this machine.",
-            _ => "",
+            Page::Models => "Which model each harness starts with.",
+            Page::Keybindings => "Keyboard shortcuts in Tern.",
+            Page::Environments => "Machines running a Tern server.",
+            Page::Git => "How Tern uses git for worktrees, commits and pull requests.",
+            Page::Advanced => "",
         }
     }
+}
+
+/// A key label in a small outlined box.
+fn kbd(pal: &Palette, label: &str) -> Div {
+    div()
+        .h(px(20.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(pal.input)
+        .text_size(px(11.))
+        .text_color(pal.muted_fg)
+        .child(label.to_owned())
 }
 
 const INBOX_LABELS: [&str; 2] = [
@@ -415,6 +434,10 @@ impl TernApp {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
+            Page::Models => self.page_models(&pal),
+            Page::Keybindings => self.page_keys(&pal),
+            Page::Environments => self.page_environments(&pal),
+            Page::Git => self.page_git(&pal),
             p => div()
                 .flex()
                 .flex_col()
@@ -507,6 +530,180 @@ impl TernApp {
             }))
     }
 
+    /// The keymap as rows: name and key label.
+    fn shortcut_rows(&self, pal: &Palette) -> Vec<AnyElement> {
+        KEYMAP
+            .iter()
+            .map(|(c, _, label)| {
+                let name = match c {
+                    crate::keymap::Cmd::NewThread => "New thread",
+                    crate::keymap::Cmd::Palette => "Command palette",
+                    crate::keymap::Cmd::Settings => "Open settings",
+                    crate::keymap::Cmd::ToggleTheme => "Toggle theme",
+                    crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
+                    crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
+                    crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
+                };
+                row(pal, name, None, kbd(pal, label))
+            })
+            .collect()
+    }
+
+    fn page_keys(&self, pal: &Palette) -> AnyElement {
+        let fixed = [
+            ("Send the message", "Enter"),
+            ("New line", "Shift+Enter"),
+            ("Allow the pending approval (empty composer)", "Enter"),
+            ("Deny the pending approval", "Esc"),
+            ("Close the palette, settings or search", "Esc"),
+            ("Rename the thread", "Double-click title"),
+        ];
+        div()
+            .child(heading("App", pal))
+            .child(card(pal, self.shortcut_rows(pal)))
+            .child(heading("Thread", pal))
+            .child(card(
+                pal,
+                fixed
+                    .iter()
+                    .map(|(n, k)| row(pal, n, None, kbd(pal, k)))
+                    .collect(),
+            ))
+            .into_any_element()
+    }
+
+    fn page_models(&self, pal: &Palette) -> AnyElement {
+        div()
+            .child(heading("Defaults", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(
+                        pal,
+                        "Default model per harness",
+                        Some("Set on the Providers page; new threads start with it"),
+                        div(),
+                    ),
+                    row(
+                        pal,
+                        "Model lists",
+                        Some(
+                            "The composer asks each harness for its own models (OpenCode, Codex, \
+                             Grok); Claude Code uses aliases",
+                        ),
+                        div(),
+                    ),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn page_environments(&self, pal: &Palette) -> AnyElement {
+        let mono = |t: String| {
+            div()
+                .max_w(px(360.))
+                .truncate()
+                .font_family(theme::MONO)
+                .text_size(px(12.))
+                .text_color(pal.muted_fg)
+                .child(t)
+        };
+        let pairing = tern_client::load_pairing(&self.data_dir).ok();
+        let status = match &self.status {
+            crate::net::Status::Connected => "Connected".to_owned(),
+            crate::net::Status::Connecting => "Connecting…".to_owned(),
+            crate::net::Status::Disconnected(r) => format!("Disconnected: {r}"),
+        };
+        let mut rows = vec![
+            row(pal, "Local", Some("This machine"), mono(status)),
+            row(
+                pal,
+                "Server address",
+                Some("QUIC, pinned certificate and token"),
+                mono(
+                    pairing
+                        .as_ref()
+                        .map_or("unknown".into(), |p| p.addr.to_string()),
+                ),
+            ),
+            row(
+                pal,
+                "Certificate",
+                Some("SHA-256 the desktop pins"),
+                mono(pairing.as_ref().map_or("unknown".into(), |p| {
+                    let h = &p.cert_sha256;
+                    format!("{}…", &h[..h.len().min(16)])
+                })),
+            ),
+            row(
+                pal,
+                "Data directory",
+                None,
+                mono(crate::palette::short_path(&self.data_dir.to_string_lossy())),
+            ),
+        ];
+        rows.push(row(
+            pal,
+            "Remote environments",
+            Some("Pairing over QUIC and SSH arrive with remote support (M5)"),
+            div(),
+        ));
+        div()
+            .child(heading("Environments", pal))
+            .child(card(pal, rows))
+            .into_any_element()
+    }
+
+    fn page_git(&self, pal: &Palette) -> AnyElement {
+        let mono = |t: String| {
+            div()
+                .font_family(theme::MONO)
+                .text_size(px(12.))
+                .text_color(pal.muted_fg)
+                .child(t)
+        };
+        div()
+            .child(heading("Worktrees", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(
+                        pal,
+                        "Location",
+                        Some("One per thread, made before its first message"),
+                        mono("<data>/worktrees/<project>/<thread>".into()),
+                    ),
+                    row(pal, "Branch", Some("From HEAD or the base you pick"), mono("tern/<thread>".into())),
+                    row(
+                        pal,
+                        "Removing",
+                        Some("Returns the thread to the main checkout; optionally deletes the branch"),
+                        div(),
+                    ),
+                ],
+            ))
+            .child(heading("Commits and pull requests", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(pal, "Author", Some("Your own git identity"), div()),
+                    row(
+                        pal,
+                        "Pull requests",
+                        Some("gh if installed, else the GitHub API with your git credentials, else a compare link"),
+                        div(),
+                    ),
+                    row(
+                        pal,
+                        "Checkpoints",
+                        Some("Each turn is snapshotted in a private repo; your .git is never written"),
+                        div(),
+                    ),
+                ],
+            ))
+            .into_any_element()
+    }
+
     fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let status = match (&self.status, &self.error) {
             (crate::net::Status::Connected, None) => "Local · Connected".to_owned(),
@@ -536,36 +733,7 @@ impl TernApp {
             |a, v, _, _| a.settings.sidebar_open = v,
         );
         let data = crate::palette::short_path(&self.data_dir.to_string_lossy());
-        let keys = KEYMAP
-            .iter()
-            .map(|(c, _, label)| {
-                let name = match c {
-                    crate::keymap::Cmd::NewThread => "New thread",
-                    crate::keymap::Cmd::Palette => "Command palette",
-                    crate::keymap::Cmd::Settings => "Open settings",
-                    crate::keymap::Cmd::ToggleTheme => "Toggle theme",
-                    crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
-                    crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
-                    crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
-                };
-                row(
-                    pal,
-                    name,
-                    None,
-                    div()
-                        .h(px(20.))
-                        .px(px(6.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(pal.input)
-                        .text_size(px(11.))
-                        .text_color(pal.muted_fg)
-                        .child(*label),
-                )
-            })
-            .collect();
+        let keys = self.shortcut_rows(pal);
         div()
             .child(heading("Workspace", pal))
             .child(card(
