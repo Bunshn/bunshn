@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+# Already built for gpui; used for local clock times.
+chrono = "0.4.45"
 async-channel = "2.5.0"
 gpui-kit = "0.12.0"
 smol = "2.0.2"

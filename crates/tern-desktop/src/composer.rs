@@ -14,7 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{
-    AgentInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadStatus,
+    AgentInfo, ModelInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadStatus,
 };
 
 use crate::{Draft, TernApp, settings::NewOpens, sidebar::icon, timeline::Item};
@@ -27,6 +27,26 @@ pub struct Agents {
     pub list: Vec<AgentInfo>,
     /// The agent the session runs now.
     pub current: Option<String>,
+}
+
+/// A thread's models as its harness listed them.
+pub struct Models {
+    pub provider: Provider,
+    pub list: Vec<ModelInfo>,
+}
+
+/// Select labels for listed models: the name, or the id where names repeat (OpenCode lists
+/// the same model under several providers).
+fn model_labels(list: &[ModelInfo]) -> Vec<String> {
+    list.iter()
+        .map(|m| {
+            if list.iter().filter(|o| o.name == m.name).count() > 1 {
+                m.id.clone()
+            } else {
+                m.name.clone()
+            }
+        })
+        .collect()
 }
 
 /// Harnesses whose sessions report agents (ACP session modes).
@@ -237,6 +257,100 @@ impl TernApp {
         });
     }
 
+    /// Model choices as `(label, model id)`: the harness's own list for a live thread when it
+    /// has one, else the built-in list. The first entry is the harness default (`None`).
+    pub(crate) fn model_choices(&self, view: &CView) -> Vec<(String, Option<String>)> {
+        let listed = self
+            .selected_thread()
+            .filter(|_| !view.draft)
+            .and_then(|t| self.models.get(&t.id).filter(|m| m.provider == t.provider))
+            .filter(|m| !m.list.is_empty());
+        match listed {
+            Some(m) => std::iter::once((DEFAULT_MODEL.to_owned(), None))
+                .chain(
+                    model_labels(&m.list)
+                        .into_iter()
+                        .zip(&m.list)
+                        .map(|(l, x)| (l, Some(x.id.clone()))),
+                )
+                .collect(),
+            None => models_for(view.provider)
+                .iter()
+                .map(|m| {
+                    (
+                        (*m).to_owned(),
+                        (*m != DEFAULT_MODEL).then(|| (*m).to_owned()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The label of the view's model: its listed label, else the id.
+    pub(crate) fn model_display(&self, view: &CView) -> String {
+        self.model_choices(view)
+            .into_iter()
+            .find(|(_, id)| *id == view.model)
+            .map(|(l, _)| l)
+            .unwrap_or_else(|| model_label(&view.model).to_owned())
+    }
+
+    /// Pick a model by its label in a select or menu.
+    pub(crate) fn pick_model_label(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.cview() else { return };
+        if let Some((_, id)) = self
+            .model_choices(&view)
+            .into_iter()
+            .find(|(l, _)| l == label)
+        {
+            self.set_options(Some(id), None, cx);
+        }
+    }
+
+    /// Ask the server for the selected thread's models once per thread and harness.
+    pub(crate) fn sync_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self
+            .selected_thread()
+            .filter(|_| self.draft.is_none())
+            .cloned()
+        else {
+            return;
+        };
+        if t.provider == Provider::ClaudeCode
+            || self
+                .models
+                .get(&t.id)
+                .is_some_and(|m| m.provider == t.provider)
+            || self.models_loading.as_ref() == Some(&t.id)
+            || !self.connected()
+        {
+            return;
+        }
+        self.models_loading = Some(t.id.clone());
+        let (id, provider) = (t.id.clone(), t.provider);
+        self.request_in(
+            Request::ListModels { thread_id: t.id },
+            window,
+            cx,
+            move |app, reply, window, cx| {
+                if app.models_loading.as_ref() == Some(&id) {
+                    app.models_loading = None;
+                }
+                if let Some(Ok(Response::Models { models, .. })) = reply {
+                    app.models.insert(
+                        id,
+                        Models {
+                            provider,
+                            list: models,
+                        },
+                    );
+                    app.sync_selects(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     /// Pick the thread's agent by its name in the select.
     pub(crate) fn pick_agent(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(t) = self.selected_thread() else {
@@ -342,7 +456,17 @@ impl TernApp {
                         .child(select.small().appearance(false).menu_width(px(menu))),
                 )
         };
-        let compact = crate::layout::composer_compact(self.chat_w);
+        let model_now = self.model_display(view);
+        // Icon-only menus when the labelled selects would not fit in the composer card.
+        let needed = fit(HOST)
+            + fit(project)
+            + fit(provider_label(view.provider))
+            + fit(&model_now).min(260.)
+            + self.agent_label().map_or(0., |l| fit(&l))
+            + fit(mode_label(view.mode))
+            + 72.;
+        let card = self.chat_w.min(crate::theme::layout::CHAT_MAX) - 24.;
+        let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let ws_label = if self.ws.new_worktree {
             crate::git::NEW_WORKTREE
         } else if view.worktree {
@@ -363,9 +487,7 @@ impl TernApp {
                 a.set_harness(*p, window, cx);
             }
         });
-        let pick_model: Rc<PickFn> = Rc::new(|a, l, _, cx| {
-            a.set_options(Some((l != DEFAULT_MODEL).then(|| l.to_owned())), None, cx)
-        });
+        let pick_model: Rc<PickFn> = Rc::new(|a, l, _, cx| a.pick_model_label(l, cx));
         let pick_agent: Rc<PickFn> = Rc::new(|a, l, _, cx| a.pick_agent(l, cx));
         let agent_items: Vec<(String, bool)> = {
             let label = self.agent_label();
@@ -395,9 +517,13 @@ impl TernApp {
                 .iter()
                 .map(|(l, p)| ((*l).to_owned(), *p == view.provider))
                 .collect();
-            let model_items: Vec<(String, bool)> = models_for(view.provider)
-                .iter()
-                .map(|m| ((*m).to_owned(), *m == model_label(&view.model)))
+            let model_items: Vec<(String, bool)> = self
+                .model_choices(view)
+                .into_iter()
+                .map(|(l, _)| {
+                    let on = l == model_now;
+                    (l, on)
+                })
                 .collect();
             let mode_items: Vec<(String, bool)> = MODES
                 .iter()
@@ -429,7 +555,7 @@ impl TernApp {
                 .child(self.compact_menu(
                     "c-model",
                     "cpu",
-                    format!("Model: {}", model_label(&view.model)),
+                    format!("Model: {model_now}"),
                     model_items,
                     !live,
                     pick_model,
@@ -483,7 +609,7 @@ impl TernApp {
                 ))
                 .child(ghost(
                     "cpu",
-                    fit(model_label(&view.model)).min(260.),
+                    fit(&model_now).min(260.),
                     280.,
                     Select::new(&self.model_sel).disabled(!live),
                 ))
@@ -592,6 +718,8 @@ impl TernApp {
             .disabled(disabled)
             .tooltip(tip)
             .dropdown_menu(move |menu, _, _| {
+                // Harness model lists can be long (OpenCode lists every provider's models).
+                let menu = menu.scrollable(true).max_h(px(420.));
                 items.iter().fold(menu, |m, (label, on)| {
                     let (app, pick, name) = (app.clone(), pick.clone(), label.clone());
                     m.item(PopupMenuItem::new(label.clone()).checked(*on).on_click(

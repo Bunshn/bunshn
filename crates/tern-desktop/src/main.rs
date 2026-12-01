@@ -78,6 +78,9 @@ struct TernApp {
     /// Agents per thread from `ListAgents`, with the harness they were listed for.
     agents: HashMap<ThreadId, composer::Agents>,
     agents_loading: Option<ThreadId>,
+    /// Models per thread from `ListModels`.
+    models: HashMap<ThreadId, composer::Models>,
+    models_loading: Option<ThreadId>,
     draft: Option<Draft>,
     last_provider: Provider,
     last_model: Option<String>,
@@ -231,8 +234,7 @@ impl TernApp {
         .detach();
         cx.subscribe_in(&model_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
-                let model = (v.as_ref() != composer::DEFAULT_MODEL).then(|| v.to_string());
-                this.set_options(Some(model), None, cx);
+                this.pick_model_label(v.as_ref(), cx);
             }
         })
         .detach();
@@ -403,6 +405,8 @@ impl TernApp {
             agent_sel,
             agents: HashMap::new(),
             agents_loading: None,
+            models: HashMap::new(),
+            models_loading: None,
             mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
@@ -515,8 +519,10 @@ impl TernApp {
                 s.set_selected_value(p, window, cx);
             }
         });
-        let models = opts(composer::models_for(v.provider).iter().copied());
-        let model = SharedString::from(composer::model_label(&v.model).to_owned());
+        self.sync_models(window, cx);
+        let choices = self.model_choices(&v);
+        let models = opts(choices.iter().map(|(l, _)| l.as_str()));
+        let model = SharedString::from(self.model_display(&v));
         self.model_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(models), window, cx);
             s.set_selected_value(&model, window, cx);
@@ -709,6 +715,7 @@ impl TernApp {
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
                     self.sync_agents(window, cx);
+                    self.sync_models(window, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {

@@ -1,3 +1,8 @@
 {
-  "initialize": {"userAgent": "tern/0.172.0 (Windows 10.0.26300; x86_64) xterm-256color (tern; 0.1.0)", "codexHome": "C:\\Users\\user\\.codex", "platformFamily": "windows", "platformOs": "windows"}
+  "initialize": {"userAgent": "tern/0.172.0 (Windows 10.0.26300; x86_64) xterm-256color (tern; 0.1.0)", "codexHome": "C:\\Users\\user\\.codex", "platformFamily": "windows", "platformOs": "windows"},
+  "model_list": {"data": [
+    {"id": "gpt-6-luna", "model": "gpt-6-luna", "displayName": "gpt-6-luna", "hidden": false, "isDefault": true},
+    {"id": "gpt-5.6-terra", "model": "gpt-5.6-terra", "displayName": "gpt-5.6-terra", "hidden": false, "isDefault": false},
+    {"id": "gpt-5.6-luna", "model": "gpt-5.6-luna", "displayName": "gpt-5.6-luna", "hidden": false, "isDefault": false}
+  ], "nextCursor": null}
 }

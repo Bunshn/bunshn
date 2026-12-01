@@ -11,7 +11,6 @@ use gpui_kit::*;
 use tern_protocol::{ProjectId, Provider, ThreadId};
 
 use crate::TernApp;
-use crate::composer::{DEFAULT_MODEL, models_for};
 use crate::keymap::{Cmd, hint};
 use crate::providers::HARNESSES;
 use crate::settings::Group;
@@ -243,9 +242,11 @@ impl TernApp {
         match mode {
             Mode::Models => {
                 if let Some(v) = &view {
-                    for m in models_for(v.provider) {
-                        let cur = crate::composer::model_label(&v.model) == *m;
-                        let act = Act::SetModel((*m != DEFAULT_MODEL).then(|| (*m).to_owned()));
+                    let now = self.model_display(v);
+                    for (label, id) in self.model_choices(v) {
+                        let m = &label;
+                        let cur = *m == now;
+                        let act = Act::SetModel(id);
                         add(
                             "Models",
                             self.score(

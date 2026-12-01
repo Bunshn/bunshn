@@ -15,8 +15,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tern_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, ModelInfo, PermissionMode,
+    PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use tokio::process::Command;
 
@@ -161,6 +161,17 @@ impl CodexAdapter {
         });
         *slot = Some(p.clone());
         Ok(p)
+    }
+
+    /// The models the account may use (`model/list`, hidden ones left out).
+    pub async fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        let proc = self.ensure_proc().await?;
+        let res = proc
+            .rpc
+            .request("model/list", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
+        Ok(parse_model_list(&res))
     }
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
@@ -610,6 +621,22 @@ impl CodexAdapter {
     }
 }
 
+fn parse_model_list(res: &Value) -> Vec<ModelInfo> {
+    res["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| {
+            let id = m["id"].as_str().or(m["model"].as_str())?.to_owned();
+            Some(ModelInfo {
+                name: m["displayName"].as_str().unwrap_or(&id).to_owned(),
+                id,
+            })
+        })
+        .collect()
+}
+
 /// Finish the streaming assistant message, if any.
 fn flush_msg(r: &mut Run, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = r.msg.take()?;
@@ -880,6 +907,16 @@ mod tests {
         );
         assert_eq!(p.len(), 3);
         assert_eq!(p[1].status, PlanStatus::InProgress);
+    }
+
+    #[test]
+    fn model_list() {
+        let res = json!({"data": [
+            {"id": "gpt-6-luna", "displayName": "GPT-6 Luna", "hidden": false},
+            {"id": "secret", "hidden": true}]});
+        let m = parse_model_list(&res);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "GPT-6 Luna");
     }
 
     #[test]

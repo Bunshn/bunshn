@@ -107,6 +107,13 @@ pub struct Thread {
     pub agent: Option<String>,
 }
 
+/// A model a harness offers (see `Request::ListModels`). `id` is what `Thread.model` holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+}
+
 /// An agent a harness offers for a thread (see `Request::ListAgents`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
@@ -344,6 +351,12 @@ pub enum Request {
         thread_id: ThreadId,
         agent: Option<String>,
     },
+    /// The models the thread's harness offers, from the harness itself (an ACP session's model
+    /// option, Codex's `model/list`). Responds `Models`; empty when the harness cannot say
+    /// (Claude Code), and the client keeps its own list.
+    ListModels {
+        thread_id: ThreadId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +381,11 @@ pub enum Response {
     /// `current` is the agent the session runs now.
     Agents {
         agents: Vec<AgentInfo>,
+        current: Option<String>,
+    },
+    /// `current` is the model the session runs now, when known.
+    Models {
+        models: Vec<ModelInfo>,
         current: Option<String>,
     },
 }

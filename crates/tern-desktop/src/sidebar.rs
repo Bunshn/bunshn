@@ -502,11 +502,13 @@ impl TernApp {
                 }
                 cx.notify();
             }));
+        // Same height as the thread header, so the top row reads as one title bar.
         let header = div()
             .flex()
             .items_center()
             .gap_2()
-            .h(px(44.))
+            .flex_none()
+            .h(px(crate::theme::layout::TOPBAR))
             .px_3()
             .pl(px(12. + crate::chrome::reserved_left()))
             .child(monogram("T", 20., pal.primary))

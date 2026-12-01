@@ -495,7 +495,8 @@ impl Store {
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
             | Request::GenerateCommitMessage { .. }
-            | Request::ListAgents { .. } => Err(bad("request needs the server core")),
+            | Request::ListAgents { .. }
+            | Request::ListModels { .. } => Err(bad("request needs the server core")),
         }
     }
 

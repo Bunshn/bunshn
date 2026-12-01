@@ -11,8 +11,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tern_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode,
-    PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    AgentInfo, ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, ModelInfo,
+    PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use tokio::process::Command;
 
@@ -96,6 +96,9 @@ struct SessionState {
     /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
     agents: Vec<AgentInfo>,
     agent: Option<String>,
+    /// The session's models (its `model` option) and the one it runs.
+    models: Vec<ModelInfo>,
+    model: Option<String>,
 }
 
 struct Session {
@@ -241,11 +244,14 @@ impl AcpAdapter {
             None => self.new_session(&proc, params(None)).await?,
         };
         let (agents, current) = parse_agents(&opened);
+        let (models, model_now) = parse_models(&opened);
         {
             let mut st = session.state();
             st.session_id = Some(session_id.clone());
             st.agents = agents.clone();
             st.agent = current.clone();
+            st.models = models;
+            st.model = ctx.thread.model.clone().or(model_now);
         }
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
             eprintln!("{}: failed to store session id: {e}", spec.name);
@@ -322,6 +328,19 @@ impl AcpAdapter {
         };
         let st = s.state();
         Ok((st.agents.clone(), st.agent.clone()))
+    }
+
+    /// The models the thread's session offers (see `list_agents`).
+    pub async fn list_models(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> anyhow::Result<(Vec<ModelInfo>, Option<String>)> {
+        let s = match self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
+            Some(s) => s,
+            None => self.ensure_session(ctx).await?,
+        };
+        let st = s.state();
+        Ok((st.models.clone(), st.model.clone()))
     }
 
     /// The live session for the thread if its start-up options still match, else a new one.
@@ -786,6 +805,31 @@ fn parse_agents(res: &Value) -> (Vec<AgentInfo>, Option<String>) {
     (agents, current.as_str().map(str::to_owned))
 }
 
+/// The session's `model` config option: its values and the current one.
+fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
+    let Some(opt) = res["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["id"] == "model" || o["category"] == "model")
+    else {
+        return (Vec::new(), None);
+    };
+    let models = opt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["value"].as_str()?.to_owned();
+            Some(ModelInfo {
+                name: m["name"].as_str().unwrap_or(&id).to_owned(),
+                id,
+            })
+        })
+        .collect();
+    (models, opt["currentValue"].as_str().map(str::to_owned))
+}
+
 /// The mode to set: the picked agent, else the permission mode's mode when the session offers
 /// it (or offers no list at all). Leaving Plan with no pick returns to the first other agent,
 /// since a resumed session keeps the mode it last ran in.
@@ -1051,6 +1095,13 @@ mod tests {
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[1].description.as_deref(), Some("Read-only"));
         assert_eq!(current.as_deref(), Some("build"));
+        let (models, now) = parse_models(&json!({"configOptions": [{"id": "model",
+            "currentValue": "a/b", "options": [{"value": "a/b", "name": "B"}]}]}));
+        assert_eq!(
+            (models[0].id.as_str(), models[0].name.as_str()),
+            ("a/b", "B")
+        );
+        assert_eq!(now.as_deref(), Some("a/b"));
         let spec = json!({"modes": {"currentModeId": "ask",
             "availableModes": [{"id": "ask", "name": "Ask"}]}});
         assert_eq!(parse_agents(&spec).0[0].id, "ask");
