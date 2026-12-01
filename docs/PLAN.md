@@ -56,10 +56,10 @@ gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView
 |---|---|---|
 | Codex | `codex app-server`, JSON-RPC over stdio | Native approvals, deltas |
 | Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` (verified: [docs/providers/claude-code.md](providers/claude-code.md)) | One process per thread; approvals and interrupt via stdio `control_request`/`control_response`; `--resume` after restart |
-| OpenCode | `opencode serve`, HTTP + SSE | One server process, many sessions |
+| OpenCode | `opencode acp`, Agent Client Protocol (JSON-RPC over stdio) via a generic ACP adapter (verified: [docs/providers/opencode-acp.md](providers/opencode-acp.md)) | One process per thread; approvals via `session/request_permission`, `session/cancel`, `session/load` after restart; model through the `model` config option. `opencode serve` was not needed |
 | Grok Build (xAI) | `grok -p … --output-format streaming-json` (NDJSON), `--resume <sessionId>` | Open source (Apache-2.0, xai-org/grok-build); 5-min inactivity timeout in headless mode |
 
-Each adapter maps native events → one `tern-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
+Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `tern-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
 
 ## 5. Transport & persistence
 
