@@ -18,6 +18,8 @@ pub enum Status {
     Disconnected(String),
 }
 
+// Events dominate the traffic and are handled at once; boxing each would only add allocations.
+#[allow(clippy::large_enum_variant)]
 pub enum NetEvent {
     Status(Status),
     Snapshot(Snapshot),

@@ -11,8 +11,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tern_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    AgentInfo, ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode,
+    PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use tokio::process::Command;
 
@@ -25,6 +25,8 @@ use crate::{
 pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 pub(crate) const SUMMARY_MAX: usize = 160;
+/// How long an agent may take to end a cancelled turn before its process is killed.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Everything that differs between ACP agents.
 pub struct AcpSpec {
@@ -34,7 +36,8 @@ pub struct AcpSpec {
     /// Extra environment for the process, derived from the thread (permission policy).
     pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
     /// The agent's session mode for a Tern permission mode, set through the `mode` config option
-    /// or, if the agent has none, `session/set_mode`.
+    /// or, if the agent has none, `session/set_mode`. A mode the session does not offer is
+    /// skipped, and a thread's picked agent (`Thread.agent`) wins over it.
     pub mode: fn(PermissionMode) -> Option<&'static str>,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
@@ -90,6 +93,9 @@ struct SessionState {
     /// Cumulative cost reported by `usage_update`, and its value at the last turn end.
     cost_seen: f64,
     cost_base: f64,
+    /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
+    agents: Vec<AgentInfo>,
+    agent: Option<String>,
 }
 
 struct Session {
@@ -97,6 +103,8 @@ struct Session {
     thread_id: ThreadId,
     model: Option<String>,
     permission_mode: PermissionMode,
+    /// The thread's picked agent when the session started.
+    picked: Option<String>,
     proc: OnceLock<Arc<AcpProcess>>,
     state: Mutex<SessionState>,
 }
@@ -184,6 +192,7 @@ impl AcpAdapter {
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             permission_mode: ctx.thread.permission_mode,
+            picked: ctx.thread.agent.clone(),
             proc: OnceLock::new(),
             state: Mutex::default(),
         });
@@ -213,7 +222,7 @@ impl AcpAdapter {
             }
             p
         };
-        let session_id = match ctx.session_id.as_deref().filter(|_| can_load) {
+        let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
             Some(id) => {
                 {
                     let mut st = session.state();
@@ -223,7 +232,7 @@ impl AcpAdapter {
                 let res = proc.request("session/load", params(Some(id))).await;
                 session.state().loading = false;
                 match res {
-                    Ok(_) => id.to_owned(),
+                    Ok(v) => (id.to_owned(), v),
                     // The agent forgot the session (e.g. its store was wiped): start over.
                     Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
                     Err(e) => anyhow::bail!("session/load: {e}"),
@@ -231,7 +240,13 @@ impl AcpAdapter {
             }
             None => self.new_session(&proc, params(None)).await?,
         };
-        session.state().session_id = Some(session_id.clone());
+        let (agents, current) = parse_agents(&opened);
+        {
+            let mut st = session.state();
+            st.session_id = Some(session_id.clone());
+            st.agents = agents.clone();
+            st.agent = current.clone();
+        }
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
             eprintln!("{}: failed to store session id: {e}", spec.name);
         }
@@ -245,16 +260,31 @@ impl AcpAdapter {
                 json!({"sessionId": session_id, "configId": id, "value": value}),
             )
         };
-        if let Some(mode) = (spec.mode)(ctx.thread.permission_mode)
-            && set("mode", mode.to_owned()).await.is_err()
-            && let Err(e) = proc
-                .request(
-                    "session/set_mode",
-                    json!({"sessionId": session_id, "modeId": mode}),
-                )
-                .await
-        {
-            eprintln!("{}: could not set mode {mode}: {e}", spec.name);
+        let want = pick_mode(
+            ctx.thread.agent.as_deref(),
+            (spec.mode)(ctx.thread.permission_mode),
+            ctx.thread.permission_mode,
+            &agents,
+            current.as_deref(),
+        );
+        if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m)) {
+            let ok = set("mode", mode.clone()).await.is_ok()
+                || match proc
+                    .request(
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode}),
+                    )
+                    .await
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        eprintln!("{}: could not set mode {mode}: {e}", spec.name);
+                        false
+                    }
+                };
+            if ok {
+                session.state().agent = Some(mode);
+            }
         }
         if let Some(model) = &ctx.thread.model {
             set("model", model.clone())
@@ -264,22 +294,44 @@ impl AcpAdapter {
         Ok(session)
     }
 
-    async fn new_session(&self, proc: &AcpProcess, params: Value) -> anyhow::Result<String> {
+    async fn new_session(
+        &self,
+        proc: &AcpProcess,
+        params: Value,
+    ) -> anyhow::Result<(String, Value)> {
         let res = proc
             .request("session/new", params)
             .await
             .map_err(|e| anyhow::anyhow!("session/new: {e}"))?;
-        res["sessionId"]
+        let id = res["sessionId"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("session/new returned no sessionId"))
+            .ok_or_else(|| anyhow::anyhow!("session/new returned no sessionId"))?;
+        Ok((id, res))
+    }
+
+    /// The agents the thread's session offers, starting a session if there is none (a live one
+    /// is reused as is, so a running turn is never disturbed).
+    pub async fn list_agents(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> anyhow::Result<(Vec<AgentInfo>, Option<String>)> {
+        let s = match self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
+            Some(s) => s,
+            None => self.ensure_session(ctx).await?,
+        };
+        let st = s.state();
+        Ok((st.agents.clone(), st.agent.clone()))
     }
 
     /// The live session for the thread if its start-up options still match, else a new one.
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
         if let Some(s) = existing {
-            if s.model == ctx.thread.model && s.permission_mode == ctx.thread.permission_mode {
+            if s.model == ctx.thread.model
+                && s.permission_mode == ctx.thread.permission_mode
+                && s.picked == ctx.thread.agent
+            {
                 return Ok(s);
             }
             s.proc().kill();
@@ -407,6 +459,7 @@ impl AcpAdapter {
                 };
                 (ok, error, usage)
             }
+            Err(_) if interrupted => (false, Some("interrupted".to_owned()), None),
             Err(e) => (false, Some(e.message.clone()), None),
         };
         events.push(Event::TurnCompleted {
@@ -440,7 +493,9 @@ impl AcpAdapter {
                 thread_id: s.thread_id.clone(),
                 turn_id,
                 ok: false,
-                error: Some(if tail.is_empty() {
+                error: Some(if std::mem::take(&mut st.interrupting) {
+                    "interrupted".to_owned()
+                } else if tail.is_empty() {
                     format!("{} exited", self.0.spec.name)
                 } else {
                     format!("{} exited: {tail}", self.0.spec.name)
@@ -699,6 +754,60 @@ impl AcpAdapter {
     }
 }
 
+/// The session's modes, which ACP agents such as OpenCode use for their agents: the `mode`
+/// config option, else the spec's `modes` field.
+fn parse_agents(res: &Value) -> (Vec<AgentInfo>, Option<String>) {
+    let opt = res["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["id"] == "mode" || o["category"] == "mode");
+    let (list, current, id_key) = match opt {
+        Some(o) => (&o["options"], &o["currentValue"], "value"),
+        None => (
+            &res["modes"]["availableModes"],
+            &res["modes"]["currentModeId"],
+            "id",
+        ),
+    };
+    let agents = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m[id_key].as_str()?.to_owned();
+            Some(AgentInfo {
+                name: m["name"].as_str().unwrap_or(&id).to_owned(),
+                description: m["description"].as_str().map(str::to_owned),
+                id,
+            })
+        })
+        .collect();
+    (agents, current.as_str().map(str::to_owned))
+}
+
+/// The mode to set: the picked agent, else the permission mode's mode when the session offers
+/// it (or offers no list at all). Leaving Plan with no pick returns to the first other agent,
+/// since a resumed session keeps the mode it last ran in.
+fn pick_mode(
+    picked: Option<&str>,
+    for_permission: Option<&str>,
+    permission: PermissionMode,
+    agents: &[AgentInfo],
+    current: Option<&str>,
+) -> Option<String> {
+    if let Some(p) = picked {
+        return Some(p.to_owned());
+    }
+    let offered = |m: &str| agents.is_empty() || agents.iter().any(|a| a.id == m);
+    if let Some(m) = for_permission.filter(|m| offered(m)) {
+        return Some(m.to_owned());
+    }
+    (permission != PermissionMode::Plan && current == Some("plan"))
+        .then(|| agents.iter().find(|a| a.id != "plan").map(|a| a.id.clone()))
+        .flatten()
+}
+
 /// Finish the streaming assistant message, if any.
 fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = st.msg.take()?;
@@ -827,6 +936,16 @@ impl ProviderAdapter for AcpAdapter {
         session
             .proc()
             .notify("session/cancel", json!({"sessionId": sid}));
+        // An agent that ignores the cancel (seen with OpenCode stuck on a failing agent) is
+        // killed; the turn then ends as interrupted.
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_GRACE).await;
+            let st = session.state();
+            if st.turn.is_some() && st.interrupting {
+                drop(st);
+                session.proc().kill();
+            }
+        });
         Ok(())
     }
 
@@ -921,6 +1040,43 @@ impl ProviderAdapter for AcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_and_mode_choice() {
+        let res = json!({"configOptions": [{"id": "model", "options": []},
+            {"id": "mode", "category": "mode", "currentValue": "build", "options": [
+                {"value": "build", "name": "Build"},
+                {"value": "plan", "name": "Plan", "description": "Read-only"}]}]});
+        let (agents, current) = parse_agents(&res);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[1].description.as_deref(), Some("Read-only"));
+        assert_eq!(current.as_deref(), Some("build"));
+        let spec = json!({"modes": {"currentModeId": "ask",
+            "availableModes": [{"id": "ask", "name": "Ask"}]}});
+        assert_eq!(parse_agents(&spec).0[0].id, "ask");
+
+        let d = PermissionMode::Default;
+        assert_eq!(
+            pick_mode(Some("orchestrator"), None, d, &agents, None).as_deref(),
+            Some("orchestrator")
+        );
+        assert_eq!(
+            pick_mode(None, Some("plan"), PermissionMode::Plan, &agents, None).as_deref(),
+            Some("plan")
+        );
+        // An unoffered mode is skipped; with no list (Grok) it is sent anyway.
+        assert_eq!(pick_mode(None, Some("default"), d, &agents, None), None);
+        assert_eq!(
+            pick_mode(None, Some("default"), d, &[], None).as_deref(),
+            Some("default")
+        );
+        // Leaving Plan with nothing picked goes back to the first other agent.
+        assert_eq!(
+            pick_mode(None, None, d, &agents, Some("plan")).as_deref(),
+            Some("build")
+        );
+        assert_eq!(pick_mode(None, None, d, &agents, Some("build")), None);
+    }
 
     #[test]
     fn summarizes_tools() {

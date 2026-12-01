@@ -140,6 +140,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "workspace_path", "TEXT"),
     ("threads", "workspace_branch", "TEXT"),
     ("threads", "branch", "TEXT"),
+    ("threads", "agent", "TEXT"),
     ("threads", "pr_url", "TEXT"),
     ("threads", "pr_number", "INTEGER"),
     ("threads", "pr_state", "INTEGER"),
@@ -270,12 +271,13 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
                 _ => PrState::Open,
             },
         }),
+        agent: r.get(17)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
-     pr_number, pr_state";
+     pr_number, pr_state, agent";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -474,6 +476,7 @@ impl Store {
                 model,
             } => self.set_provider(thread_id, provider, model),
             Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
+            Request::SetThreadAgent { thread_id, agent } => self.set_agent(thread_id, agent),
             Request::GetTurns { thread_id } => self
                 .thread_exists(&thread_id)
                 .and_then(|()| self.turns(&thread_id))
@@ -491,7 +494,8 @@ impl Store {
             | Request::Push { .. }
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
-            | Request::GenerateCommitMessage { .. } => Err(bad("request needs the server core")),
+            | Request::GenerateCommitMessage { .. }
+            | Request::ListAgents { .. } => Err(bad("request needs the server core")),
         }
     }
 
@@ -709,6 +713,26 @@ impl Store {
         })
     }
 
+    fn set_agent(
+        &mut self,
+        thread_id: ThreadId,
+        agent: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET agent = ?2 WHERE id = ?1",
+                    params![thread_id.0, agent],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
     fn rename_thread(
         &mut self,
         thread_id: ThreadId,
@@ -749,7 +773,7 @@ impl Store {
         }
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL WHERE id = ?1",
+                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, agent = NULL                  WHERE id = ?1",
                 params![thread_id.0, provider_to_i(provider), model],
             )
             .map_err(internal)?;
@@ -770,13 +794,13 @@ impl Store {
             .query_row(
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
-                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state,
+                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         p.path, t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(17)?;
+                    let project_path: String = r.get(18)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } => path.clone(),
@@ -784,8 +808,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(18)?,
-                        rewind_note: r.get(19)?,
+                        session_id: r.get(19)?,
+                        rewind_note: r.get(20)?,
                     })
                 },
             )
@@ -1195,6 +1219,7 @@ fn insert_thread_row(
         workspace: Workspace::Main,
         branch: None,
         pr: None,
+        agent: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,

@@ -102,6 +102,17 @@ pub struct Thread {
     pub branch: Option<String>,
     /// The pull request created for this thread, if any.
     pub pr: Option<PrInfo>,
+    /// The harness agent (an ACP session mode, e.g. an OpenCode agent) picked for this thread;
+    /// `None` uses the harness default. Cleared when the harness changes.
+    pub agent: Option<String>,
+}
+
+/// An agent a harness offers for a thread (see `Request::ListAgents`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +334,16 @@ pub enum Request {
     GenerateCommitMessage {
         thread_id: ThreadId,
     },
+    /// The agents the thread's harness offers, as reported by a live session (the server starts
+    /// one if needed). Responds `Agents`; empty for harnesses without agents.
+    ListAgents {
+        thread_id: ThreadId,
+    },
+    /// Pick the thread's agent (`None`: the harness default). Takes effect on the next turn.
+    SetThreadAgent {
+        thread_id: ThreadId,
+        agent: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +365,11 @@ pub enum Response {
         number: Option<u64>,
     },
     CommitMessage(String),
+    /// `current` is the agent the session runs now.
+    Agents {
+        agents: Vec<AgentInfo>,
+        current: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

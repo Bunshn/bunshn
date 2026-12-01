@@ -3,8 +3,8 @@
 //!
 //! Replays the transcripts in `tests/fixtures/opencode` (or `tests/fixtures/grok` when started
 //! as `agent ... stdio`), picking the scenario from a tag in the prompt: `[tool]`, `[allow]`,
-//! `[deny]`, `[cancel]`, `[cancel_pending]`, `[plan]` or `[crash]`; anything else is a plain
-//! text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
+//! `[deny]`, `[cancel]`, `[cancel_pending]`, `[plan]`, `[crash]` or `[hang]` (never answers,
+//! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
 //! in the working directory.
@@ -174,6 +174,11 @@ fn main() {
                     t if t.contains("[cancel_pending]") => fake.play("cancel_pending", &id),
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
                     t if t.contains("[plan]") => fake.play("plan_exit", &id),
+                    t if t.contains("[hang]") => {
+                        while let Some(m) = fake.next_msg() {
+                            log(&format!("ignored: {m}"));
+                        }
+                    }
                     _ => fake.play("text_turn", &id),
                 }
             }
