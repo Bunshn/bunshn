@@ -98,21 +98,29 @@ function sbThread(parent, P, th, o) {
   return row
 }
 
-// Thread + its children under a depth guide. o: {lp, W, chip, collapse (Set of ids), inc (fn: child shown), ctx (fn: muted)}
+// Thread + its children with tree connectors (├ └). Returns rendered height (rows are 44px, 1px gap) so the connector overlay can be placed exactly.
+// o: {lp, W, chip, collapse (Set of ids), inc (fn: child shown), ctx (fn: muted)}. Children indent 16px; elbow runs from the parent's status-dot centre to 2px short of the child's dot.
 function sbTree(parent, P, th, o) {
   const kids = sbKids(th).filter(k => !o.inc || o.inc(k))
   const col = o.collapse && o.collapse.has(th.id)
   let st = th.st
   if (col) for (const d of sbDesc(th)) if ((SB_RANK[d.st] || 0) > (SB_RANK[st] || 0)) st = d.st // roll up most urgent
-  const n = col ? sbDesc(th).length : 0
-  sbThread(parent, P, th, { lp: o.lp, W: o.W, chip: o.chip, muted: o.ctx && o.ctx(th), st, collapsed: col, nkids: kids.length ? (col ? n : 1) : 0 })
-  if (!kids.length || col) return
-  const W = o.W || 240, gx = o.lp + 7, G = gx + 1
-  const wrap = frame(parent, "gk:Tree/Item(children)", "HORIZONTAL", 0, 0, {}); fill(wrap, "w")
-  const gw = frame(wrap, "guide", "HORIZONTAL", 0, [0, 0, 0, gx], { w: G }); gw.layoutAlign = "STRETCH"
-  const gl = rect(gw, "gk:Separator(depth guide)", 1, 1, P.border); gl.layoutAlign = "STRETCH"
-  const cc = frame(wrap, "children", "VERTICAL", 1, 0, {}); fill(cc, "w")
-  for (const k of kids) sbTree(cc, P, k, { ...o, lp: 8, W: W - G, chip: null })
+  sbThread(parent, P, th, { lp: o.lp, W: o.W, chip: o.chip, muted: o.ctx && o.ctx(th), st, collapsed: col, nkids: kids.length ? (col ? sbDesc(th).length : 1) : 0 })
+  if (!kids.length || col) return 44
+  const W = o.W || 240
+  const wrap = frame(parent, "gk:Tree/Item(children)", "VERTICAL", 1, 0, {}); fill(wrap, "w")
+  const hs = kids.map(k => sbTree(wrap, P, k, { ...o, lp: o.lp + 16, chip: null }))
+  const total = hs.reduce((a, b) => a + b, 0) + hs.length - 1
+  const ov = figma.createFrame(); ov.name = "connectors"; ov.fills = []; ov.clipsContent = false
+  wrap.appendChild(ov); ov.layoutPositioning = "ABSOLUTE"; ov.resize(W, total + 23); ov.x = 0; ov.y = -23
+  const cx = o.lp + 7, C = P["muted-fg"], OP = 0.55, T = 1.5
+  let y = 0, lastY = 0
+  hs.forEach((h, i) => { const ey = y + 14; lastY = ey
+    const hl = rect(ov, "connector(elbow)", o.lp + 14 - (cx + T / 2), T, C, { opacity: OP }); hl.x = cx + T / 2; hl.y = 23 + ey - T / 2
+    y += h + 1 })
+  const vl = rect(ov, "connector(line)", T, lastY + T / 2, C, { opacity: OP }); vl.x = cx - T / 2; vl.y = 23 - 22 + 0 // starts just under the parent's status dot
+  vl.resize(T, lastY + T / 2 + 22)
+  return 44 + 1 + total
 }
 
 function sbProject(parent, P, k, open, cnt, o = {}) { // project header row
@@ -302,7 +310,7 @@ function timeline(col, P) {
 function header(col, P) {
   const h = frame(col, "gk:Toolbar(chat header)", "HORIZONTAL", 8, [0, 16], { h: LAYOUT.topbar, cross: "CENTER" }); fill(h, "w")
   const bc = frame(h, "gk:Breadcrumb", "HORIZONTAL", 8, 0, { cross: "CENTER" }) // child thread: parent › this thread
-  text(bc, "Fix reconnect race in WS client", 14, 500, P["muted-fg"], { name: "gk:Breadcrumb/Item(parent)" })
+  text(bc, "Fix reconnect race…", 14, 500, P["muted-fg"], { name: "gk:Breadcrumb/Item(parent)" })
   text(bc, "›", 14, 400, P["muted-fg"], { name: "gk:Breadcrumb/Separator" })
   icon(bc, "git-fork", 14, P.foreground).name = "icon:origin(fork)"
   text(bc, "Try exponential backoff", 14, 600, P.foreground, { name: "gk:Breadcrumb/Page" })
