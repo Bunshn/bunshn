@@ -5,6 +5,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     text::{TextView, TextViewStyle},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline, TurnInfo};
 
@@ -322,6 +323,33 @@ fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextV
         })
 }
 
+/// A message's clock time, shown while the message is hovered (it keeps its space, so nothing
+/// shifts).
+pub(crate) fn hover_time(at: i64, group: SharedString, pal: &theme::Palette) -> Div {
+    div()
+        .h(px(16.))
+        .text_size(px(11.5))
+        .text_color(pal.muted_fg)
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .child(clock_time(at, chrono::Local::now()))
+}
+
+/// `14:05` today, `3 Dec 14:05` on other days of this year, else with the year.
+pub(crate) fn clock_time(ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::{Datelike as _, TimeZone as _};
+    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single() else {
+        return String::new();
+    };
+    if t.date_naive() == now.date_naive() {
+        t.format("%H:%M").to_string()
+    } else if t.year() == now.year() {
+        t.format("%-d %b %H:%M").to_string()
+    } else {
+        t.format("%-d %b %Y %H:%M").to_string()
+    }
+}
+
 impl TernApp {
     pub(crate) fn render_timeline(&self, working: bool, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
@@ -372,8 +400,8 @@ impl TernApp {
                 Item::Msg {
                     role: Role::User,
                     text,
-                    ..
-                } => self.render_user_msg(ix, text, cur, cx),
+                    at,
+                } => self.render_user_msg(ix, text, *at, cur, cx),
                 Item::Msg {
                     role: Role::System,
                     text,
@@ -385,8 +413,21 @@ impl TernApp {
                     .text_color(pal.muted_fg)
                     .child(text.clone())
                     .into_any_element(),
-                Item::Msg { text, .. } => {
-                    markdown(ElementId::Name(format!("msg{ix}").into()), text, &pal)
+                Item::Msg { text, at, .. } => {
+                    let group = SharedString::from(format!("amsg-{ix}"));
+                    div()
+                        .group(group.clone())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(markdown(
+                            ElementId::Name(format!("msg{ix}").into()),
+                            text,
+                            &pal,
+                        ))
+                        .when(self.settings.show_timestamps, |d| {
+                            d.child(hover_time(*at, group, &pal))
+                        })
                         .into_any_element()
                 }
                 Item::Approval(a) => self.render_approval(a, cx),
@@ -580,6 +621,23 @@ impl TernApp {
 mod tests {
     use super::*;
     use tern_protocol::{Approval, Message, ThreadId, ToolCall};
+
+    #[core::prelude::v1::test]
+    fn clock_times() {
+        use chrono::TimeZone as _;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 18, 0, 0)
+            .unwrap();
+        let ms = |y, mo, d, h, mi| {
+            chrono::Local
+                .with_ymd_and_hms(y, mo, d, h, mi, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(clock_time(ms(2026, 12, 3, 9, 5), now), "09:05");
+        assert_eq!(clock_time(ms(2026, 11, 28, 14, 30), now), "28 Nov 14:30");
+        assert_eq!(clock_time(ms(2025, 1, 2, 7, 0), now), "2 Jan 2025 07:00");
+    }
 
     fn msg(id: i64) -> Message {
         Message {

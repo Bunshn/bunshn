@@ -117,6 +117,7 @@ fn main() {
         let p = &m["params"];
         match method.as_str() {
             "initialize" => fake.reply(&id, handshake["initialize"].clone()),
+            "model/list" => fake.reply(&id, handshake["model_list"].clone()),
             "thread/start" => {
                 fake.next += 1;
                 let thread = format!("thr_fake{pid}_{}", fake.next);

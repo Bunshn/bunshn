@@ -1024,6 +1024,22 @@ async fn opencode_agents_are_listed_and_picked() {
     assert_eq!(current.as_deref(), Some("orchestrator"));
     assert!(!rig.acp_log().contains("prompt:"));
 
+    // The same session reports its models; the thread's model is the current one.
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    assert!(
+        models.iter().any(|m| m.id == "opencode-go/glm-5.3-flash"),
+        "{models:?}"
+    );
+    assert_eq!(current.as_deref(), Some("opencode-go/glm-5.3-flash"));
+    assert_eq!(rig.acp_log().matches("args:").count(), 1);
+
     // Picking an agent restarts the session with that mode on the next turn.
     let r = rig
         .call(Request::SetThreadAgent {
@@ -1400,6 +1416,18 @@ async fn codex_turns_and_approvals() {
         .await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
+
+    // Models come from the app-server's model/list.
+    let Response::Models { models, .. } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"]);
 
     // One app-server, one Codex thread for all of it.
     let log = rig.codex_log();

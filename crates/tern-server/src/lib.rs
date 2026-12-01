@@ -178,6 +178,22 @@ impl Core {
                 };
                 Ok(Response::Agents { agents, current })
             }
+            Request::ListModels { thread_id } => {
+                let ctx = lock(&self.store).ctx(&thread_id)?;
+                let internal = |e: anyhow::Error| ProtoError {
+                    code: tern_protocol::ErrorCode::Internal,
+                    message: format!("{e:#}"),
+                };
+                let (models, current) = match ctx.thread.provider {
+                    Provider::OpenCode => {
+                        self.opencode.list_models(&ctx).await.map_err(internal)?
+                    }
+                    Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal)?,
+                    Provider::Codex => (self.codex.list_models().await.map_err(internal)?, None),
+                    Provider::ClaudeCode => (Vec::new(), None),
+                };
+                Ok(Response::Models { models, current })
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await

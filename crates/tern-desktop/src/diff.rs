@@ -929,11 +929,16 @@ impl TernApp {
         &self,
         ix: usize,
         text: &str,
+        at: i64,
         turn: Option<&TurnInfo>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
         let group = SharedString::from(format!("umsg-{ix}"));
+        let time = self
+            .settings
+            .show_timestamps
+            .then(|| crate::timeline::hover_time(at, group.clone(), &pal));
         let reverted = turn.is_some_and(|t| t.reverted);
         let can_edit = turn.is_some_and(|t| t.has_checkpoint && !t.reverted) && self.idle();
         let edit = turn.filter(|_| can_edit).map(|t| {
@@ -955,6 +960,7 @@ impl TernApp {
             .justify_end()
             .gap(px(8.))
             .when(reverted, |d| d.child(reverted_tag(&pal)))
+            .children(time)
             .children(edit.map(|b| {
                 div()
                     .opacity(0.)
