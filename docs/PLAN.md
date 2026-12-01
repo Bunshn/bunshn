@@ -123,3 +123,7 @@ Protocol: `Thread` gains `parent_id: Option<ThreadId>` and `origin`, appended at
 - It supports a single-chat workflow: orchestrate everything from one conversation. Threads it spawns, or that its agent starts, nest under it.
 - A per-project setting **"New thread opens"** chooses between the default thread (orchestrator style) and a fresh thread (direct style), so the choice varies by project.
 - Protocol: `Project` gains `default_thread_id` (appended). The server creates the default thread together with the project.
+
+### Global thread and Inbox duplicates (decided)
+- **Global thread (opt-in):** a single orchestrator thread across all projects, off by default. When enabled in Settings, it is pinned at the very top of the sidebar, above the grouping, in every grouping mode. Its spawned and agent-started threads nest under it like any parent. Per-project default threads are unaffected.
+- **Inbox duplicates (setting):** "Show a thread in: Most urgent section only / Every matching section". The default is **Most urgent section only**. With that default, a parent that is working but has a child that needs you appears once, under Needs you, with the child beneath it.
