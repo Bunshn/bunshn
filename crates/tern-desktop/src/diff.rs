@@ -511,6 +511,7 @@ impl TernApp {
             .flex_none()
             .h(px(layout::TOPBAR))
             .px_4()
+            .pr(px(crate::chrome::reserved_right() + 8.))
             .border_b_1()
             .border_color(pal.border)
             .child(
@@ -527,7 +528,7 @@ impl TernApp {
                         .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
                 )
             })
-            .child(div().flex_1())
+            .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .child(
                 Button::new("diff-unified")
                     .icon(icon("rows-3"))

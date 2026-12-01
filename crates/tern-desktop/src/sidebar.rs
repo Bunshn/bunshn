@@ -508,6 +508,7 @@ impl TernApp {
             .gap_2()
             .h(px(44.))
             .px_3()
+            .pl(px(12. + crate::chrome::reserved_left()))
             .child(monogram("T", 20., pal.primary))
             .child(
                 div()
@@ -515,7 +516,7 @@ impl TernApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Tern"),
             )
-            .child(div().flex_1())
+            .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .child(new_thread)
             .child(search);
         let controls = div()
