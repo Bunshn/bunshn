@@ -1,4 +1,5 @@
 mod cards;
+mod chrome;
 mod composer;
 mod diff;
 mod git;
@@ -122,7 +123,11 @@ struct TernApp {
     ws_sel: Entity<Choice>,
     base_sel: Entity<Choice>,
     /// Resizable shell panels, kept to read the sidebar width.
-    shell: Entity<ResizableState>,
+    /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
+    /// The resizable group does not apply `visible` changes reliably, so a layout only ever
+    /// holds the panels it shows.
+    shells: HashMap<String, Entity<ResizableState>>,
+    shell_key: String,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
 }
@@ -289,7 +294,6 @@ impl TernApp {
             }
         })
         .detach();
-        let shell = cx.new(|_| ResizableState::default());
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
         cx.subscribe_in(
@@ -372,7 +376,8 @@ impl TernApp {
             branches: Vec::new(),
             ws_sel,
             base_sel,
-            shell,
+            shells: HashMap::new(),
+            shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
             settings,
             data_dir,
@@ -931,38 +936,53 @@ impl Render for TernApp {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
                 };
-                h_resizable("shell")
-                    .with_state(&self.shell)
-                    .child(
+                let dock = if self.diff.open {
+                    "diff"
+                } else if self.settings.details_open {
+                    "details"
+                } else {
+                    "none"
+                };
+                let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
+                let state = self
+                    .shells
+                    .entry(key.clone())
+                    .or_insert_with(|| cx.new(|_| ResizableState::default()))
+                    .clone();
+                self.shell_key = key.clone();
+                let mut group = h_resizable(SharedString::from(key)).with_state(&state);
+                if plan.sidebar {
+                    group = group.child(
                         resizable_panel()
                             .size(px(theme::layout::SIDEBAR))
                             .size_range(px(200.)..px(420.))
                             .fixed()
-                            .visible(plan.sidebar)
                             .child(sidebar),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
-                            .child(main),
-                    )
-                    .child(
+                    );
+                }
+                group = group.child(
+                    resizable_panel()
+                        .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
+                        .child(main),
+                );
+                match dock {
+                    "details" => group.child(
                         resizable_panel()
                             .size(px(theme::layout::DETAILS))
                             .size_range(range(220., 520.))
                             .fixed()
-                            .visible(self.settings.details_open && !self.diff.open)
                             .child(details),
-                    )
-                    .child(
+                    ),
+                    "diff" => group.child(
                         resizable_panel()
                             .size(px(theme::layout::DIFF))
                             .size_range(range(380., 960.))
                             .fixed()
-                            .visible(self.diff.open)
                             .child(diff_panel),
-                    )
-                    .into_any_element()
+                    ),
+                    _ => group,
+                }
+                .into_any_element()
             }
         };
         let palette = self.render_palette(window, cx);
@@ -1003,6 +1023,7 @@ impl Render for TernApp {
             }))
             .child(div().flex_1().min_h_0().child(content))
             .child(status_bar)
+            .children(chrome::caption_buttons(&pal, window))
             .children(palette);
         keymap::handlers(root, cx)
     }
@@ -1011,11 +1032,10 @@ impl Render for TernApp {
 impl TernApp {
     /// Current sidebar width (the user can drag it); the default until it has been measured.
     fn sidebar_width(&self, cx: &App) -> f32 {
-        self.shell
-            .read(cx)
-            .sizes()
-            .first()
-            .map(|s| s.as_f32())
+        self.shells
+            .get(&self.shell_key)
+            .filter(|_| self.shell_key.starts_with("shell-1"))
+            .and_then(|s| s.read(cx).sizes().first().map(|s| s.as_f32()))
             .filter(|w| (200.0..=420.0).contains(w))
             .unwrap_or(theme::layout::SIDEBAR)
     }
@@ -1136,7 +1156,7 @@ fn main() {
         cx.background_executor()
             .spawn(net::run(dir.clone(), tx, cmd_rx))
             .detach();
-        open_window(WindowOptions::default(), cx, |window, cx| {
+        open_window(chrome::window_options(), cx, |window, cx| {
             let view = cx.new(|cx| TernApp::new(cmd_tx, dir, settings, window, cx));
             let weak = view.downgrade();
             keymap::bind(cx);

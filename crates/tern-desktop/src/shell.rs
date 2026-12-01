@@ -11,6 +11,7 @@ use gpui_kit::*;
 use tern_protocol::{Thread, ThreadOrigin, ThreadStatus, Workspace};
 
 use crate::TernApp;
+use crate::chrome;
 use crate::composer::{mode_label, model_label, provider_label};
 use crate::keymap::{Cmd, hint};
 use crate::net::Status;
@@ -74,6 +75,8 @@ impl TernApp {
                 })
                 .child(Button::new(id).icon(icon(glyph)).ghost().disabled(true))
         };
+        // The rightmost header leaves room for the caption buttons.
+        let rightmost = !self.settings.details_open && !self.diff.open;
         div()
             .flex()
             .items_center()
@@ -81,6 +84,7 @@ impl TernApp {
             .flex_none()
             .h(px(layout::TOPBAR))
             .px_4()
+            .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
             .border_b_1()
             .border_color(pal.border)
             .text_size(px(14.))
@@ -164,7 +168,7 @@ impl TernApp {
             })
             .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
             .when_some(branch, |d, b| d.child(chip("git-branch", b)))
-            .child(div().flex_1())
+            .child(chrome::drag_region(div().flex_1().h_full()))
             .child(soon(
                 "toggle-terminal",
                 "terminal",
@@ -404,23 +408,27 @@ impl TernApp {
                     .flex_none()
                     .h(px(layout::TOPBAR))
                     .px_4()
+                    .pr(px(chrome::reserved_right() + 8.))
                     .border_b_1()
                     .border_color(pal.border)
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Thread details")
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("close-details")
-                            .icon(icon("x"))
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.settings.details_open = false;
-                                app.save_settings();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(chrome::drag_region(div().flex_1().h_full()))
+                    // Under the caption buttons the header toggle closes the panel instead.
+                    .when(chrome::reserved_right() == 0., |d| {
+                        d.child(
+                            Button::new("close-details")
+                                .icon(icon("x"))
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.settings.details_open = false;
+                                    app.save_settings();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .children(body)
             .into_any_element()
