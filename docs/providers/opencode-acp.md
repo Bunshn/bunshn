@@ -95,3 +95,7 @@ Switching a thread's harness clears the stored session id and records a "Switche
 ## Not used
 
 `opencode serve` (HTTP + SSE) was not needed: ACP covers streaming, tools, approvals, cancel and resume. Not exposed yet: `effort` option, `session/list|fork|close`, images and embedded context in prompts, MCP servers.
+
+## Known environment issue
+
+On the a test machine host (OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin), ACP still advertises modes `build`/`plan` with `build` current, but the plugin removes the `build` agent: every `session/prompt` fails with `-32603 Internal service failure` (opencode.log: `AgentNotFoundError: Agent not found: "build"`). `opencode run` is unaffected (it uses the plugin's default agent). Tern cannot pick a valid agent because none is offered. Workaround for tests: start the server with `XDG_CONFIG_HOME` pointing at an empty directory (auth lives in the data dir, so it still works); then `real_opencode_smoke` passes. Upgrading OpenCode (the other host ran 2.4.3, which listed the plugin's `orchestrator` mode) is the likely real fix.
