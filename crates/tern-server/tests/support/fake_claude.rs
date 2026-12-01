@@ -1,0 +1,132 @@
+//! Fake `claude` CLI for the integration tests.
+//!
+//! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
+//! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
+//! `[slow]`, `[resume]` or `[crash]`. Everything it receives that matters (argv, control
+//! messages) is appended to `fake-claude.log` in its working directory.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, Write},
+    path::PathBuf,
+};
+
+use serde_json::Value;
+
+fn fixture(name: &str) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude")
+        .join(format!("{name}.ndjson"));
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn log(line: &str) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("fake-claude.log")
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+struct Fake {
+    session_id: String,
+    stdin: std::io::StdinLock<'static>,
+}
+
+impl Fake {
+    fn emit(&self, lines: &[String]) {
+        let recorded = lines.iter().find_map(|l| {
+            serde_json::from_str::<Value>(l).ok()?["session_id"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        let mut out = std::io::stdout().lock();
+        for l in lines {
+            let l = match &recorded {
+                Some(r) => l.replace(r, &self.session_id),
+                None => l.clone(),
+            };
+            writeln!(out, "{l}").unwrap();
+        }
+        out.flush().unwrap();
+    }
+
+    /// Read stdin until a message of `kind` arrives; `None` on EOF.
+    fn wait_for(&mut self, kind: &str) -> Option<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.stdin.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["type"] == kind
+            {
+                log(&format!("{kind}: {}", line.trim()));
+                return Some(v);
+            }
+        }
+    }
+
+    fn approval(&mut self, name: &str) {
+        let lines = fixture(name);
+        let at = lines
+            .iter()
+            .position(|l| l.contains("\"control_request\""))
+            .unwrap();
+        self.emit(&lines[..=at]);
+        if self.wait_for("control_response").is_none() {
+            return;
+        }
+        self.emit(&lines[at + 1..]);
+    }
+
+    fn slow(&mut self) {
+        let lines = fixture("interrupt");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("\"control_response\""))
+            .unwrap();
+        self.emit(&lines[..at]);
+        let Some(req) = self.wait_for("control_request") else {
+            return;
+        };
+        let id = req["request_id"].as_str().unwrap();
+        let rest: Vec<String> = lines[at..].iter().map(|l| l.replace("int-1", id)).collect();
+        self.emit(&rest);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    log(&format!("args: {}", args.join(" ")));
+    let session_id = args
+        .windows(2)
+        .find(|w| w[0] == "--resume" || w[0] == "--session-id")
+        .map(|w| w[1].clone())
+        .expect("--resume or --session-id");
+    let mut fake = Fake {
+        session_id,
+        stdin: Box::leak(Box::new(std::io::stdin())).lock(),
+    };
+    while let Some(msg) = fake.wait_for("user") {
+        let text = msg["message"]["content"].as_str().unwrap_or_default();
+        match text {
+            t if t.contains("[crash]") => {
+                eprintln!("boom");
+                std::process::exit(1);
+            }
+            t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
+            t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if t.contains("[deny]") => fake.approval("approval_deny"),
+            t if t.contains("[slow]") => fake.slow(),
+            t if t.contains("[resume]") => fake.emit(&fixture("resume_turn")),
+            _ => fake.emit(&fixture("text_turn")),
+        }
+    }
+}

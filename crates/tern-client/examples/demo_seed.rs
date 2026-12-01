@@ -54,30 +54,22 @@ fn main() -> Result<()> {
             };
             for title in threads {
                 id += 1;
-                let Response::Thread(t) = call(
+                let Response::Thread(_) = call(
                     &mut tx,
                     &mut rx,
                     id,
                     Request::CreateThread {
                         project_id: p.id.clone(),
                         title: (*title).into(),
+                        provider: tern_protocol::Provider::ClaudeCode,
+                        model: None,
+                        permission_mode: tern_protocol::PermissionMode::Default,
                     },
                 )
                 .await?
                 else {
                     bail!("unexpected response")
                 };
-                id += 1;
-                call(
-                    &mut tx,
-                    &mut rx,
-                    id,
-                    Request::SendPrompt {
-                        thread_id: t.id,
-                        text: format!("Hello from {title}"),
-                    },
-                )
-                .await?;
             }
         }
         tx.close();

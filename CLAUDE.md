@@ -46,6 +46,6 @@ cargo fmt --all
 ## Status
 
 - M0 (foundation) done: protocol v1, QUIC transport with pinned cert + token, SQLite event log with snapshot/replay, desktop sidebar of projects and threads with live updates, auto-reconnect.
-- The server echoes prompts. Provider integration is still TODO (M1).
+- M1 server and protocol half done (protocol v2): Claude Code runs as one `claude` child per thread (`crates/tern-server/src/claude.rs`, trait in `provider.rs`), with streamed text (ephemeral `TextDelta`), tool calls, approvals, interrupt, `--resume` after restart, per-project default thread. Verified CLI protocol: `docs/providers/claude-code.md`. Tests use a fake `claude` (`tests/support/fake_claude.rs`, fixtures in `tests/fixtures/claude`); the real smoke test is `cargo test -p tern-server --test integration -- --ignored real_claude`. `TERN_CLAUDE_BIN` overrides the executable.
 - The desktop can select a thread, show its messages (`GetMessages` + live events) and send prompts via a composer; request/response correlation lives in `tern-desktop/src/net.rs`. The pairing UI comes in M5 (the local desktop reads `pairing.json` directly).
-- Next: M1, Claude Code end-to-end (streamed chat, stop, approvals).
+- Next: M1 desktop half (render tool calls, approvals, streaming, stop, new-thread options).

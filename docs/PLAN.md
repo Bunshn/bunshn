@@ -52,10 +52,10 @@ gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView
 
 ## 4. Provider adapters (server)
 
-| Provider | Integration (to verify) | Notes |
+| Provider | Integration | Notes |
 |---|---|---|
 | Codex | `codex app-server`, JSON-RPC over stdio | Native approvals, deltas |
-| Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` | Agent SDK is TS/Python; CLI stream-json is the Rust-reachable path |
+| Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` (verified: [docs/providers/claude-code.md](providers/claude-code.md)) | One process per thread; approvals and interrupt via stdio `control_request`/`control_response`; `--resume` after restart |
 | OpenCode | `opencode serve`, HTTP + SSE | One server process, many sessions |
 | Grok Build (xAI) | `grok -p … --output-format streaming-json` (NDJSON), `--resume <sessionId>` | Open source (Apache-2.0, xai-org/grok-build); 5-min inactivity timeout in headless mode |
 

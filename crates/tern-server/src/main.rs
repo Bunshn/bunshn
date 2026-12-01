@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
     let server = Server::start(Config {
         data_dir: data_dir.clone(),
         addr,
+        claude_bin: None,
     })
     .await?;
     println!("tern-server listening on udp {}", server.local_addr());

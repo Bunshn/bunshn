@@ -1,6 +1,8 @@
 //! Tern server: QUIC listener, SQLite state, event log with broadcast.
 
+mod claude;
 mod identity;
+mod provider;
 mod store;
 
 use std::{
@@ -11,10 +13,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use claude::ClaudeAdapter;
+use provider::ProviderAdapter;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
-use store::Store;
+use store::{Store, lock};
 use tern_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, close, read_frame, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg,
+    close, read_frame, write_frame,
 };
 use tokio::sync::{
     broadcast::error::{RecvError, TryRecvError},
@@ -26,11 +31,60 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Config {
     pub data_dir: PathBuf,
     pub addr: SocketAddr,
+    /// The `claude` executable; defaults to `TERN_CLAUDE_BIN`, then a lookup on `PATH`.
+    pub claude_bin: Option<PathBuf>,
 }
 
 pub struct Server {
     endpoint: Endpoint,
     pairing: Pairing,
+    core: Arc<Core>,
+}
+
+/// Shared state behind every connection: the store and the provider adapters.
+struct Core {
+    store: Arc<Mutex<Store>>,
+    claude: ClaudeAdapter,
+}
+
+impl Core {
+    async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
+        match req {
+            Request::SendPrompt { thread_id, text } => {
+                let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
+                match ctx.thread.provider {
+                    Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
+                }
+                Ok(Response::Ok)
+            }
+            Request::Interrupt { thread_id } => {
+                let ctx = lock(&self.store).ctx(&thread_id)?;
+                match ctx.thread.provider {
+                    Provider::ClaudeCode => self.claude.interrupt(&thread_id).await?,
+                }
+                Ok(Response::Ok)
+            }
+            Request::AnswerApproval {
+                approval_id,
+                decision,
+                message,
+            } => {
+                self.claude
+                    .answer_approval(&approval_id, decision, message)
+                    .await?;
+                Ok(Response::Ok)
+            }
+            other => {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || lock(&store).handle(other))
+                    .await
+                    .map_err(|e| ProtoError {
+                        code: tern_protocol::ErrorCode::Internal,
+                        message: e.to_string(),
+                    })?
+            }
+        }
+    }
 }
 
 impl Server {
@@ -52,18 +106,30 @@ impl Server {
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
         let token = Arc::<str>::from(id.token);
+        let core = Arc::new(Core {
+            claude: ClaudeAdapter::new(
+                store.clone(),
+                config.claude_bin.map(PathBuf::into_os_string),
+            ),
+            store,
+        });
         let ep = endpoint.clone();
+        let accept_core = core.clone();
         tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
-                let (store, token) = (store.clone(), token.clone());
+                let (core, token) = (accept_core.clone(), token.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve_connection(incoming, store, token).await {
+                    if let Err(e) = serve_connection(incoming, core, token).await {
                         eprintln!("connection ended: {e:#}");
                     }
                 });
             }
         });
-        Ok(Self { endpoint, pairing })
+        Ok(Self {
+            endpoint,
+            pairing,
+            core,
+        })
     }
 
     pub fn pairing(&self) -> &Pairing {
@@ -76,6 +142,7 @@ impl Server {
 
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
+        self.core.claude.shutdown().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
     }
@@ -83,7 +150,7 @@ impl Server {
 
 async fn serve_connection(
     incoming: quinn::Incoming,
-    store: Arc<Mutex<Store>>,
+    core: Arc<Core>,
     token: Arc<str>,
 ) -> Result<()> {
     let conn = incoming.await.context("handshake")?;
@@ -113,7 +180,7 @@ async fn serve_connection(
         return Ok(());
     }
 
-    let attach = lock(&store).attach(last_seq)?;
+    let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",
         if attach.snapshot.is_some() {
@@ -147,6 +214,7 @@ async fn serve_connection(
     });
 
     let mut live = attach.live;
+    let mut ephemeral = attach.ephemeral;
     let mut last_sent = attach.head;
     loop {
         tokio::select! {
@@ -157,8 +225,7 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
-                let store = store.clone();
-                let result = tokio::task::spawn_blocking(move || lock(&store).handle(req)).await?;
+                let result = core.handle(req).await;
                 // Anything the response reflects was broadcast before the store lock was
                 // released, so flush those events first: a client can then treat events that
                 // arrive before a response as already covered by it.
@@ -179,6 +246,12 @@ async fn serve_connection(
                 }
                 write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
             }
+            ev = ephemeral.recv() => match ev {
+                Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
+                // Deltas are best-effort; the final message covers anything dropped.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return Ok(()),
+            },
             ev = live.recv() => match ev {
                 Ok((seq, event)) if seq > last_sent => {
                     last_sent = seq;
@@ -194,8 +267,4 @@ async fn serve_connection(
             },
         }
     }
-}
-
-fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
-    store.lock().unwrap_or_else(|p| p.into_inner())
 }

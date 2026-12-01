@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use tern_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use tern_protocol::{
-    ClientMsg, Event, Pairing, Request, Response, Role, ServerMsg, Thread, ThreadStatus,
+    ApprovalDecision, ClientMsg, EphemeralEvent, Event, Pairing, PermissionMode, Project, Provider,
+    Request, Response, Role, ServerMsg, ThreadId, ThreadStatus,
 };
 use tern_server::{Config, Server};
 
@@ -12,13 +13,22 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn start(data_dir: &Path) -> Server {
+async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
     Server::start(Config {
         data_dir: data_dir.to_path_buf(),
         addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin,
     })
     .await
     .unwrap()
+}
+
+async fn start(data_dir: &Path) -> Server {
+    start_with(data_dir, None).await
+}
+
+async fn start_fake(data_dir: &Path) -> Server {
+    start_with(data_dir, Some(env!("CARGO_BIN_EXE_fake-claude").into())).await
 }
 
 /// Send a request, then read until its response and `n_events` events have arrived.
@@ -80,13 +90,20 @@ async fn end_to_end() {
         Request::AddProject {
             path: project_dir.to_string_lossy().into(),
         },
-        1,
+        2,
     )
     .await;
     let Response::Project(project) = resp else {
         panic!("expected project")
     };
-    assert_eq!(events, vec![(1, Event::ProjectAdded(project.clone()))]);
+    assert_eq!(events[0], (1, Event::ProjectAdded(project.clone())));
+    // Adding a project also creates its default thread, titled with the project name.
+    let (2, Event::ThreadCreated(default)) = &events[1] else {
+        panic!("expected the default thread")
+    };
+    assert_eq!(default.id, project.default_thread_id);
+    assert_eq!(default.title, project.name);
+    assert_eq!(default.project_id, project.id);
 
     // Same path again is rejected and logs nothing.
     tx.send(&ClientMsg::Request {
@@ -109,6 +126,9 @@ async fn end_to_end() {
         Request::CreateThread {
             project_id: project.id.clone(),
             title: "first".into(),
+            provider: Provider::ClaudeCode,
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::Plan,
         },
         1,
     )
@@ -117,33 +137,12 @@ async fn end_to_end() {
         panic!("expected thread")
     };
     assert_eq!(thread.status, ThreadStatus::Idle);
-    assert_eq!(events, vec![(2, Event::ThreadCreated(thread.clone()))]);
+    assert_eq!(events, vec![(3, Event::ThreadCreated(thread.clone()))]);
+    assert_eq!(thread.model.as_deref(), Some("haiku"));
+    assert_eq!(thread.permission_mode, PermissionMode::Plan);
+    assert_eq!((thread.parent_id.as_ref(), thread.origin), (None, None));
 
-    let (resp, events) = call(
-        &mut tx,
-        &mut rx,
-        4,
-        Request::SendPrompt {
-            thread_id: thread.id.clone(),
-            text: "hello".into(),
-        },
-        3,
-    )
-    .await;
-    assert_eq!(resp, Response::Ok);
-    let msg = |role, text: &str| Event::MessageAppended {
-        thread_id: thread.id.clone(),
-        role,
-        text: text.into(),
-    };
-    assert_eq!(events[0], (3, msg(Role::User, "hello")));
-    assert_eq!(events[1], (4, msg(Role::Assistant, "echo: hello")));
-    let (5, Event::ThreadUpdated(Thread { updated_at, .. })) = events[2] else {
-        panic!("expected ThreadUpdated")
-    };
-    assert!(updated_at >= thread.updated_at);
-
-    // GetMessages returns the stored history in order.
+    // Prompting an unstarted-turn thread history is empty.
     let (resp, _) = call(
         &mut tx,
         &mut rx,
@@ -154,15 +153,7 @@ async fn end_to_end() {
         0,
     )
     .await;
-    let Response::Messages(msgs) = resp else {
-        panic!("expected messages")
-    };
-    let got: Vec<_> = msgs.iter().map(|m| (m.role, m.text.as_str())).collect();
-    assert_eq!(
-        got,
-        vec![(Role::User, "hello"), (Role::Assistant, "echo: hello")]
-    );
-    assert!(msgs.iter().all(|m| m.thread_id == thread.id) && msgs[0].id < msgs[1].id);
+    assert_eq!(resp, Response::Messages(Vec::new()));
 
     // Unknown thread is a NotFound error.
     tx.send(&ClientMsg::Request {
@@ -193,8 +184,8 @@ async fn end_to_end() {
     assert_eq!(e.code, tern_protocol::ErrorCode::NotFound);
 
     // A second client sees live events from the first.
-    let (_tx2, mut rx2, w2) = welcome(&pairing, Some(5)).await;
-    assert!(w2.snapshot.is_none() && w2.seq == 5);
+    let (_tx2, mut rx2, w2) = welcome(&pairing, Some(3)).await;
+    assert!(w2.snapshot.is_none() && w2.seq == 3);
     call(
         &mut tx,
         &mut rx,
@@ -202,32 +193,35 @@ async fn end_to_end() {
         Request::CreateThread {
             project_id: project.id.clone(),
             title: "second".into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
         },
         1,
     )
     .await;
     let live = recv_events(&mut rx2, 1).await;
-    assert_eq!(live[0].0, 6);
+    assert_eq!(live[0].0, 4);
 
     // Reconnect with last_seq: only the missed events, no snapshot.
     let (_t, mut r, w) = welcome(&pairing, Some(1)).await;
     assert!(w.snapshot.is_none());
-    assert_eq!(w.seq, 6);
-    let replay = recv_events(&mut r, 5).await;
+    assert_eq!(w.seq, 4);
+    let replay = recv_events(&mut r, 3).await;
     assert_eq!(
         replay.iter().map(|e| e.0).collect::<Vec<_>>(),
-        vec![2, 3, 4, 5, 6]
+        vec![2, 3, 4]
     );
     assert!(matches!(replay[0].1, Event::ThreadCreated(_)));
 
     // Fully caught up: nothing to replay.
-    let (_t, _r, w) = welcome(&pairing, Some(6)).await;
+    let (_t, _r, w) = welcome(&pairing, Some(4)).await;
     assert!(w.snapshot.is_none());
 
     // Unknown seq (ahead of the log) falls back to a snapshot.
     let (_t, _r, w) = welcome(&pairing, Some(999)).await;
     let snap = w.snapshot.expect("snapshot");
-    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 2));
+    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
 
     // State and identity survive a restart.
     drop((tx, rx, _tx2, rx2));
@@ -239,8 +233,8 @@ async fn end_to_end() {
         (&pairing.cert_sha256, &pairing.token)
     );
     let (_t, _r, w) = welcome(again, None).await;
-    assert_eq!(w.seq, 6);
-    assert_eq!(w.snapshot.unwrap().threads.len(), 2);
+    assert_eq!(w.seq, 4);
+    assert_eq!(w.snapshot.unwrap().threads.len(), 3);
     server.shutdown().await;
 }
 
@@ -270,5 +264,587 @@ async fn rejects_bad_credentials() {
         .expect("wrong fingerprint must fail");
     assert!(format!("{err:#}").contains("handshake"), "{err:#}");
 
+    server.shutdown().await;
+}
+
+// ---- Claude Code adapter, against the fake `claude` (tests/support/fake_claude.rs) ----
+
+use std::time::Duration;
+
+/// A connected client with a project and one thread.
+struct Rig {
+    tx: ClientTx,
+    rx: ClientRx,
+    next_id: u64,
+    project: Project,
+    thread: ThreadId,
+    dir: PathBuf,
+    /// Events seen so far, in order (live and replayed).
+    events: Vec<(u64, Event)>,
+    deltas: Vec<(String, String)>,
+}
+
+impl Rig {
+    async fn new(pairing: &Pairing, project_dir: &Path) -> Rig {
+        let (tx, rx, _w) = connect(pairing, None).await.unwrap();
+        let mut rig = Rig {
+            tx,
+            rx,
+            next_id: 0,
+            project: Project {
+                id: tern_protocol::ProjectId(String::new()),
+                path: String::new(),
+                name: String::new(),
+                default_thread_id: ThreadId(String::new()),
+            },
+            thread: ThreadId(String::new()),
+            dir: project_dir.to_path_buf(),
+            events: Vec::new(),
+            deltas: Vec::new(),
+        };
+        let Response::Project(p) = rig
+            .call(Request::AddProject {
+                path: project_dir.to_string_lossy().into(),
+            })
+            .await
+        else {
+            panic!("expected project")
+        };
+        rig.thread = p.default_thread_id.clone();
+        rig.project = p;
+        rig
+    }
+
+    /// Reconnect to a project that already exists in the data dir.
+    async fn new_existing(pairing: &Pairing, project_dir: &Path, thread: ThreadId) -> Rig {
+        let (tx, rx, w) = connect(pairing, None).await.unwrap();
+        let project = w.snapshot.unwrap().projects.remove(0);
+        Rig {
+            tx,
+            rx,
+            next_id: 0,
+            project,
+            thread,
+            dir: project_dir.to_path_buf(),
+            events: Vec::new(),
+            deltas: Vec::new(),
+        }
+    }
+
+    async fn call(&mut self, req: Request) -> Response {
+        self.try_call(req).await.unwrap()
+    }
+
+    async fn try_call(&mut self, req: Request) -> Result<Response, tern_protocol::ProtoError> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+        loop {
+            match self.next_msg().await {
+                ServerMsg::Response { id: rid, result } if rid == id => return result,
+                other => self.absorb(other),
+            }
+        }
+    }
+
+    async fn next_msg(&mut self) -> ServerMsg {
+        tokio::time::timeout(Duration::from_secs(20), self.rx.recv())
+            .await
+            .expect("timed out waiting for the server")
+            .unwrap()
+    }
+
+    fn absorb(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Event { seq, event } => self.events.push((seq, event)),
+            ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
+                message_id, text, ..
+            }) => self.deltas.push((message_id, text)),
+            ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+        }
+    }
+
+    /// Read until an event matching `pred` has arrived (it may already have).
+    async fn wait_event(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
+        let mut from = 0;
+        loop {
+            if let Some((_, e)) = self.events[from..].iter().find(|(_, e)| pred(e)) {
+                return e.clone();
+            }
+            from = self.events.len();
+            let msg = self.next_msg().await;
+            self.absorb(msg);
+        }
+    }
+
+    async fn wait_idle_after_turn(&mut self) -> Event {
+        let done = self
+            .wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+            .await;
+        // The status flip to Idle is broadcast with the completion.
+        self.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
+            .await;
+        done
+    }
+
+    async fn prompt(&mut self, text: &str) {
+        self.events.clear();
+        self.deltas.clear();
+        let r = self
+            .call(Request::SendPrompt {
+                thread_id: self.thread.clone(),
+                text: text.into(),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+
+    async fn answer(
+        &mut self,
+        id: &tern_protocol::ApprovalId,
+        d: ApprovalDecision,
+        m: Option<&str>,
+    ) {
+        let r = self
+            .call(Request::AnswerApproval {
+                approval_id: id.clone(),
+                decision: d,
+                message: m.map(Into::into),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+
+    async fn timeline(&mut self) -> tern_protocol::Timeline {
+        let Response::Timeline(t) = self
+            .call(Request::GetTimeline {
+                thread_id: self.thread.clone(),
+            })
+            .await
+        else {
+            panic!("expected timeline")
+        };
+        t
+    }
+
+    fn fake_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-claude.log")).unwrap_or_default()
+    }
+
+    fn kinds(&self) -> Vec<&'static str> {
+        self.events
+            .iter()
+            .map(|(_, e)| match e {
+                Event::MessageAppended { .. } => "message",
+                Event::TurnStarted { .. } => "turn_started",
+                Event::ToolCallStarted { .. } => "tool_started",
+                Event::ToolCallFinished { .. } => "tool_finished",
+                Event::ApprovalRequested { .. } => "approval_requested",
+                Event::ApprovalResolved { .. } => "approval_resolved",
+                Event::TurnCompleted { .. } => "turn_completed",
+                Event::ThreadUpdated(_) => "thread",
+                _ => "other",
+            })
+            .collect()
+    }
+}
+
+fn approval_id(e: &Event) -> tern_protocol::ApprovalId {
+    let Event::ApprovalRequested { approval_id, .. } = e else {
+        panic!("expected approval request")
+    };
+    approval_id.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_text_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    rig.prompt("hello [text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok && error.is_none());
+    let usage = usage.expect("usage");
+    assert!(usage.output_tokens > 0 && usage.input_tokens > 0 && usage.cost_usd > 0.0);
+
+    // user message, turn start, Working, assistant message, completion, Idle.
+    assert_eq!(
+        rig.kinds(),
+        vec![
+            "message",
+            "turn_started",
+            "thread",
+            "message",
+            "turn_completed",
+            "thread"
+        ]
+    );
+    let Event::MessageAppended {
+        role,
+        text,
+        message_id,
+        ..
+    } = &rig.events[3].1
+    else {
+        panic!()
+    };
+    assert_eq!((*role, text.as_str()), (Role::Assistant, "pong"));
+    // Deltas streamed live, tied to the final message, and are not part of the log.
+    let id = message_id.clone().expect("provider message id");
+    assert!(!rig.deltas.is_empty() && rig.deltas.iter().all(|(m, _)| *m == id));
+    assert_eq!(
+        rig.deltas
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<String>(),
+        "pong"
+    );
+    let args = rig.fake_log();
+    assert!(args.contains("--permission-prompt-tool stdio") && args.contains("--session-id"));
+
+    // A late client sees the final message through the timeline; replay holds no deltas.
+    let tl = rig.timeline().await;
+    let got: Vec<_> = tl
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(Role::User, "hello [text]"), (Role::Assistant, "pong")]
+    );
+    assert!(tl.tool_calls.is_empty() && tl.approvals.is_empty());
+    let (_t, mut r, w) = connect(server.pairing(), Some(0)).await.unwrap();
+    assert!(w.snapshot.is_none());
+    let mut late = Vec::new();
+    while late.len() < w.seq as usize {
+        match r.recv().await.unwrap() {
+            ServerMsg::Event { seq, event } => late.push((seq, event)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A second turn reuses the same process.
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(rig.fake_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_call_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[tool]").await;
+    rig.wait_idle_after_turn().await;
+    let started = rig
+        .events
+        .iter()
+        .find_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                call_id,
+                name,
+                input_summary,
+                input_json,
+                ..
+            } => Some((
+                call_id.clone(),
+                name.clone(),
+                input_summary.clone(),
+                input_json.clone(),
+            )),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(
+        (started.1.as_str(), started.2.as_str()),
+        ("Bash", "echo hi")
+    );
+    assert!(started.3.contains("\"command\":\"echo hi\""));
+    assert!(rig.events.iter().any(|(_, e)| matches!(e,
+        Event::ToolCallFinished { call_id, ok: true, output_excerpt, .. }
+            if *call_id == started.0 && output_excerpt == "hi")));
+    // Text before and after the tool call; the card sits between the messages.
+    let tl = rig.timeline().await;
+    assert_eq!(tl.tool_calls.len(), 1);
+    assert_eq!(tl.tool_calls[0].ok, Some(true));
+    assert_eq!(tl.tool_calls[0].output_excerpt.as_deref(), Some("hi"));
+    let last_user = tl.messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    assert!(tl.tool_calls[0].after_message_id >= last_user.id);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_round_trips() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    // Allow once.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "Bash");
+    assert!(input_summary.starts_with("touch tern_probe.txt"));
+    assert!(call_id.is_some());
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.approvals.len(), 1);
+    assert_eq!(tl.approvals[0].approval_id, approval_id(&req));
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::AllowOnce,
+            ..
+        }
+    )));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: true, .. }))
+    );
+    assert!(rig.timeline().await.approvals.is_empty());
+    let log = rig.fake_log();
+    assert!(log.contains("\"behavior\":\"allow\"") && log.contains("\"updatedInput\""));
+
+    // Deny with a message: the tool result is an error, the turn still completes.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("nope"))
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::Deny,
+            ..
+        }
+    )));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: false, .. }))
+    );
+    assert!(
+        rig.fake_log()
+            .contains("\"behavior\":\"deny\",\"message\":\"nope\"")
+    );
+
+    // Allow always: later requests for the same tool are answered without asking.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowAlways, None)
+        .await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("[allow]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(!rig.kinds().contains(&"approval_requested"));
+
+    // Unknown approvals are rejected.
+    let err = rig
+        .try_call(Request::AnswerApproval {
+            approval_id: tern_protocol::ApprovalId("nope".into()),
+            decision: ApprovalDecision::AllowOnce,
+            message: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, tern_protocol::ErrorCode::BadRequest);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    rig.prompt("[slow]").await;
+    // A second prompt while the turn runs is refused.
+    assert!(
+        rig.try_call(Request::SendPrompt {
+            thread_id: rig.thread.clone(),
+            text: "x".into()
+        })
+        .await
+        .is_err()
+    );
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let r = rig
+        .call(Request::Interrupt {
+            thread_id: rig.thread.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok);
+    assert_eq!(error.as_deref(), Some("interrupted"));
+    assert!(rig.fake_log().contains("\"subtype\":\"interrupt\""));
+
+    // The same process takes the next turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert_eq!(rig.fake_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_after_restart_and_option_changes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let first = rig.fake_log();
+    let session = first
+        .split("--session-id ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("first run uses --session-id")
+        .to_owned();
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server, same data dir: the stored session id is resumed.
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[resume]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    let log = rig.fake_log();
+    let second = log
+        .lines()
+        .filter(|l| l.starts_with("args:"))
+        .nth(1)
+        .unwrap();
+    assert!(second.contains(&format!("--resume {session}")), "{second}");
+    assert!(!second.contains("--session-id"));
+
+    // Changing options restarts the process on the next turn, still resuming the session.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("opus".into()),
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let third = log
+        .lines()
+        .filter(|l| l.starts_with("args:"))
+        .nth(2)
+        .unwrap();
+    assert!(third.contains("--model opus") && third.contains("--permission-mode acceptEdits"));
+    assert!(third.contains(&format!("--resume {session}")), "{third}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_failures_complete_the_turn() {
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_with(&data, Some(dir.join("no-such-claude"))).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok && error.unwrap().contains("failed to start claude"));
+    server.shutdown().await;
+
+    // The process dies mid-turn.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok && error.unwrap().contains("boom"));
+    // The next turn starts a fresh process.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    server.shutdown().await;
+}
+
+/// Needs the real, authenticated `claude` CLI and costs a little. Run with
+/// `cargo test -p tern-server --test integration -- --ignored real_claude`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_claude_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::Default,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("Reply with exactly: pong").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok, "{error:?}");
+    assert!(usage.is_some_and(|u| u.output_tokens > 0));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(text.is_some_and(|t| t.contains("pong")));
+    assert!(!rig.deltas.is_empty(), "expected streamed deltas");
     server.shutdown().await;
 }

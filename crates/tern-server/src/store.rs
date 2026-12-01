@@ -9,16 +9,31 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
-    ErrorCode, Event, Message, Project, ProjectId, ProtoError, Request, Response, Role, Snapshot,
-    Thread, ThreadId, ThreadStatus,
+    Approval, ApprovalId, EphemeralEvent, ErrorCode, Event, Message, PermissionMode, Project,
+    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
 };
 use tokio::sync::broadcast;
 
 pub type SeqEvent = (u64, Event);
 
+pub fn lock(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
+    eph: broadcast::Sender<EphemeralEvent>,
+}
+
+/// What a provider adapter needs to run a turn.
+#[derive(Debug, Clone)]
+pub struct ThreadCtx {
+    pub thread: Thread,
+    pub cwd: String,
+    /// The provider's own session id, once the first turn has started.
+    pub session_id: Option<String>,
 }
 
 /// Everything a new connection needs, captured atomically.
@@ -27,6 +42,7 @@ pub struct Attach {
     pub snapshot: Option<Snapshot>,
     pub replay: Vec<SeqEvent>,
     pub live: broadcast::Receiver<SeqEvent>,
+    pub ephemeral: broadcast::Receiver<EphemeralEvent>,
 }
 
 fn now_ms() -> i64 {
@@ -55,28 +71,78 @@ fn internal(e: impl std::fmt::Display) -> ProtoError {
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects(
-    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL,
+    default_thread_id TEXT);
 CREATE TABLE IF NOT EXISTS threads(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
-    status INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    status INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    provider INTEGER NOT NULL DEFAULT 0, model TEXT, permission_mode INTEGER NOT NULL DEFAULT 0,
+    parent_id TEXT, origin INTEGER, session_id TEXT);
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
-    role INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+    role INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL, message_id TEXT);
+CREATE TABLE IF NOT EXISTS tool_calls(
+    thread_id TEXT NOT NULL REFERENCES threads(id), call_id TEXT NOT NULL, name TEXT NOT NULL,
+    input_summary TEXT NOT NULL, input_json TEXT NOT NULL, ok INTEGER, output_excerpt TEXT,
+    after_message_id INTEGER NOT NULL, PRIMARY KEY(thread_id, call_id));
+CREATE TABLE IF NOT EXISTS approvals(
+    approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), call_id TEXT,
+    tool_name TEXT NOT NULL, input_summary TEXT NOT NULL, input_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
 ";
+
+/// Columns added after M0, for databases created before them.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("projects", "default_thread_id", "TEXT"),
+    ("threads", "provider", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "model", "TEXT"),
+    ("threads", "permission_mode", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "parent_id", "TEXT"),
+    ("threads", "origin", "INTEGER"),
+    ("threads", "session_id", "TEXT"),
+    ("messages", "message_id", "TEXT"),
+];
+
+fn permission_to_i(m: PermissionMode) -> i64 {
+    match m {
+        PermissionMode::Default => 0,
+        PermissionMode::AcceptEdits => 1,
+        PermissionMode::Plan => 2,
+        PermissionMode::BypassPermissions => 3,
+    }
+}
+
+fn permission_from_i(i: i64) -> PermissionMode {
+    match i {
+        1 => PermissionMode::AcceptEdits,
+        2 => PermissionMode::Plan,
+        3 => PermissionMode::BypassPermissions,
+        _ => PermissionMode::Default,
+    }
+}
+
+fn origin_from_i(i: i64) -> Option<ThreadOrigin> {
+    match i {
+        0 => Some(ThreadOrigin::Fork),
+        1 => Some(ThreadOrigin::Spawn),
+        2 => Some(ThreadOrigin::Agent),
+        _ => None,
+    }
+}
 
 fn status_to_i(s: ThreadStatus) -> i64 {
     match s {
         ThreadStatus::Idle => 0,
         ThreadStatus::Working => 1,
+        ThreadStatus::NeedsYou => 2,
     }
 }
 
 fn status_from_i(i: i64) -> ThreadStatus {
-    if i == 1 {
-        ThreadStatus::Working
-    } else {
-        ThreadStatus::Idle
+    match i {
+        1 => ThreadStatus::Working,
+        2 => ThreadStatus::NeedsYou,
+        _ => ThreadStatus::Idle,
     }
 }
 
@@ -96,6 +162,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         id: ProjectId(r.get(0)?),
         path: r.get(1)?,
         name: r.get(2)?,
+        default_thread_id: ThreadId(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
     })
 }
 
@@ -107,10 +174,34 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         status: status_from_i(r.get(3)?),
         created_at: r.get(4)?,
         updated_at: r.get(5)?,
+        provider: Provider::ClaudeCode,
+        model: r.get(7)?,
+        permission_mode: permission_from_i(r.get(8)?),
+        parent_id: r.get::<_, Option<String>>(9)?.map(ThreadId),
+        origin: r.get::<_, Option<i64>>(10)?.and_then(origin_from_i),
     })
 }
 
-const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at";
+const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
+     permission_mode, parent_id, origin";
+
+fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        thread_id: thread_id.clone(),
+        role: role_from_i(r.get(1)?),
+        text: r.get(2)?,
+        created_at: r.get(3)?,
+        message_id: r.get(4)?,
+    })
+}
+
+fn not_found(what: &str) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::NotFound,
+        message: format!("no such {what}"),
+    }
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -118,8 +209,60 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
+        for (table, col, decl) in ADDED_COLUMNS {
+            let has = db
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+                ))?
+                .exists([col])?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+            }
+        }
         let (bus, _) = broadcast::channel(1024);
-        Ok(Self { db, bus })
+        let (eph, _) = broadcast::channel(1024);
+        let mut store = Self { db, bus, eph };
+        store.recover()?;
+        Ok(store)
+    }
+
+    /// Agent processes do not survive a server restart: settle their threads, drop pending
+    /// approvals, and give projects from older databases a default thread.
+    fn recover(&mut self) -> Result<()> {
+        let missing: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT id, name FROM projects WHERE default_thread_id IS NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let busy: Vec<String> = self
+            .db
+            .prepare("SELECT id FROM threads WHERE status != 0")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            for (project_id, name) in missing {
+                let thread = insert_thread(
+                    tx,
+                    events,
+                    ProjectId(project_id.clone()),
+                    name,
+                    Provider::ClaudeCode,
+                    None,
+                    PermissionMode::Default,
+                )?;
+                tx.execute(
+                    "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                    params![project_id, thread.id.0],
+                )
+                .map_err(internal)?;
+            }
+            for id in busy {
+                set_status(tx, events, &ThreadId(id), ThreadStatus::Idle)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!(e.message))
     }
 
     fn head(&self) -> Result<u64> {
@@ -132,7 +275,9 @@ impl Store {
     fn snapshot(&self) -> Result<Snapshot> {
         let projects = self
             .db
-            .prepare("SELECT id, path, name FROM projects ORDER BY created_at, id")?
+            .prepare(
+                "SELECT id, path, name, default_thread_id FROM projects ORDER BY created_at, id",
+            )?
             .query_map([], project_row)?
             .collect::<rusqlite::Result<_>>()?;
         let threads = self
@@ -145,6 +290,7 @@ impl Store {
         Ok(Snapshot { projects, threads })
     }
 
+    /// Events after `seq`. Fails if a stored event no longer decodes (older protocol).
     fn events_after(&self, seq: u64) -> Result<Vec<SeqEvent>> {
         let mut stmt = self
             .db
@@ -163,26 +309,38 @@ impl Store {
     /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
+        let ephemeral = self.eph.subscribe();
         let head = self.head()?;
         let first: Option<i64> = self
             .db
             .query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))?;
         // The log is replayable if `n` is at most the head and every event after it is still stored.
         let replayable = |n: u64| n <= head && first.is_none_or(|f| n + 1 >= f as u64);
-        match last_seq.filter(|&n| replayable(n)) {
-            Some(n) => Ok(Attach {
+        // An undecodable log (written by an older protocol) falls back to a snapshot.
+        let replay = last_seq
+            .filter(|&n| replayable(n))
+            .and_then(|n| self.events_after(n).ok());
+        match replay {
+            Some(replay) => Ok(Attach {
                 head,
                 snapshot: None,
-                replay: self.events_after(n)?,
+                replay,
                 live,
+                ephemeral,
             }),
             None => Ok(Attach {
                 head,
                 snapshot: Some(self.snapshot()?),
                 replay: Vec::new(),
                 live,
+                ephemeral,
             }),
         }
+    }
+
+    /// Broadcast a live-only event (never logged).
+    pub fn ephemeral(&self, event: EphemeralEvent) {
+        let _ = self.eph.send(event);
     }
 
     pub fn handle(&mut self, req: Request) -> Result<Response, ProtoError> {
@@ -191,9 +349,23 @@ impl Store {
                 self.snapshot().map_err(internal)?.projects,
             )),
             Request::AddProject { path } => self.add_project(path),
-            Request::CreateThread { project_id, title } => self.create_thread(project_id, title),
-            Request::SendPrompt { thread_id, text } => self.send_prompt(thread_id, text),
+            Request::CreateThread {
+                project_id,
+                title,
+                provider,
+                model,
+                permission_mode,
+            } => self.create_thread(project_id, title, provider, model, permission_mode),
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
+            Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
+            Request::SetThreadOptions {
+                thread_id,
+                model,
+                permission_mode,
+            } => self.set_options(thread_id, model, permission_mode),
+            Request::SendPrompt { .. }
+            | Request::Interrupt { .. }
+            | Request::AnswerApproval { .. } => Err(bad("request needs a provider")),
         }
     }
 
@@ -221,15 +393,11 @@ impl Store {
         let name = p
             .file_name()
             .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-        let project = Project {
-            id: ProjectId(new_id()),
-            path,
-            name,
-        };
+        let id = ProjectId(new_id());
         self.mutate(|tx, events| {
             let res = tx.execute(
                 "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![project.id.0, project.path, project.name, now_ms()],
+                params![id.0, path, name, now_ms()],
             );
             match res {
                 Err(rusqlite::Error::SqliteFailure(e, _))
@@ -239,7 +407,27 @@ impl Store {
                 }
                 other => other.map_err(internal)?,
             };
+            let default_thread = insert_thread_row(
+                tx,
+                id.clone(),
+                name.clone(),
+                Provider::ClaudeCode,
+                None,
+                PermissionMode::Default,
+            )?;
+            tx.execute(
+                "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                params![id.0, default_thread.id.0],
+            )
+            .map_err(internal)?;
+            let project = Project {
+                id,
+                path,
+                name,
+                default_thread_id: default_thread.id.clone(),
+            };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
+            append(tx, events, Event::ThreadCreated(default_thread))?;
             Ok(Response::Project(project))
         })
     }
@@ -248,6 +436,9 @@ impl Store {
         &mut self,
         project_id: ProjectId,
         title: String,
+        provider: Provider,
+        model: Option<String>,
+        permission_mode: PermissionMode,
     ) -> Result<Response, ProtoError> {
         self.mutate(|tx, events| {
             let exists = tx
@@ -259,103 +450,370 @@ impl Store {
                 .optional()
                 .map_err(internal)?;
             if exists.is_none() {
-                return Err(ProtoError {
-                    code: ErrorCode::NotFound,
-                    message: "no such project".into(),
-                });
+                return Err(not_found("project"));
             }
-            let now = now_ms();
-            let thread = Thread {
-                id: ThreadId(new_id()),
+            let thread = insert_thread(
+                tx,
+                events,
                 project_id,
                 title,
-                created_at: now,
-                updated_at: now,
-                status: ThreadStatus::Idle,
-            };
-            tx.execute(
-                "INSERT INTO threads(id, project_id, title, status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![
-                    thread.id.0,
-                    thread.project_id.0,
-                    thread.title,
-                    status_to_i(thread.status),
-                    now
-                ],
-            )
-            .map_err(internal)?;
-            append(tx, events, Event::ThreadCreated(thread.clone()))?;
+                provider,
+                model,
+                permission_mode,
+            )?;
             Ok(Response::Thread(thread))
         })
     }
 
-    fn get_messages(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
-        let exists = self
-            .db
+    fn thread_exists(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.db
             .query_row(
                 "SELECT 1 FROM threads WHERE id = ?1",
                 [&thread_id.0],
                 |_| Ok(()),
             )
             .optional()
-            .map_err(internal)?;
-        if exists.is_none() {
-            return Err(ProtoError {
-                code: ErrorCode::NotFound,
-                message: "no such thread".into(),
-            });
-        }
-        let messages = self
+            .map_err(internal)?
+            .map(|_| ())
+            .ok_or_else(|| not_found("thread"))
+    }
+
+    fn messages(&self, thread_id: &ThreadId) -> Result<Vec<Message>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 ORDER BY id",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| message_row(r, thread_id))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    fn get_messages(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(&thread_id)?;
+        Ok(Response::Messages(self.messages(&thread_id)?))
+    }
+
+    fn get_timeline(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(&thread_id)?;
+        let messages = self.messages(&thread_id)?;
+        let tool_calls = self
             .db
             .prepare(
-                "SELECT id, role, text, created_at FROM messages WHERE thread_id = ?1 ORDER BY id",
+                "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id
+                 FROM tool_calls WHERE thread_id = ?1 ORDER BY rowid",
             )
             .map_err(internal)?
             .query_map([&thread_id.0], |r| {
-                Ok(Message {
-                    id: r.get(0)?,
+                Ok(ToolCall {
                     thread_id: thread_id.clone(),
-                    role: role_from_i(r.get(1)?),
-                    text: r.get(2)?,
-                    created_at: r.get(3)?,
+                    call_id: r.get(0)?,
+                    name: r.get(1)?,
+                    input_summary: r.get(2)?,
+                    input_json: r.get(3)?,
+                    ok: r.get::<_, Option<bool>>(4)?,
+                    output_excerpt: r.get(5)?,
+                    after_message_id: r.get(6)?,
                 })
             })
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
-        Ok(Response::Messages(messages))
+        let approvals = self
+            .db
+            .prepare(
+                "SELECT approval_id, call_id, tool_name, input_summary, input_json
+                 FROM approvals WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok(Approval {
+                    approval_id: ApprovalId(r.get(0)?),
+                    thread_id: thread_id.clone(),
+                    call_id: r.get(1)?,
+                    tool_name: r.get(2)?,
+                    input_summary: r.get(3)?,
+                    input_json: r.get(4)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        Ok(Response::Timeline(Timeline {
+            messages,
+            tool_calls,
+            approvals,
+        }))
     }
 
-    fn send_prompt(&mut self, thread_id: ThreadId, text: String) -> Result<Response, ProtoError> {
+    fn set_options(
+        &mut self,
+        thread_id: ThreadId,
+        model: Option<String>,
+        permission_mode: PermissionMode,
+    ) -> Result<Response, ProtoError> {
         self.mutate(|tx, events| {
-            let now = now_ms();
             let changed = tx
-                .execute("UPDATE threads SET updated_at = ?2 WHERE id = ?1", params![thread_id.0, now])
+                .execute(
+                    "UPDATE threads SET model = ?2, permission_mode = ?3 WHERE id = ?1",
+                    params![thread_id.0, model, permission_to_i(permission_mode)],
+                )
                 .map_err(internal)?;
             if changed == 0 {
-                return Err(ProtoError { code: ErrorCode::NotFound, message: "no such thread".into() });
+                return Err(not_found("thread"));
             }
-            // TODO(M1): hand the prompt to a provider; until then echo it back.
-            for (role, text) in [(Role::User, text.clone()), (Role::Assistant, format!("echo: {text}"))] {
-                tx.execute(
-                    "INSERT INTO messages(thread_id, role, text, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![thread_id.0, role_to_i(role), text, now],
-                )
-                .map_err(internal)?;
-                append(tx, events, Event::MessageAppended { thread_id: thread_id.clone(), role, text })?;
-            }
-            let thread = tx
-                .query_row(
-                    &format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"),
-                    [&thread_id.0],
-                    thread_row,
-                )
-                .map_err(internal)?;
-            append(tx, events, Event::ThreadUpdated(thread))?;
+            touch(tx, events, &thread_id)?;
             Ok(Response::Ok)
         })
     }
+
+    pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
+        self.db
+            .query_row(
+                "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
+                        t.model, t.permission_mode, t.parent_id, t.origin, p.path, t.session_id
+                 FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| {
+                    Ok(ThreadCtx {
+                        thread: thread_row(r)?,
+                        cwd: r.get(11)?,
+                        session_id: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or_else(|| not_found("thread"))
+    }
+
+    /// Record the user's prompt and start a turn: the thread becomes Working.
+    pub fn begin_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is already in progress"));
+        }
+        let turn_id = TurnId(new_id());
+        self.mutate(|tx, events| {
+            let user = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::User,
+                text: text.to_owned(),
+                message_id: None,
+            };
+            record(tx, events, user)?;
+            let started = Event::TurnStarted {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+            };
+            record(tx, events, started)?;
+            set_status(tx, events, thread_id, ThreadStatus::Working)
+        })?;
+        let ctx = self.ctx(thread_id)?;
+        Ok((ctx, turn_id))
+    }
+
+    /// Persist and broadcast provider events for a thread, optionally changing its status,
+    /// all in one transaction.
+    pub fn emit(
+        &mut self,
+        thread_id: &ThreadId,
+        status: Option<ThreadStatus>,
+        new_events: Vec<Event>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            for ev in new_events {
+                record(tx, events, ev)?;
+            }
+            match status {
+                Some(s) => set_status(tx, events, thread_id, s),
+                None => Ok(()),
+            }
+        })
+    }
+
+    pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE threads SET session_id = ?2 WHERE id = ?1",
+            params![thread_id.0, session_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn insert_thread(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: ProjectId,
+    title: String,
+    provider: Provider,
+    model: Option<String>,
+    permission_mode: PermissionMode,
+) -> Result<Thread, ProtoError> {
+    let thread = insert_thread_row(tx, project_id, title, provider, model, permission_mode)?;
+    append(tx, events, Event::ThreadCreated(thread.clone()))?;
+    Ok(thread)
+}
+
+fn insert_thread_row(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    title: String,
+    provider: Provider,
+    model: Option<String>,
+    permission_mode: PermissionMode,
+) -> Result<Thread, ProtoError> {
+    let now = now_ms();
+    let thread = Thread {
+        id: ThreadId(new_id()),
+        project_id,
+        title,
+        created_at: now,
+        updated_at: now,
+        status: ThreadStatus::Idle,
+        provider,
+        model,
+        permission_mode,
+        parent_id: None,
+        origin: None,
+    };
+    tx.execute(
+        "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
+                             permission_mode, parent_id, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6, ?7, NULL, NULL)",
+        params![
+            thread.id.0,
+            thread.project_id.0,
+            thread.title,
+            status_to_i(thread.status),
+            now,
+            thread.model,
+            permission_to_i(thread.permission_mode),
+        ],
+    )
+    .map_err(internal)?;
+    Ok(thread)
+}
+
+fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {
+    tx.query_row(
+        &format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"),
+        [&id.0],
+        thread_row,
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| not_found("thread"))
+}
+
+/// Bump `updated_at` and broadcast the thread.
+fn touch(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+) -> Result<(), ProtoError> {
+    tx.execute(
+        "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+        params![id.0, now_ms()],
+    )
+    .map_err(internal)?;
+    let thread = thread_by_id(tx, id)?;
+    append(tx, events, Event::ThreadUpdated(thread))
+}
+
+fn set_status(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+    status: ThreadStatus,
+) -> Result<(), ProtoError> {
+    tx.execute(
+        "UPDATE threads SET status = ?2 WHERE id = ?1",
+        params![id.0, status_to_i(status)],
+    )
+    .map_err(internal)?;
+    touch(tx, events, id)
+}
+
+/// Update the tables that mirror `event`, then append it to the log.
+fn record(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    event: Event,
+) -> Result<(), ProtoError> {
+    match &event {
+        Event::MessageAppended {
+            thread_id,
+            role,
+            text,
+            message_id,
+        } => {
+            tx.execute(
+                "INSERT INTO messages(thread_id, role, text, created_at, message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![thread_id.0, role_to_i(*role), text, now_ms(), message_id],
+            )
+            .map_err(internal)?;
+        }
+        Event::ToolCallStarted {
+            thread_id,
+            call_id,
+            name,
+            input_summary,
+            input_json,
+        } => {
+            tx.execute(
+                "INSERT OR REPLACE INTO tool_calls(thread_id, call_id, name, input_summary, input_json,
+                                                   after_message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
+                         COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0))",
+                params![thread_id.0, call_id, name, input_summary, input_json],
+            )
+            .map_err(internal)?;
+        }
+        Event::ToolCallFinished {
+            thread_id,
+            call_id,
+            ok,
+            output_excerpt,
+        } => {
+            tx.execute(
+                "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4 WHERE thread_id = ?1 AND call_id = ?2",
+                params![thread_id.0, call_id, ok, output_excerpt],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalRequested {
+            thread_id,
+            approval_id,
+            tool_name,
+            input_summary,
+            input_json,
+            call_id,
+        } => {
+            tx.execute(
+                "INSERT INTO approvals(approval_id, thread_id, call_id, tool_name, input_summary, input_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![approval_id.0, thread_id.0, call_id, tool_name, input_summary, input_json],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalResolved { approval_id, .. } => {
+            tx.execute(
+                "DELETE FROM approvals WHERE approval_id = ?1",
+                [&approval_id.0],
+            )
+            .map_err(internal)?;
+        }
+        _ => {}
+    }
+    append(tx, events, event)
 }
 
 fn append(
