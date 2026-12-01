@@ -115,9 +115,14 @@ fn client_config(cert_sha256: &str) -> Result<ClientConfig> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    // Without keep-alives an idle connection hits QUIC's 30s idle timeout and drops.
+    // Keep-alives every 2s hold an idle connection open, and an 8s idle timeout (the
+    // effective one is the lower of both sides') means a server that is gone shows as
+    // disconnected within seconds instead of after QUIC's default 30s.
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(8)).expect("8s fits"),
+    ));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
