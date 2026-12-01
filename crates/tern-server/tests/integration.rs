@@ -880,7 +880,13 @@ async fn opencode_streamed_and_tool_turns() {
     let Event::TurnCompleted { usage, .. } = done else {
         unreachable!()
     };
-    assert!(usage.is_some_and(|u| u.output_tokens == 3 && u.input_tokens > 19000));
+    let u = usage.unwrap();
+    assert!(u.output_tokens == 3 && u.input_tokens > 19000);
+    // Context use comes from the last usage_update.
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(19248), Some(1048576))
+    );
     assert_eq!(rig.deltas.len(), 1);
     assert_eq!(rig.deltas[0].1, "hi");
     let msg = rig
@@ -1334,7 +1340,12 @@ async fn codex_turns_and_approvals() {
     let Event::TurnCompleted { usage, .. } = done else {
         unreachable!()
     };
-    assert!(usage.is_some_and(|u| u.input_tokens == 16008 && u.output_tokens == 20));
+    let u = usage.unwrap();
+    assert!(u.input_tokens == 16008 && u.output_tokens == 20);
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(16028), Some(258400))
+    );
     assert_eq!(rig.deltas.len(), 16);
     let msgs = assistant_texts(&rig);
     assert_eq!(msgs.len(), 1);

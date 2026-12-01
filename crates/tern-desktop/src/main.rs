@@ -788,6 +788,8 @@ impl TernApp {
                             input_tokens: 0,
                             output_tokens: 0,
                             cost_usd: 0.,
+                            context_used: None,
+                            context_window: None,
                         },
                         0,
                     ));
@@ -832,9 +834,16 @@ fn title_from_prompt(text: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
 fn tokens(n: u64) -> String {
-    if n >= 1000 {
-        format!("{:.1}k", n as f64 / 1000.0)
+    let short = |v: f64, unit: &str| {
+        let s = format!("{v:.1}");
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    if n >= 1_000_000 {
+        short(n as f64 / 1e6, "M")
+    } else if n >= 1000 {
+        short(n as f64 / 1000.0, "k")
     } else {
         n.to_string()
     }
@@ -1191,6 +1200,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[core::prelude::v1::test]
+    fn token_counts() {
+        assert_eq!(super::tokens(950), "950");
+        assert_eq!(super::tokens(18_870), "18.9k");
+        assert_eq!(super::tokens(200_000), "200k");
+        assert_eq!(super::tokens(1_048_576), "1M");
+        assert_eq!(super::tokens(1_250_000), "1.2M");
+    }
+
     use super::title_from_prompt;
 
     #[core::prelude::v1::test]

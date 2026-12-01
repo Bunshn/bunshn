@@ -484,6 +484,20 @@ impl ClaudeAdapter {
         let cost = (total - st.cost_base).max(0.0);
         st.cost_base = total;
         let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+        // The last model call's tokens are what the context holds now.
+        let context_used = usage["iterations"]
+            .as_array()
+            .and_then(|it| it.last())
+            .map(|l| {
+                let m = |k: &str| l[k].as_u64().unwrap_or(0);
+                m("input_tokens")
+                    + m("cache_read_input_tokens")
+                    + m("cache_creation_input_tokens")
+                    + m("output_tokens")
+            });
+        let context_window = v["modelUsage"]
+            .as_object()
+            .and_then(|m| m.values().filter_map(|x| x["contextWindow"].as_u64()).max());
         events.push(Event::TurnCompleted {
             thread_id: s.thread_id.clone(),
             turn_id,
@@ -495,6 +509,8 @@ impl ClaudeAdapter {
                     + n("cache_read_input_tokens"),
                 output_tokens: n("output_tokens"),
                 cost_usd: cost,
+                context_used,
+                context_window,
             }),
         });
         drop(st);
