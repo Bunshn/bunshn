@@ -1,39 +1,63 @@
+mod cards;
+mod composer;
 mod net;
+mod sidebar;
+mod timeline;
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use async_channel::Sender;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _,
-    bubble::{Bubble, BubbleVariant},
-    button::Button,
-    input::{InputEvent, Textarea, TextareaState},
+    ActiveTheme as _, IndexPath,
+    input::{InputEvent, InputState, TextareaState},
     label::Label,
-    message::MessageAlignment,
-    sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem},
+    searchable_list::SearchableVec,
+    select::{SelectEvent, SelectState},
     status_bar::StatusBar,
 };
 use gpui_kit::*;
 use net::{Cmd, NetEvent, Reply, Status};
-use tern_protocol::{Event, Project, Request, Response, Role, Snapshot, Thread, ThreadId};
+use tern_protocol::{
+    ApprovalDecision, EphemeralEvent, Event, Project, Request, Response, Snapshot, Thread,
+    ThreadId, ThreadStatus, Usage,
+};
+use timeline::TimelineState;
 
-struct ChatMsg {
-    role: Role,
-    text: String,
-}
+type Choice = SelectState<SearchableVec<SharedString>>;
 
 struct TernApp {
     status: Status,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     selected: Option<ThreadId>,
-    messages: Vec<ChatMsg>,
+    tl: TimelineState,
+    usage: HashMap<ThreadId, Usage>,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
     error: Option<String>,
     input: Entity<TextareaState>,
+    model_sel: Entity<Choice>,
+    mode_sel: Entity<Choice>,
+    add_input: Entity<InputState>,
+    adding: bool,
     cmds: Sender<Cmd>,
     timeline: ScrollHandle,
+}
+
+fn choice(
+    items: impl IntoIterator<Item = &'static str>,
+    window: &mut Window,
+    cx: &mut Context<TernApp>,
+) -> Entity<Choice> {
+    let items: Vec<SharedString> = items.into_iter().map(SharedString::from).collect();
+    cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(items),
+            Some(IndexPath::default()),
+            window,
+            cx,
+        )
+    })
 }
 
 impl TernApp {
@@ -46,19 +70,59 @@ impl TernApp {
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.send(window, cx);
+                // Enter allows the pending approval when there is nothing typed.
+                let pending = this.tl.pending_approval().map(|a| a.id.clone());
+                match pending {
+                    Some(id) if this.input.read(cx).value().trim().is_empty() => {
+                        this.answer(id, ApprovalDecision::AllowOnce, cx);
+                    }
+                    _ => this.send(window, cx),
+                }
             }
         })
+        .detach();
+        let model_sel = choice(composer::MODELS, window, cx);
+        let mode_sel = choice(composer::MODES.map(|(l, _)| l), window, cx);
+        cx.subscribe_in(&model_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                let model = (v.as_ref() != composer::MODELS[0]).then(|| v.to_string());
+                this.set_options(Some(model), None, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev
+                && let Some((_, m)) = composer::MODES.iter().find(|(l, _)| *l == v.as_ref())
+            {
+                this.set_options(None, Some(*m), cx);
+            }
+        })
+        .detach();
+        let add_input = cx.new(|cx| InputState::new(window, cx).placeholder("Path on the server"));
+        cx.subscribe_in(
+            &add_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.add_project(window, cx);
+                }
+            },
+        )
         .detach();
         Self {
             status: Status::Connecting,
             projects: Vec::new(),
             threads: Vec::new(),
             selected: None,
-            messages: Vec::new(),
+            tl: TimelineState::default(),
+            usage: HashMap::new(),
             loading: false,
             error: None,
             input,
+            model_sel,
+            mode_sel,
+            add_input,
+            adding: false,
             cmds,
             timeline: ScrollHandle::new(),
         }
@@ -68,6 +132,18 @@ impl TernApp {
         matches!(self.status, Status::Connected)
     }
 
+    fn selected_thread(&self) -> Option<&Thread> {
+        let id = self.selected.as_ref()?;
+        self.threads.iter().find(|t| &t.id == id)
+    }
+
+    /// Queue a request; returns the reply channel (`None` if the command queue is closed).
+    fn dispatch(&self, req: Request) -> Option<async_channel::Receiver<Reply>> {
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmds.try_send(Cmd { req, reply }).ok()?;
+        Some(rx)
+    }
+
     /// Queue a request; `done` runs on the UI thread with the reply (`None` if the connection dropped).
     fn request(
         &self,
@@ -75,10 +151,9 @@ impl TernApp {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Option<Reply>, &mut Context<Self>) + 'static,
     ) {
-        let (reply, rx) = async_channel::bounded(1);
-        if self.cmds.try_send(Cmd { req, reply }).is_err() {
+        let Some(rx) = self.dispatch(req) else {
             return;
-        }
+        };
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
             this.update(cx, |app, cx| done(app, reply, cx)).ok();
@@ -86,11 +161,44 @@ impl TernApp {
         .detach();
     }
 
-    fn select(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+    /// Like `request`, but `done` also gets the window.
+    fn request_in(
+        &self,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(rx) = self.dispatch(req) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = rx.recv().await.ok();
+            this.update_in(cx, |app, window, cx| done(app, reply, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        self.messages.clear();
+        self.tl = TimelineState::default();
+        self.sync_selects(window, cx);
         self.load(cx);
         cx.notify();
+    }
+
+    /// Show the selected thread's model and permission mode in the composer selects.
+    fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.selected_thread() else {
+            return;
+        };
+        let model = SharedString::from(composer::model_label(&t.model).to_owned());
+        let mode = SharedString::from(composer::mode_label(t.permission_mode));
+        self.model_sel
+            .update(cx, |s, cx| s.set_selected_value(&model, window, cx));
+        self.mode_sel
+            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -99,7 +207,7 @@ impl TernApp {
         };
         self.loading = true;
         self.request(
-            Request::GetMessages {
+            Request::GetTimeline {
                 thread_id: id.clone(),
             },
             cx,
@@ -108,15 +216,7 @@ impl TernApp {
                     return;
                 }
                 match reply {
-                    Some(Ok(Response::Messages(msgs))) => {
-                        app.messages = msgs
-                            .into_iter()
-                            .map(|m| ChatMsg {
-                                role: m.role,
-                                text: m.text,
-                            })
-                            .collect();
-                    }
+                    Some(Ok(Response::Timeline(t))) => app.tl = TimelineState::from_timeline(t),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => app.error = Some(e),
                     // Connection dropped; the reconnect reloads.
@@ -131,10 +231,11 @@ impl TernApp {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        let Some(thread_id) = self.selected.clone() else {
+        let Some(thread) = self.selected_thread() else {
             return;
         };
-        if text.is_empty() || !self.connected() {
+        let thread_id = thread.id.clone();
+        if text.is_empty() || !self.connected() || thread.status != ThreadStatus::Idle {
             return;
         }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -150,7 +251,20 @@ impl TernApp {
         );
     }
 
-    fn apply(&mut self, ev: NetEvent, cx: &mut Context<Self>) {
+    fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
+        let EphemeralEvent::TextDelta {
+            thread_id,
+            message_id,
+            text,
+        } = ev;
+        if !self.loading && self.selected.as_ref() == Some(&thread_id) {
+            self.tl.delta(&message_id, &text);
+            self.timeline.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn apply(&mut self, ev: NetEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             NetEvent::Status(s) => {
                 self.status = s;
@@ -162,24 +276,41 @@ impl TernApp {
             NetEvent::Snapshot(Snapshot { projects, threads }) => {
                 self.projects = projects;
                 self.threads = threads;
+                if self.selected.is_none()
+                    && let Some(p) = self.projects.first()
+                {
+                    self.selected = Some(p.default_thread_id.clone());
+                    self.sync_selects(window, cx);
+                }
             }
+            NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p)) => upsert(&mut self.projects, p, |p| &p.id),
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
+                let is_selected = self.selected.as_ref() == Some(&t.id);
                 upsert(&mut self.threads, t, |t| &t.id);
+                if is_selected {
+                    self.sync_selects(window, cx);
+                }
             }
-            NetEvent::Event(Event::MessageAppended {
-                thread_id,
-                role,
-                text,
-                ..
-            }) => {
+            NetEvent::Event(ev) => {
+                let thread_id = match &ev {
+                    Event::MessageAppended { thread_id, .. }
+                    | Event::TurnStarted { thread_id, .. }
+                    | Event::ToolCallStarted { thread_id, .. }
+                    | Event::ToolCallFinished { thread_id, .. }
+                    | Event::ApprovalRequested { thread_id, .. }
+                    | Event::ApprovalResolved { thread_id, .. }
+                    | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
+                    _ => return,
+                };
+                if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
+                    self.usage.insert(thread_id.clone(), u.clone());
+                }
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
-                    self.messages.push(ChatMsg { role, text });
+                    self.tl.apply(ev);
                     self.timeline.scroll_to_bottom();
                 }
             }
-            // Tool calls, approvals and turn lifecycle are not rendered yet.
-            NetEvent::Event(_) => {}
         }
         cx.notify();
     }
@@ -192,32 +323,34 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     }
 }
 
+fn tokens(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 impl Render for TernApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let groups = self.projects.iter().map(|project| {
-            let threads = self
-                .threads
-                .iter()
-                .filter(|t| t.project_id == project.id)
-                .map(|t| {
-                    let id = t.id.clone();
-                    SidebarMenuItem::new(t.title.clone())
-                        .active(self.selected.as_ref() == Some(&t.id))
-                        .on_click(cx.listener(move |app, _, _, cx| app.select(id.clone(), cx)))
-                });
-            SidebarGroup::<SidebarMenu>::new(project.name.clone())
-                .child(SidebarMenu::new().children(threads))
-        });
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match (&self.status, &self.error) {
             (Status::Connecting, _) => "Connecting…".to_owned(),
             (Status::Connected, None) => "Connected".to_owned(),
             (Status::Connected, Some(e)) => format!("Connected: {e}"),
             (Status::Disconnected(reason), _) => format!("Disconnected: {reason}"),
         };
-        let selected = self
-            .selected
+        let selected = self.selected_thread().cloned();
+        let usage = selected
             .as_ref()
-            .and_then(|id| self.threads.iter().find(|t| &t.id == id));
+            .and_then(|t| self.usage.get(&t.id))
+            .map(|u| {
+                format!(
+                    "{} in · {} out · ${:.4}",
+                    tokens(u.input_tokens),
+                    tokens(u.output_tokens),
+                    u.cost_usd
+                )
+            });
         let main: AnyElement = match selected {
             None => div()
                 .flex()
@@ -226,85 +359,47 @@ impl Render for TernApp {
                 .justify_center()
                 .child(Label::new("Select a thread"))
                 .into_any_element(),
-            Some(thread) => {
-                let items = self.messages.iter().map(|m| match m.role {
-                    Role::User => Bubble::new()
-                        .alignment(MessageAlignment::End)
-                        .with_variant(BubbleVariant::Tinted)
-                        .child(m.text.clone())
-                        .into_any_element(),
-                    Role::Assistant => div().child(m.text.clone()).into_any_element(),
-                });
-                let border = cx.theme().border;
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(Label::new(thread.title.clone())),
-                    )
-                    .child(
-                        div()
-                            .id("timeline")
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .flex_1()
-                            .min_h_0()
-                            .p_4()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.timeline)
-                            .children(items),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .p_3()
-                            .border_t_1()
-                            .border_color(border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Textarea::new(&self.input).disabled(!self.connected())),
-                            )
-                            .child(
-                                Button::new("send")
-                                    .label("Send")
-                                    .disabled(!self.connected())
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.send(window, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            Some(thread) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(Label::new(thread.title.clone())),
+                )
+                .child(self.render_timeline(thread.status == ThreadStatus::Working, cx))
+                .child(self.render_composer(&thread, cx))
+                .into_any_element(),
         };
-        let _ = window;
+        let mut bar = StatusBar::new().left(Label::new(status));
+        if let Some(u) = usage {
+            bar = bar.right(Label::new(u));
+        }
         div()
             .flex()
             .flex_col()
             .size_full()
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
+                {
+                    app.answer(id, ApprovalDecision::Deny, cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        Sidebar::new("sidebar")
-                            .header(Label::new("Tern"))
-                            .children(groups),
-                    )
+                    .child(self.render_sidebar(cx))
                     .child(main),
             )
-            .child(StatusBar::new().left(Label::new(status)))
+            .child(bar)
     }
 }
 
@@ -332,15 +427,17 @@ fn main() {
         open_window(WindowOptions::default(), cx, |window, cx| {
             let view = cx.new(|cx| TernApp::new(cmd_tx, window, cx));
             let weak = view.downgrade();
-            cx.spawn(async move |cx| {
-                while let Ok(ev) = rx.recv().await {
-                    let applied = weak.update(cx, |app, cx| app.apply(ev, cx));
-                    if applied.is_err() {
-                        break;
+            window
+                .spawn(cx, async move |cx| {
+                    while let Ok(ev) = rx.recv().await {
+                        let applied =
+                            weak.update_in(cx, |app, window, cx| app.apply(ev, window, cx));
+                        if applied.is_err() {
+                            break;
+                        }
                     }
-                }
-            })
-            .detach();
+                })
+                .detach();
             view
         })
         .expect("failed to open window");

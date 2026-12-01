@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use tern_client::{connect, load_pairing};
-use tern_protocol::{ClientMsg, Event, Request, Response, ServerMsg, Snapshot};
+use tern_protocol::{ClientMsg, EphemeralEvent, Event, Request, Response, ServerMsg, Snapshot};
 
 pub enum Status {
     Connecting,
@@ -22,6 +22,7 @@ pub enum NetEvent {
     Status(Status),
     Snapshot(Snapshot),
     Event(Event),
+    Ephemeral(EphemeralEvent),
 }
 
 /// Outcome of a request: the server's response, or an error message.
@@ -104,7 +105,8 @@ async fn session(
                         let _ = reply.send(result.map_err(|e| e.message)).await;
                     }
                 }
-                ServerMsg::Welcome { .. } | ServerMsg::Ephemeral(_) => {}
+                ServerMsg::Ephemeral(ev) => ui.send(NetEvent::Ephemeral(ev)).await?,
+                ServerMsg::Welcome { .. } => {}
             }
         }
     };
