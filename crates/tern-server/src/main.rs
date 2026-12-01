@@ -1,36 +1,35 @@
-use futures_util::{SinkExt, StreamExt};
-use tern_protocol::{ClientMsg, DEFAULT_ADDR, ServerMsg};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::tungstenite::Message;
+use std::net::SocketAddr;
+
+use anyhow::{Context, Result, bail};
+use tern_server::{Config, Server};
+
+const USAGE: &str = "usage: tern-server [--data-dir DIR] [--addr HOST:PORT]";
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let listener = TcpListener::bind(DEFAULT_ADDR).await?;
-    println!("tern-server listening on ws://{DEFAULT_ADDR}");
-    loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(async move {
-            if let Err(e) = handle(stream).await {
-                eprintln!("connection error: {e}");
+async fn main() -> Result<()> {
+    let mut data_dir =
+        tern_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
+    let mut addr: SocketAddr = tern_protocol::DEFAULT_ADDR.parse()?;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => data_dir = args.next().context(USAGE)?.into(),
+            "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
             }
-        });
+            other => bail!("unknown argument {other}\n{USAGE}"),
+        }
     }
-}
-
-async fn handle(stream: TcpStream) -> anyhow::Result<()> {
-    let mut ws = tokio_tungstenite::accept_async(stream).await?;
-    while let Some(msg) = ws.next().await {
-        let Message::Text(text) = msg? else { continue };
-        let reply = match serde_json::from_str::<ClientMsg>(&text) {
-            Ok(ClientMsg::Ping) => ServerMsg::Pong,
-            // TODO: route to an agent provider (Codex / Claude) and stream deltas back.
-            Ok(ClientMsg::SendPrompt { thread_id, text }) => ServerMsg::AgentDelta {
-                thread_id,
-                text: format!("echo: {text}"),
-            },
-            Err(e) => ServerMsg::Error { message: e.to_string() },
-        };
-        ws.send(Message::text(serde_json::to_string(&reply)?)).await?;
-    }
+    let server = Server::start(Config {
+        data_dir: data_dir.clone(),
+        addr,
+    })
+    .await?;
+    println!("tern-server listening on udp {}", server.local_addr());
+    println!("pairing: {}", data_dir.join("pairing.json").display());
+    tokio::signal::ctrl_c().await?;
+    server.shutdown().await;
     Ok(())
 }

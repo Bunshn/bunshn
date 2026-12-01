@@ -1,0 +1,176 @@
+//! Tern server: QUIC listener, SQLite state, event log with broadcast.
+
+mod identity;
+mod store;
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
+use store::Store;
+use tern_protocol::{
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, close, read_frame, write_frame,
+};
+use tokio::sync::{broadcast::error::RecvError, mpsc};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub addr: SocketAddr,
+}
+
+pub struct Server {
+    endpoint: Endpoint,
+    pairing: Pairing,
+}
+
+impl Server {
+    /// Bind, create the identity and database if needed, write `pairing.json` and start accepting.
+    pub async fn start(config: Config) -> Result<Self> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let id = identity::load_or_create(&config.data_dir)?;
+        let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("tern.db"))?));
+
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![id.cert.clone()], id.key.clone_key())?;
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let server_config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        let endpoint = Endpoint::server(server_config, config.addr)?;
+
+        let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
+        let token = Arc::<str>::from(id.token);
+        let ep = endpoint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let (store, token) = (store.clone(), token.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = serve_connection(incoming, store, token).await {
+                        eprintln!("connection ended: {e:#}");
+                    }
+                });
+            }
+        });
+        Ok(Self { endpoint, pairing })
+    }
+
+    pub fn pairing(&self) -> &Pairing {
+        &self.pairing
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoint.local_addr().expect("bound endpoint")
+    }
+
+    /// Stop accepting and close all connections.
+    pub async fn shutdown(self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+        self.endpoint.wait_idle().await;
+    }
+}
+
+async fn serve_connection(
+    incoming: quinn::Incoming,
+    store: Arc<Mutex<Store>>,
+    token: Arc<str>,
+) -> Result<()> {
+    let conn = incoming.await.context("handshake")?;
+    let (mut send, mut recv) = conn.accept_bi().await.context("accepting stream")?;
+
+    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame::<ClientMsg, _>(&mut recv)).await;
+    let (protocol_version, client_token, last_seq) = match hello {
+        Ok(Ok(ClientMsg::Hello {
+            protocol_version,
+            token,
+            last_seq,
+        })) => (protocol_version, token, last_seq),
+        _ => {
+            conn.close(close::BAD_HELLO.into(), b"expected hello");
+            return Ok(());
+        }
+    };
+    if client_token != *token {
+        conn.close(close::UNAUTHORIZED.into(), b"bad token");
+        return Ok(());
+    }
+    if protocol_version != PROTOCOL_VERSION {
+        conn.close(
+            close::VERSION_MISMATCH.into(),
+            b"unsupported protocol version",
+        );
+        return Ok(());
+    }
+
+    let attach = lock(&store).attach(last_seq)?;
+    eprintln!(
+        "client connected (last_seq={last_seq:?}, {})",
+        if attach.snapshot.is_some() { "snapshot" } else { "replay" }
+    );
+    write_frame(
+        &mut send,
+        &ServerMsg::Welcome {
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            seq: attach.head,
+            snapshot: attach.snapshot,
+        },
+    )
+    .await?;
+    for (seq, event) in attach.replay {
+        write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
+    }
+
+    // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
+    let (req_tx, mut req_rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        while let Ok(msg) = read_frame::<ClientMsg, _>(&mut recv).await {
+            if req_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut live = attach.live;
+    let mut last_sent = attach.head;
+    loop {
+        tokio::select! {
+            msg = req_rx.recv() => {
+                // Reader gone means the client disconnected.
+                let Some(msg) = msg else { return Ok(()) };
+                let ClientMsg::Request { id, req } = msg else {
+                    conn.close(close::BAD_HELLO.into(), b"unexpected hello");
+                    return Ok(());
+                };
+                let store = store.clone();
+                let result = tokio::task::spawn_blocking(move || lock(&store).handle(req)).await?;
+                write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+            }
+            ev = live.recv() => match ev {
+                Ok((seq, event)) if seq > last_sent => {
+                    last_sent = seq;
+                    write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
+                }
+                Ok(_) => {}
+                // Too slow to keep up; the client reconnects and resumes from its last seq.
+                Err(RecvError::Lagged(_)) => {
+                    conn.close(close::LAGGED.into(), b"lagged");
+                    return Ok(());
+                }
+                Err(RecvError::Closed) => return Ok(()),
+            },
+        }
+    }
+}
+
+fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|p| p.into_inner())
+}
