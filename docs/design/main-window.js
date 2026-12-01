@@ -8,17 +8,30 @@ const SB_PROJ = {
   dot: { l: "D", tone: "warning-fg", name: "dotfiles", env: "Local", remote: false },
 }
 const SB_PROV = { claude: "sparkles", codex: "bot", opencode: "code" }
+// noinbox: omitted from Inbox "Recent" (keeps the 900px mock window uncluttered). id/par/origin: thread tree (PLAN §9). def: the project's pinned default thread. quiet: not "recent" (hidden from Inbox/None unless active).
 const SB_THREADS = [ // by recent activity
-  { p: "tern", t: "Fix WS reconnect race", time: "now", st: "work", prov: "claude", wt: 0, br: "main", sel: 1 },
-  { p: "tern", t: "Shell tool approvals", time: "3m", st: "ask", prov: "codex", wt: 1, br: "wt/approvals", pr: ["42", "open"] },
-  { p: "godot", t: "Fix chunk loader stutter", time: "12m", st: "work", prov: "opencode", wt: 0, br: "fix/chunk-loader-stutter", pr: ["118", "open"] },
-  { p: "tern", t: "Composer as Textarea", time: "1h", st: "unread", prov: "claude", wt: 0, br: "main" },
-  { p: "tern", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
-  { p: "tern", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
-  { p: "godot", t: "Prune recent worktrees", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
-  { p: "godot", t: "Enemy AI pathing", time: "3d", st: null, prov: "codex", wt: 1, br: "wt/enemy-ai", pr: ["112", "merged"] },
-  { p: "dot", t: "Add WezTerm config", time: "4d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "ws", p: "tern", t: "Fix WS reconnect race", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
+  { id: "wsfork", par: "ws", origin: "fork", p: "tern", t: "Try exponential backoff", time: "2m", st: "ask", prov: "claude", wt: 0, br: "main", sel: 1 },
+  { id: "approvals", p: "tern", t: "Shell tool approvals", time: "3m", st: "ask", prov: "codex", wt: 1, br: "wt/approvals", pr: ["42", "open"] },
+  { id: "chunk", p: "godot", t: "Fix chunk loader stutter", time: "12m", st: "work", prov: "opencode", wt: 0, br: "fix/chunk-loader-stutter", pr: ["118", "open"] },
+  { id: "dtern", p: "tern", def: 1, t: "tern", time: "20m", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "tests", par: "dtern", origin: "spawn", p: "tern", t: "Write reconnect tests", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
+  { id: "textarea", p: "tern", t: "Composer as Textarea", time: "1h", st: "unread", prov: "claude", wt: 0, br: "main" },
+  { id: "diff", p: "tern", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
+  { id: "bump", p: "tern", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "prune", noinbox: 1, p: "godot", t: "Prune recent worktrees", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "enemy", p: "godot", t: "Enemy AI pathing", time: "3d", st: null, prov: "codex", wt: 1, br: "wt/enemy-ai", pr: ["112", "merged"] },
+  { id: "navmesh", par: "enemy", origin: "agent", p: "godot", t: "Grid navmesh spike", time: "5m", st: "work", prov: "claude", wt: 1, br: "wt/navmesh" },
+  { id: "bench", par: "navmesh", origin: "spawn", p: "godot", t: "Benchmark A*", time: "1h", st: null, prov: "codex", wt: 1, br: "wt/navmesh" },
+  { id: "dgodot", p: "godot", def: 1, quiet: 1, t: "godot-game", time: "6d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "add", p: "dot", t: "Add WezTerm config", time: "4d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "ddot", p: "dot", def: 1, quiet: 1, t: "dotfiles", time: "9d", st: null, prov: "claude", wt: 0, br: "main" },
 ]
+const SB_ORIGIN = { fork: "git-fork", spawn: "split", agent: "bot" }
+const SB_RANK = { ask: 3, work: 2, unread: 1 }
+const sbKids = (t) => SB_THREADS.filter(x => x.par === t.id)
+const sbDesc = (t) => sbKids(t).flatMap(k => [k, ...sbDesc(k)])
+const sbTop = (p) => SB_THREADS.filter(t => t.p === p && !t.par)
 
 function sbRow(parent, P, o) { // generic row: {icon, iconColor, selected, name}
   const r = frame(parent, o.name || "gk:Sidebar/MenuItem", "HORIZONTAL", 8, [0, 8], { h: 28, cross: "CENTER", r: RADIUS.md, fill: o.selected ? P.accent : null })
@@ -36,20 +49,30 @@ function sbEnvChip(parent, P, pr, withIcon) { // tiny muted tag
 
 // o: {lp (left padding), chip: "name" | "env" (project name chip; "env" adds env icon)}
 function sbThread(parent, P, th, o) {
-  const lp = o.lp, W = 240
+  const lp = o.lp, W = o.W || 240, st = o.st !== undefined ? o.st : th.st, nk = o.nkids || 0
   const row = frame(parent, "gk:Sidebar/MenuItem(thread)", "VERTICAL", 1, [5, 8, 5, lp], { h: 44, r: RADIUS.md, fill: th.sel ? P.accent : null }); fill(row, "w")
   const l1 = frame(row, "line1", "HORIZONTAL", 6, 0, { h: 18, cross: "CENTER" }); fill(l1, "w")
   const slot = frame(l1, "status", "HORIZONTAL", 0, 0, { w: 14, h: 14, cross: "CENTER", main: "CENTER" })
-  if (th.st === "work") icon(slot, "loader-circle", 14, P.primary)
-  else if (th.st === "ask") dot(slot, P["warning-fg"], 8, "dot:needs-approval")
-  else if (th.st === "unread") dot(slot, P.primary, 8, "dot:unread")
-  const tw = W - lp - 8 - 14 - 6 - 6 - 24
-  const tt = text(l1, th.t, 13, th.sel || th.st === "unread" ? 500 : 400, P.foreground, { name: "title" })
-  tt.textAutoResize = "NONE"; tt.resize(tw, 18); tt.textTruncation = "ENDING"
+  if (st === "work") icon(slot, "loader-circle", 14, P.primary)
+  else if (st === "ask") dot(slot, P["warning-fg"], 8, "dot:needs-approval")
+  else if (st === "unread") dot(slot, P.primary, 8, "dot:unread")
+  const extra = nk ? (o.collapsed ? 22 + 6 : 0) + 12 + 6 : 0
+  const tag = th.def ? 44 : 0
+  const tw = W - lp - 8 - 14 - 6 - 6 - 6 - 24 - extra - tag
+  const tt = text(l1, th.t, 13, !o.muted && (th.sel || st === "unread") ? 500 : 400, o.muted ? P["muted-fg"] : P.foreground, { name: "title" })
+  if (th.def) {
+    const g = frame(l1, "gk:Badge(default)", "HORIZONTAL", 0, [0, 4], { h: 15, cross: "CENTER", stroke: P.input, r: 3 })
+    text(g, "default", 10, 500, P["muted-fg"], { lh: 13 })
+  } else { tt.textAutoResize = "NONE"; tt.resize(tw, 18); tt.textTruncation = "ENDING" }
   spacer(l1)
+  if (nk) {
+    if (o.collapsed) { const pill = frame(l1, "gk:Badge(children)", "HORIZONTAL", 0, [0, 5], { h: 16, cross: "CENTER", main: "CENTER", r: 8, fill: th.sel ? P.input : P.accent }); text(pill, String(nk), 10.5, 500, P["muted-fg"], { lh: 14 }) }
+    icon(l1, o.collapsed ? "chevron-right" : "chevron-down", 12, P["muted-fg"]).name = "chevron"
+  }
   text(l1, th.time, 11, 400, P["muted-fg"], { w: 24, align: "RIGHT", name: "time", lh: 16 })
   const avail = W - lp - 8 - 20
   const l2 = frame(row, "line2", "HORIZONTAL", 5, [0, 0, 0, 20], { h: 16, cross: "CENTER" }); fill(l2, "w")
+  if (th.origin) icon(l2, SB_ORIGIN[th.origin], 11, P["muted-fg"]).name = "icon:origin(" + th.origin + ")"
   icon(l2, SB_PROV[th.prov], 11, P["muted-fg"]).name = "icon:provider"
   const pr = SB_PROJ[th.p]
   if (o.chip) {
@@ -58,8 +81,8 @@ function sbThread(parent, P, th, o) {
     text(c, pr.name, 10, 500, P["muted-fg"], { lh: 13 })
   }
   const bg = frame(l2, "branch", "HORIZONTAL", 3, 0, { cross: "CENTER" })
-  icon(bg, th.wt ? "folder-git-2" : "git-branch", 11, P["muted-fg"])
-  const bt = text(bg, th.br, 11, 400, P["muted-fg"], { lh: 14 })
+  icon(bg, th.def ? "pin" : th.wt ? "folder-git-2" : "git-branch", 11, P["muted-fg"])
+  const bt = text(bg, th.def ? "project chat" : th.br, 11, 400, P["muted-fg"], { lh: 14 })
   let prT = null
   if (th.pr) {
     const merged = th.pr[1] === "merged", col = merged ? P.primary : P["success-fg"]
@@ -73,6 +96,23 @@ function sbThread(parent, P, th, o) {
   const bw = Math.min(bt.width, Math.max(24, room()))
   if (bw < bt.width) { bt.textAutoResize = "NONE"; bt.resize(bw, 14); bt.textTruncation = "ENDING" }
   return row
+}
+
+// Thread + its children under a depth guide. o: {lp, W, chip, collapse (Set of ids), inc (fn: child shown), ctx (fn: muted)}
+function sbTree(parent, P, th, o) {
+  const kids = sbKids(th).filter(k => !o.inc || o.inc(k))
+  const col = o.collapse && o.collapse.has(th.id)
+  let st = th.st
+  if (col) for (const d of sbDesc(th)) if ((SB_RANK[d.st] || 0) > (SB_RANK[st] || 0)) st = d.st // roll up most urgent
+  const n = col ? sbDesc(th).length : 0
+  sbThread(parent, P, th, { lp: o.lp, W: o.W, chip: o.chip, muted: o.ctx && o.ctx(th), st, collapsed: col, nkids: kids.length ? (col ? n : 1) : 0 })
+  if (!kids.length || col) return
+  const W = o.W || 240, gx = o.lp + 7, G = gx + 1
+  const wrap = frame(parent, "gk:Tree/Item(children)", "HORIZONTAL", 0, 0, {}); fill(wrap, "w")
+  const gw = frame(wrap, "guide", "HORIZONTAL", 0, [0, 0, 0, gx], { w: G }); gw.layoutAlign = "STRETCH"
+  const gl = rect(gw, "gk:Separator(depth guide)", 1, 1, P.border); gl.layoutAlign = "STRETCH"
+  const cc = frame(wrap, "children", "VERTICAL", 1, 0, {}); fill(cc, "w")
+  for (const k of kids) sbTree(cc, P, k, { ...o, lp: 8, W: W - G, chip: null })
 }
 
 function sbProject(parent, P, k, open, cnt, o = {}) { // project header row
@@ -124,28 +164,40 @@ function sidebar(body, P, mode = "inbox") {
     const t = text(c, s, 10, o.active ? 600 : 500, o.active ? P.foreground : P["muted-fg"], { lh: 14 })
     t.setRangeFills(label.length + 1, s.length, [solid(P["muted-fg"])])
   }
-  chip("All", "All", 22, { active: 1 }); chip("Working", "Working", 2, { lead: "spin" }); chip("Needs you", "Needs you", 1, { lead: "dot" }); chip("Settled", "Settled", 14)
+  chip("All", "All", 26, { active: 1 }); chip("Working", "Working", 4, { lead: "spin" }); chip("Needs you", "Needs you", 2, { lead: "dot" }); chip("Settled", "Settled", 14)
   const sec = frame(sb, "gk:Sidebar/Content", "VERTICAL", 1, [4, 8], {}); fill(sec, "w")
   const list = frame(sec, "gk:VirtualList(threads)", "VERTICAL", 1, 0, {}); fill(list, "w")
-  const TH = (pred) => SB_THREADS.filter(pred)
+  const cnt = (p) => SB_THREADS.filter(t => t.p === p).length
+  const roots = (p) => [...sbTop(p).filter(t => t.def), ...sbTop(p).filter(t => !t.def)] // default thread pinned first
+  const collapse = new Set(["enemy"])
   if (mode === "projects") {
-    sbProject(list, P, "tern", true, 5); for (const t of TH(t => t.p === "tern")) sbThread(list, P, t, { lp: 20 })
-    sbProject(list, P, "godot", true, 3); for (const t of TH(t => t.p === "godot")) sbThread(list, P, t, { lp: 20 })
-    sbProject(list, P, "dot", false, 1)
+    sbProject(list, P, "tern", true, cnt("tern")); for (const t of roots("tern")) sbTree(list, P, t, { lp: 20, collapse: new Set() })
+    sbProject(list, P, "godot", true, cnt("godot")); for (const t of roots("godot")) sbTree(list, P, t, { lp: 20, collapse })
+    sbProject(list, P, "dot", false, cnt("dot"))
   } else if (mode === "environment") {
-    sbEnv(list, P, "Local", false, 6)
-    sbProject(list, P, "tern", true, 5, { noEnv: 1, lp: 16 }); for (const t of TH(t => t.p === "tern")) sbThread(list, P, t, { lp: 28 })
-    sbProject(list, P, "dot", false, 1, { noEnv: 1, lp: 16 })
+    sbEnv(list, P, "Local", false, cnt("tern") + cnt("dot"))
+    sbProject(list, P, "tern", true, cnt("tern"), { noEnv: 1, lp: 16 }); for (const t of roots("tern")) sbTree(list, P, t, { lp: 28 })
+    sbProject(list, P, "dot", false, cnt("dot"), { noEnv: 1, lp: 16 })
     rect(list, "gap", 1, 6, null)
-    sbEnv(list, P, "devbox", true, 3)
-    sbProject(list, P, "godot", true, 3, { noEnv: 1, lp: 16 }); for (const t of TH(t => t.p === "godot")) sbThread(list, P, t, { lp: 28 })
+    sbEnv(list, P, "devbox", true, cnt("godot"))
+    sbProject(list, P, "godot", true, cnt("godot"), { noEnv: 1, lp: 16 }); for (const t of roots("godot")) sbTree(list, P, t, { lp: 28, collapse })
   } else if (mode === "inbox") {
-    const grp = (label, dc, pred) => { const ts = TH(pred); sbLabel(list, P, label, { dot: dc, count: ts.length }); for (const t of ts) sbThread(list, P, t, { lp: 8, chip: "name" }); rect(list, "gap", 1, 6, null) }
-    grp("Needs you", P["warning-fg"], t => t.st === "ask")
-    grp("Working", P.primary, t => t.st === "work")
-    grp("Recent", null, t => t.st !== "ask" && t.st !== "work")
+    // a section shows threads matching pred; ancestors of a match are pulled in (muted) for context; a thread is listed once per section
+    const act = (t) => t.st === "ask" || t.st === "work"
+    const grp = (label, dc, pred, rootsPred) => {
+      const has = (t) => pred(t) || sbKids(t).some(has)
+      const rs = SB_THREADS.filter(t => !t.par && rootsPred(t))
+      const shown = (t) => (pred(t) ? 1 : 0) + sbKids(t).filter(has).reduce((n, k) => n + shown(k), 0)
+      const total = rs.reduce((n, t) => n + shown(t), 0)
+      sbLabel(list, P, label, { dot: dc, count: total })
+      for (const t of rs) sbTree(list, P, t, { lp: 8, chip: "name", inc: has, ctx: x => !act(x) })
+      rect(list, "gap", 1, 6, null)
+    }
+    grp("Needs you", P["warning-fg"], t => t.st === "ask", t => t.st === "ask" || sbDesc(t).some(d => d.st === "ask"))
+    grp("Working", P.primary, t => t.st === "work", t => t.st === "work" || sbDesc(t).some(d => d.st === "work"))
+    grp("Recent", null, t => !act(t) && !t.quiet && !t.noinbox && !sbDesc(t).some(act), t => !act(t) && !t.quiet && !t.noinbox && !sbDesc(t).some(act))
   } else {
-    for (const t of SB_THREADS) sbThread(list, P, t, { lp: 8, chip: "env" })
+    for (const t of SB_THREADS.filter(t => !t.par && !t.quiet)) sbTree(list, P, t, { lp: 8, chip: "env" })
   }
   spacer(sb)
   divider(sb, P)
@@ -209,11 +261,14 @@ function composer(col, P) {
 
 function timeline(col, P) {
   const sc = frame(col, "gk:MessageScroller", "VERTICAL", 0, [20, 0], { cross: "CENTER", clip: true }); fill(sc, "w"); fill(sc, "h")
-  const vl = frame(sc, "gk:VirtualList(messages)", "VERTICAL", 18, 0, { w: LAYOUT.chatMax })
+  const vl = frame(sc, "gk:VirtualList(messages)", "VERTICAL", 14, 0, { w: LAYOUT.chatMax })
   // user bubble
   const ur = frame(vl, "user message", "HORIZONTAL", 0, 0, { main: "MAX" }); fill(ur, "w")
   const bub = frame(ur, "gk:Bubble", "HORIZONTAL", 0, [10, 14], { fill: P["message-surface"], r: 16 })
   text(bub, "The WS client sometimes drops the first frame after a reconnect. Can you find the race and fix it?", 14, 400, P.foreground, { w: 420 })
+  // fork marker (this thread is a fork of the main WS thread)
+  const fm = frame(vl, "fork marker", "HORIZONTAL", 6, 0, { h: 18, cross: "CENTER" }); fill(fm, "w")
+  icon(fm, "git-fork", 12, P["muted-fg"]); text(fm, "Forked from “Fix reconnect race…” at message 3", 12, 400, P["muted-fg"], { lh: 16 })
   // work log
   const wl = frame(vl, "gk:Collapsible(work log)", "VERTICAL", 2, 0, {}); fill(wl, "w")
   const wh = frame(wl, "gk:Collapsible/Trigger", "HORIZONTAL", 6, 0, { h: 22, cross: "CENTER" })
@@ -246,7 +301,11 @@ function timeline(col, P) {
 
 function header(col, P) {
   const h = frame(col, "gk:Toolbar(chat header)", "HORIZONTAL", 8, [0, 16], { h: LAYOUT.topbar, cross: "CENTER" }); fill(h, "w")
-  text(h, "Fix reconnect race in WS client", 14, 600, P.foreground)
+  const bc = frame(h, "gk:Breadcrumb", "HORIZONTAL", 8, 0, { cross: "CENTER" }) // child thread: parent › this thread
+  text(bc, "Fix reconnect race in WS client", 14, 500, P["muted-fg"], { name: "gk:Breadcrumb/Item(parent)" })
+  text(bc, "›", 14, 400, P["muted-fg"], { name: "gk:Breadcrumb/Separator" })
+  icon(bc, "git-fork", 14, P.foreground).name = "icon:origin(fork)"
+  text(bc, "Try exponential backoff", 14, 600, P.foreground, { name: "gk:Breadcrumb/Page" })
   const chip = (ic, label, nm) => { const c = frame(h, nm, "HORIZONTAL", 4, [0, 7], { h: 22, cross: "CENTER", stroke: P.border, r: RADIUS.md }); icon(c, ic, 12, P["muted-fg"]); text(c, label, 12, 500, P["muted-fg"]) }
   chip("folder-git-2", "tern", "gk:Badge(project)"); chip("git-branch", "main", "gk:Badge(branch)")
   spacer(h)
