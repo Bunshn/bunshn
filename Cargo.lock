@@ -6898,6 +6898,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.11.3",
+ "smol",
  "tern-protocol",
 ]
 
