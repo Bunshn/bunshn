@@ -1020,6 +1020,10 @@ impl Render for TernApp {
                 if app.renaming {
                     app.renaming = false;
                     cx.notify();
+                } else if app.searching {
+                    app.searching = false;
+                    app.search.update(cx, |i, cx| i.set_value("", window, cx));
+                    cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
                 } else if app.view == View::Settings {
@@ -1028,7 +1032,6 @@ impl Render for TernApp {
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone()) {
                     app.answer(id, ApprovalDecision::Deny, cx);
                 }
-                let _ = window;
             }))
             .child(div().flex_1().min_h_0().child(content))
             .child(status_bar)
