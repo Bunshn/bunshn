@@ -6,7 +6,7 @@ use gpui_kit::component::{
     text::{TextView, TextViewStyle},
 };
 use gpui_kit::*;
-use tern_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline};
+use tern_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline, TurnInfo};
 
 use crate::TernApp;
 use crate::sidebar::icon;
@@ -330,6 +330,11 @@ impl TernApp {
         let mut children: Vec<AnyElement> = Vec::new();
         let plan = self.tl.plan.as_ref().filter(|p| !p.is_empty());
         let mut plan_done = false;
+        // Turn bookkeeping: the k-th user message belongs to the k-th turn. Children added while
+        // a reverted turn was current are muted.
+        let mut user_n = 0usize;
+        let mut cur: Option<&TurnInfo> = None;
+        let mut muted: Vec<bool> = Vec::new();
         let mut ix = 0;
         while ix < items.len() {
             if let Some(p) = plan
@@ -349,25 +354,26 @@ impl TernApp {
                 children.push(self.render_work_group(start..ix, &root, cx));
                 continue;
             }
+            if matches!(
+                items[ix],
+                Item::Msg {
+                    role: Role::User,
+                    ..
+                }
+            ) {
+                if let Some(t) = cur.filter(|t| t.finished_at.is_some() && t.files_changed > 0) {
+                    children.push(self.render_changed_row(t, cx));
+                }
+                muted.resize(children.len(), cur.is_some_and(|t| t.reverted));
+                cur = self.turns.get(user_n);
+                user_n += 1;
+            }
             children.push(match &items[ix] {
                 Item::Msg {
                     role: Role::User,
                     text,
                     ..
-                } => div()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .max_w(relative(0.85))
-                            .px(px(14.))
-                            .py(px(10.))
-                            .rounded(px(16.))
-                            .bg(pal.message_surface)
-                            .text_size(px(14.))
-                            .child(text.clone()),
-                    )
-                    .into_any_element(),
+                } => self.render_user_msg(ix, text, cur, cx),
                 Item::Msg {
                     role: Role::System,
                     text,
@@ -400,6 +406,10 @@ impl TernApp {
         {
             children.push(self.render_plan(p, cx));
         }
+        if let Some(t) = cur.filter(|t| t.finished_at.is_some() && t.files_changed > 0) {
+            children.push(self.render_changed_row(t, cx));
+        }
+        muted.resize(children.len(), cur.is_some_and(|t| t.reverted));
         if working {
             let secs = self
                 .tl
@@ -438,6 +448,17 @@ impl TernApp {
         if children.is_empty() && !self.loading {
             return self.render_empty(cx);
         }
+        let children: Vec<AnyElement> = children
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if muted.get(i).copied().unwrap_or(false) {
+                    div().opacity(0.5).child(c).into_any_element()
+                } else {
+                    c
+                }
+            })
+            .collect();
         div()
             .id("timeline")
             .flex()

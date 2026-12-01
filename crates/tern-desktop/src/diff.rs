@@ -1,0 +1,1067 @@
+//! Diff panel (right dock), turn list, per-file revert and rewind, plus the pieces the timeline
+//! and the details panel show about a turn's changes.
+
+use std::collections::HashSet;
+
+use gpui_kit::component::{
+    Disableable as _, Selectable as _, Sizable as _, Size, WindowExt as _,
+    button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
+    searchable_list::SearchableVec,
+    select::Select,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tern_protocol::{
+    DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId, ThreadStatus,
+    TurnId, TurnInfo,
+};
+
+use crate::TernApp;
+use crate::composer::Opt;
+use crate::keymap::{Cmd, hint};
+use crate::sidebar::icon;
+use crate::theme::{self, layout, palette};
+
+/// What the diff panel shows and has fetched.
+pub struct DiffPanel {
+    pub open: bool,
+    /// "All changes" instead of "This turn".
+    pub all: bool,
+    /// A turn picked by hand (or from the timeline); `None` follows the latest live turn.
+    pub picked: Option<TurnId>,
+    pub files: Vec<FileDiff>,
+    /// The scope `files` was fetched for; used by revert.
+    pub scope: Option<DiffScope>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected: usize,
+    /// Paths of collapsed file sections.
+    pub collapsed: HashSet<String>,
+    /// Files restored since the panel was last re-scoped.
+    pub reverted: HashSet<String>,
+    pub scroll: ScrollHandle,
+    /// Bumped per fetch so a stale reply is dropped.
+    generation: u64,
+}
+
+impl DiffPanel {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            all: false,
+            picked: None,
+            files: Vec::new(),
+            scope: None,
+            loading: false,
+            error: None,
+            selected: 0,
+            collapsed: HashSet::new(),
+            reverted: HashSet::new(),
+            scroll: ScrollHandle::new(),
+            generation: 0,
+        }
+    }
+
+    /// Forget everything fetched (a different thread was opened).
+    pub fn reset(&mut self) {
+        let open = self.open;
+        *self = Self::new();
+        self.open = open;
+    }
+}
+
+/// The latest turn's changes, for the details panel (hunks dropped).
+pub struct Latest {
+    pub thread_id: ThreadId,
+    pub turn: TurnInfo,
+    pub files: Vec<FileDiff>,
+}
+
+fn turn_label(turns: &[TurnInfo], id: &TurnId) -> Option<String> {
+    turns
+        .iter()
+        .position(|t| &t.turn_id == id)
+        .map(|i| format!("Turn {}", i + 1))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn status_letter(s: FileStatus) -> &'static str {
+    match s {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed => "R",
+    }
+}
+
+fn shown_path(f: &FileDiff) -> String {
+    match &f.old_path {
+        Some(old) if f.status == FileStatus::Renamed => format!("{old} → {}", f.path),
+        _ => f.path.clone(),
+    }
+}
+
+fn reverted_tag(pal: &theme::Palette) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(pal.input)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.muted_fg)
+        .child("Reverted")
+}
+
+fn counts(pal: &theme::Palette, add: u32, del: u32, size: f32) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .font_family(theme::MONO)
+        .text_size(px(size))
+        .child(div().text_color(pal.success_fg).child(format!("+{add}")))
+        .child(
+            div()
+                .text_color(pal.error_fg)
+                .child(format!("\u{2212}{del}")),
+        )
+}
+
+fn badge(pal: &theme::Palette, s: FileStatus) -> Div {
+    let tone = match s {
+        FileStatus::Added => pal.success_fg,
+        FileStatus::Modified => pal.primary,
+        FileStatus::Deleted => pal.error_fg,
+        FileStatus::Renamed => pal.warning_fg,
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .rounded(px(9.))
+        .bg(tone.opacity(0.18))
+        .text_color(tone)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(status_letter(s))
+}
+
+impl TernApp {
+    // ---- turns ------------------------------------------------------------------------------
+
+    /// The turn "This turn" shows: the picked one, else the latest live turn with a checkpoint.
+    pub(crate) fn diff_turn(&self) -> Option<&TurnInfo> {
+        match &self.diff.picked {
+            Some(id) => self.turns.iter().find(|t| &t.turn_id == id),
+            None => self
+                .turns
+                .iter()
+                .rev()
+                .find(|t| t.has_checkpoint && !t.reverted),
+        }
+    }
+
+    fn diff_scope(&self) -> Option<DiffScope> {
+        if self.diff.all {
+            self.turns
+                .iter()
+                .any(|t| t.has_checkpoint && !t.reverted)
+                .then_some(DiffScope::Thread)
+        } else {
+            self.diff_turn()
+                .filter(|t| t.has_checkpoint)
+                .map(|t| DiffScope::Turn(t.turn_id.clone()))
+        }
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.selected_thread()
+            .is_some_and(|t| t.status == ThreadStatus::Idle)
+    }
+
+    /// Fetch the selected thread's turns, then refresh whatever depends on them.
+    pub(crate) fn fetch_turns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.request_in(
+            Request::GetTurns {
+                thread_id: id.clone(),
+            },
+            window,
+            cx,
+            move |app, reply, window, cx| {
+                if app.selected.as_ref() != Some(&id) {
+                    return;
+                }
+                if let Some(Ok(Response::Turns(t))) = reply {
+                    app.turns = t;
+                    app.sync_turn_sel(window, cx);
+                    app.refresh_diff(cx);
+                    app.refresh_latest(cx);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Fill the turn select with the turns that have a checkpoint.
+    pub(crate) fn sync_turn_sel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<Opt> = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.has_checkpoint)
+            .map(|(i, _)| Opt::new(format!("Turn {}", i + 1)))
+            .collect();
+        let cur = self
+            .diff_turn()
+            .and_then(|t| turn_label(&self.turns, &t.turn_id))
+            .map(SharedString::from);
+        self.turn_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            if let Some(c) = &cur {
+                s.set_selected_value(c, window, cx);
+            }
+        });
+    }
+
+    /// A turn picked in the select, by its "Turn N" label.
+    pub(crate) fn pick_turn(&mut self, label: &str, cx: &mut Context<Self>) {
+        let ix = label
+            .strip_prefix("Turn ")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1));
+        if let Some(t) = ix.and_then(|i| self.turns.get(i)) {
+            self.diff.picked = Some(t.turn_id.clone());
+            self.diff.all = false;
+            self.diff.reverted.clear();
+            self.refresh_diff(cx);
+            cx.notify();
+        }
+    }
+
+    // ---- the panel --------------------------------------------------------------------------
+
+    pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff.open = !self.diff.open;
+        if self.diff.open {
+            self.sync_turn_sel(window, cx);
+            self.refresh_diff(cx);
+        }
+        cx.notify();
+    }
+
+    /// Open the panel on one turn ("View diff" in the timeline).
+    pub(crate) fn open_diff_turn(
+        &mut self,
+        turn: Option<TurnId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff.open = true;
+        self.diff.all = false;
+        self.diff.reverted.clear();
+        self.diff.picked = turn;
+        self.sync_turn_sel(window, cx);
+        self.refresh_diff(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_diff_all(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.diff.all != all {
+            self.diff.all = all;
+            self.diff.reverted.clear();
+            self.refresh_diff(cx);
+            cx.notify();
+        }
+    }
+
+    /// Fetch the diff of the current scope (no-op while the panel is closed).
+    pub(crate) fn refresh_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.diff.open {
+            return;
+        }
+        let Some(thread_id) = self.selected.clone() else {
+            return;
+        };
+        self.diff.generation += 1;
+        let generation = self.diff.generation;
+        let Some(scope) = self.diff_scope() else {
+            self.diff.files.clear();
+            self.diff.scope = None;
+            self.diff.loading = false;
+            self.diff.error = None;
+            return;
+        };
+        self.diff.loading = true;
+        self.request(
+            Request::GetDiff {
+                thread_id: thread_id.clone(),
+                scope: scope.clone(),
+            },
+            cx,
+            move |app, reply, cx| {
+                if app.diff.generation != generation || app.selected.as_ref() != Some(&thread_id) {
+                    return;
+                }
+                app.diff.loading = false;
+                match reply {
+                    Some(Ok(Response::Diff(files))) => {
+                        app.diff.selected = app.diff.selected.min(files.len().saturating_sub(1));
+                        app.diff.files = files;
+                        app.diff.scope = Some(scope);
+                        app.diff.error = None;
+                    }
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => {
+                        app.diff.files.clear();
+                        app.diff.error = Some(e);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Keep the details panel's "Changes this turn" block current.
+    pub(crate) fn refresh_latest(&mut self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.selected.clone() else {
+            return;
+        };
+        let turn = self
+            .turns
+            .last()
+            .filter(|t| t.has_checkpoint && !t.reverted && t.files_changed > 0)
+            .cloned();
+        let Some(turn) = turn else {
+            self.latest = None;
+            return;
+        };
+        if !self.settings.details_open {
+            return;
+        }
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|l| l.thread_id == thread_id && l.turn == turn)
+        {
+            return;
+        }
+        self.request(
+            Request::GetDiff {
+                thread_id: thread_id.clone(),
+                scope: DiffScope::Turn(turn.turn_id.clone()),
+            },
+            cx,
+            move |app, reply, cx| {
+                if app.selected.as_ref() != Some(&thread_id) {
+                    return;
+                }
+                if let Some(Ok(Response::Diff(mut files))) = reply {
+                    for f in &mut files {
+                        f.hunks.clear();
+                    }
+                    app.latest = Some(Latest {
+                        thread_id,
+                        turn,
+                        files,
+                    });
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Restore the selected file (both paths of a rename), one request at a time.
+    fn revert_selected(&mut self, cx: &mut Context<Self>) {
+        let (Some(f), Some(scope), Some(thread_id)) = (
+            self.diff.files.get(self.diff.selected),
+            self.diff.scope.clone(),
+            self.selected.clone(),
+        ) else {
+            return;
+        };
+        let mut paths = vec![f.path.clone()];
+        paths.extend(f.old_path.clone());
+        self.revert_paths(thread_id, scope, paths, cx);
+    }
+
+    fn revert_paths(
+        &mut self,
+        thread_id: ThreadId,
+        scope: DiffScope,
+        mut paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.pop() else {
+            return;
+        };
+        self.request(
+            Request::RevertFile {
+                thread_id: thread_id.clone(),
+                scope: scope.clone(),
+                path,
+            },
+            cx,
+            move |app, reply, cx| match reply {
+                Some(Ok(_)) => app.revert_paths(thread_id, scope, paths, cx),
+                Some(Err(e)) => {
+                    app.error = Some(e);
+                    cx.notify();
+                }
+                None => {}
+            },
+        );
+    }
+
+    /// Ask before rewinding. With `edit`, the prompt goes into the composer afterwards.
+    pub(crate) fn confirm_rewind(
+        &mut self,
+        turn_id: TurnId,
+        edit: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, turn_id, edit) = (app.clone(), turn_id.clone(), edit.clone());
+            alert
+                .title("Rewind workspace to before this turn?")
+                .description(
+                    "Files changed in this and later turns are restored. The conversation continues.",
+                )
+                .confirm()
+                .ok_text("Rewind")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    let (turn_id, edit) = (turn_id.clone(), edit.clone());
+                    app.update(cx, |app, cx| app.rewind(turn_id, edit, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn rewind(
+        &mut self,
+        turn_id: TurnId,
+        edit: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread_id) = self.selected.clone() else {
+            return;
+        };
+        self.request_in(
+            Request::RewindToTurn { thread_id, turn_id },
+            window,
+            cx,
+            move |app, reply, window, cx| {
+                match reply {
+                    Some(Err(e)) => app.error = Some(e),
+                    Some(Ok(_)) => {
+                        if let Some(text) = edit {
+                            app.input.update(cx, |i, cx| {
+                                i.set_value(text, window, cx);
+                                i.focus(window, cx);
+                            });
+                        }
+                    }
+                    None => {}
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    // ---- rendering --------------------------------------------------------------------------
+
+    pub(crate) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let app = cx.entity();
+        let all = self.diff.all;
+        let live_turns = self.turns.iter().filter(|t| t.has_checkpoint).count();
+        let seg = ButtonGroup::new("diff-scope")
+            .small()
+            .child(Button::new("scope-turn").label("This turn").selected(!all))
+            .child(Button::new("scope-all").label("All changes").selected(all))
+            .on_click({
+                let app = app.clone();
+                move |ix, _, cx| {
+                    let all = ix.contains(&1);
+                    app.update(cx, |a, cx| a.set_diff_all(all, cx));
+                }
+            });
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .h(px(layout::TOPBAR))
+            .px_4()
+            .border_b_1()
+            .border_color(pal.border)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Changes"),
+            )
+            .child(seg)
+            .when(!all && live_turns > 1, |d| {
+                d.child(
+                    div()
+                        .w(px(104.))
+                        .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("diff-unified")
+                    .icon(icon("rows-3"))
+                    .ghost()
+                    .selected(true)
+                    .tooltip("Unified view"),
+            )
+            .child(
+                div()
+                    .id("diff-split")
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Split view (coming soon)")
+                            .build(window, cx)
+                    })
+                    .child(
+                        Button::new("diff-split-btn")
+                            .icon(icon("columns-2"))
+                            .ghost()
+                            .disabled(true),
+                    ),
+            )
+            .child(
+                Button::new("diff-collapse")
+                    .icon(icon("chevrons-down-up"))
+                    .ghost()
+                    .tooltip("Collapse all")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        let paths: Vec<String> =
+                            app.diff.files.iter().map(|f| f.path.clone()).collect();
+                        let all_closed = paths.iter().all(|p| app.diff.collapsed.contains(p));
+                        if all_closed {
+                            app.diff.collapsed.clear();
+                        } else {
+                            app.diff.collapsed.extend(paths);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("diff-close")
+                    .icon(icon("x"))
+                    .ghost()
+                    .tooltip(format!(
+                        "Close ({})",
+                        hint(Cmd::ToggleDiff).unwrap_or_default()
+                    ))
+                    .on_click(cx.listener(|app, _, window, cx| app.toggle_diff(window, cx))),
+            );
+
+        let body: AnyElement = if self.diff.files.is_empty() {
+            self.render_diff_empty(&pal)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_file_list(&pal, cx))
+                .child(self.render_sections(&pal, cx))
+                .into_any_element()
+        };
+
+        let viewed = self.diff_turn();
+        let can_revert = self.idle()
+            && self
+                .diff
+                .files
+                .get(self.diff.selected)
+                .is_some_and(|f| !self.diff.reverted.contains(&f.path));
+        let can_rewind =
+            self.idle() && !all && viewed.is_some_and(|t| t.has_checkpoint && !t.reverted);
+        let rewind_turn = viewed.map(|t| t.turn_id.clone());
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .h(px(52.))
+            .px_4()
+            .border_t_1()
+            .border_color(pal.border)
+            .child(div().text_size(px(12.)).text_color(pal.muted_fg).child(
+                if self.diff.files.is_empty() {
+                    "0 files".to_owned()
+                } else {
+                    format!(
+                        "{} of {} files",
+                        self.diff.selected + 1,
+                        self.diff.files.len()
+                    )
+                },
+            ))
+            .child(div().flex_1())
+            .child(
+                Button::new("revert-file")
+                    .outline()
+                    .icon(icon("undo-2"))
+                    .label("Revert file")
+                    .disabled(!can_revert)
+                    .on_click(cx.listener(|app, _, _, cx| app.revert_selected(cx))),
+            )
+            .when(!all, |d| {
+                d.child(
+                    Button::new("rewind-turn")
+                        .outline()
+                        .icon(icon("rotate-ccw"))
+                        .label("Rewind to this turn")
+                        .disabled(!can_rewind)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(id) = rewind_turn.clone() {
+                                app.confirm_rewind(id, None, window, cx);
+                            }
+                        })),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(pal.background)
+            .child(header)
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_diff_empty(&self, pal: &theme::Palette) -> AnyElement {
+        let (glyph, text) = if self.diff.loading {
+            ("loader", "Loading…".to_owned())
+        } else if let Some(e) = &self.diff.error {
+            ("circle-alert", e.clone())
+        } else if self.diff.all {
+            ("file-diff", "No changes yet".to_owned())
+        } else if let Some(t) = self.diff_turn() {
+            if t.has_checkpoint {
+                ("file-diff", "No changes in this turn".to_owned())
+            } else {
+                (
+                    "triangle-alert",
+                    "Checkpoints unavailable for this turn".to_owned(),
+                )
+            }
+        } else if self.turns.last().is_some_and(|t| !t.has_checkpoint) {
+            (
+                "triangle-alert",
+                "Checkpoints unavailable for this turn".to_owned(),
+            )
+        } else if self.turns.is_empty() {
+            ("file-diff", "No changes yet".to_owned())
+        } else {
+            ("file-diff", "No changes in this turn".to_owned())
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .text_color(pal.muted_fg)
+            .child(icon(glyph).with_size(Size::Size(px(24.))))
+            .child(div().text_size(px(13.)).child(text))
+            .into_any_element()
+    }
+
+    fn render_file_list(&self, pal: &theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.diff.files.iter().enumerate().map(|(i, f)| {
+            let selected = i == self.diff.selected;
+            div()
+                .id(("diff-file", i))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_none()
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .when(selected, |d| d.bg(pal.accent.opacity(0.7)))
+                .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.diff.selected = i;
+                    // Open the section if it was collapsed, then bring it into view.
+                    if let Some(f) = app.diff.files.get(i) {
+                        app.diff.collapsed.remove(&f.path);
+                    }
+                    app.diff.scroll.scroll_to_item(i);
+                    cx.notify();
+                }))
+                .child(
+                    icon("file-diff")
+                        .with_size(Size::Size(px(14.)))
+                        .text_color(pal.muted_fg),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO)
+                        .child(shown_path(f)),
+                )
+                .when(self.diff.reverted.contains(&f.path), |d| {
+                    d.child(reverted_tag(pal))
+                })
+                .child(counts(pal, f.additions, f.deletions, 12.))
+                .child(badge(pal, f.status))
+        });
+        div()
+            .id("diff-files")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .p(px(8.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(pal.border)
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_sections(&self, pal: &theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        let sections = self.diff.files.iter().enumerate().map(|(i, f)| {
+            let open = !self.diff.collapsed.contains(&f.path);
+            let path = f.path.clone();
+            let header = div()
+                .id(("diff-sec", i))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(40.))
+                .px_4()
+                .cursor_pointer()
+                .bg(pal.background)
+                .border_b_1()
+                .border_color(pal.border)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.diff.selected = i;
+                    if !app.diff.collapsed.remove(&path) {
+                        app.diff.collapsed.insert(path.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    icon(if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    })
+                    .with_size(Size::Size(px(14.)))
+                    .text_color(pal.muted_fg),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO)
+                        .text_size(px(12.5))
+                        .child(shown_path(f)),
+                )
+                .child(badge(pal, f.status))
+                .when(self.diff.reverted.contains(&f.path), |d| {
+                    d.child(reverted_tag(pal))
+                })
+                .child(div().flex_1())
+                .child(counts(pal, f.additions, f.deletions, 12.));
+            let note = |text: &str| {
+                div()
+                    .px_4()
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(pal.muted_fg)
+                    .child(text.to_owned())
+            };
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .child(header)
+                .when(open, |d| {
+                    d.when(f.binary, |d| d.child(note("Binary file")))
+                        .children(f.hunks.iter().map(|h| self.render_hunk(h, pal)))
+                        .when(f.truncated, |d| d.child(note("Diff truncated")))
+                })
+        });
+        div()
+            .id("diff-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.diff.scroll)
+            .children(sections)
+            .into_any_element()
+    }
+
+    fn render_hunk(&self, h: &tern_protocol::Hunk, pal: &theme::Palette) -> Div {
+        let gutter = |n: Option<u32>, bg: Option<Hsla>| {
+            div()
+                .flex_none()
+                .w(px(48.))
+                .pr(px(8.))
+                .text_right()
+                .text_color(pal.muted_fg)
+                .when_some(bg, |d, bg| d.bg(bg))
+                .child(n.map(|n| n.to_string()).unwrap_or_default())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .font_family(theme::MONO)
+            .text_size(px(12.5))
+            .child(
+                div()
+                    .px_4()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .bg(pal.code_bg)
+                    .text_color(pal.muted_fg)
+                    .child(h.header.clone()),
+            )
+            .children(h.lines.iter().map(|l| {
+                let (tint, mark, mark_color) = match l.kind {
+                    DiffLineKind::Add => (Some(pal.success), "+", pal.success_fg),
+                    DiffLineKind::Del => (Some(pal.error), "\u{2212}", pal.error_fg),
+                    DiffLineKind::Context => (None, " ", pal.muted_fg),
+                };
+                let text = l.text.replace('\t', "    ");
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(20.))
+                    .items_center()
+                    .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
+                    .child(gutter(l.old_line, tint.map(|c| c.opacity(0.1))))
+                    .child(gutter(l.new_line, tint.map(|c| c.opacity(0.1))))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(20.))
+                            .text_center()
+                            .text_color(mark_color)
+                            .child(mark),
+                    )
+                    .child(div().whitespace_nowrap().child(if text.is_empty() {
+                        " ".into()
+                    } else {
+                        text
+                    }))
+            }))
+    }
+
+    // ---- timeline and details pieces --------------------------------------------------------
+
+    /// "Changed N files +A −D · View diff" under a finished turn.
+    pub(crate) fn render_changed_row(&self, t: &TurnInfo, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let id = t.turn_id.clone();
+        div()
+            .id(SharedString::from(format!("changed-{}", t.turn_id.0)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(26.))
+            .text_size(px(12.))
+            .text_color(pal.muted_fg)
+            .child(icon("file-diff").with_size(Size::Size(px(14.))))
+            .child(format!(
+                "Changed {} file{}",
+                t.files_changed,
+                if t.files_changed == 1 { "" } else { "s" }
+            ))
+            .child(counts(&pal, t.additions, t.deletions, 12.))
+            .child("·")
+            .child(
+                div()
+                    .id(SharedString::from(format!("viewdiff-{}", t.turn_id.0)))
+                    .cursor_pointer()
+                    .text_color(pal.primary)
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_diff_turn(Some(id.clone()), window, cx)
+                    }))
+                    .child("View diff"),
+            )
+            .into_any_element()
+    }
+
+    /// A user message with its "Edit from here" action and, for a reverted turn, a tag.
+    pub(crate) fn render_user_msg(
+        &self,
+        ix: usize,
+        text: &str,
+        turn: Option<&TurnInfo>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let group = SharedString::from(format!("umsg-{ix}"));
+        let reverted = turn.is_some_and(|t| t.reverted);
+        let can_edit = turn.is_some_and(|t| t.has_checkpoint && !t.reverted) && self.idle();
+        let edit = turn.filter(|_| can_edit).map(|t| {
+            let id = t.turn_id.clone();
+            let prompt = text.to_owned();
+            Button::new(("edit-from", ix))
+                .ghost()
+                .xsmall()
+                .icon(icon("pencil"))
+                .tooltip("Edit from here")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.confirm_rewind(id.clone(), Some(prompt.clone()), window, cx)
+                }))
+        });
+        div()
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .when(reverted, |d| d.child(reverted_tag(&pal)))
+            .children(edit.map(|b| {
+                div()
+                    .opacity(0.)
+                    .group_hover(group, |s| s.opacity(1.))
+                    .child(b)
+            }))
+            .child(
+                div()
+                    .max_w(relative(0.85))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(16.))
+                    .bg(pal.message_surface)
+                    .text_size(px(14.))
+                    .child(text.to_owned()),
+            )
+            .into_any_element()
+    }
+
+    /// "Changes this turn" for the details dock: up to 5 files and a "View diff" button.
+    pub(crate) fn render_changes_block(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pal = palette(cx);
+        let latest = self
+            .latest
+            .as_ref()
+            .filter(|l| Some(&l.thread_id) == self.selected.as_ref())?;
+        let turn_id = latest.turn.turn_id.clone();
+        let rows = latest.files.iter().take(5).map(|f| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(24.))
+                .text_size(px(12.5))
+                .child(
+                    icon("file-diff")
+                        .with_size(Size::Size(px(14.)))
+                        .text_color(pal.muted_fg),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::MONO)
+                        .child(basename(&f.path).to_owned()),
+                )
+                .child(counts(&pal, f.additions, f.deletions, 12.))
+        });
+        let more = latest.files.len().saturating_sub(5);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted_fg)
+                        .child("CHANGES THIS TURN"),
+                )
+                .children(rows)
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(pal.muted_fg)
+                            .child(format!("+ {more} more")),
+                    )
+                })
+                .child(
+                    Button::new("details-view-diff")
+                        .outline()
+                        .icon(icon("diff"))
+                        .label("View diff")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_diff_turn(Some(turn_id.clone()), window, cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, old: Option<&str>, status: FileStatus) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            old_path: old.map(Into::into),
+            status,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            truncated: false,
+            hunks: Vec::new(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn renames_show_both_paths_and_basenames_drop_dirs() {
+        let r = file("src/b.rs", Some("src/a.rs"), FileStatus::Renamed);
+        assert_eq!(shown_path(&r), "src/a.rs → src/b.rs");
+        let m = file("src/b.rs", None, FileStatus::Modified);
+        assert_eq!(shown_path(&m), "src/b.rs");
+        assert_eq!(basename("a/b/c.rs"), "c.rs");
+    }
+}

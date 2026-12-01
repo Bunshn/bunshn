@@ -1,5 +1,6 @@
 mod cards;
 mod composer;
+mod diff;
 mod keymap;
 mod net;
 mod palette;
@@ -31,7 +32,7 @@ use settings::{Group, Settings, ThemeChoice};
 use sidebar::Filter;
 use tern_protocol::{
     ApprovalDecision, EphemeralEvent, Event, PermissionMode, Project, ProjectId, Provider, Request,
-    Response, Snapshot, Thread, ThreadId, ThreadStatus, Usage,
+    Response, Snapshot, Thread, ThreadId, ThreadStatus, TurnInfo, Usage,
 };
 use timeline::TimelineState;
 
@@ -98,6 +99,12 @@ struct TernApp {
     rename_input: Entity<InputState>,
     /// Token and cost totals of the turns seen this session, with the turn count.
     usage_sum: HashMap<ThreadId, (Usage, usize)>,
+    /// Turns of the selected thread, oldest first.
+    turns: Vec<TurnInfo>,
+    diff: diff::DiffPanel,
+    turn_sel: Entity<Choice>,
+    /// Changed files of the last turn, for the details panel.
+    latest: Option<diff::Latest>,
 }
 
 fn choice(
@@ -230,6 +237,13 @@ impl TernApp {
             }
         })
         .detach();
+        let turn_sel = choice(opts([]), window, cx);
+        cx.subscribe_in(&turn_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.pick_turn(v.as_ref(), cx);
+            }
+        })
+        .detach();
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
         cx.subscribe_in(
@@ -303,6 +317,10 @@ impl TernApp {
             focus_rename: false,
             rename_input,
             usage_sum: HashMap::new(),
+            turns: Vec::new(),
+            diff: diff::DiffPanel::new(),
+            turn_sel,
+            latest: None,
             settings,
             data_dir,
             collapsed: HashSet::new(),
@@ -408,8 +426,12 @@ impl TernApp {
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
+        self.turns.clear();
+        self.latest = None;
+        self.diff.reset();
         self.sync_selects(window, cx);
         self.load(cx);
+        self.fetch_turns(window, cx);
         cx.notify();
     }
 
@@ -553,6 +575,7 @@ impl TernApp {
                 if self.connected() {
                     self.error = None;
                     self.load(cx);
+                    self.fetch_turns(window, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {
@@ -578,6 +601,29 @@ impl TernApp {
                 upsert(&mut self.threads, t, |t| &t.id);
                 if is_selected {
                     self.sync_selects(window, cx);
+                }
+            }
+            NetEvent::Event(
+                ev @ (Event::TurnCheckpointed { .. }
+                | Event::FilesReverted { .. }
+                | Event::ThreadRewound { .. }),
+            ) => {
+                let (Event::TurnCheckpointed { thread_id, .. }
+                | Event::FilesReverted { thread_id, .. }
+                | Event::ThreadRewound { thread_id, .. }) = &ev
+                else {
+                    return;
+                };
+                if self.selected.as_ref() == Some(thread_id) {
+                    match &ev {
+                        // The diff compares checkpoints, so a reverted file stays listed; mark it.
+                        Event::FilesReverted { paths, .. } => {
+                            self.diff.reverted.extend(paths.iter().cloned())
+                        }
+                        Event::ThreadRewound { .. } => self.diff.reverted.clear(),
+                        _ => {}
+                    }
+                    self.fetch_turns(window, cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -607,7 +653,11 @@ impl TernApp {
                     sum.0.cost_usd += u.cost_usd;
                     sum.1 += 1;
                 }
+                let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
+                    if started {
+                        self.fetch_turns(window, cx);
+                    }
                     self.tl.apply(ev);
                     self.stick_bottom(cx);
                 }
@@ -707,6 +757,7 @@ impl Render for TernApp {
                 .into_any_element(),
         };
         let details = self.render_details(selected.as_ref(), cx);
+        let diff_panel = self.render_diff_panel(cx);
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(cx),
@@ -727,8 +778,16 @@ impl Render for TernApp {
                             .size(px(theme::layout::DETAILS))
                             .size_range(px(220.)..px(520.))
                             .fixed()
-                            .visible(self.settings.details_open)
+                            .visible(self.settings.details_open && !self.diff.open)
                             .child(details),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(theme::layout::DIFF))
+                            .size_range(px(380.)..px(960.))
+                            .fixed()
+                            .visible(self.diff.open)
+                            .child(diff_panel),
                     )
                     .into_any_element()
             }
@@ -805,8 +864,10 @@ impl TernApp {
             Key::ToggleDetails => {
                 self.settings.details_open = !self.settings.details_open;
                 self.save_settings();
+                self.refresh_latest(cx);
                 cx.notify();
             }
+            Key::ToggleDiff => self.toggle_diff(window, cx),
         }
     }
 

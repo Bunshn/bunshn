@@ -535,6 +535,7 @@ impl TernApp {
                     crate::keymap::Cmd::ToggleTheme => "Toggle theme",
                     crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
                     crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
+                    crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
                 };
                 row(
                     pal,
