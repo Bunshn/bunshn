@@ -458,23 +458,34 @@ impl TernApp {
             .child(nav)
             .child(
                 div()
-                    .id("settings-scroll")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .overflow_y_scroll()
+                    // A title strip to drag the window by (the caption buttons sit on its right).
+                    .child(crate::chrome::drag_region(
+                        div().flex_none().w_full().h(px(36.)),
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .max_w(px(720.))
-                            .mx_auto()
-                            .px_4()
-                            .pt(px(28.))
-                            .pb(px(40.))
-                            .child(head)
-                            .child(body),
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .px_4()
+                                    .pt(px(4.))
+                                    .pb(px(40.))
+                                    .child(head)
+                                    .child(body),
+                            ),
                     ),
             )
             .into_any_element()
@@ -819,7 +830,7 @@ impl TernApp {
                     row(
                         pal,
                         "Show timestamps",
-                        Some("Relative times in the sidebar"),
+                        Some("Relative times in the sidebar, clock times on hover in a thread"),
                         stamps,
                     ),
                     row(pal, "Density", Some("Sidebar row height"), density),
@@ -891,13 +902,9 @@ impl TernApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                icon(if h.key == "opencode" {
-                                    "code"
-                                } else {
-                                    "sparkles"
-                                })
-                                .with_size(Size::Size(px(16.)))
-                                .text_color(pal.muted_fg),
+                                icon(h.provider.map_or("sparkles", crate::providers::glyph))
+                                    .with_size(Size::Size(px(16.)))
+                                    .text_color(pal.muted_fg),
                             ),
                     )
                     .child(

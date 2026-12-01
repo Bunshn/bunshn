@@ -106,7 +106,8 @@ fn status_letter(s: DirtyStatus) -> &'static str {
         DirtyStatus::Modified => "M",
         DirtyStatus::Deleted => "D",
         DirtyStatus::Renamed => "R",
-        DirtyStatus::Untracked => "?",
+        // New to git: shown like an added file, as in the diff panel.
+        DirtyStatus::Untracked => "A",
         DirtyStatus::Conflicted => "!",
     }
 }
@@ -346,7 +347,13 @@ impl TernApp {
                     )))
                     .item(PopupMenuItem::label(format!(
                         "{} · {} changed file{}",
-                        sync_label(st.ahead, st.behind),
+                        if st.remote_url.is_none() {
+                            "no remote".to_owned()
+                        } else if st.upstream.is_none() {
+                            "not pushed".to_owned()
+                        } else {
+                            sync_label(st.ahead, st.behind)
+                        },
                         st.dirty_files.len(),
                         if st.dirty_files.len() == 1 { "" } else { "s" }
                     )))
@@ -370,7 +377,7 @@ impl TernApp {
                     .item(
                         PopupMenuItem::new("Create pull request…")
                             .icon(icon("git-pull-request-create"))
-                            .disabled(st.branch.is_none())
+                            .disabled(st.branch.is_none() || st.remote_url.is_none())
                             .on_click(go(GitCmd::PullRequest)),
                     );
                 if is_worktree {

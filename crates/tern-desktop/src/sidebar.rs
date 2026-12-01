@@ -918,12 +918,7 @@ impl TernApp {
                     ThreadOrigin::Agent => "bot",
                 }))
             })
-            .child(small(match t.provider {
-                Provider::ClaudeCode => "sparkles",
-                Provider::OpenCode => "code",
-                Provider::Codex => "terminal",
-                Provider::Grok => "zap",
-            }))
+            .child(small(crate::providers::glyph(t.provider)))
             .when(t.chip != Chip::None, |d| {
                 d.child(tag_icon(
                     pal,

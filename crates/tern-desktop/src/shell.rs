@@ -338,7 +338,10 @@ impl TernApp {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(lead("sparkles", provider_label(t.provider).to_owned()))
+                        .child(lead(
+                            crate::providers::glyph(t.provider),
+                            provider_label(t.provider).to_owned(),
+                        ))
                         .child(sub(format!(
                             "{} · {}",
                             model_label(&t.model),
@@ -431,6 +434,15 @@ impl TernApp {
                     }),
             )
             .children(body)
+            .when(thread.is_none() && self.draft.is_some(), |d| {
+                d.child(
+                    div()
+                        .p_4()
+                        .text_size(px(13.))
+                        .text_color(pal.muted_fg)
+                        .child("Details appear once the first message is sent."),
+                )
+            })
             .into_any_element()
     }
 
