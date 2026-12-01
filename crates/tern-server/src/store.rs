@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS tool_calls(
 CREATE TABLE IF NOT EXISTS approvals(
     approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), call_id TEXT,
     tool_name TEXT NOT NULL, input_summary TEXT NOT NULL, input_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plans(thread_id TEXT PRIMARY KEY, entries BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
 ";
 
@@ -101,6 +102,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "origin", "INTEGER"),
     ("threads", "session_id", "TEXT"),
     ("messages", "message_id", "TEXT"),
+    ("tool_calls", "started_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("tool_calls", "finished_at", "INTEGER"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -533,7 +536,8 @@ impl Store {
         let tool_calls = self
             .db
             .prepare(
-                "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id
+                "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id,
+                        started_at, finished_at
                  FROM tool_calls WHERE thread_id = ?1 ORDER BY rowid",
             )
             .map_err(internal)?
@@ -547,6 +551,8 @@ impl Store {
                     ok: r.get::<_, Option<bool>>(4)?,
                     output_excerpt: r.get(5)?,
                     after_message_id: r.get(6)?,
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
                 })
             })
             .map_err(internal)?
@@ -572,10 +578,21 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
+        let plan = self
+            .db
+            .query_row(
+                "SELECT entries FROM plans WHERE thread_id = ?1",
+                [&thread_id.0],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .and_then(|b| postcard::from_bytes(&b).ok());
         Ok(Response::Timeline(Timeline {
             messages,
             tool_calls,
             approvals,
+            plan,
         }))
     }
 
@@ -833,10 +850,10 @@ fn record(
         } => {
             tx.execute(
                 "INSERT OR REPLACE INTO tool_calls(thread_id, call_id, name, input_summary, input_json,
-                                                   after_message_id)
+                                                   after_message_id, started_at)
                  VALUES (?1, ?2, ?3, ?4, ?5,
-                         COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0))",
-                params![thread_id.0, call_id, name, input_summary, input_json],
+                         COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0), ?6)",
+                params![thread_id.0, call_id, name, input_summary, input_json, now_ms()],
             )
             .map_err(internal)?;
         }
@@ -847,8 +864,9 @@ fn record(
             output_excerpt,
         } => {
             tx.execute(
-                "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4 WHERE thread_id = ?1 AND call_id = ?2",
-                params![thread_id.0, call_id, ok, output_excerpt],
+                "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4, finished_at = ?5
+                 WHERE thread_id = ?1 AND call_id = ?2",
+                params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
             )
             .map_err(internal)?;
         }
@@ -864,6 +882,13 @@ fn record(
                 "INSERT INTO approvals(approval_id, thread_id, call_id, tool_name, input_summary, input_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![approval_id.0, thread_id.0, call_id, tool_name, input_summary, input_json],
+            )
+            .map_err(internal)?;
+        }
+        Event::PlanUpdated { thread_id, entries } => {
+            tx.execute(
+                "INSERT OR REPLACE INTO plans(thread_id, entries) VALUES (?1, ?2)",
+                params![thread_id.0, postcard::to_stdvec(entries).map_err(internal)?],
             )
             .map_err(internal)?;
         }
@@ -889,4 +914,62 @@ fn append(
         .map_err(internal)?;
     events.push((tx.last_insert_rowid() as u64, event));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tern_protocol::{PlanEntry, PlanStatus};
+
+    #[test]
+    fn timeline_carries_plan_and_call_times() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let entries = vec![PlanEntry {
+            content: "step".into(),
+            status: PlanStatus::InProgress,
+        }];
+        s.emit(
+            &t,
+            None,
+            vec![
+                Event::ToolCallStarted {
+                    thread_id: t.clone(),
+                    call_id: "c".into(),
+                    name: "Bash".into(),
+                    input_summary: String::new(),
+                    input_json: String::new(),
+                },
+                Event::ToolCallFinished {
+                    thread_id: t.clone(),
+                    call_id: "c".into(),
+                    ok: true,
+                    output_excerpt: String::new(),
+                },
+                Event::PlanUpdated {
+                    thread_id: t.clone(),
+                    entries: entries.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        let Response::Timeline(tl) = s.handle(Request::GetTimeline { thread_id: t }).unwrap()
+        else {
+            panic!("timeline")
+        };
+        assert_eq!(tl.plan, Some(entries));
+        let c = &tl.tool_calls[0];
+        assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

@@ -134,6 +134,10 @@ pub struct ToolCall {
     pub output_excerpt: Option<String>,
     /// Id of the last message before this call (0 if none); orders calls among messages.
     pub after_message_id: i64,
+    /// Unix milliseconds the call started (0 for rows from before this field).
+    pub started_at: i64,
+    /// Unix milliseconds the call finished; `None` while running.
+    pub finished_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +156,8 @@ pub struct Timeline {
     pub messages: Vec<Message>,
     pub tool_calls: Vec<ToolCall>,
     pub approvals: Vec<Approval>,
+    /// The agent's latest plan, if it has sent one.
+    pub plan: Option<Vec<PlanEntry>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

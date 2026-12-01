@@ -1,6 +1,6 @@
 //! Dev tool: end-to-end driver. Adds a project, sends a prompt, prints streamed events and
 //! allows any approval. `cargo run -p tern-client --example drive --features smol -- \
-//!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT]`
+//!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]` (`--hold` leaves the first approval pending)
 
 use anyhow::{Result, bail};
 use tern_client::{ClientRx, ClientTx, connect, default_data_dir, load_pairing};
@@ -21,8 +21,13 @@ async fn call(tx: &mut ClientTx, rx: &mut ClientRx, id: u64, req: Request) -> Re
 
 fn main() -> Result<()> {
     let (mut dir, mut path, mut model, mut prompt) = (None, None, Some("haiku".to_owned()), None);
+    let mut hold = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--hold" {
+            hold = true;
+            continue;
+        }
         match (a.as_str(), args.next()) {
             ("--data-dir", v) => dir = v,
             ("--path", v) => path = v,
@@ -77,6 +82,7 @@ fn main() -> Result<()> {
                 ServerMsg::Event { event, .. } => {
                     println!("{event:?}");
                     match event {
+                        Event::ApprovalRequested { .. } if hold => return Ok(()),
                         Event::ApprovalRequested { approval_id, .. } => {
                             call(
                                 &mut tx,

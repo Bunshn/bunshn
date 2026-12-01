@@ -1,17 +1,23 @@
 //! Timeline model (messages, tool calls, approvals, streaming text) and its rendering.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
-    bubble::{Bubble, BubbleVariant},
-    label::Label,
-    message::MessageAlignment,
+    Sizable as _, Size,
+    clipboard::Clipboard,
     spinner::Spinner,
-    text::TextView,
+    text::{TextView, TextViewStyle},
 };
 use gpui_kit::*;
-use tern_protocol::{ApprovalDecision, ApprovalId, Event, Role, Timeline};
+use tern_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline};
 
 use crate::TernApp;
+use crate::sidebar::icon;
+use crate::theme::{self, palette};
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 
 pub struct ToolItem {
     pub call_id: String,
@@ -21,6 +27,11 @@ pub struct ToolItem {
     pub ok: Option<bool>,
     pub output: Option<String>,
     pub expanded: bool,
+    /// Show the whole output excerpt instead of its first lines.
+    pub show_all: bool,
+    /// Unix milliseconds (server clock for history, local clock for live events).
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
 }
 
 pub struct ApprovalItem {
@@ -28,11 +39,12 @@ pub struct ApprovalItem {
     pub call_id: Option<String>,
     pub tool_name: String,
     pub summary: String,
+    pub input_json: String,
     pub resolved: Option<ApprovalDecision>,
 }
 
 pub enum Item {
-    Msg { role: Role, text: String },
+    Msg { role: Role, text: String, at: i64 },
     Tool(ToolItem),
     Approval(ApprovalItem),
 }
@@ -49,6 +61,10 @@ pub struct TimelineState {
     pub live: Option<Live>,
     /// Set when the last turn failed; cleared when the next one starts.
     pub turn_error: Option<String>,
+    /// The agent's latest plan.
+    pub plan: Option<Vec<PlanEntry>>,
+    /// Work-log groups the user toggled, by first call id (default: open while a call runs).
+    pub group_open: std::collections::HashMap<String, bool>,
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -63,6 +79,9 @@ fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) 
                 ok: c.ok,
                 output: c.output_excerpt.clone(),
                 expanded: false,
+                show_all: false,
+                started_at: c.started_at,
+                finished_at: c.finished_at,
             }));
         }
     }
@@ -79,6 +98,7 @@ impl TimelineState {
             st.items.push(Item::Msg {
                 role: m.role,
                 text: m.text.clone(),
+                at: m.created_at,
             });
             place(&mut st, &t, &mut placed, m.id);
         }
@@ -94,9 +114,11 @@ impl TimelineState {
                 call_id: a.call_id,
                 tool_name: a.tool_name,
                 summary: a.input_summary,
+                input_json: a.input_json,
                 resolved: None,
             });
         }
+        st.plan = t.plan;
         st
     }
 
@@ -147,7 +169,11 @@ impl TimelineState {
                 {
                     self.live = None;
                 }
-                self.items.push(Item::Msg { role, text });
+                self.items.push(Item::Msg {
+                    role,
+                    text,
+                    at: now_ms(),
+                });
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -164,6 +190,9 @@ impl TimelineState {
                 ok: None,
                 output: None,
                 expanded: false,
+                show_all: false,
+                started_at: now_ms(),
+                finished_at: None,
             })),
             Event::ToolCallFinished {
                 call_id,
@@ -176,6 +205,7 @@ impl TimelineState {
                         && t.call_id == call_id
                     {
                         t.ok = Some(ok);
+                        t.finished_at = Some(now_ms());
                         t.output = Some(output_excerpt);
                         break;
                     }
@@ -185,6 +215,7 @@ impl TimelineState {
                 approval_id,
                 tool_name,
                 input_summary,
+                input_json,
                 call_id,
                 ..
             } => self.add_approval(ApprovalItem {
@@ -192,6 +223,7 @@ impl TimelineState {
                 call_id,
                 tool_name,
                 summary: input_summary,
+                input_json,
                 resolved: None,
             }),
             Event::ApprovalResolved {
@@ -211,81 +243,296 @@ impl TimelineState {
                 self.live = None;
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
+            Event::PlanUpdated { entries, .. } => self.plan = Some(entries),
             _ => {}
         }
     }
+
+    /// When the current turn began: the last user message.
+    pub fn working_since(&self) -> Option<i64> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Msg {
+                role: Role::User,
+                at,
+                ..
+            } => Some(*at),
+            _ => None,
+        })
+    }
+}
+
+fn hash(s: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn md_style(pal: &theme::Palette) -> TextViewStyle {
+    let code = StyleRefinement::default()
+        .bg(pal.code_bg)
+        .border_1()
+        .border_color(pal.border)
+        .rounded(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .font_family(theme::MONO)
+        .text_size(px(13.));
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.6))
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.45,
+            2 => base * 1.25,
+            3 => base * 1.1,
+            _ => base,
+        })
+        .code_block(code)
+}
+
+fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
+    let inline = StyleRefinement::default()
+        .bg(pal.code_bg)
+        .font_family(theme::MONO)
+        .text_size(px(12.5));
+    TextView::markdown(id, text.to_owned())
+        .style(md_style(pal))
+        .inline_code_style(inline)
+        .code_block_actions(|cb, _, cx| {
+            let code = cb.code();
+            let pal = palette(cx);
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(11.))
+                .text_color(pal.muted_fg)
+                .children(cb.lang().filter(|l| !l.is_empty()).map(|l| div().child(l)))
+                .child(
+                    Clipboard::new(ElementId::Name(format!("copy-{}", hash(&code)).into()))
+                        .value(code)
+                        .tooltip("Copy"),
+                )
+        })
 }
 
 impl TernApp {
     pub(crate) fn render_timeline(&self, working: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+        let pal = palette(cx);
+        let root = self.project_root();
+        let items = &self.tl.items;
         let mut children: Vec<AnyElement> = Vec::new();
-        for (ix, item) in self.tl.items.iter().enumerate() {
-            children.push(match item {
+        let mut ix = 0;
+        while ix < items.len() {
+            if matches!(items[ix], Item::Tool(_)) {
+                let start = ix;
+                while matches!(items.get(ix), Some(Item::Tool(_))) {
+                    ix += 1;
+                }
+                children.push(self.render_work_group(start..ix, &root, cx));
+                continue;
+            }
+            children.push(match &items[ix] {
                 Item::Msg {
                     role: Role::User,
                     text,
-                } => Bubble::new()
-                    .alignment(MessageAlignment::End)
-                    .with_variant(BubbleVariant::Tinted)
-                    .child(text.clone())
+                    ..
+                } => div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .max_w(relative(0.85))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(16.))
+                            .bg(pal.message_surface)
+                            .text_size(px(14.))
+                            .child(text.clone()),
+                    )
                     .into_any_element(),
                 Item::Msg {
                     role: Role::System,
                     text,
+                    ..
                 } => div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(pal.muted_fg)
                     .child(text.clone())
                     .into_any_element(),
                 Item::Msg { text, .. } => {
-                    TextView::markdown(ElementId::Name(format!("msg{ix}").into()), text.clone())
+                    markdown(ElementId::Name(format!("msg{ix}").into()), text, &pal)
                         .into_any_element()
                 }
-                Item::Tool(t) => self.render_tool(ix, t, cx),
                 Item::Approval(a) => self.render_approval(a, cx),
+                Item::Tool(_) => unreachable!(),
             });
+            ix += 1;
         }
         if let Some(live) = &self.tl.live {
-            children.push(div().child(live.text.clone()).into_any_element());
-        } else if working {
+            children.push(
+                markdown("live", &live.text, &pal)
+                    .stream_fade(true)
+                    .into_any_element(),
+            );
+        }
+        if let Some(plan) = self.tl.plan.as_ref().filter(|p| !p.is_empty()) {
+            children.push(self.render_plan(plan, cx));
+        }
+        if working {
+            let secs = self
+                .tl
+                .working_since()
+                .map_or(0, |t| (now_ms() - t).max(0) / 1000);
             children.push(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().small())
-                    .child(Label::new("Working…"))
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(pal.muted_fg)
+                    .child(
+                        Spinner::new()
+                            .icon(icon("loader-circle"))
+                            .color(pal.primary)
+                            .with_size(Size::Size(px(14.))),
+                    )
+                    .child(format!("Working for {}", crate::cards::fmt_secs(secs)))
                     .into_any_element(),
             );
         }
         if let Some(err) = &self.tl.turn_error {
-            let (text, color) = if err == "interrupted" {
-                ("Interrupted".to_owned(), theme.muted_foreground)
+            let text = if err == "interrupted" {
+                "Interrupted".to_owned()
             } else {
-                (format!("Turn failed: {err}"), theme.danger)
+                format!("Turn failed: {err}")
             };
             children.push(
                 div()
-                    .text_sm()
-                    .text_color(color)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .text_color(pal.error_fg)
+                    .child(icon("circle-x").with_size(Size::Size(px(14.))))
                     .child(text)
                     .into_any_element(),
             );
+        }
+        if children.is_empty() && !self.loading {
+            return self.render_empty(cx);
         }
         div()
             .id("timeline")
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(14.))
             .flex_1()
             .min_h_0()
-            .p_4()
+            .px_4()
+            .pt_4()
+            .pb_2()
             .overflow_y_scroll()
             .track_scroll(&self.timeline)
             .children(children)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_no_thread(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .text_color(pal.muted_fg)
+            .child(icon("message-square").with_size(Size::Size(px(28.))))
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.foreground)
+                    .child("No thread selected"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .child("Pick one from the sidebar, or press Ctrl+N to start a new thread."),
+            )
+            .into_any_element()
+    }
+
+    /// An empty thread or draft: a hint and the keys that matter.
+    pub(crate) fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let project = self
+            .project_root()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let key = |k: &'static str, what: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.card)
+                        .font_family(theme::MONO)
+                        .text_size(px(11.))
+                        .child(k),
+                )
+                .child(what)
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .text_color(pal.muted_fg)
+            .child(
+                icon("sparkles")
+                    .with_size(Size::Size(px(28.)))
+                    .text_color(pal.primary),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.foreground)
+                    .child(if project.is_empty() {
+                        "What should we work on?".to_owned()
+                    } else {
+                        format!("What should we work on in {project}?")
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .child("Describe a task, or mention files with @."),
+            )
+            .child(
+                div()
+                    .mt(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .child(key("Ctrl+N", "New thread"))
+                    .child(key("Enter", "Send, Shift+Enter for a new line"))
+                    .child(key("Ctrl+K", "Command palette (coming soon)")),
+            )
             .into_any_element()
     }
 }
@@ -316,6 +563,8 @@ mod tests {
             ok: None,
             output_excerpt: None,
             after_message_id: after,
+            started_at: 0,
+            finished_at: None,
         }
     }
 
@@ -332,6 +581,7 @@ mod tests {
                 input_summary: String::new(),
                 input_json: String::new(),
             }],
+            plan: None,
         });
         let seq: Vec<String> = st
             .items
