@@ -9,8 +9,8 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
-    ErrorCode, Event, Project, ProjectId, ProtoError, Request, Response, Role, Snapshot, Thread,
-    ThreadId, ThreadStatus,
+    ErrorCode, Event, Message, Project, ProjectId, ProtoError, Request, Response, Role, Snapshot,
+    Thread, ThreadId, ThreadStatus,
 };
 use tokio::sync::broadcast;
 
@@ -85,6 +85,10 @@ fn role_to_i(r: Role) -> i64 {
         Role::User => 0,
         Role::Assistant => 1,
     }
+}
+
+fn role_from_i(i: i64) -> Role {
+    if i == 0 { Role::User } else { Role::Assistant }
 }
 
 fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
@@ -189,6 +193,7 @@ impl Store {
             Request::AddProject { path } => self.add_project(path),
             Request::CreateThread { project_id, title } => self.create_thread(project_id, title),
             Request::SendPrompt { thread_id, text } => self.send_prompt(thread_id, text),
+            Request::GetMessages { thread_id } => self.get_messages(thread_id),
         }
     }
 
@@ -283,6 +288,43 @@ impl Store {
             append(tx, events, Event::ThreadCreated(thread.clone()))?;
             Ok(Response::Thread(thread))
         })
+    }
+
+    fn get_messages(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        let exists = self
+            .db
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(internal)?;
+        if exists.is_none() {
+            return Err(ProtoError {
+                code: ErrorCode::NotFound,
+                message: "no such thread".into(),
+            });
+        }
+        let messages = self
+            .db
+            .prepare(
+                "SELECT id, role, text, created_at FROM messages WHERE thread_id = ?1 ORDER BY id",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok(Message {
+                    id: r.get(0)?,
+                    thread_id: thread_id.clone(),
+                    role: role_from_i(r.get(1)?),
+                    text: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        Ok(Response::Messages(messages))
     }
 
     fn send_prompt(&mut self, thread_id: ThreadId, text: String) -> Result<Response, ProtoError> {

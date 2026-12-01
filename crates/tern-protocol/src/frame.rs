@@ -72,7 +72,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientMsg, Request, ThreadId};
+    use crate::{ClientMsg, Message, Request, Response, Role, ServerMsg, ThreadId};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
 
@@ -94,6 +94,28 @@ mod tests {
             frame.len() - 4
         );
         assert_eq!(decode::<ClientMsg>(&frame).unwrap(), sample());
+    }
+
+    #[test]
+    fn new_variants_round_trip() {
+        let msg = ServerMsg::Response {
+            id: 3,
+            result: Ok(Response::Messages(vec![Message {
+                id: 1,
+                thread_id: ThreadId("t1".into()),
+                role: Role::Assistant,
+                text: "hi".into(),
+                created_at: 5,
+            }])),
+        };
+        assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
+        let req = ClientMsg::Request {
+            id: 4,
+            req: Request::GetMessages {
+                thread_id: ThreadId("t1".into()),
+            },
+        };
+        assert_eq!(decode::<ClientMsg>(&encode(&req).unwrap()).unwrap(), req);
     }
 
     #[test]

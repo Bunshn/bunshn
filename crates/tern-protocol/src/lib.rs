@@ -69,6 +69,17 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Monotonic per database; orders messages.
+    pub id: i64,
+    pub thread_id: ThreadId,
+    pub role: Role,
+    pub text: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     ListProjects,
     AddProject {
@@ -82,6 +93,9 @@ pub enum Request {
         thread_id: ThreadId,
         text: String,
     },
+    GetMessages {
+        thread_id: ThreadId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +104,7 @@ pub enum Response {
     Projects(Vec<Project>),
     Project(Project),
     Thread(Thread),
+    Messages(Vec<Message>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

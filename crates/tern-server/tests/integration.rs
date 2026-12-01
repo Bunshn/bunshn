@@ -143,12 +143,46 @@ async fn end_to_end() {
     };
     assert!(updated_at >= thread.updated_at);
 
+    // GetMessages returns the stored history in order.
+    let (resp, _) = call(
+        &mut tx,
+        &mut rx,
+        50,
+        Request::GetMessages {
+            thread_id: thread.id.clone(),
+        },
+        0,
+    )
+    .await;
+    let Response::Messages(msgs) = resp else {
+        panic!("expected messages")
+    };
+    let got: Vec<_> = msgs.iter().map(|m| (m.role, m.text.as_str())).collect();
+    assert_eq!(
+        got,
+        vec![(Role::User, "hello"), (Role::Assistant, "echo: hello")]
+    );
+    assert!(msgs.iter().all(|m| m.thread_id == thread.id) && msgs[0].id < msgs[1].id);
+
     // Unknown thread is a NotFound error.
     tx.send(&ClientMsg::Request {
         id: 5,
         req: Request::SendPrompt {
             thread_id: tern_protocol::ThreadId("nope".into()),
             text: "x".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Response { result: Err(e), .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(e.code, tern_protocol::ErrorCode::NotFound);
+
+    tx.send(&ClientMsg::Request {
+        id: 51,
+        req: Request::GetMessages {
+            thread_id: tern_protocol::ThreadId("nope".into()),
         },
     })
     .await

@@ -47,5 +47,5 @@ cargo fmt --all
 
 - M0 (foundation) done: protocol v1, QUIC transport with pinned cert + token, SQLite event log with snapshot/replay, desktop sidebar of projects and threads with live updates, auto-reconnect.
 - The server echoes prompts. Provider integration is still TODO (M1).
-- The desktop has no composer or actions yet; it only views server state. The pairing UI comes in M5 (the local desktop reads `pairing.json` directly).
+- The desktop can select a thread, show its messages (`GetMessages` + live events) and send prompts via a composer; request/response correlation lives in `tern-desktop/src/net.rs`. The pairing UI comes in M5 (the local desktop reads `pairing.json` directly).
 - Next: M1, Claude Code end-to-end (streamed chat, stop, approvals).

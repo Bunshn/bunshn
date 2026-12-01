@@ -16,7 +16,10 @@ use store::Store;
 use tern_protocol::{
     ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, close, read_frame, write_frame,
 };
-use tokio::sync::{broadcast::error::RecvError, mpsc};
+use tokio::sync::{
+    broadcast::error::{RecvError, TryRecvError},
+    mpsc,
+};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -113,7 +116,11 @@ async fn serve_connection(
     let attach = lock(&store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",
-        if attach.snapshot.is_some() { "snapshot" } else { "replay" }
+        if attach.snapshot.is_some() {
+            "snapshot"
+        } else {
+            "replay"
+        }
     );
     write_frame(
         &mut send,
@@ -152,6 +159,24 @@ async fn serve_connection(
                 };
                 let store = store.clone();
                 let result = tokio::task::spawn_blocking(move || lock(&store).handle(req)).await?;
+                // Anything the response reflects was broadcast before the store lock was
+                // released, so flush those events first: a client can then treat events that
+                // arrive before a response as already covered by it.
+                loop {
+                    match live.try_recv() {
+                        Ok((seq, event)) if seq > last_sent => {
+                            last_sent = seq;
+                            write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
+                        }
+                        Ok(_) => {}
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Lagged(_)) => {
+                            conn.close(close::LAGGED.into(), b"lagged");
+                            return Ok(());
+                        }
+                        Err(TryRecvError::Closed) => return Ok(()),
+                    }
+                }
                 write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
             }
             ev = live.recv() => match ev {
