@@ -59,10 +59,15 @@ pub fn shorten(text: &str, root: &str) -> String {
         return text.to_owned();
     }
     let mut out = text.to_owned();
+    // Agents spell the project path with either separator (Grok uses backslashes on Windows
+    // even when the project was added with forward slashes).
     let fwd = root.replace('\\', "/");
+    let back = root.replace('/', "\\");
     let mut forms = vec![root.to_owned()];
-    if fwd != root {
-        forms.push(fwd);
+    for f in [fwd, back] {
+        if !forms.contains(&f) {
+            forms.push(f);
+        }
     }
     for form in forms {
         for sep in ['/', '\\'] {
@@ -996,6 +1001,11 @@ mod tests {
             "cd . && ls"
         );
         assert_eq!(shorten("x", ""), "x");
+        // A project added with forward slashes, a path from the agent with backslashes.
+        assert_eq!(
+            shorten(r"C:\Users\me\proj\hello.txt", "C:/Users/me/proj"),
+            "hello.txt"
+        );
     }
 
     #[core::prelude::v1::test]

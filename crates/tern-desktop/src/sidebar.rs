@@ -977,10 +977,13 @@ impl TernApp {
         self.request_in(req, window, cx, |app, reply, window, cx| {
             match reply {
                 Some(Ok(Response::Project(p))) => {
+                    let thread = p.default_thread_id.clone();
                     crate::upsert(&mut app.projects, p, |p| &p.id);
                     app.adding = false;
                     app.add_input
                         .update(cx, |i, cx| i.set_value("", window, cx));
+                    // Open the new project's default thread, ready for a first prompt.
+                    app.select(thread, window, cx);
                 }
                 Some(Err(e)) => app.error = Some(e),
                 _ => {}
