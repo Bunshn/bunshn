@@ -2,7 +2,8 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
-//! `[slow]`, `[resume]` or `[crash]`. Everything it receives that matters (argv, control
+//! `[slow]`, `[resume]` or `[crash]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
+//! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory.
 
 use std::{
@@ -102,6 +103,42 @@ impl Fake {
     }
 }
 
+/// Apply `[fs op; op]` from the prompt to the working directory: `write P=TEXT`, `rm P`,
+/// `mv A B` or `bin P`, so tests can have a turn change files.
+fn apply_fs_ops(text: &str) {
+    let Some(start) = text.find("[fs ") else {
+        return;
+    };
+    let body = &text[start + 4..];
+    let body = &body[..body.find(']').unwrap_or(body.len())];
+    for op in body.split(';').map(str::trim) {
+        let (cmd, arg) = op.split_once(' ').unwrap_or((op, ""));
+        match cmd {
+            "write" => {
+                let (p, t) = arg.split_once('=').unwrap_or((arg, ""));
+                if let Some(dir) = std::path::Path::new(p).parent() {
+                    fs::create_dir_all(dir).unwrap();
+                }
+                fs::write(
+                    p,
+                    format!(
+                        "{t}
+"
+                    ),
+                )
+                .unwrap();
+            }
+            "rm" => fs::remove_file(arg).unwrap(),
+            "mv" => {
+                let (a, b) = arg.split_once(' ').unwrap();
+                fs::rename(a, b).unwrap();
+            }
+            "bin" => fs::write(arg, [0u8, 159, 146, 150, 0, 7]).unwrap(),
+            other => panic!("unknown fs op {other}"),
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
@@ -116,6 +153,7 @@ fn main() {
     };
     while let Some(msg) = fake.wait_for("user") {
         let text = msg["message"]["content"].as_str().unwrap_or_default();
+        apply_fs_ops(text);
         match text {
             t if t.contains("[crash]") => {
                 eprintln!("boom");

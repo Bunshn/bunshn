@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod checkpoint;
 mod claude;
 mod identity;
 mod opencode;
@@ -55,10 +56,55 @@ struct Core {
 }
 
 impl Core {
+    /// Run blocking checkpoint work off the async runtime.
+    async fn blocking(
+        &self,
+        f: impl FnOnce(&Mutex<Store>, &checkpoint::Checkpoints) -> Result<Response, ProtoError>
+        + Send
+        + 'static,
+    ) -> Result<Response, ProtoError> {
+        let store = self.store.clone();
+        let cp = lock(&store).checkpoints();
+        tokio::task::spawn_blocking(move || f(&store, &cp))
+            .await
+            .map_err(|e| ProtoError {
+                code: tern_protocol::ErrorCode::Internal,
+                message: e.to_string(),
+            })?
+    }
+
+    /// Snapshot the work tree before the provider sees the prompt. A failure is logged and the
+    /// turn runs without a checkpoint.
+    async fn snapshot_before(&self, ctx: &store::ThreadCtx, turn_id: &tern_protocol::TurnId) {
+        let cp = lock(&self.store).checkpoints();
+        let target = checkpoint::Target {
+            project_id: ctx.thread.project_id.0.clone(),
+            path: PathBuf::from(&ctx.cwd),
+        };
+        let (thread_id, turn) = (ctx.thread.id.clone(), turn_id.clone());
+        let res =
+            tokio::task::spawn_blocking(move || cp.snapshot(&target, &thread_id, &turn, "before"))
+                .await;
+        match res {
+            Ok(Ok(commit)) => lock(&self.store).set_turn_before(turn_id, &commit),
+            Ok(Err(e)) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
+            Err(e) => eprintln!("checkpoint: before snapshot panicked: {e}"),
+        }
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::SendPrompt { thread_id, text } => {
                 let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
+                self.snapshot_before(&ctx, &turn_id).await;
+                let text = match &ctx.rewind_note {
+                    Some(note) => format!(
+                        "{note}
+
+{text}"
+                    ),
+                    None => text,
+                };
                 match ctx.thread.provider {
                     Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
                     Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
@@ -88,6 +134,24 @@ impl Core {
                         .await?;
                 }
                 Ok(Response::Ok)
+            }
+            Request::GetDiff { thread_id, scope } => {
+                self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
+                    .await
+            }
+            Request::RevertFile {
+                thread_id,
+                scope,
+                path,
+            } => {
+                self.blocking(move |s, cp| {
+                    checkpoint::revert_file(s, cp, &thread_id, &scope, &path)
+                })
+                .await
+            }
+            Request::RewindToTurn { thread_id, turn_id } => {
+                self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
+                    .await
             }
             other => {
                 let store = self.store.clone();
