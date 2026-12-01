@@ -451,11 +451,14 @@ impl TernApp {
         let children: Vec<AnyElement> = children
             .into_iter()
             .enumerate()
+            // Items never shrink: in this fixed-height column, a card that clips its content
+            // (the approval card) would otherwise collapse to nothing once history is long.
             .map(|(i, c)| {
+                let item = div().flex_shrink_0().child(c);
                 if muted.get(i).copied().unwrap_or(false) {
-                    div().opacity(0.5).child(c).into_any_element()
+                    item.opacity(0.5).into_any_element()
                 } else {
-                    c
+                    item.into_any_element()
                 }
             })
             .collect();

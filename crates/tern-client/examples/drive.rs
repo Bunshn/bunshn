@@ -1,11 +1,14 @@
 //! Dev tool: end-to-end driver. Adds a project, sends a prompt, prints streamed events and
 //! allows any approval. `cargo run -p tern-client --example drive --features smol -- \
-//!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]` (`--hold` leaves the first approval pending)
+//!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]
+//!   [--provider claude|opencode|codex|grok] [--mode default|edits|plan|bypass] [--wait SECS]`
+//! (`--hold` leaves the first approval pending; `--wait` pauses before each approval, for
+//! recordings; `--provider` switches the thread's harness, so pass it on the first run only)
 
 use anyhow::{Result, bail};
 use tern_client::{ClientRx, ClientTx, connect, default_data_dir, load_pairing};
 use tern_protocol::{
-    ApprovalDecision, ClientMsg, Event, PermissionMode, Request, Response, ServerMsg,
+    ApprovalDecision, ClientMsg, Event, PermissionMode, Provider, Request, Response, ServerMsg,
 };
 
 async fn call(tx: &mut ClientTx, rx: &mut ClientRx, id: u64, req: Request) -> Result<Response> {
@@ -22,6 +25,7 @@ async fn call(tx: &mut ClientTx, rx: &mut ClientRx, id: u64, req: Request) -> Re
 fn main() -> Result<()> {
     let (mut dir, mut path, mut model, mut prompt) = (None, None, Some("haiku".to_owned()), None);
     let mut hold = false;
+    let (mut provider, mut mode, mut wait) = (None, PermissionMode::Default, 0u64);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--hold" {
@@ -33,6 +37,25 @@ fn main() -> Result<()> {
             ("--path", v) => path = v,
             ("--model", v) => model = v,
             ("--prompt", v) => prompt = v,
+            ("--provider", Some(v)) => {
+                provider = Some(match v.as_str() {
+                    "claude" => Provider::ClaudeCode,
+                    "opencode" => Provider::OpenCode,
+                    "codex" => Provider::Codex,
+                    "grok" => Provider::Grok,
+                    _ => bail!("unknown provider {v}"),
+                })
+            }
+            ("--mode", Some(v)) => {
+                mode = match v.as_str() {
+                    "default" => PermissionMode::Default,
+                    "edits" => PermissionMode::AcceptEdits,
+                    "plan" => PermissionMode::Plan,
+                    "bypass" => PermissionMode::BypassPermissions,
+                    _ => bail!("unknown mode {v}"),
+                }
+            }
+            ("--wait", Some(v)) => wait = v.parse()?,
             _ => bail!("usage: drive [--data-dir D] --path P [--model M] [--prompt T]"),
         }
     }
@@ -73,6 +96,19 @@ fn main() -> Result<()> {
             }
         };
         let thread_id = p.default_thread_id;
+        if let Some(provider) = provider {
+            call(
+                &mut tx,
+                &mut rx,
+                11,
+                Request::SetThreadProvider {
+                    thread_id: thread_id.clone(),
+                    provider,
+                    model: model.clone(),
+                },
+            )
+            .await?;
+        }
         call(
             &mut tx,
             &mut rx,
@@ -80,7 +116,7 @@ fn main() -> Result<()> {
             Request::SetThreadOptions {
                 thread_id: thread_id.clone(),
                 model,
-                permission_mode: PermissionMode::Default,
+                permission_mode: mode,
             },
         )
         .await?;
@@ -103,6 +139,9 @@ fn main() -> Result<()> {
                     match event {
                         Event::ApprovalRequested { .. } if hold => return Ok(()),
                         Event::ApprovalRequested { approval_id, .. } => {
+                            if wait > 0 {
+                                smol::Timer::after(std::time::Duration::from_secs(wait)).await;
+                            }
                             call(
                                 &mut tx,
                                 &mut rx,
