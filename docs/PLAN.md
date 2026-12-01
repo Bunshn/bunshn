@@ -1,0 +1,103 @@
+# Tern — Product & Architecture Plan (draft)
+
+Decided: **t3code parity** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
+Constraint: native Rust only, low RAM/CPU. No webview/JS.
+
+## 1. Concepts
+
+```
+Environment (one tern-server + its machine)
+ └─ Project (a directory)
+     └─ Workspace (main checkout | git worktree)
+         └─ Thread (persistent conversation, provider + model + permission mode)
+             └─ Turn (prompt → agent run; wrapped in a git checkpoint)
+                 └─ Items (message deltas, tool calls, file changes, approvals, plan)
+```
+
+- Server is authoritative: state, processes, git, terminals, SQLite. Desktop is a thin, reconnectable view.
+- One desktop can connect to several environments (local + remote).
+
+## 2. Layout
+
+```
++-------------+------------------------------------+-------------------+
+| Sidebar     | Thread timeline                    | Right panel (tab) |
+|  Env ▾      |  user / agent messages (markdown)  |  Diff (turn/all)  |
+|  Working ●  |  tool-call cards (collapsible)     |  Files            |
+|  Needs you ! |  approval cards [Allow][Deny]     |  Thread details   |
+|  Settled    |  plan / todo card                  |                   |
+|  Projects   +------------------------------------+-------------------+
+|   └ threads | Composer: textarea · model · effort · permission ·     |
+|             |           workspace · [Send] [Stop]                    |
+|             +--------------------------------------------------------+
+|             | Terminal drawer (per thread, toggle)                   |
++-------------+--------------------------------------------------------+
+Ctrl/Cmd+K command palette · status bar: env, connection, usage
+```
+
+gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. **Gap: terminal** (needs `alacritty_terminal` + custom render). Syntax highlighting is opt-in (`tree-sitter` feature).
+
+## 3. Core flows (v1)
+
+1. Connect environment (local auto; remote by URL + token).
+2. Add project (pick folder on the *server's* filesystem).
+3. New thread → choose provider/model/effort/permission → prompt.
+4. Stream output: text deltas, tool calls, file edits, plan updates.
+5. Approval requests surface in thread + sidebar "Needs you"; answer from any client.
+6. Stop / interrupt a turn; queue or steer a follow-up.
+7. Review per-turn diff; rewind to a turn ("edit from here") via checkpoint.
+8. Worktree per thread (optional); commit / push / open PR.
+9. Terminal drawer in the thread's workspace.
+10. Switch model/provider mid-thread.
+
+## 4. Provider adapters (server)
+
+| Provider | Integration (to verify) | Notes |
+|---|---|---|
+| Codex | `codex app-server`, JSON-RPC over stdio | Native approvals, deltas |
+| Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` | Agent SDK is TS/Python; CLI stream-json is the Rust-reachable path |
+| OpenCode | `opencode serve`, HTTP + SSE | One server process, many sessions |
+| Grok Build (xAI) | `grok -p … --output-format streaming-json` (NDJSON), `--resume <sessionId>` | Open source (Apache-2.0, xai-org/grok-build); 5-min inactivity timeout in headless mode |
+
+Each adapter maps native events → one `tern-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
+
+## 5. Transport & persistence
+
+- **Protocol** (transport-agnostic): length-prefixed frames of `postcard`-encoded `tern-protocol` enums (JSON only as a debug mode). Request/response ids, event sequence numbers, snapshot-on-connect + replay since `seq` for reconnect. Runs over any bidirectional byte stream.
+- **Transports:**
+  - **QUIC** (`quinn`, `runtime-smol` on desktop) is the native transport whenever a `tern-server` is running, local or remote. It gives one stream per channel (control, events, terminal) so there's no head-of-line blocking, connection migration across network changes, fast reconnect, and TLS 1.3. Auth: the server's self-signed cert is pinned at pairing, plus a token. Details in M5.
+  - **SSH** lets you work with harnesses on any machine you can `ssh` to, with no deployed server and no open port. The desktop runs `ssh host tern-server --stdio` (same protocol over stdio), and SSH provides encryption and auth.
+- Desktop network I/O: smol on GPUI's `background_executor` (no tokio in the desktop).
+- Server state: SQLite (`rusqlite`). Checkpoints: hidden git refs.
+
+## 6. Milestones
+
+| # | Milestone | Done when |
+|---|---|---|
+| D | UI design | t3code UX and layout, Catppuccin theme (Latte/Mocha default); key screens designed, light + dark |
+| M0 | Foundation | first commit; protocol v1 (projects/threads/events, seq, postcard frames); QUIC transport; SQLite; desktop connects & shows threads |
+| M1 | One provider end-to-end | Claude Code: streamed chat, stop, approvals in UI |
+| M2 | All providers | add OpenCode, then Codex, then Grok Build (xAI); model/effort/permission pickers; mid-thread switch |
+| M3 | Changes | per-turn checkpoints, diff panel, rewind |
+| M4 | Workspaces & git | worktrees, commit/push/PR |
+| M5 | Remote | multi-env, QUIC pairing (pinned cert + token), SSH stdio mode, reconnect/replay, command palette |
+| M6 | Terminal | per-thread terminal drawer |
+
+Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, agent-facing MCP/`delegate_task`, issues/PR watching, usage panel.
+
+## 7. Open decisions
+
+1. ~~M1 first provider~~ → decided: Claude Code; then OpenCode, Codex, Grok Build (xAI).
+2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
+3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
+4. ~~Theme/visual direction~~ → decided, see §8.
+5. Keyboard shortcuts: deferred until the harnesses are done (Grok Build is last). Default to t3code's for now.
+
+## 8. UI design (decided, DCHALK-12)
+
+Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `tern.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); the terminal is the only custom widget (`custom:TerminalView`).
+
+- UX and layout: t3code. Visuals: t3code colour roles and sizes on a **Catppuccin** theme (Latte light / Mocha dark, primary = blue); t3code's stock palette is an alternate theme.
+- Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
+- Layout: sidebar 256 · header 52 · right panel 280 (diff panel ~640) · chat max 736 · status bar 24.
+- Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Settled). Two-line thread rows: status · title · time, then provider · branch/worktree · PR badge. An environment chip on each project (no global env selector).
