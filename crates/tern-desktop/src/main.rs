@@ -171,12 +171,15 @@ impl TernApp {
                 thread_id,
                 role,
                 text,
+                ..
             }) => {
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     self.messages.push(ChatMsg { role, text });
                     self.timeline.scroll_to_bottom();
                 }
             }
+            // Tool calls, approvals and turn lifecycle are not rendered yet.
+            NetEvent::Event(_) => {}
         }
         cx.notify();
     }

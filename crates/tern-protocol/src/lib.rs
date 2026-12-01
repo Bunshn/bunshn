@@ -11,7 +11,7 @@ pub use frame::{FrameError, MAX_FRAME, decode, encode, read_frame, write_frame};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -31,17 +31,49 @@ pub struct ProjectId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ThreadId(pub String);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApprovalId(pub String);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
     pub path: String,
     pub name: String,
+    /// The project's always-present default thread (PLAN §9).
+    pub default_thread_id: ThreadId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadStatus {
     Idle,
     Working,
+    /// Blocked on an approval from the user.
+    NeedsYou,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Provider {
+    ClaudeCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PermissionMode {
+    #[default]
+    Default,
+    AcceptEdits,
+    Plan,
+    BypassPermissions,
+}
+
+/// How a child thread relates to its parent (PLAN §9). No behaviour yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreadOrigin {
+    Fork,
+    Spawn,
+    Agent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +86,12 @@ pub struct Thread {
     /// Unix milliseconds.
     pub updated_at: i64,
     pub status: ThreadStatus,
+    pub provider: Provider,
+    /// Provider model alias or id; `None` means the provider's default.
+    pub model: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub parent_id: Option<ThreadId>,
+    pub origin: Option<ThreadOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -77,6 +115,56 @@ pub struct Message {
     pub text: String,
     /// Unix milliseconds.
     pub created_at: i64,
+    /// Provider message id; matches `EphemeralEvent::TextDelta::message_id`. `None` for user messages.
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub thread_id: ThreadId,
+    pub call_id: String,
+    pub name: String,
+    pub input_summary: String,
+    pub input_json: String,
+    /// `None` while the call is still running.
+    pub ok: Option<bool>,
+    pub output_excerpt: Option<String>,
+    /// Id of the last message before this call (0 if none); orders calls among messages.
+    pub after_message_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub approval_id: ApprovalId,
+    pub thread_id: ThreadId,
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    pub input_summary: String,
+    pub input_json: String,
+}
+
+/// Everything needed to render a thread: messages, tool calls, and approvals still pending.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Timeline {
+    pub messages: Vec<Message>,
+    pub tool_calls: Vec<ToolCall>,
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    /// Also auto-allow this tool for the rest of the server's lifetime on this thread.
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Includes cache reads and writes.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,12 +176,31 @@ pub enum Request {
     CreateThread {
         project_id: ProjectId,
         title: String,
+        provider: Provider,
+        model: Option<String>,
+        permission_mode: PermissionMode,
     },
     SendPrompt {
         thread_id: ThreadId,
         text: String,
     },
     GetMessages {
+        thread_id: ThreadId,
+    },
+    Interrupt {
+        thread_id: ThreadId,
+    },
+    AnswerApproval {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        message: Option<String>,
+    },
+    SetThreadOptions {
+        thread_id: ThreadId,
+        model: Option<String>,
+        permission_mode: PermissionMode,
+    },
+    GetTimeline {
         thread_id: ThreadId,
     },
 }
@@ -105,6 +212,7 @@ pub enum Response {
     Project(Project),
     Thread(Thread),
     Messages(Vec<Message>),
+    Timeline(Timeline),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +228,7 @@ pub struct ProtoError {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     ProjectAdded(Project),
     ThreadCreated(Thread),
@@ -128,6 +236,59 @@ pub enum Event {
     MessageAppended {
         thread_id: ThreadId,
         role: Role,
+        text: String,
+        /// Provider message id of the streamed text this replaces; `None` for user messages.
+        message_id: Option<String>,
+    },
+    TurnStarted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+    },
+    ToolCallStarted {
+        thread_id: ThreadId,
+        call_id: String,
+        name: String,
+        input_summary: String,
+        /// Tool input as JSON; truncated (no longer valid JSON) when very large.
+        input_json: String,
+    },
+    ToolCallFinished {
+        thread_id: ThreadId,
+        call_id: String,
+        ok: bool,
+        /// Output truncated to about 4 KB.
+        output_excerpt: String,
+    },
+    ApprovalRequested {
+        thread_id: ThreadId,
+        approval_id: ApprovalId,
+        tool_name: String,
+        input_summary: String,
+        input_json: String,
+        /// The tool call this approval gates, when the provider says.
+        call_id: Option<String>,
+    },
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        thread_id: ThreadId,
+    },
+    TurnCompleted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        ok: bool,
+        error: Option<String>,
+        usage: Option<Usage>,
+    },
+}
+
+/// Live-only events: never logged, no `seq`, not replayed on reconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EphemeralEvent {
+    /// Streaming assistant text. The final `MessageAppended` supersedes it.
+    TextDelta {
+        thread_id: ThreadId,
+        message_id: String,
         text: String,
     },
 }
@@ -147,7 +308,7 @@ pub enum ClientMsg {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
     /// `seq` is the log head at connect time. `snapshot` is `None` when the
     /// missed events are replayed as `Event` frames instead.
@@ -165,6 +326,7 @@ pub enum ServerMsg {
         seq: u64,
         event: Event,
     },
+    Ephemeral(EphemeralEvent),
 }
 
 /// Contents of the server's `pairing.json`.

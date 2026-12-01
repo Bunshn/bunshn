@@ -104,7 +104,7 @@ async fn session(
                         let _ = reply.send(result.map_err(|e| e.message)).await;
                     }
                 }
-                ServerMsg::Welcome { .. } => {}
+                ServerMsg::Welcome { .. } | ServerMsg::Ephemeral(_) => {}
             }
         }
     };

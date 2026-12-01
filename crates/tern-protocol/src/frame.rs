@@ -72,7 +72,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientMsg, Message, Request, Response, Role, ServerMsg, ThreadId};
+    use crate::{
+        ApprovalDecision, ApprovalId, ClientMsg, EphemeralEvent, Event, Message, Request, Response,
+        Role, ServerMsg, ThreadId, TurnId, Usage,
+    };
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
 
@@ -106,6 +109,7 @@ mod tests {
                 role: Role::Assistant,
                 text: "hi".into(),
                 created_at: 5,
+                message_id: Some("m".into()),
             }])),
         };
         assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
@@ -113,6 +117,50 @@ mod tests {
             id: 4,
             req: Request::GetMessages {
                 thread_id: ThreadId("t1".into()),
+            },
+        };
+        assert_eq!(decode::<ClientMsg>(&encode(&req).unwrap()).unwrap(), req);
+    }
+
+    #[test]
+    fn m1_types_round_trip() {
+        let events = [
+            Event::TurnCompleted {
+                thread_id: ThreadId("t".into()),
+                turn_id: TurnId("u".into()),
+                ok: true,
+                error: None,
+                usage: Some(Usage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                    cost_usd: 0.5,
+                }),
+            },
+            Event::ApprovalRequested {
+                thread_id: ThreadId("t".into()),
+                approval_id: ApprovalId("a".into()),
+                tool_name: "Bash".into(),
+                input_summary: "ls".into(),
+                input_json: "{}".into(),
+                call_id: Some("c".into()),
+            },
+        ];
+        for event in events {
+            let msg = ServerMsg::Event { seq: 1, event };
+            assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
+        }
+        let msg = ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
+            thread_id: ThreadId("t".into()),
+            message_id: "m".into(),
+            text: "x".into(),
+        });
+        assert_eq!(decode::<ServerMsg>(&encode(&msg).unwrap()).unwrap(), msg);
+        let req = ClientMsg::Request {
+            id: 1,
+            req: Request::AnswerApproval {
+                approval_id: ApprovalId("a".into()),
+                decision: ApprovalDecision::AllowAlways,
+                message: None,
             },
         };
         assert_eq!(decode::<ClientMsg>(&encode(&req).unwrap()).unwrap(), req);
