@@ -114,9 +114,12 @@ fn client_config(cert_sha256: &str) -> Result<ClientConfig> {
         }))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    Ok(ClientConfig::new(Arc::new(QuicClientConfig::try_from(
-        tls,
-    )?)))
+    let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    // Without keep-alives an idle connection hits QUIC's 30s idle timeout and drops.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    cfg.transport_config(Arc::new(transport));
+    Ok(cfg)
 }
 
 /// Handshake result from the server's `Welcome`.
