@@ -17,16 +17,20 @@ const SB_THREADS = [ // by recent activity
   { id: "dtern", p: "tern", def: 1, t: "tern", time: "20m", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "tests", par: "dtern", origin: "spawn", p: "tern", t: "Write reconnect tests", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
   { id: "textarea", p: "tern", t: "Composer as Textarea", time: "1h", st: "unread", prov: "claude", wt: 0, br: "main" },
-  { id: "diff", p: "tern", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
-  { id: "bump", p: "tern", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "diff", envHide: 1, p: "tern", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
+  { id: "bump", noinbox: 1, envHide: 1, p: "tern", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "prune", noinbox: 1, p: "godot", t: "Prune recent worktrees", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "enemy", p: "godot", t: "Enemy AI pathing", time: "3d", st: null, prov: "codex", wt: 1, br: "wt/enemy-ai", pr: ["112", "merged"] },
   { id: "navmesh", par: "enemy", origin: "agent", p: "godot", t: "Grid navmesh spike", time: "5m", st: "work", prov: "claude", wt: 1, br: "wt/navmesh" },
   { id: "bench", par: "navmesh", origin: "spawn", p: "godot", t: "Benchmark A*", time: "1h", st: null, prov: "codex", wt: 1, br: "wt/navmesh" },
   { id: "dgodot", p: "godot", def: 1, quiet: 1, t: "godot-game", time: "6d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "glob", p: "global", glob: 1, t: "Orchestrator", time: "now", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "audit", par: "glob", origin: "agent", p: "global", t: "Audit deps across repos", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
   { id: "add", p: "dot", t: "Add WezTerm config", time: "4d", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "ddot", p: "dot", def: 1, quiet: 1, t: "dotfiles", time: "9d", st: null, prov: "claude", wt: 0, br: "main" },
 ]
+const SB_GLOBAL = true // Settings: "Global orchestrator thread"
+const SB_INBOX_DEDUPE = true // Settings: "Inbox: show a thread in" = Most urgent section only (default)
 const SB_ORIGIN = { fork: "git-fork", spawn: "split", agent: "bot" }
 const SB_RANK = { ask: 3, work: 2, unread: 1 }
 const sbKids = (t) => SB_THREADS.filter(x => x.par === t.id)
@@ -56,13 +60,14 @@ function sbThread(parent, P, th, o) {
   if (st === "work") icon(slot, "loader-circle", 14, P.primary)
   else if (st === "ask") dot(slot, P["warning-fg"], 8, "dot:needs-approval")
   else if (st === "unread") dot(slot, P.primary, 8, "dot:unread")
+  else if (th.glob) icon(slot, "pin", 13, P.primary)
   const extra = nk ? (o.collapsed ? 22 + 6 : 0) + 12 + 6 : 0
-  const tag = th.def ? 44 : 0
+  const tag = th.def || th.glob ? 44 : 0
   const tw = W - lp - 8 - 14 - 6 - 6 - 6 - 24 - extra - tag
   const tt = text(l1, th.t, 13, !o.muted && (th.sel || st === "unread") ? 500 : 400, o.muted ? P["muted-fg"] : P.foreground, { name: "title" })
-  if (th.def) {
-    const g = frame(l1, "gk:Badge(default)", "HORIZONTAL", 0, [0, 4], { h: 15, cross: "CENTER", stroke: P.input, r: 3 })
-    text(g, "default", 10, 500, P["muted-fg"], { lh: 13 })
+  if (th.def || th.glob) {
+    const g = frame(l1, "gk:Badge(" + (th.glob ? "global" : "default") + ")", "HORIZONTAL", 0, [0, 4], { h: 15, cross: "CENTER", stroke: P.input, r: 3 })
+    text(g, th.glob ? "global" : "default", 10, 500, P["muted-fg"], { lh: 13 })
   } else { tt.textAutoResize = "NONE"; tt.resize(tw, 18); tt.textTruncation = "ENDING" }
   spacer(l1)
   if (nk) {
@@ -81,8 +86,8 @@ function sbThread(parent, P, th, o) {
     text(c, pr.name, 10, 500, P["muted-fg"], { lh: 13 })
   }
   const bg = frame(l2, "branch", "HORIZONTAL", 3, 0, { cross: "CENTER" })
-  icon(bg, th.def ? "pin" : th.wt ? "folder-git-2" : "git-branch", 11, P["muted-fg"])
-  const bt = text(bg, th.def ? "project chat" : th.br, 11, 400, P["muted-fg"], { lh: 14 })
+  if (!th.glob) icon(bg, th.def ? "pin" : th.wt ? "folder-git-2" : "git-branch", 11, P["muted-fg"])
+  const bt = text(bg, th.glob ? "all projects" : th.def ? "project chat" : th.br, 11, 400, P["muted-fg"], { lh: 14 })
   let prT = null
   if (th.pr) {
     const merged = th.pr[1] === "merged", col = merged ? P.primary : P["success-fg"]
@@ -159,6 +164,11 @@ function sidebar(body, P, mode = "inbox") {
   spacer(hd)
   button(hd, P, null, { icon: "square-pen", name: "gk:Button(icon) new-thread Ctrl+N" })
   button(hd, P, null, { icon: "search", name: "gk:Button(icon) search Ctrl+K" })
+  if (SB_GLOBAL) { // opt-in global thread, pinned above the grouping
+    const pin = frame(sb, "gk:Sidebar/Pinned(global thread)", "VERTICAL", 1, [2, 8, 6, 8], {}); fill(pin, "w")
+    const g = SB_THREADS.find(t => t.glob); sbTree(pin, P, g, { lp: 8 })
+    divider(sb, P)
+  }
   const ctl = frame(sb, "gk:Sidebar/Controls", "VERTICAL", 8, [2, 8, 8, 8], {}); fill(ctl, "w")
   const sel = frame(ctl, "gk:Select(group)", "HORIZONTAL", 6, [0, 8], { h: 26, cross: "CENTER", r: RADIUS.md, fill: P.background, stroke: P.input }); fill(sel, "w")
   const lbl = { projects: "Projects", environment: "Environment", inbox: "Inbox", none: "None" }[mode]
@@ -172,7 +182,7 @@ function sidebar(body, P, mode = "inbox") {
     const t = text(c, s, 10, o.active ? 600 : 500, o.active ? P.foreground : P["muted-fg"], { lh: 14 })
     t.setRangeFills(label.length + 1, s.length, [solid(P["muted-fg"])])
   }
-  chip("All", "All", 26, { active: 1 }); chip("Working", "Working", 4, { lead: "spin" }); chip("Needs you", "Needs you", 2, { lead: "dot" }); chip("Settled", "Settled", 14)
+  chip("All", "All", 29, { active: 1 }); chip("Working", "Working", 5, { lead: "spin" }); chip("Needs you", "Needs you", 2, { lead: "dot" }); chip("Settled", "Settled", 14)
   const sec = frame(sb, "gk:Sidebar/Content", "VERTICAL", 1, [4, 8], {}); fill(sec, "w")
   const list = frame(sec, "gk:VirtualList(threads)", "VERTICAL", 1, 0, {}); fill(list, "w")
   const cnt = (p) => SB_THREADS.filter(t => t.p === p).length
@@ -184,7 +194,7 @@ function sidebar(body, P, mode = "inbox") {
     sbProject(list, P, "dot", false, cnt("dot"))
   } else if (mode === "environment") {
     sbEnv(list, P, "Local", false, cnt("tern") + cnt("dot"))
-    sbProject(list, P, "tern", true, cnt("tern"), { noEnv: 1, lp: 16 }); for (const t of roots("tern")) sbTree(list, P, t, { lp: 28 })
+    sbProject(list, P, "tern", true, cnt("tern"), { noEnv: 1, lp: 16 }); for (const t of roots("tern").filter(t => !t.envHide)) sbTree(list, P, t, { lp: 28 }) // envHide: trimmed so the global thread fits 900px
     sbProject(list, P, "dot", false, cnt("dot"), { noEnv: 1, lp: 16 })
     rect(list, "gap", 1, 6, null)
     sbEnv(list, P, "devbox", true, cnt("godot"))
@@ -192,20 +202,23 @@ function sidebar(body, P, mode = "inbox") {
   } else if (mode === "inbox") {
     // a section shows threads matching pred; ancestors of a match are pulled in (muted) for context; a thread is listed once per section
     const act = (t) => t.st === "ask" || t.st === "work"
+    const top = (t) => !t.par && !t.glob
+    const sec = (t) => [t, ...sbDesc(t)].some(x => x.st === "ask") ? "ask" : [t, ...sbDesc(t)].some(x => x.st === "work") ? "work" : null // most urgent section for the whole tree
     const grp = (label, dc, pred, rootsPred) => {
       const has = (t) => pred(t) || sbKids(t).some(has)
-      const rs = SB_THREADS.filter(t => !t.par && rootsPred(t))
-      const shown = (t) => (pred(t) ? 1 : 0) + sbKids(t).filter(has).reduce((n, k) => n + shown(k), 0)
-      const total = rs.reduce((n, t) => n + shown(t), 0)
-      sbLabel(list, P, label, { dot: dc, count: total })
+      const rs = SB_THREADS.filter(t => top(t) && rootsPred(t))
+      const shown = (t) => 1 + sbKids(t).filter(has).reduce((n, k) => n + shown(k), 0)
+      sbLabel(list, P, label, { dot: dc, count: rs.reduce((n, t) => n + shown(t), 0) })
       for (const t of rs) sbTree(list, P, t, { lp: 8, chip: "name", inc: has, ctx: x => !act(x) })
       rect(list, "gap", 1, 6, null)
     }
-    grp("Needs you", P["warning-fg"], t => t.st === "ask", t => t.st === "ask" || sbDesc(t).some(d => d.st === "ask"))
-    grp("Working", P.primary, t => t.st === "work", t => t.st === "work" || sbDesc(t).some(d => d.st === "work"))
+    // with SB_INBOX_DEDUPE a tree lives only in its most urgent section; otherwise it repeats in every section it matches
+    const inSec = (k) => (t) => SB_INBOX_DEDUPE ? sec(t) === k : t.st === k || sbDesc(t).some(d => d.st === k)
+    grp("Needs you", P["warning-fg"], t => t.st === "ask", inSec("ask"))
+    grp("Working", P.primary, t => t.st === "work", inSec("work"))
     grp("Recent", null, t => !act(t) && !t.quiet && !t.noinbox && !sbDesc(t).some(act), t => !act(t) && !t.quiet && !t.noinbox && !sbDesc(t).some(act))
   } else {
-    for (const t of SB_THREADS.filter(t => !t.par && !t.quiet)) sbTree(list, P, t, { lp: 8, chip: "env" })
+    for (const t of SB_THREADS.filter(t => !t.par && !t.quiet && !t.glob)) sbTree(list, P, t, { lp: 8, chip: "env" })
   }
   spacer(sb)
   divider(sb, P)

@@ -113,11 +113,18 @@ function settingsWindow(P, name, x, y) {
     const rg = frame(r, "gk:RadioGroup(density)", "HORIZONTAL", 16, 0, { cross: "CENTER" })
     for (const [lb, on] of [["Compact", false], ["Comfortable", true]]) { const o = frame(rg, "gk:Radio", "HORIZONTAL", 6, 0, { cross: "CENTER" }); radioDot(o, P, on); text(o, lb, 13, on ? 500 : 400, P.foreground) }
   })
-  // providers
-  const pg = settingGroup(col, P, "Providers", "gk:Setting/SettingGroup(providers)")
-  provRow(pg, P, "Claude Code", "sparkles", "v2.1.4", "Claude Opus 4.5", true); rowDiv(pg, P)
-  provRow(pg, P, "Codex", "terminal", "v0.46.0", "GPT-5 Codex", true); rowDiv(pg, P)
-  provRow(pg, P, "OpenCode", "code-xml", null, "Select a model", false)
+  // sidebar (Providers group moved out: it belongs on the Providers page)
+  const sg = settingGroup(col, P, "Sidebar", "gk:Setting/SettingGroup(sidebar)")
+  settingRow(sg, P, "Global orchestrator thread", "Pin a single thread across all projects at the top of the sidebar", r => switchCtl(r, P, true, "gk:Switch(global thread)")); rowDiv(sg, P)
+  settingRow(sg, P, "Inbox: show a thread in", "A thread whose child needs you appears once, under Needs you", r => selectBox(r, P, "Most urgent section only (default)", { w: 250, name: "gk:Select(inbox sections)" })); rowDiv(sg, P)
+  settingRow(sg, P, "Default grouping", null, r => selectBox(r, P, "Inbox", { w: 250, name: "gk:Select(default grouping)" })); rowDiv(sg, P)
+  const ph = frame(sg, "gk:Setting/SubHeading(projects)", "HORIZONTAL", 0, [0, 16], { h: 30, cross: "CENTER", fill: P.muted }); fill(ph, "w")
+  text(ph, "PROJECTS", 11, 500, P["muted-fg"]); rowDiv(sg, P)
+  settingRow(sg, P, "New thread opens", "Ctrl+N in this project", r => {
+    const k = frame(r, "controls", "HORIZONTAL", 8, 0, { cross: "CENTER" })
+    selectBox(k, P, "tern", { icon: "folder-git-2", w: 110, name: "gk:Select(project)" })
+    selectBox(k, P, "Default thread", { w: 150, name: "gk:Select(new thread opens)" })
+  })
   return root
 }
 
