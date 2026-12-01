@@ -16,7 +16,6 @@ use async_channel::Sender;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, ThemeMode,
     input::{InputEvent, InputState, TextareaState},
-    label::Label,
     resizable::{h_resizable, resizable_panel},
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
@@ -106,7 +105,7 @@ impl TernApp {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Message")
+                .placeholder("Ask anything, @ to mention files, / for commands")
                 .submit_on_enter(true)
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -214,6 +213,26 @@ impl TernApp {
             }
         })
         .detach();
+        // Re-render each second so "Working for Ns" and running durations tick.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let alive = this.update(cx, |app, cx| {
+                    if app
+                        .selected_thread()
+                        .is_some_and(|t| t.status == ThreadStatus::Working)
+                    {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             settings,
             data_dir,
@@ -245,6 +264,23 @@ impl TernApp {
             cmds,
             timeline: ScrollHandle::new(),
         }
+    }
+
+    /// Scroll to the newest content. The offset is computed from the previous layout, so scroll
+    /// again once the new content has been laid out.
+    fn stick_bottom(&self, cx: &mut Context<Self>) {
+        self.timeline.scroll_to_bottom();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(80))
+                .await;
+            this.update(cx, |app, cx| {
+                app.timeline.scroll_to_bottom();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn connected(&self) -> bool {
@@ -364,7 +400,7 @@ impl TernApp {
                     None => return,
                 }
                 app.loading = false;
-                app.timeline.scroll_to_bottom();
+                app.stick_bottom(cx);
                 cx.notify();
             },
         );
@@ -480,6 +516,7 @@ impl TernApp {
                     | Event::ToolCallFinished { thread_id, .. }
                     | Event::ApprovalRequested { thread_id, .. }
                     | Event::ApprovalResolved { thread_id, .. }
+                    | Event::PlanUpdated { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
@@ -488,7 +525,7 @@ impl TernApp {
                 }
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     self.tl.apply(ev);
-                    self.timeline.scroll_to_bottom();
+                    self.stick_bottom(cx);
                 }
             }
         }
@@ -563,7 +600,7 @@ impl Render for TernApp {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(Label::new("Select a thread"))
+                .child(self.render_no_thread(cx))
                 .into_any_element(),
         };
         let details = self.render_details(selected.as_ref(), cx);

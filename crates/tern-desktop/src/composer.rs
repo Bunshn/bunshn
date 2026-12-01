@@ -3,15 +3,16 @@
 //! an existing thread locks host and project, and keeps the rest editable.
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::Textarea,
     select::{Select, SelectItem},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{PermissionMode, ProjectId, Provider, Request, ThreadStatus};
 
-use crate::{Draft, TernApp, timeline::Item};
+use crate::{Draft, TernApp, sidebar::icon, timeline::Item};
 
 pub const DEFAULT_MODEL: &str = "Default";
 pub const MODES: [(&str, PermissionMode); 4] = [
@@ -149,62 +150,142 @@ impl TernApp {
     pub(crate) fn render_composer(&self, view: &CView, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::theme::palette(cx);
         let working = view.status == ThreadStatus::Working;
+        let live = self.connected();
         let action = if working {
             Button::new("stop")
-                .label("Stop")
-                .danger()
+                .primary()
+                .icon(icon("square"))
+                .rounded(px(10.))
                 .on_click(cx.listener(|app, _, _, cx| app.interrupt(cx)))
         } else {
             Button::new("send")
-                .label("Send")
                 .primary()
-                .disabled(!self.connected() || view.status != ThreadStatus::Idle)
+                .icon(icon("arrow-up"))
+                .rounded(px(999.))
+                .disabled(!live || view.status != ThreadStatus::Idle)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
-        let live = self.connected();
-        // Fixed-width cells in one left-aligned row, all the same (small) height.
-        let cell = |w: f32, select: Select<_>| div().flex_none().w(px(w)).child(select.small());
+        // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
+        // Width follows the label so each caret sits right after its value.
+        let fit = |label: &str| 62. + label.chars().count() as f32 * 7.4;
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.id == view.project_id)
+            .map_or("", |p| p.name.as_str());
+        let ghost = |glyph: &str, w: f32, menu: f32, select: Select<_>| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .w(px(w))
+                .h(px(28.))
+                .pl(px(8.))
+                .rounded(px(8.))
+                .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                .text_color(pal.muted_fg)
+                .child(
+                    icon(glyph)
+                        .with_size(Size::Size(px(14.)))
+                        .text_color(pal.muted_fg),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(select.small().appearance(false).menu_width(px(menu))),
+                )
+        };
+        let branch = None::<&str>;
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(16.))
-            .bg(pal.card)
-            .border_1()
-            .border_color(pal.border)
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
-                    .items_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(14.))
+                    .pt(px(10.))
+                    .pb(px(10.))
+                    .rounded(px(16.))
+                    .bg(pal.card)
+                    .border_1()
+                    .border_color(pal.border)
+                    .child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .disabled(!live),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .child(Textarea::new(&self.input).disabled(!live)),
-                    )
-                    .child(action),
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .ml(px(-8.))
+                            .child(ghost(
+                                "monitor",
+                                fit(HOST),
+                                200.,
+                                Select::new(&self.host_sel).disabled(!live || view.started),
+                            ))
+                            .child(ghost(
+                                "folder",
+                                fit(project),
+                                220.,
+                                Select::new(&self.project_sel).disabled(!live || !view.draft),
+                            ))
+                            .child(ghost(
+                                "sparkles",
+                                fit(provider_label(view.provider)),
+                                200.,
+                                Select::new(&self.harness_sel).disabled(!live || working),
+                            ))
+                            .child(ghost(
+                                "cpu",
+                                fit(model_label(&view.model)).min(260.),
+                                280.,
+                                Select::new(&self.model_sel).disabled(!live),
+                            ))
+                            .child(ghost(
+                                "shield-check",
+                                fit(mode_label(view.mode)),
+                                200.,
+                                Select::new(&self.mode_sel).disabled(!live),
+                            ))
+                            .child(div().flex_1())
+                            .child(action),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_start()
-                    .gap(px(6.))
-                    .child(cell(
-                        104.,
-                        Select::new(&self.host_sel).disabled(!live || view.started),
-                    ))
-                    .child(cell(
-                        140.,
-                        Select::new(&self.project_sel).disabled(!live || !view.draft),
-                    ))
-                    .child(cell(
-                        124.,
-                        Select::new(&self.harness_sel).disabled(!live || working),
-                    ))
-                    .child(cell(190., Select::new(&self.model_sel).disabled(!live)))
-                    .child(cell(124., Select::new(&self.mode_sel).disabled(!live))),
+                    .gap(px(12.))
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .text_color(pal.muted_fg)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(icon("laptop").with_size(Size::Size(px(13.))))
+                            .child(crate::composer::HOST),
+                    )
+                    .when_some(branch, |d, b| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(icon("git-branch").with_size(Size::Size(px(13.))))
+                                .child(b.to_owned()),
+                        )
+                    }),
             )
             .into_any_element()
     }
