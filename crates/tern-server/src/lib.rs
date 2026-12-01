@@ -162,6 +162,22 @@ impl Core {
                 }
                 Ok(Response::Ok)
             }
+            Request::ListAgents { thread_id } => {
+                let ctx = lock(&self.store).ctx(&thread_id)?;
+                let adapter = match ctx.thread.provider {
+                    Provider::OpenCode => Some(&self.opencode),
+                    Provider::Grok => Some(&self.grok),
+                    Provider::ClaudeCode | Provider::Codex => None,
+                };
+                let (agents, current) = match adapter {
+                    Some(a) => a.list_agents(&ctx).await.map_err(|e| ProtoError {
+                        code: tern_protocol::ErrorCode::Internal,
+                        message: format!("{e:#}"),
+                    })?,
+                    None => (Vec::new(), None),
+                };
+                Ok(Response::Agents { agents, current })
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await

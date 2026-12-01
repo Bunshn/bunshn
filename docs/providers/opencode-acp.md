@@ -29,7 +29,8 @@ Result `agentCapabilities`: `loadSession: true`, `promptCapabilities {embeddedCo
 ## Model and mode selection
 
 - `session/set_config_option {sessionId, configId:"model"|"mode", value}` works and returns the full `configOptions`. `session/set_model` does not exist (`-32601`). `session/set_mode {sessionId, modeId}` also works (`{}`).
-- Tern maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default) and `PermissionMode::Plan` to mode `plan`, every other mode to `build`. An unknown model fails the turn with the agent's message.
+- Tern maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default). An unknown model fails the turn with the agent's message.
+- **Modes are OpenCode agents** (upstream `acp/catalog.ts`: primary, non-hidden agents; `session/set_config_option mode` switches the session's agent). Agents are user-configurable and plugins change them, so Tern never assumes one exists: it reads the `mode` option from `session/new`/`session/load` (`Request::ListAgents`, which starts a session without a prompt if there is none), the user picks one in the composer (`Request::SetThreadAgent`, stored as `Thread.agent`, cleared on a harness switch), and the pick is set on the next session start. Without a pick, Plan mode selects `plan` if offered, and leaving Plan returns to the first other agent; otherwise the session keeps its default agent.
 - The model list is not yet fetched from `configOptions`; the desktop offers a short static list.
 
 ## Permissions
@@ -96,6 +97,6 @@ Switching a thread's harness clears the stored session id and records a "Switche
 
 `opencode serve` (HTTP + SSE) was not needed: ACP covers streaming, tools, approvals, cancel and resume. Not exposed yet: `effort` option, `session/list|fork|close`, images and embedded context in prompts, MCP servers.
 
-## Known environment issue
+## Custom agent setups
 
-On the a test machine host (OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin), ACP still advertises modes `build`/`plan` with `build` current, but the plugin removes the `build` agent: every `session/prompt` fails with `-32603 Internal service failure` (opencode.log: `AgentNotFoundError: Agent not found: "build"`). `opencode run` is unaffected (it uses the plugin's default agent). Tern cannot pick a valid agent because none is offered. Workaround for tests: start the server with `XDG_CONFIG_HOME` pointing at an empty directory (auth lives in the data dir, so it still works); then `real_opencode_smoke` passes. Upgrading OpenCode (the other host ran 2.4.3, which listed the plugin's `orchestrator` mode) is the likely real fix.
+Example: OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin, whose config disables the built-in `build` agent. This OpenCode's ACP still offers modes `build` (current) and `plan`, so prompts on the default fail with `-32603 Internal service failure` (opencode.log: `AgentNotFoundError: Agent not found: "build"`) and OpenCode never answers `session/cancel` while stuck. With the agent picker the user selects `plan` and turns work. The plugin's own agents (`orchestrator`, from `opencode debug agents`) are not offered over ACP by this version, so they cannot be picked. `set_config_option mode=orchestrator` answers "mode not found". Stop now works regardless: an agent that has not ended a cancelled turn after 5 s is killed and the turn ends as interrupted.

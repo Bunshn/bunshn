@@ -72,6 +72,11 @@ struct TernApp {
     harness_sel: Entity<Choice>,
     model_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
+    /// The harness agent (OpenCode agents, ACP session modes) of the selected thread.
+    agent_sel: Entity<Choice>,
+    /// Agents per thread from `ListAgents`, with the harness they were listed for.
+    agents: HashMap<ThreadId, composer::Agents>,
+    agents_loading: Option<ThreadId>,
     draft: Option<Draft>,
     last_provider: Provider,
     last_model: Option<String>,
@@ -190,6 +195,13 @@ impl TernApp {
             cx,
         );
         let mode_sel = choice(opts(composer::MODES.map(|(l, _)| l)), window, cx);
+        let agent_sel = choice(opts([]), window, cx);
+        cx.subscribe_in(&agent_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.pick_agent(v.as_ref(), cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(
             &project_sel,
             window,
@@ -383,6 +395,9 @@ impl TernApp {
             project_sel,
             harness_sel,
             model_sel,
+            agent_sel,
+            agents: HashMap::new(),
+            agents_loading: None,
             mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
@@ -511,6 +526,7 @@ impl TernApp {
             s.set_items(SearchableVec::new(offered), window, cx);
             s.set_selected_value(&harness, window, cx)
         });
+        self.sync_agents(window, cx);
         let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
@@ -687,6 +703,7 @@ impl TernApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
+                    self.sync_agents(window, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {

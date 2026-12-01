@@ -1,5 +1,5 @@
 //! Composer: textarea, send/stop, and one row of selects: host, project, harness, model and
-//! permission mode. A draft (a new thread that does not exist yet) can change all of them;
+//! permission mode, plus the harness agent when the harness offers agents. A draft (a new thread that does not exist yet) can change all of them;
 //! an existing thread locks host and project, and keeps the rest editable.
 
 use std::rc::Rc;
@@ -13,11 +13,26 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{PermissionMode, ProjectId, Provider, Request, ThreadStatus};
+use tern_protocol::{
+    AgentInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadStatus,
+};
 
 use crate::{Draft, TernApp, settings::NewOpens, sidebar::icon, timeline::Item};
 
 pub const DEFAULT_MODEL: &str = "Default";
+
+/// A thread's agents as the server listed them, and the harness they belong to.
+pub struct Agents {
+    pub provider: Provider,
+    pub list: Vec<AgentInfo>,
+    /// The agent the session runs now.
+    pub current: Option<String>,
+}
+
+/// Harnesses whose sessions report agents (ACP session modes).
+fn has_agents(p: Provider) -> bool {
+    matches!(p, Provider::OpenCode | Provider::Grok)
+}
 pub const MODES: [(&str, PermissionMode); 4] = [
     ("Default", PermissionMode::Default),
     ("Accept edits", PermissionMode::AcceptEdits),
@@ -138,6 +153,117 @@ pub struct CView {
 }
 
 impl TernApp {
+    /// The selected thread's agents, if its harness has some and they are listed.
+    fn thread_agents(&self) -> Option<&Agents> {
+        let t = self.selected_thread().filter(|_| self.draft.is_none())?;
+        self.agents
+            .get(&t.id)
+            .filter(|a| a.provider == t.provider && !a.list.is_empty())
+    }
+
+    /// The agent select's label: the picked agent, else the one the session runs.
+    fn agent_label(&self) -> Option<String> {
+        let a = self.thread_agents()?;
+        let t = self.selected_thread()?;
+        let id = t.agent.as_ref().or(a.current.as_ref());
+        Some(
+            match id.and_then(|id| a.list.iter().find(|x| &x.id == id)) {
+                Some(x) => x.name.clone(),
+                None => id.cloned().unwrap_or_else(|| "Agent".to_owned()),
+            },
+        )
+    }
+
+    /// Fill the agent select for the selected thread, asking the server for the list once per
+    /// thread and harness (it starts the harness session if needed).
+    pub(crate) fn sync_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self
+            .selected_thread()
+            .filter(|_| self.draft.is_none())
+            .cloned()
+        else {
+            return;
+        };
+        if !has_agents(t.provider) {
+            return;
+        }
+        let fresh = self
+            .agents
+            .get(&t.id)
+            .is_some_and(|a| a.provider == t.provider);
+        if !fresh && self.agents_loading.as_ref() != Some(&t.id) && self.connected() {
+            self.agents_loading = Some(t.id.clone());
+            let (id, provider) = (t.id.clone(), t.provider);
+            self.request_in(
+                Request::ListAgents {
+                    thread_id: t.id.clone(),
+                },
+                window,
+                cx,
+                move |app, reply, window, cx| {
+                    if app.agents_loading.as_ref() == Some(&id) {
+                        app.agents_loading = None;
+                    }
+                    if let Some(Ok(Response::Agents { agents, current })) = reply {
+                        app.agents.insert(
+                            id,
+                            Agents {
+                                provider,
+                                list: agents,
+                                current,
+                            },
+                        );
+                        app.sync_agents(window, cx);
+                        cx.notify();
+                    }
+                },
+            );
+            return;
+        }
+        let names = self
+            .thread_agents()
+            .map(|a| a.list.iter().map(|x| Opt::new(&x.name)).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let label = self.agent_label();
+        self.agent_sel.update(cx, |s, cx| {
+            s.set_items(
+                gpui_kit::component::select::SearchableVec::new(names),
+                window,
+                cx,
+            );
+            if let Some(l) = label {
+                s.set_selected_value(&SharedString::from(l), window, cx);
+            }
+        });
+    }
+
+    /// Pick the thread's agent by its name in the select.
+    pub(crate) fn pick_agent(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(t) = self.selected_thread() else {
+            return;
+        };
+        let Some(id) = self
+            .thread_agents()
+            .and_then(|a| a.list.iter().find(|x| x.name == name))
+            .map(|x| x.id.clone())
+        else {
+            return;
+        };
+        if t.agent.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let req = Request::SetThreadAgent {
+            thread_id: t.id.clone(),
+            agent: Some(id),
+        };
+        self.request(req, cx, |app, reply, cx| {
+            if let Some(Err(e)) = reply {
+                app.error = Some(e);
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn cview(&self) -> Option<CView> {
         if let Some(d) = &self.draft {
             return Some(CView {
@@ -240,6 +366,18 @@ impl TernApp {
         let pick_model: Rc<PickFn> = Rc::new(|a, l, _, cx| {
             a.set_options(Some((l != DEFAULT_MODEL).then(|| l.to_owned())), None, cx)
         });
+        let pick_agent: Rc<PickFn> = Rc::new(|a, l, _, cx| a.pick_agent(l, cx));
+        let agent_items: Vec<(String, bool)> = {
+            let label = self.agent_label();
+            self.thread_agents()
+                .map(|a| {
+                    a.list
+                        .iter()
+                        .map(|x| (x.name.clone(), label.as_deref() == Some(x.name.as_str())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let pick_mode: Rc<PickFn> = Rc::new(|a, l, _, cx| {
             if let Some((_, m)) = MODES.iter().find(|(n, _)| *n == l) {
                 a.set_options(None, Some(*m), cx);
@@ -297,6 +435,17 @@ impl TernApp {
                     pick_model,
                     cx,
                 ))
+                .when_some(self.agent_label(), |d, label| {
+                    d.child(self.compact_menu(
+                        "c-agent",
+                        "bot",
+                        format!("Agent: {label}"),
+                        agent_items,
+                        !live || working,
+                        pick_agent,
+                        cx,
+                    ))
+                })
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",
@@ -338,6 +487,14 @@ impl TernApp {
                     280.,
                     Select::new(&self.model_sel).disabled(!live),
                 ))
+                .when_some(self.agent_label(), |d, label| {
+                    d.child(ghost(
+                        "bot",
+                        fit(&label),
+                        240.,
+                        Select::new(&self.agent_sel).disabled(!live || working),
+                    ))
+                })
                 .child(ghost(
                     "shield-check",
                     fit(mode_label(view.mode)),

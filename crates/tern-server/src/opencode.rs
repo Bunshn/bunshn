@@ -40,9 +40,9 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
 }
 
+/// Plan mode runs OpenCode's `plan` agent when the setup has one. Otherwise the session keeps
+/// its default agent (or the one picked for the thread): agents are user-configurable, and
+/// plugins may remove `build`.
 fn mode(m: PermissionMode) -> Option<&'static str> {
-    Some(match m {
-        PermissionMode::Plan => "plan",
-        _ => "build",
-    })
+    (m == PermissionMode::Plan).then_some("plan")
 }

@@ -903,7 +903,8 @@ async fn opencode_streamed_and_tool_turns() {
         log.contains("set \"model\"=\"opencode-go/glm-5.3-flash\""),
         "{log}"
     );
-    assert!(log.contains("set \"mode\"=\"build\""));
+    // No mode is forced: the session keeps its default agent.
+    assert!(!log.contains("set \"mode\""), "{log}");
     assert!(log.contains(r#""edit":"ask""#) && log.contains(r#""bash":"ask""#));
 
     // Tool calls: started once with the real input, finished ok or failed.
@@ -1004,6 +1005,80 @@ async fn opencode_approvals() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn opencode_agents_are_listed_and_picked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Listing starts a session (no prompt) and reports the agents it offers.
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["orchestrator", "build", "plan"]);
+    assert_eq!(current.as_deref(), Some("orchestrator"));
+    assert!(!rig.acp_log().contains("prompt:"));
+
+    // Picking an agent restarts the session with that mode on the next turn.
+    let r = rig
+        .call(Request::SetThreadAgent {
+            thread_id: rig.thread.clone(),
+            agent: Some("plan".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.agent.as_deref() == Some("plan")))
+        .await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert_eq!(log.matches("args:").count(), 2, "{log}");
+    assert!(log.contains(r#"set "mode"="plan""#));
+    let Response::Agents { current, .. } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    assert_eq!(current.as_deref(), Some("plan"));
+
+    // A harness switch clears the pick; harnesses without agents list none.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::ClaudeCode,
+            model: None,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::ClaudeCode && t.agent.is_none())
+    })
+    .await;
+    let r = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await;
+    assert_eq!(
+        r,
+        Response::Agents {
+            agents: Vec::new(),
+            current: None
+        }
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn opencode_cancel() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start(&data).await;
@@ -1048,6 +1123,23 @@ async fn opencode_cancel() {
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
     assert_eq!(rig.acp_log().matches("args:").count(), 1);
+
+    // An agent that ignores the cancel is killed after a grace period; a new one takes over.
+    rig.prompt("[hang]").await;
+    while !rig.acp_log().contains("prompt: [hang]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.acp_log().contains("ignored:"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.acp_log().matches("args:").count(), 2);
     server.shutdown().await;
 }
 
