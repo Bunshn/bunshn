@@ -18,12 +18,20 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use net::{Cmd, NetEvent, Reply, Status};
 use tern_protocol::{
-    ApprovalDecision, EphemeralEvent, Event, Project, Request, Response, Snapshot, Thread,
-    ThreadId, ThreadStatus, Usage,
+    ApprovalDecision, EphemeralEvent, Event, PermissionMode, Project, ProjectId, Provider, Request,
+    Response, Snapshot, Thread, ThreadId, ThreadStatus, Usage,
 };
 use timeline::TimelineState;
 
-type Choice = SelectState<SearchableVec<SharedString>>;
+type Choice = SelectState<SearchableVec<composer::Opt>>;
+
+/// A new thread that exists only in the composer until its first message is sent.
+struct Draft {
+    project_id: ProjectId,
+    provider: Provider,
+    model: Option<String>,
+    mode: PermissionMode,
+}
 
 struct TernApp {
     status: Status,
@@ -36,8 +44,14 @@ struct TernApp {
     loading: bool,
     error: Option<String>,
     input: Entity<TextareaState>,
+    host_sel: Entity<Choice>,
+    project_sel: Entity<Choice>,
+    harness_sel: Entity<Choice>,
     model_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
+    draft: Option<Draft>,
+    last_provider: Provider,
+    last_model: Option<String>,
     add_input: Entity<InputState>,
     adding: bool,
     cmds: Sender<Cmd>,
@@ -45,11 +59,10 @@ struct TernApp {
 }
 
 fn choice(
-    items: impl IntoIterator<Item = &'static str>,
+    items: Vec<composer::Opt>,
     window: &mut Window,
     cx: &mut Context<TernApp>,
 ) -> Entity<Choice> {
-    let items: Vec<SharedString> = items.into_iter().map(SharedString::from).collect();
     cx.new(|cx| {
         SelectState::new(
             SearchableVec::new(items),
@@ -58,6 +71,10 @@ fn choice(
             cx,
         )
     })
+}
+
+fn opts<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<composer::Opt> {
+    labels.into_iter().map(composer::Opt::new).collect()
 }
 
 impl TernApp {
@@ -81,11 +98,53 @@ impl TernApp {
             }
         })
         .detach();
-        let model_sel = choice(composer::MODELS, window, cx);
-        let mode_sel = choice(composer::MODES.map(|(l, _)| l), window, cx);
+        let host_sel = choice(
+            vec![
+                composer::Opt {
+                    dot: true,
+                    ..composer::Opt::new(composer::HOST)
+                },
+                composer::Opt {
+                    disabled: true,
+                    ..composer::Opt::new(composer::ADD_HOST)
+                },
+            ],
+            window,
+            cx,
+        );
+        let project_sel = choice(opts([]), window, cx);
+        let harness_sel = choice(opts(composer::PROVIDERS.map(|(l, _)| l)), window, cx);
+        let model_sel = choice(
+            opts(composer::models_for(Provider::ClaudeCode).iter().copied()),
+            window,
+            cx,
+        );
+        let mode_sel = choice(opts(composer::MODES.map(|(l, _)| l)), window, cx);
+        cx.subscribe_in(
+            &project_sel,
+            window,
+            |this, _, ev: &SelectEvent<_>, _, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.set_project(v.as_ref(), cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &harness_sel,
+            window,
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev
+                    && let Some((_, p)) = composer::PROVIDERS.iter().find(|(l, _)| *l == v.as_ref())
+                {
+                    this.set_harness(*p, window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(&model_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
-                let model = (v.as_ref() != composer::MODELS[0]).then(|| v.to_string());
+                let model = (v.as_ref() != composer::DEFAULT_MODEL).then(|| v.to_string());
                 this.set_options(Some(model), None, cx);
             }
         })
@@ -119,8 +178,14 @@ impl TernApp {
             loading: false,
             error: None,
             input,
+            host_sel,
+            project_sel,
+            harness_sel,
             model_sel,
             mode_sel,
+            draft: None,
+            last_provider: Provider::ClaudeCode,
+            last_model: None,
             add_input,
             adding: false,
             cmds,
@@ -182,23 +247,45 @@ impl TernApp {
 
     fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
+        self.draft = None;
         self.tl = TimelineState::default();
         self.sync_selects(window, cx);
         self.load(cx);
         cx.notify();
     }
 
-    /// Show the selected thread's model and permission mode in the composer selects.
+    /// Show the composer's host, project, harness, model and permission mode in its selects.
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self.selected_thread() else {
+        let Some(v) = self.cview() else {
             return;
         };
-        let model = SharedString::from(composer::model_label(&t.model).to_owned());
-        let mode = SharedString::from(composer::mode_label(t.permission_mode));
-        self.model_sel
-            .update(cx, |s, cx| s.set_selected_value(&model, window, cx));
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.id == v.project_id)
+            .map(|p| SharedString::from(p.name.clone()));
+        let names = opts(self.projects.iter().map(|p| p.name.as_str()));
+        self.project_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(names), window, cx);
+            if let Some(p) = &project {
+                s.set_selected_value(p, window, cx);
+            }
+        });
+        let models = opts(composer::models_for(v.provider).iter().copied());
+        let model = SharedString::from(composer::model_label(&v.model).to_owned());
+        self.model_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(models), window, cx);
+            s.set_selected_value(&model, window, cx);
+        });
+        let harness = SharedString::from(composer::provider_label(v.provider));
+        self.harness_sel
+            .update(cx, |s, cx| s.set_selected_value(&harness, window, cx));
+        let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
+        let host = SharedString::from(composer::HOST);
+        self.host_sel
+            .update(cx, |s, cx| s.set_selected_value(&host, window, cx));
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -231,24 +318,59 @@ impl TernApp {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
+        if text.is_empty() || !self.connected() {
+            return;
+        }
+        let on_reply = |app: &mut Self, reply: Option<Reply>, cx: &mut Context<Self>| {
+            if let Some(Err(e)) = reply {
+                app.error = Some(e);
+                cx.notify();
+            }
+        };
+        if let Some(d) = &self.draft {
+            // Create the thread now, then send the first message into it.
+            let title: String = text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(40)
+                .collect();
+            let req = Request::CreateThread {
+                project_id: d.project_id.clone(),
+                title,
+                provider: d.provider,
+                model: d.model.clone(),
+                permission_mode: d.mode,
+            };
+            self.input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+                Some(Ok(Response::Thread(t))) => {
+                    let id = t.id.clone();
+                    upsert(&mut app.threads, t, |t| &t.id);
+                    app.select(id.clone(), window, cx);
+                    app.request(
+                        Request::SendPrompt {
+                            thread_id: id,
+                            text,
+                        },
+                        cx,
+                        on_reply,
+                    );
+                }
+                other => on_reply(app, other, cx),
+            });
+            return;
+        }
         let Some(thread) = self.selected_thread() else {
             return;
         };
         let thread_id = thread.id.clone();
-        if text.is_empty() || !self.connected() || thread.status != ThreadStatus::Idle {
+        if thread.status != ThreadStatus::Idle {
             return;
         }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.request(
-            Request::SendPrompt { thread_id, text },
-            cx,
-            |app, reply, cx| {
-                if let Some(Err(e)) = reply {
-                    app.error = Some(e);
-                    cx.notify();
-                }
-            },
-        );
+        self.request(Request::SendPrompt { thread_id, text }, cx, on_reply);
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -277,6 +399,7 @@ impl TernApp {
                 self.projects = projects;
                 self.threads = threads;
                 if self.selected.is_none()
+                    && self.draft.is_none()
                     && let Some(p) = self.projects.first()
                 {
                     self.selected = Some(p.default_thread_id.clone());
@@ -284,7 +407,10 @@ impl TernApp {
                 }
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
-            NetEvent::Event(Event::ProjectAdded(p)) => upsert(&mut self.projects, p, |p| &p.id),
+            NetEvent::Event(Event::ProjectAdded(p)) => {
+                upsert(&mut self.projects, p, |p| &p.id);
+                self.sync_selects(window, cx);
+            }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
                 upsert(&mut self.threads, t, |t| &t.id);
@@ -351,15 +477,14 @@ impl Render for TernApp {
                     u.cost_usd
                 )
             });
-        let main: AnyElement = match selected {
-            None => div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(Label::new("Select a thread"))
-                .into_any_element(),
-            Some(thread) => div()
+        let title = match (&selected, &self.draft) {
+            (Some(t), _) => Some(t.title.clone()),
+            (None, Some(_)) => Some("New thread".to_owned()),
+            (None, None) => None,
+        };
+        let view = self.cview();
+        let main: AnyElement = match (title, view) {
+            (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -370,10 +495,17 @@ impl Render for TernApp {
                         .py_2()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(Label::new(thread.title.clone())),
+                        .child(Label::new(title)),
                 )
-                .child(self.render_timeline(thread.status == ThreadStatus::Working, cx))
-                .child(self.render_composer(&thread, cx))
+                .child(self.render_timeline(view.status == ThreadStatus::Working, cx))
+                .child(self.render_composer(&view, cx))
+                .into_any_element(),
+            _ => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(Label::new("Select a thread"))
                 .into_any_element(),
         };
         let mut bar = StatusBar::new().left(Label::new(status));
@@ -384,7 +516,11 @@ impl Render for TernApp {
             .flex()
             .flex_col()
             .size_full()
-            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+                let m = &ev.keystroke.modifiers;
+                if ev.keystroke.key == "n" && (m.control || m.platform) {
+                    app.new_draft_here(window, cx);
+                }
                 if ev.keystroke.key == "escape"
                     && let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
                 {

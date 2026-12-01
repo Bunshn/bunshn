@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{Provider, Request, Response, ThreadId, ThreadStatus};
+use tern_protocol::{Request, Response, ThreadStatus};
 
 use crate::TernApp;
 
@@ -61,7 +61,7 @@ impl TernApp {
                 SidebarMenuItem::new("New thread")
                     .icon(IconName::Plus)
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.new_thread(pid.clone(), window, cx)
+                        app.start_draft(pid.clone(), window, cx)
                     })),
             );
             SidebarGroup::<SidebarMenu>::new(project.name.clone())
@@ -109,33 +109,6 @@ impl TernApp {
             .header(header)
             .children(groups)
             .into_any_element()
-    }
-
-    pub(crate) fn new_thread(
-        &mut self,
-        project_id: tern_protocol::ProjectId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let req = Request::CreateThread {
-            project_id,
-            title: "New thread".into(),
-            provider: Provider::ClaudeCode,
-            model: None,
-            permission_mode: Default::default(),
-        };
-        self.request_in(req, window, cx, |app, reply, window, cx| match reply {
-            Some(Ok(Response::Thread(t))) => {
-                let id: ThreadId = t.id.clone();
-                crate::upsert(&mut app.threads, t, |t| &t.id);
-                app.select(id, window, cx);
-            }
-            Some(Err(e)) => {
-                app.error = Some(e);
-                cx.notify();
-            }
-            _ => {}
-        });
     }
 
     pub(crate) fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

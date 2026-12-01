@@ -230,6 +230,14 @@ impl TernApp {
                     .with_variant(BubbleVariant::Tinted)
                     .child(text.clone())
                     .into_any_element(),
+                Item::Msg {
+                    role: Role::System,
+                    text,
+                } => div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text.clone())
+                    .into_any_element(),
                 Item::Msg { text, .. } => {
                     TextView::markdown(ElementId::Name(format!("msg{ix}").into()), text.clone())
                         .into_any_element()
