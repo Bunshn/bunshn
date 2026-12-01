@@ -23,6 +23,7 @@ pub enum Mode {
     Models,
     Harnesses,
     Groups,
+    Agents,
 }
 
 pub struct PaletteUi {
@@ -43,6 +44,8 @@ enum Act {
     AddProject,
     Pick(Mode),
     SetModel(Option<String>),
+    /// An agent by its name, as the composer's agent select picks it.
+    SetAgent(String),
     SetHarness(Provider),
     SetGroup(Group),
     Git(crate::git::GitCmd),
@@ -265,6 +268,31 @@ impl TernApp {
                     }
                 }
             }
+            Mode::Agents => {
+                let now = self.agent_label();
+                let names: Vec<String> = self
+                    .thread_agents()
+                    .map(|a| a.list.iter().map(|x| x.name.clone()).collect())
+                    .unwrap_or_default();
+                for name in names {
+                    let cur = now.as_deref() == Some(name.as_str());
+                    add(
+                        "Agents",
+                        self.score(
+                            query,
+                            &name,
+                            "bot",
+                            None,
+                            if cur {
+                                Right::Text("current".into())
+                            } else {
+                                Right::None
+                            },
+                            Act::SetAgent(name.clone()),
+                        ),
+                    );
+                }
+            }
             Mode::Harnesses => {
                 for h in HARNESSES.iter().filter(|h| h.provider.is_some()) {
                     let p = h.provider.unwrap();
@@ -402,6 +430,9 @@ impl TernApp {
                         Act::Pick(Mode::Harnesses),
                     );
                     cmd("Switch model…", "cpu", Right::None, Act::Pick(Mode::Models));
+                    if self.agent_label().is_some() {
+                        cmd("Switch agent…", "bot", Right::None, Act::Pick(Mode::Agents));
+                    }
                 }
                 let thread = self.selected_thread();
                 let has_git = thread.is_some_and(|t| self.git.contains_key(&t.id));
@@ -537,6 +568,7 @@ impl TernApp {
                 Mode::Models => "Switch model…",
                 Mode::Harnesses => "Switch harness…",
                 Mode::Groups => "Group sidebar by…",
+                Mode::Agents => "Switch agent…",
             })
             .on_query(move |_, _, cx| {
                 w1.update(cx, |_, cx| cx.notify()).ok();
@@ -682,6 +714,7 @@ impl TernApp {
                 self.add_input.update(cx, |i, cx| i.focus(window, cx));
             }
             Act::SetModel(m) => self.set_options(Some(m), None, cx),
+            Act::SetAgent(name) => self.pick_agent(&name, cx),
             Act::SetHarness(p) => self.set_harness(p, window, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),

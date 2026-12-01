@@ -174,7 +174,7 @@ pub struct CView {
 
 impl TernApp {
     /// The selected thread's agents, if its harness has some and they are listed.
-    fn thread_agents(&self) -> Option<&Agents> {
+    pub(crate) fn thread_agents(&self) -> Option<&Agents> {
         let t = self.selected_thread().filter(|_| self.draft.is_none())?;
         self.agents
             .get(&t.id)
@@ -182,7 +182,7 @@ impl TernApp {
     }
 
     /// The agent select's label: the picked agent, else the one the session runs.
-    fn agent_label(&self) -> Option<String> {
+    pub(crate) fn agent_label(&self) -> Option<String> {
         let a = self.thread_agents()?;
         let t = self.selected_thread()?;
         let id = t.agent.as_ref().or(a.current.as_ref());
