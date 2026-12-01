@@ -24,6 +24,10 @@ pub trait ProviderAdapter {
     /// Whether this adapter holds the pending approval.
     fn has_approval(&self, approval_id: &ApprovalId) -> bool;
 
+    /// Stop the thread's agent process, if any (its directory is about to go away). The next
+    /// turn starts a new one.
+    async fn end_session(&self, thread_id: &ThreadId);
+
     /// Stop all agent processes.
     async fn shutdown(&self);
 }

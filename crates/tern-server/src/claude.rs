@@ -641,6 +641,15 @@ impl ProviderAdapter for ClaudeAdapter {
         lock_map(&self.0.approvals).contains_key(approval_id)
     }
 
+    async fn end_session(&self, thread_id: &ThreadId) {
+        let session = lock_map(&self.0.threads)
+            .get_mut(thread_id)
+            .and_then(|t| t.session.take());
+        if let Some(s) = session {
+            s.kill();
+        }
+    }
+
     async fn shutdown(&self) {
         let sessions: Vec<_> = lock_map(&self.0.threads)
             .values_mut()

@@ -4,10 +4,12 @@ mod acp;
 mod acp_adapter;
 mod checkpoint;
 mod claude;
+mod git;
 mod identity;
 mod opencode;
 mod provider;
 mod store;
+mod workspace;
 
 use std::{
     net::SocketAddr,
@@ -40,6 +42,11 @@ pub struct Config {
     pub claude_bin: Option<PathBuf>,
     /// The `opencode` executable; defaults to `TERN_OPENCODE_BIN`, then a lookup on `PATH`.
     pub opencode_bin: Option<PathBuf>,
+    /// The `gh` executable used for pull requests; defaults to `TERN_GH_BIN`, then `gh` on `PATH`.
+    pub gh_bin: Option<PathBuf>,
+    /// GitHub REST API base for pull requests when `gh` is unavailable; `None` means
+    /// `https://api.github.com`, an empty string disables the REST fallback.
+    pub github_api: Option<String>,
 }
 
 pub struct Server {
@@ -53,6 +60,8 @@ struct Core {
     store: Arc<Mutex<Store>>,
     claude: ClaudeAdapter,
     opencode: AcpAdapter,
+    claude_bin: std::ffi::OsString,
+    pr: workspace::PrTools,
 }
 
 impl Core {
@@ -77,10 +86,7 @@ impl Core {
     /// turn runs without a checkpoint.
     async fn snapshot_before(&self, ctx: &store::ThreadCtx, turn_id: &tern_protocol::TurnId) {
         let cp = lock(&self.store).checkpoints();
-        let target = checkpoint::Target {
-            project_id: ctx.thread.project_id.0.clone(),
-            path: PathBuf::from(&ctx.cwd),
-        };
+        let target = ctx.target();
         let (thread_id, turn) = (ctx.thread.id.clone(), turn_id.clone());
         let res =
             tokio::task::spawn_blocking(move || cp.snapshot(&target, &thread_id, &turn, "before"))
@@ -153,14 +159,30 @@ impl Core {
                 self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
                     .await
             }
+            req @ (Request::CreateWorktree { .. }
+            | Request::GetGitStatus { .. }
+            | Request::ListBranches { .. }
+            | Request::Commit { .. }
+            | Request::Push { .. }
+            | Request::CreatePullRequest { .. }
+            | Request::RemoveWorktree { .. }
+            | Request::GenerateCommitMessage { .. }) => self.git_request(req).await,
             other => {
                 let store = self.store.clone();
-                tokio::task::spawn_blocking(move || lock(&store).handle(other))
+                let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
                     .map_err(|e| ProtoError {
                         code: tern_protocol::ErrorCode::Internal,
                         message: e.to_string(),
-                    })?
+                    })?;
+                match &res {
+                    Ok(Response::Thread(t)) => self.refresh_branch(t.id.clone()).await,
+                    Ok(Response::Project(p)) => {
+                        self.refresh_branch(p.default_thread_id.clone()).await;
+                    }
+                    _ => {}
+                }
+                res
             }
         }
     }
@@ -185,11 +207,21 @@ impl Server {
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
         let token = Arc::<str>::from(id.token);
+        let claude_bin = config
+            .claude_bin
+            .map_or_else(claude::resolve_bin, PathBuf::into_os_string);
         let core = Arc::new(Core {
-            claude: ClaudeAdapter::new(
-                store.clone(),
-                config.claude_bin.map(PathBuf::into_os_string),
-            ),
+            pr: workspace::PrTools {
+                gh_bin: config.gh_bin.map_or_else(
+                    || std::env::var_os("TERN_GH_BIN").unwrap_or_else(|| "gh".into()),
+                    PathBuf::into_os_string,
+                ),
+                github_api: config
+                    .github_api
+                    .unwrap_or_else(|| "https://api.github.com".to_owned()),
+            },
+            claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
+            claude_bin,
             opencode: AcpAdapter::new(
                 store.clone(),
                 opencode::spec(config.opencode_bin.map(PathBuf::into_os_string)),
