@@ -83,7 +83,7 @@ Each adapter maps native events → one `tern-protocol` event model. Adapter tra
 | M5 | Remote | multi-env, QUIC pairing (pinned cert + token), SSH stdio mode, reconnect/replay, command palette |
 | M6 | Terminal | per-thread terminal drawer |
 
-Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, agent-facing MCP/`delegate_task`, issues/PR watching, usage panel.
+Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, issues/PR watching, usage panel. (The agent-facing `delegate_task` tool moved into scope for thread nesting, §9.)
 
 ## 7. Open decisions
 
@@ -101,3 +101,19 @@ Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpenci
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
 - Layout: sidebar 256 · header 52 · right panel 280 (diff panel ~640) · chat max 736 · status bar 24.
 - Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Settled). Two-line thread rows: status · title · time, then provider · branch/worktree · PR badge. An environment chip on each project (no global env selector).
+
+## 9. Thread nesting (decided, beyond t3code)
+
+Threads form a tree. A child thread records `parent_id` and an `origin`:
+- **Fork**: created from a message in the parent. It copies history up to that message (via the checkpoint) and can optionally get its own worktree. Needs M3 checkpoints.
+- **Spawn**: a fresh thread started from inside the parent, sharing no history. M2.
+- **Agent**: a thread an agent starts through a Tern-provided tool (`delegate_task`-style). This pulls the agent-facing tool out of "Deferred". After M2.
+- Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. They stay tool-call cards.
+
+UI:
+- Children are indented under their parent in every sidebar grouping (collapsible, depth guides).
+- A collapsed parent shows its children's most urgent status: needs you > working > unread.
+- In **Inbox**, a child that needs you or is working appears **under its parent**, which is pulled into that section for context.
+- The thread header shows a breadcrumb back to the parent. The parent's timeline shows an inline "Forked → …" / "Spawned → …" marker.
+
+Protocol: `Thread` gains `parent_id: Option<ThreadId>` and `origin`, appended at the end of the struct.
