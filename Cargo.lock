@@ -6909,6 +6909,8 @@ dependencies = [
  "anyhow",
  "async-channel",
  "gpui-kit",
+ "serde",
+ "serde_json",
  "smol",
  "tern-client",
  "tern-protocol",

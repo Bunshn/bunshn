@@ -1,27 +1,37 @@
 mod cards;
 mod composer;
 mod net;
+mod settings;
+mod shell;
 mod sidebar;
+mod theme;
 mod timeline;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use async_channel::Sender;
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath,
+    ActiveTheme as _, IndexPath, ThemeMode,
     input::{InputEvent, InputState, TextareaState},
     label::Label,
+    resizable::{h_resizable, resizable_panel},
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
-    status_bar::StatusBar,
 };
 use gpui_kit::*;
 use net::{Cmd, NetEvent, Reply, Status};
+use settings::{Group, Settings, ThemeChoice};
+use sidebar::Filter;
 use tern_protocol::{
     ApprovalDecision, EphemeralEvent, Event, PermissionMode, Project, ProjectId, Provider, Request,
     Response, Snapshot, Thread, ThreadId, ThreadStatus, Usage,
 };
 use timeline::TimelineState;
+
+actions!(tern, [ToggleTheme]);
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
@@ -54,6 +64,14 @@ struct TernApp {
     last_model: Option<String>,
     add_input: Entity<InputState>,
     adding: bool,
+    settings: Settings,
+    data_dir: PathBuf,
+    collapsed: HashSet<ThreadId>,
+    collapsed_projects: HashSet<ProjectId>,
+    filter: Filter,
+    group_sel: Entity<Choice>,
+    search: Entity<InputState>,
+    searching: bool,
     cmds: Sender<Cmd>,
     timeline: ScrollHandle,
 }
@@ -78,7 +96,13 @@ fn opts<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<composer::Opt> {
 }
 
 impl TernApp {
-    fn new(cmds: Sender<Cmd>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        cmds: Sender<Cmd>,
+        data_dir: PathBuf,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -168,7 +192,37 @@ impl TernApp {
             },
         )
         .detach();
+        let group_sel = choice(opts(Group::ALL.map(Group::label)), window, cx);
+        group_sel.update(cx, |s, cx| {
+            s.set_selected_value(&SharedString::from(settings.group.label()), window, cx)
+        });
+        cx.subscribe_in(&group_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev
+                && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
+            {
+                this.settings.group = *g;
+                this.save_settings();
+                cx.notify();
+            }
+        })
+        .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_appearance(window, |this, _, cx| {
+            if this.settings.theme == ThemeChoice::System {
+                theme::apply(ThemeChoice::System, cx);
+            }
+        })
+        .detach();
         Self {
+            settings,
+            data_dir,
+            collapsed: HashSet::new(),
+            collapsed_projects: HashSet::new(),
+            filter: Filter::All,
+            group_sel,
+            search,
+            searching: false,
             status: Status::Connecting,
             projects: Vec::new(),
             threads: Vec::new(),
@@ -459,12 +513,7 @@ fn tokens(n: u64) -> String {
 
 impl Render for TernApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match (&self.status, &self.error) {
-            (Status::Connecting, _) => "Connecting…".to_owned(),
-            (Status::Connected, None) => "Connected".to_owned(),
-            (Status::Connected, Some(e)) => format!("Connected: {e}"),
-            (Status::Disconnected(reason), _) => format!("Disconnected: {reason}"),
-        };
+        let pal = theme::palette(cx);
         let selected = self.selected_thread().cloned();
         let usage = selected
             .as_ref()
@@ -487,38 +536,49 @@ impl Render for TernApp {
             (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
-                .flex_1()
+                .size_full()
                 .min_w_0()
+                .child(self.render_header(title, selected.as_ref(), cx))
                 .child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(Label::new(title)),
+                    div().flex().flex_1().min_h_0().justify_center().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            .max_w(px(theme::layout::CHAT_MAX))
+                            .child(self.render_timeline(view.status == ThreadStatus::Working, cx)),
+                    ),
                 )
-                .child(self.render_timeline(view.status == ThreadStatus::Working, cx))
-                .child(self.render_composer(&view, cx))
+                .child(
+                    div().flex().justify_center().px_3().pb_3().child(
+                        div()
+                            .w_full()
+                            .max_w(px(theme::layout::CHAT_MAX))
+                            .child(self.render_composer(&view, cx)),
+                    ),
+                )
                 .into_any_element(),
             _ => div()
                 .flex()
-                .flex_1()
+                .size_full()
                 .items_center()
                 .justify_center()
                 .child(Label::new("Select a thread"))
                 .into_any_element(),
         };
-        let mut bar = StatusBar::new().left(Label::new(status));
-        if let Some(u) = usage {
-            bar = bar.right(Label::new(u));
-        }
+        let details = self.render_details(selected.as_ref(), cx);
+        let status_bar = self.render_status_bar(usage, cx);
+        let sidebar = self.render_sidebar(cx);
         div()
             .flex()
             .flex_col()
             .size_full()
+            .bg(pal.background)
+            .text_color(pal.foreground)
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 let m = &ev.keystroke.modifiers;
-                if ev.keystroke.key == "n" && (m.control || m.platform) {
+                let ctrl = m.control || m.platform;
+                if ev.keystroke.key == "n" && ctrl {
                     app.new_draft_here(window, cx);
                 }
                 if ev.keystroke.key == "escape"
@@ -528,14 +588,46 @@ impl Render for TernApp {
                 }
             }))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_sidebar(cx))
-                    .child(main),
+                div().flex_1().min_h_0().child(
+                    h_resizable("shell")
+                        .child(
+                            resizable_panel()
+                                .size(px(theme::layout::SIDEBAR))
+                                .size_range(px(200.)..px(420.))
+                                .fixed()
+                                .child(sidebar),
+                        )
+                        .child(resizable_panel().child(main))
+                        .child(
+                            resizable_panel()
+                                .size(px(theme::layout::DETAILS))
+                                .size_range(px(220.)..px(520.))
+                                .fixed()
+                                .visible(self.settings.details_open)
+                                .child(details),
+                        ),
+                ),
             )
-            .child(bar)
+            .child(status_bar)
+    }
+}
+
+impl TernApp {
+    fn save_settings(&self) {
+        self.settings.save(&self.data_dir);
+    }
+
+    /// Ctrl+Shift+L: flip between Mocha and Latte (an explicit choice replaces "follow the OS").
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let dark = cx.theme().mode == ThemeMode::Dark;
+        self.settings.theme = if dark {
+            ThemeChoice::Latte
+        } else {
+            ThemeChoice::Mocha
+        };
+        theme::apply(self.settings.theme, cx);
+        self.save_settings();
+        cx.notify();
     }
 }
 
@@ -553,16 +645,23 @@ fn data_dir() -> PathBuf {
 
 fn main() {
     let dir = data_dir();
-    application().with_assets(assets::Assets).run(move |cx| {
+    let settings = Settings::load(&dir);
+    application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
+        theme::install(settings.theme, cx);
         let (tx, rx) = async_channel::unbounded();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         cx.background_executor()
-            .spawn(net::run(dir, tx, cmd_rx))
+            .spawn(net::run(dir.clone(), tx, cmd_rx))
             .detach();
         open_window(WindowOptions::default(), cx, |window, cx| {
-            let view = cx.new(|cx| TernApp::new(cmd_tx, window, cx));
+            let view = cx.new(|cx| TernApp::new(cmd_tx, dir, settings, window, cx));
             let weak = view.downgrade();
+            cx.bind_keys([KeyBinding::new("ctrl-shift-l", ToggleTheme, None)]);
+            let w = weak.clone();
+            cx.on_action(move |_: &ToggleTheme, cx| {
+                w.update(cx, |app, cx| app.toggle_theme(cx)).ok();
+            });
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(ev) = rx.recv().await {

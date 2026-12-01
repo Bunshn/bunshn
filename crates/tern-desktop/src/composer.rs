@@ -3,7 +3,7 @@
 //! an existing thread locks host and project, and keeps the rest editable.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::Textarea,
     select::{Select, SelectItem},
@@ -147,7 +147,7 @@ impl TernApp {
     }
 
     pub(crate) fn render_composer(&self, view: &CView, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+        let pal = crate::theme::palette(cx);
         let working = view.status == ThreadStatus::Working;
         let action = if working {
             Button::new("stop")
@@ -169,8 +169,10 @@ impl TernApp {
             .flex_col()
             .gap_2()
             .p_3()
-            .border_t_1()
-            .border_color(theme.border)
+            .rounded(px(16.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.border)
             .child(
                 div()
                     .flex()
