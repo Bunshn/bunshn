@@ -1,0 +1,106 @@
+# Claude Code provider (verified)
+
+Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/tern-server/tests/fixtures/claude/` (trimmed: hooks, rate-limit lines, the tool/skill lists and thinking signatures are removed). The fixtures cover a text turn, a tool turn, an approval allow, an approval deny, an interrupt and a resumed turn.
+
+## Process
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose \
+  --include-partial-messages --permission-prompt-tool stdio \
+  --permission-mode <default|acceptEdits|plan|bypassPermissions> [--model <alias>] \
+  (--session-id <uuid> | --resume <session_id>)
+```
+
+- One process per thread, kept alive across turns. It exits when stdin closes.
+- `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Tern stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
+- Nothing is printed until the first user message arrives. `system`/`init` is printed again at the start of every turn.
+- `--permission-prompt-tool stdio` is what turns permission prompts into `control_request` messages. Without a prompt-worthy tool call nothing is asked: read-only/benign commands such as `echo hi` run without a request, `touch x` asks.
+- Model and permission mode are fixed at spawn. Tern restarts the process (with `--resume`) on the next turn after `SetThreadOptions`.
+
+## stdout (NDJSON, one object per line)
+
+| `type` | Notes |
+|---|---|
+| `system` | `subtype`: `init` (has `session_id`, `model`, `permissionMode`, `tools`), `status`, `hook_started`/`hook_response`, `thinking_tokens`. Ignore all but `init`. |
+| `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). |
+| `assistant` | One line per content block, not per message: `message.id`, `message.content[]` with `{type:"text",text}`, `{type:"tool_use",id,name,input}` or `{type:"thinking"}`. Text lines arrive after the deltas of that block. |
+| `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
+| `control_request` | Permission prompt, see below. |
+| `control_response` | Reply to a request Tern sent (interrupt). |
+| `rate_limit_event` | Ignored. |
+| `result` | End of turn, see below. |
+
+Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Tern ignores them (the Task tool call is the card).
+
+## stdin
+
+User turn:
+
+```json
+{"type":"user","message":{"role":"user","content":"prompt text"}}
+```
+
+Several turns work on one process: send the next message after the `result` of the previous one. Sending while a turn runs is not used by Tern (it rejects the prompt).
+
+## Approvals
+
+Request (stdout):
+
+```json
+{"type":"control_request","request_id":"<uuid>","request":{
+  "subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash",
+  "input":{"command":"touch tern_probe.txt && echo hi","description":"..."},
+  "description":"...","permission_suggestions":[...],"blocked_path":"...","tool_use_id":"toolu_..."}}
+```
+
+It comes after the `assistant` line holding the `tool_use` block. The turn stalls until the response arrives.
+
+Response (stdin), allow:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<uuid>",
+  "response":{"behavior":"allow","updatedInput":{ /* the input, possibly edited */ }}}}
+```
+
+Deny:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<uuid>",
+  "response":{"behavior":"deny","message":"User denied"}}}
+```
+
+After a deny the tool result is `{"is_error":true,"content":"<message>"}` and the model continues; the turn still ends with `result` `subtype: "success"`. An unsupported `control_request` subtype is answered with `{"subtype":"error","request_id":...,"error":"..."}`. The SDK also defines `control_cancel_request {request_id}` to withdraw a pending prompt; Tern handles it as a deny, though it was not observed.
+
+`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. For M1, `AllowAlways` is kept in server memory per thread and tool name and auto-answered.
+
+## Interrupt
+
+stdin:
+
+```json
+{"type":"control_request","request_id":"<any>","request":{"subtype":"interrupt"}}
+```
+
+stdout: `{"type":"control_response","response":{"subtype":"success","request_id":"<same>","response":{"still_queued":[]}}}`, then the partial `assistant` message, a `user` line with `[Request interrupted by user]`, and finally a `result` with `subtype: "error_during_execution"`, `is_error: true`, `terminal_reason: "aborted_streaming"`. The process stays alive and accepts the next turn. Tern maps this to `TurnCompleted { ok: false, error: "interrupted" }`.
+
+## Result
+
+`result` has `subtype` (`success` | `error_during_execution` | ...), `is_error`, `result` (final text), `usage` (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`; per turn), and `total_cost_usd`, which is **cumulative for the process**, so Tern reports the difference from the previous result. Tern's `Usage.input_tokens` includes the cache read and creation tokens.
+
+## Mapping to Tern events
+
+| Claude | Tern |
+|---|---|
+| prompt sent | `MessageAppended(User)`, `TurnStarted`, thread `Working` |
+| `text_delta` | `EphemeralEvent::TextDelta` (not logged) |
+| `assistant` text block | `MessageAppended(Assistant)` with `message_id` = `message.id` |
+| `assistant` `tool_use` block | `ToolCallStarted` |
+| `user` `tool_result` | `ToolCallFinished` (output cut to 4 KB) |
+| `control_request` `can_use_tool` | `ApprovalRequested`, thread `NeedsYou` |
+| `AnswerApproval` | `control_response`, `ApprovalResolved`, thread `Working` |
+| `result` | `TurnCompleted`, thread `Idle` |
+| process exit mid-turn | `TurnCompleted { ok: false, error: "claude exited: <stderr tail>" }` |
+
+## Windows
+
+`claude` may be `claude.exe` (this machine) or `claude.cmd`. The server uses `Config::claude_bin`, else `TERN_CLAUDE_BIN`, else the first of `claude.exe`/`claude.cmd`/`claude.bat` found on `PATH`. Children are spawned with `CREATE_NO_WINDOW`.
