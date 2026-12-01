@@ -121,7 +121,7 @@ Protocol: `Thread` gains `parent_id: Option<ThreadId>` and `origin`, appended at
 ### Default thread (decided)
 - Every project always has one **default thread**. It is pinned first under the project, can't be archived, and shows a pin glyph.
 - It supports a single-chat workflow: orchestrate everything from one conversation. Threads it spawns, or that its agent starts, nest under it.
-- A per-project setting **"New thread opens"** chooses between the default thread (orchestrator style) and a fresh thread (direct style), so the choice varies by project.
+- A per-project setting **"New thread opens"** chooses between a fresh thread (direct style, **the default**) and the default thread (orchestrator style), so the choice varies by project.
 - Protocol: `Project` gains `default_thread_id` (appended). The server creates the default thread together with the project.
 
 ### Global thread and Inbox duplicates (decided)
