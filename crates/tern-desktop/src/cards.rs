@@ -4,7 +4,6 @@
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
-    spinner::Spinner,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -21,11 +20,8 @@ fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
 }
 
-fn spinner(pal: &Palette, size: f32) -> Spinner {
-    Spinner::new()
-        .icon(icon("loader-circle"))
-        .color(pal.primary)
-        .with_size(Size::Size(px(size)))
+fn spinner(pal: &Palette, size: f32) -> AnyElement {
+    crate::sidebar::spinner(pal, size)
 }
 
 fn mono(text: impl Into<SharedString>, size: f32) -> Div {
@@ -362,7 +358,7 @@ impl TernApp {
             .then(|| t.output.as_deref().and_then(exit_code))
             .flatten();
         let lead = if t.ok.is_none() {
-            spinner(pal, 13.).into_any_element()
+            spinner(pal, 13.)
         } else {
             glyph(
                 if failed { "circle-x" } else { d.icon },
@@ -782,7 +778,7 @@ impl TernApp {
                 PlanStatus::Completed => {
                     glyph("circle-check", 16., pal.success_fg).into_any_element()
                 }
-                PlanStatus::InProgress => spinner(&pal, 16.).into_any_element(),
+                PlanStatus::InProgress => spinner(&pal, 16.),
                 PlanStatus::Pending => glyph("circle", 16., pal.input).into_any_element(),
             };
             div()

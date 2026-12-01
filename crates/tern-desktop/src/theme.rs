@@ -4,7 +4,11 @@
 //! Components read gpui-kit's `cx.theme()`. Tern's own widgets that need a role gpui-kit has no
 //! slot for (card, message-surface, code-bg, `*-fg`, terminal-cursor) call [`palette`].
 
-use std::{borrow::Cow, rc::Rc};
+use std::{
+    borrow::Cow,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, theme::ThemeConfig};
 use gpui_kit::*;
@@ -146,6 +150,22 @@ fn palette_of(r: &Roles) -> Palette {
         info_fg: c(21),
         terminal_cursor: c(22),
     }
+}
+
+static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Stop the spinner and the streaming text fade (Settings, Appearance).
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.store(on, Ordering::Relaxed);
+}
+
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+/// `(latte, mocha)` roles, for theme previews.
+pub fn palettes() -> (Palette, Palette) {
+    (palette_of(&LATTE), palette_of(&MOCHA))
 }
 
 /// The active theme's design roles.

@@ -18,7 +18,8 @@ use tern_protocol::{
 };
 
 use crate::TernApp;
-use crate::settings::Group;
+use crate::keymap::{Cmd, hint};
+use crate::settings::{Density, Group, InboxMode};
 use crate::theme::{Palette, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -321,12 +322,14 @@ impl TernApp {
                     ("Needs you", Some(pal.warning_fg), ThreadStatus::NeedsYou),
                     ("Working", Some(pal.primary), ThreadStatus::Working),
                 ];
-                // Each tree lives in its most urgent section only.
+                // By default each tree lives in its most urgent section only; with "every matching
+                // section" it is listed wherever one of its threads has that status.
+                let every = self.settings.inbox_mode == InboxMode::Every;
                 for (label, dot, status) in sections {
                     let roots: Vec<_> = forest
                         .roots()
                         .into_iter()
-                        .filter(|t| forest.tree_status(t) == status)
+                        .filter(|t| every || forest.tree_status(t) == status)
                         .collect();
                     let mut rows = Vec::new();
                     let n = mk(
@@ -462,11 +465,7 @@ impl TernApp {
                     cx.notify();
                 }))
         };
-        let spin = Spinner::new()
-            .icon(icon("loader-circle"))
-            .color(pal.primary)
-            .with_size(Size::Size(px(11.)))
-            .into_any_element();
+        let spin = spinner(&pal, 11.);
         let ask = div()
             .size(px(6.))
             .rounded_full()
@@ -476,7 +475,10 @@ impl TernApp {
             .icon(icon("square-pen"))
             .ghost()
             .small()
-            .tooltip("New thread (Ctrl+N)")
+            .tooltip(format!(
+                "New thread ({})",
+                hint(Cmd::NewThread).unwrap_or("")
+            ))
             .on_click(cx.listener(|app, _, window, cx| app.new_draft_here(window, cx)));
         let search = Button::new("search")
             .icon(icon("search"))
@@ -565,14 +567,19 @@ impl TernApp {
                     },
                 )),
             )
-            // The settings screen comes later; the row does nothing yet.
-            .child(menu_row(
-                &pal,
-                "settings",
-                "settings",
-                "Settings",
-                Some("Ctrl+,"),
-            ));
+            .child(
+                menu_row(
+                    &pal,
+                    "settings",
+                    "settings",
+                    "Settings",
+                    hint(Cmd::Settings),
+                )
+                .on_click(cx.listener(|app, _, _, cx| {
+                    let page = app.page;
+                    app.open_settings(page, cx)
+                })),
+            );
         div()
             .flex()
             .flex_col()
@@ -661,7 +668,7 @@ impl TernApp {
                             .tooltip("New thread")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
-                                app.start_draft(pid2.clone(), window, cx);
+                                app.new_thread(pid2.clone(), window, cx);
                             })),
                     ),
             )
@@ -681,8 +688,13 @@ impl TernApp {
         t: &ThreadRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const ROW_H: f32 = 44.;
         const CONN: f32 = 1.5;
+        let (row_h, pad) = match self.settings.density {
+            Density::Comfortable => (44., 5.),
+            Density::Compact => (38., 3.),
+        };
+        // Vertical centre of the title line, where connectors meet the row.
+        let mid = pad + 9.;
         let selected = self.selected.as_ref() == Some(&t.id);
         let lp = t.base_lp + 16. * t.depth as f32;
         let id = t.id.clone();
@@ -693,7 +705,7 @@ impl TernApp {
             .id(("thread", ix))
             .relative()
             .w_full()
-            .h(px(ROW_H + 1.))
+            .h(px(row_h + 1.))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)));
         // Tree connectors.
@@ -709,25 +721,30 @@ impl TernApp {
         let guide_x = |level: usize| t.base_lp + 16. * level as f32 + 7. - CONN / 2.;
         for (i, cont) in t.guides.iter().enumerate() {
             if *cont {
-                wrap = wrap.child(line(guide_x(i), 0., CONN, ROW_H + 1.));
+                wrap = wrap.child(line(guide_x(i), 0., CONN, row_h + 1.));
             }
         }
         if t.depth >= 1 {
             let x = guide_x(t.depth - 1);
             let end = if t.is_last {
-                14. + CONN / 2.
+                mid + CONN / 2.
             } else {
-                ROW_H + 1.
+                row_h + 1.
             };
             wrap = wrap.child(line(x, 0., CONN, end)).child(line(
                 x + CONN,
-                14. - CONN / 2.,
+                mid - CONN / 2.,
                 lp - 2. - (x + CONN),
                 CONN,
             ));
         }
         if t.stub {
-            wrap = wrap.child(line(guide_x(t.depth), 23., CONN, ROW_H + 1. - 23.));
+            wrap = wrap.child(line(
+                guide_x(t.depth),
+                mid + 9.,
+                CONN,
+                row_h + 1. - mid - 9.,
+            ));
         }
         let fg = if t.muted {
             pal.muted_fg
@@ -735,11 +752,7 @@ impl TernApp {
             pal.foreground
         };
         let status: AnyElement = match t.status {
-            ThreadStatus::Working => Spinner::new()
-                .icon(icon("loader-circle"))
-                .color(pal.primary)
-                .with_size(Size::Size(px(14.)))
-                .into_any_element(),
+            ThreadStatus::Working => spinner(pal, 14.),
             ThreadStatus::NeedsYou => div()
                 .size(px(8.))
                 .rounded_full()
@@ -815,16 +828,18 @@ impl TernApp {
                         })),
                 )
             })
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(24.))
-                    .flex()
-                    .justify_end()
-                    .text_size(px(11.))
-                    .text_color(pal.muted_fg)
-                    .child(rel_time(t.updated_at)),
-            );
+            .when(self.settings.show_timestamps, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .min_w(px(24.))
+                        .flex()
+                        .justify_end()
+                        .text_size(px(11.))
+                        .text_color(pal.muted_fg)
+                        .child(rel_time(t.updated_at)),
+                )
+            });
         let small = |name: &str| {
             icon(name)
                 .with_size(Size::Size(px(11.)))
@@ -873,8 +888,8 @@ impl TernApp {
                 .flex_col()
                 .gap(px(1.))
                 .w_full()
-                .h(px(ROW_H))
-                .py(px(5.))
+                .h(px(row_h))
+                .py(px(pad))
                 .pr_2()
                 .pl(px(lp))
                 .rounded(px(6.))
@@ -906,6 +921,21 @@ impl TernApp {
             cx.notify();
         });
     }
+}
+
+/// The "working" spinner, or a still glyph with reduced motion.
+pub fn spinner(pal: &Palette, size: f32) -> AnyElement {
+    if crate::theme::reduce_motion() {
+        return icon("loader-circle")
+            .with_size(Size::Size(px(size)))
+            .text_color(pal.primary)
+            .into_any_element();
+    }
+    Spinner::new()
+        .icon(icon("loader-circle"))
+        .color(pal.primary)
+        .with_size(Size::Size(px(size)))
+        .into_any_element()
 }
 
 /// Lucide icon by file name.

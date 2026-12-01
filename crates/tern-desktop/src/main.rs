@@ -1,6 +1,10 @@
 mod cards;
 mod composer;
+mod keymap;
 mod net;
+mod palette;
+mod prefs;
+mod providers;
 mod settings;
 mod shell;
 mod sidebar;
@@ -21,6 +25,7 @@ use gpui_kit::component::{
     select::{SelectEvent, SelectState},
 };
 use gpui_kit::*;
+use keymap::Cmd as Key;
 use net::{Cmd, NetEvent, Reply, Status};
 use settings::{Group, Settings, ThemeChoice};
 use sidebar::Filter;
@@ -30,9 +35,14 @@ use tern_protocol::{
 };
 use timeline::TimelineState;
 
-actions!(tern, [ToggleTheme]);
-
 type Choice = SelectState<SearchableVec<composer::Opt>>;
+
+/// What fills the window: the thread view or the settings screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Chat,
+    Settings,
+}
 
 /// A new thread that exists only in the composer until its first message is sent.
 struct Draft {
@@ -73,6 +83,21 @@ struct TernApp {
     searching: bool,
     cmds: Sender<Cmd>,
     timeline: ScrollHandle,
+    view: View,
+    page: prefs::Page,
+    palette: Option<palette::PaletteUi>,
+    prefs: prefs::PrefSelects,
+    /// Project shown in Settings > "New thread opens".
+    opens_project: Option<ProjectId>,
+    /// `--version` results, by `providers::HARNESSES` row.
+    detect: Vec<providers::Detect>,
+    /// Keeps keyboard focus inside the window so shortcuts always reach the root.
+    focus: FocusHandle,
+    renaming: bool,
+    focus_rename: bool,
+    rename_input: Entity<InputState>,
+    /// Token and cost totals of the turns seen this session, with the turn count.
+    usage_sum: HashMap<ThreadId, (Usage, usize)>,
 }
 
 fn choice(
@@ -205,6 +230,21 @@ impl TernApp {
             }
         })
         .detach();
+        let prefs = prefs::PrefSelects::new(window, cx, &settings);
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::PressEnter { .. } => this.commit_rename(cx),
+                InputEvent::Blur => {
+                    this.renaming = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |this, _, cx| {
@@ -233,7 +273,36 @@ impl TernApp {
             }
         })
         .detach();
+        // Detect installed harnesses once, off the UI thread.
+        for (i, h) in providers::HARNESSES.iter().enumerate() {
+            cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { providers::detect(h) })
+                    .await;
+                this.update(cx, |app, cx| {
+                    app.detect[i] = found;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        theme::set_reduce_motion(settings.reduce_motion);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
+            view: View::Chat,
+            page: prefs::Page::Appearance,
+            palette: None,
+            prefs,
+            opens_project: None,
+            detect: vec![providers::Detect::Checking; providers::HARNESSES.len()],
+            focus,
+            renaming: false,
+            focus_rename: false,
+            rename_input,
+            usage_sum: HashMap::new(),
             settings,
             data_dir,
             collapsed: HashSet::new(),
@@ -368,8 +437,15 @@ impl TernApp {
             s.set_selected_value(&model, window, cx);
         });
         let harness = SharedString::from(composer::provider_label(v.provider));
-        self.harness_sel
-            .update(cx, |s, cx| s.set_selected_value(&harness, window, cx));
+        let offered = opts(
+            self.enabled_providers(Some(v.provider))
+                .iter()
+                .map(|(l, _)| *l),
+        );
+        self.harness_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(offered), window, cx);
+            s.set_selected_value(&harness, window, cx)
+        });
         let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
@@ -419,13 +495,7 @@ impl TernApp {
         };
         if let Some(d) = &self.draft {
             // Create the thread now, then send the first message into it.
-            let title: String = text
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(40)
-                .collect();
+            let title = title_from_prompt(&text);
             let req = Request::CreateThread {
                 project_id: d.project_id.clone(),
                 title,
@@ -495,11 +565,13 @@ impl TernApp {
                     self.selected = Some(p.default_thread_id.clone());
                     self.sync_selects(window, cx);
                 }
+                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p)) => {
                 upsert(&mut self.projects, p, |p| &p.id);
                 self.sync_selects(window, cx);
+                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
@@ -522,6 +594,18 @@ impl TernApp {
                 };
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
+                    let sum = self.usage_sum.entry(thread_id.clone()).or_insert((
+                        Usage {
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_usd: 0.,
+                        },
+                        0,
+                    ));
+                    sum.0.input_tokens += u.input_tokens;
+                    sum.0.output_tokens += u.output_tokens;
+                    sum.0.cost_usd += u.cost_usd;
+                    sum.1 += 1;
                 }
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     self.tl.apply(ev);
@@ -540,6 +624,21 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     }
 }
 
+/// A thread's title from its first prompt: the first line, about 60 chars.
+fn title_from_prompt(text: &str) -> String {
+    const MAX: usize = 60;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() <= MAX {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(MAX).collect();
+    format!("{}…", cut.trim_end())
+}
+
 fn tokens(n: u64) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
@@ -549,7 +648,11 @@ fn tokens(n: u64) -> String {
 }
 
 impl Render for TernApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shortcuts need a focused element under the root; take focus back when one was removed.
+        if !self.renaming && !self.focus.contains_focused(window, cx) {
+            cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
+        }
         let pal = theme::palette(cx);
         let selected = self.selected_thread().cloned();
         let usage = selected
@@ -605,53 +708,149 @@ impl Render for TernApp {
         };
         let details = self.render_details(selected.as_ref(), cx);
         let status_bar = self.render_status_bar(usage, cx);
-        let sidebar = self.render_sidebar(cx);
-        div()
+        let content: AnyElement = match self.view {
+            View::Settings => self.render_settings(cx),
+            View::Chat => {
+                let sidebar = self.render_sidebar(cx);
+                h_resizable("shell")
+                    .child(
+                        resizable_panel()
+                            .size(px(theme::layout::SIDEBAR))
+                            .size_range(px(200.)..px(420.))
+                            .fixed()
+                            .visible(self.settings.sidebar_open)
+                            .child(sidebar),
+                    )
+                    .child(resizable_panel().child(main))
+                    .child(
+                        resizable_panel()
+                            .size(px(theme::layout::DETAILS))
+                            .size_range(px(220.)..px(520.))
+                            .fixed()
+                            .visible(self.settings.details_open)
+                            .child(details),
+                    )
+                    .into_any_element()
+            }
+        };
+        let palette = self.render_palette(window, cx);
+        if self.focus_rename {
+            // The title field exists now; focus it (focusing before it is rendered gets undone).
+            self.focus_rename = false;
+            let input = self.rename_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                input.update(cx, |i, cx| i.focus(window, cx))
+            });
+        }
+        let root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
+            .key_context("Tern")
+            .track_focus(&self.focus)
             .bg(pal.background)
             .text_color(pal.foreground)
+            .text_size(px(self.settings.ui_font_size))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                let m = &ev.keystroke.modifiers;
-                let ctrl = m.control || m.platform;
-                if ev.keystroke.key == "n" && ctrl {
-                    app.new_draft_here(window, cx);
+                if ev.keystroke.key != "escape" {
+                    return;
                 }
-                if ev.keystroke.key == "escape"
-                    && let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
-                {
+                if app.renaming {
+                    app.renaming = false;
+                    cx.notify();
+                } else if app.palette.is_some() {
+                    // The palette handles its own Esc.
+                } else if app.view == View::Settings {
+                    app.view = View::Chat;
+                    cx.notify();
+                } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone()) {
                     app.answer(id, ApprovalDecision::Deny, cx);
                 }
+                let _ = window;
             }))
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("shell")
-                        .child(
-                            resizable_panel()
-                                .size(px(theme::layout::SIDEBAR))
-                                .size_range(px(200.)..px(420.))
-                                .fixed()
-                                .child(sidebar),
-                        )
-                        .child(resizable_panel().child(main))
-                        .child(
-                            resizable_panel()
-                                .size(px(theme::layout::DETAILS))
-                                .size_range(px(220.)..px(520.))
-                                .fixed()
-                                .visible(self.settings.details_open)
-                                .child(details),
-                        ),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(content))
             .child(status_bar)
+            .children(palette);
+        keymap::handlers(root, cx)
     }
 }
 
 impl TernApp {
     fn save_settings(&self) {
         self.settings.save(&self.data_dir);
+    }
+
+    /// Run a keymap command (from a shortcut or the palette).
+    fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            Key::NewThread => self.new_draft_here(window, cx),
+            Key::Palette => {
+                if self.palette.is_some() {
+                    self.close_palette(cx);
+                } else {
+                    self.open_palette(window, cx);
+                }
+            }
+            Key::Settings => {
+                let page = self.page;
+                self.open_settings(page, cx);
+            }
+            Key::ToggleTheme => self.toggle_theme(cx),
+            Key::ToggleSidebar => {
+                self.settings.sidebar_open = !self.settings.sidebar_open;
+                self.save_settings();
+                cx.notify();
+            }
+            Key::ToggleDetails => {
+                self.settings.details_open = !self.settings.details_open;
+                self.save_settings();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Show a thread in the chat view.
+    fn open_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Chat;
+        self.select(id, window, cx);
+    }
+
+    /// Edit the selected thread's title in the header (double-click, or the palette).
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.selected_thread().map(|t| t.title.clone()) else {
+            return;
+        };
+        self.view = View::Chat;
+        self.renaming = true;
+        self.focus_rename = true;
+        self.rename_input
+            .update(cx, |i, cx| i.set_value(title, window, cx));
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming = false;
+        let title = self.rename_input.read(cx).value().trim().to_owned();
+        if let Some(id) = self.selected.clone()
+            && !title.is_empty()
+            && self.selected_thread().is_some_and(|t| t.title != title)
+        {
+            self.request(
+                Request::RenameThread {
+                    thread_id: id,
+                    title,
+                },
+                cx,
+                |app, reply, cx| {
+                    if let Some(Err(e)) = reply {
+                        app.error = Some(e);
+                        cx.notify();
+                    }
+                },
+            );
+        }
+        cx.notify();
     }
 
     /// Ctrl+Shift+L: flip between Mocha and Latte (an explicit choice replaces "follow the OS").
@@ -686,6 +885,7 @@ fn main() {
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
         theme::install(settings.theme, cx);
+        gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         cx.background_executor()
@@ -694,11 +894,7 @@ fn main() {
         open_window(WindowOptions::default(), cx, |window, cx| {
             let view = cx.new(|cx| TernApp::new(cmd_tx, dir, settings, window, cx));
             let weak = view.downgrade();
-            cx.bind_keys([KeyBinding::new("ctrl-shift-l", ToggleTheme, None)]);
-            let w = weak.clone();
-            cx.on_action(move |_: &ToggleTheme, cx| {
-                w.update(cx, |app, cx| app.toggle_theme(cx)).ok();
-            });
+            keymap::bind(cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(ev) = rx.recv().await {
@@ -714,4 +910,25 @@ fn main() {
         })
         .expect("failed to open window");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_from_prompt;
+
+    #[core::prelude::v1::test]
+    fn titles_come_from_the_first_line() {
+        assert_eq!(
+            title_from_prompt(
+                "
+  Fix the race
+more detail"
+            ),
+            "Fix the race"
+        );
+        let long = "x".repeat(100);
+        let t = title_from_prompt(&long);
+        assert_eq!(t.chars().count(), 61);
+        assert!(t.ends_with('…'));
+    }
 }

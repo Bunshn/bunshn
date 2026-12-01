@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{PermissionMode, ProjectId, Provider, Request, ThreadStatus};
 
-use crate::{Draft, TernApp, sidebar::icon, timeline::Item};
+use crate::{Draft, TernApp, settings::NewOpens, sidebar::icon, timeline::Item};
 
 pub const DEFAULT_MODEL: &str = "Default";
 pub const MODES: [(&str, PermissionMode); 4] = [
@@ -345,9 +345,13 @@ impl TernApp {
         if let Some(d) = &mut self.draft {
             if d.provider != provider {
                 d.provider = provider;
-                d.model = None;
+                d.model = self
+                    .settings
+                    .default_models
+                    .get(crate::providers::key(provider))
+                    .cloned();
                 self.last_provider = provider;
-                self.last_model = None;
+                self.last_model = d.model.clone();
                 self.sync_selects(window, cx);
                 cx.notify();
             }
@@ -384,6 +388,50 @@ impl TernApp {
         }
     }
 
+    /// Providers the composer offers: enabled in Settings, plus `keep` (a thread's current one).
+    pub(crate) fn enabled_providers(
+        &self,
+        keep: Option<Provider>,
+    ) -> Vec<(&'static str, Provider)> {
+        PROVIDERS
+            .iter()
+            .filter(|(_, p)| {
+                Some(*p) == keep || self.settings.harness_enabled(crate::providers::key(*p))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// The model a new draft of `provider` starts with: its default from Settings, if set.
+    fn default_model(&self, provider: Provider) -> Option<String> {
+        self.settings
+            .default_models
+            .get(crate::providers::key(provider))
+            .cloned()
+    }
+
+    /// "New thread" in a project: its default thread or a fresh draft, per Settings.
+    pub(crate) fn new_thread(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.view = crate::View::Chat;
+        if self.settings.new_opens(&project_id.0) == NewOpens::Default
+            && let Some(t) = self
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| p.default_thread_id.clone())
+        {
+            self.select(t, window, cx);
+            self.input.update(cx, |i, cx| i.focus(window, cx));
+            return;
+        }
+        self.start_draft(project_id, window, cx);
+    }
+
     /// Open an empty draft composer; the thread is created when the first message is sent.
     pub(crate) fn start_draft(
         &mut self,
@@ -393,10 +441,23 @@ impl TernApp {
     ) {
         self.selected = None;
         self.tl = Default::default();
+        let provider = self
+            .enabled_providers(None)
+            .iter()
+            .map(|(_, p)| *p)
+            .find(|p| *p == self.last_provider)
+            .or_else(|| self.enabled_providers(None).first().map(|(_, p)| *p))
+            .unwrap_or(self.last_provider);
+        let model = if provider == self.last_provider {
+            self.last_model.clone()
+        } else {
+            None
+        }
+        .or_else(|| self.default_model(provider));
         self.draft = Some(Draft {
             project_id,
-            provider: self.last_provider,
-            model: self.last_model.clone(),
+            provider,
+            model,
             mode: PermissionMode::Default,
         });
         self.sync_selects(window, cx);
@@ -413,7 +474,7 @@ impl TernApp {
             .or_else(|| self.selected_thread().map(|t| t.project_id.clone()))
             .or_else(|| self.projects.first().map(|p| p.id.clone()));
         if let Some(p) = project {
-            self.start_draft(p, window, cx);
+            self.new_thread(p, window, cx);
         }
     }
 }
