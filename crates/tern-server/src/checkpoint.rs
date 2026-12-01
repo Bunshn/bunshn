@@ -36,11 +36,19 @@ const IDENT: [(&str, &str); 4] = [
     ("GIT_COMMITTER_EMAIL", "tern@localhost"),
 ];
 
-/// A project's snapshot target: where its shadow repository lives and what it tracks.
+/// A thread's snapshot target. The shadow repository is per project, but each thread has its own
+/// work tree (the project, or a git worktree of it) and so its own index file: sharing one index
+/// between work trees would make every snapshot rehash and rewrite the other tree's entries.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub project_id: String,
+    /// Names the private index (`tern-index-<thread>`).
+    pub thread_id: String,
+    /// The work tree: the project directory or the thread's worktree.
     pub path: PathBuf,
+    /// The project directory, whose `.git/objects` is the shadow's alternate (a worktree's own
+    /// `.git` is a file and shares those objects).
+    pub project_path: PathBuf,
 }
 
 pub struct Checkpoints {
@@ -49,14 +57,14 @@ pub struct Checkpoints {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
-struct Output {
-    ok: bool,
-    stdout: Vec<u8>,
-    stderr: String,
+pub(crate) struct Output {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
 }
 
 impl Output {
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).trim().to_owned()
     }
 }
@@ -64,6 +72,7 @@ impl Output {
 struct Repo {
     git_dir: PathBuf,
     work_tree: PathBuf,
+    index: PathBuf,
 }
 
 impl Repo {
@@ -87,7 +96,7 @@ impl Repo {
         .current_dir(&self.work_tree)
         .env("GIT_DIR", &self.git_dir)
         .env("GIT_WORK_TREE", &self.work_tree)
-        .env("GIT_INDEX_FILE", self.git_dir.join("tern-index"))
+        .env("GIT_INDEX_FILE", &self.index)
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(IDENT);
         run(cmd, stdin)
@@ -125,8 +134,16 @@ impl Repo {
     }
 }
 
-/// Spawn `cmd`, feed `stdin`, and collect its output, killing it after `GIT_TIMEOUT`.
-fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
+fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
+    run_with(cmd, stdin, GIT_TIMEOUT)
+}
+
+/// Spawn `cmd`, feed `stdin`, and collect its output, killing it after `timeout`.
+pub(crate) fn run_with(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -139,7 +156,8 @@ fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("running git")?;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd.spawn().with_context(|| format!("running {program}"))?;
     let writer = stdin.map(|data| {
         let mut pipe = child.stdin.take().expect("piped stdin");
         let data = data.to_vec();
@@ -162,7 +180,7 @@ fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
         let _ = std::io::copy(&mut err, &mut std::io::sink());
         String::from_utf8_lossy(&buf).into_owned()
     });
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
@@ -185,12 +203,12 @@ fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
             stdout,
             stderr,
         }),
-        None => Err(anyhow!("git timed out after {}s", GIT_TIMEOUT.as_secs())),
+        None => Err(anyhow!("command timed out after {}s", timeout.as_secs())),
     }
 }
 
 /// A project-relative path that stays inside the project and avoids `.git`.
-fn clean_path(path: &str) -> Result<String> {
+pub(crate) fn clean_path(path: &str) -> Result<String> {
     let p = Path::new(path);
     let mut parts = Vec::new();
     for c in p.components() {
@@ -236,6 +254,7 @@ impl Checkpoints {
     fn repo(&self, target: &Target) -> Result<Repo> {
         let git_dir = self.root.join(format!("{}.git", target.project_id));
         let repo = Repo {
+            index: git_dir.join(format!("tern-index-{}", target.thread_id)),
             git_dir,
             work_tree: target.path.clone(),
         };
@@ -247,11 +266,14 @@ impl Checkpoints {
             if !out.ok {
                 bail!("git init: {}", out.stderr.trim());
             }
-            let info = repo.git_dir.join("info");
-            std::fs::create_dir_all(&info)?;
-            std::fs::write(info.join("exclude"), ".git/\n")?;
         }
-        let objects = target.path.join(".git").join("objects");
+        // `.git` without a slash also excludes a worktree's `.git` file.
+        let exclude = repo.git_dir.join("info").join("exclude");
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(".git\n") {
+            std::fs::create_dir_all(exclude.parent().expect("has parent"))?;
+            std::fs::write(&exclude, ".git\n")?;
+        }
+        let objects = target.project_path.join(".git").join("objects");
         let alternates = repo.git_dir.join("objects").join("info").join("alternates");
         if objects.is_dir() {
             let line = format!("{}\n", objects.to_string_lossy().replace('\\', "/"));
@@ -674,10 +696,7 @@ fn finish_turn(
         let info = s
             .ctx(thread_id)
             .ok()
-            .map(|c| Target {
-                project_id: c.thread.project_id.0,
-                path: PathBuf::from(c.cwd),
-            })
+            .map(|c| c.target())
             .zip(s.turn_before(&turn_id));
         match info {
             Some((target, before)) => (Some(s.checkpoints()), Some(target), before),
@@ -719,6 +738,8 @@ fn finish_turn(
     if let Err(e) = s.emit(thread_id, status, tail) {
         eprintln!("checkpoint: failed to record events: {}", e.message);
     }
+    drop(s);
+    crate::workspace::refresh_quiet(store, thread_id);
 }
 
 #[cfg(test)]
@@ -756,7 +777,9 @@ mod tests {
         let cp = Checkpoints::new(&data);
         let t = Target {
             project_id: "p".into(),
+            thread_id: "th".into(),
             path: proj.clone(),
+            project_path: proj.clone(),
         };
         write(&proj, "mod.txt", "one\ntwo\nthree\n");
         write(&proj, "del.txt", "gone\n");
@@ -872,7 +895,9 @@ mod tests {
         let cp = Checkpoints::new(&data);
         let t = Target {
             project_id: "p".into(),
+            thread_id: "th".into(),
             path: proj.clone(),
+            project_path: proj.clone(),
         };
         let a = snap(&cp, &t, "a");
         write(
@@ -917,7 +942,9 @@ mod tests {
         let cp = Checkpoints::new(&data);
         let t = Target {
             project_id: "p".into(),
+            thread_id: "th".into(),
             path: proj.clone(),
+            project_path: proj.clone(),
         };
         let th = ThreadId("th".into());
         write(
@@ -1012,7 +1039,9 @@ mod tests {
         let cp = Checkpoints::new(&data);
         let t = Target {
             project_id: "p".into(),
+            thread_id: "th".into(),
             path: proj.clone(),
+            project_path: proj.clone(),
         };
         let a = snap(&cp, &t, "a");
         let big: String = (0..5000).map(|i| format!("line {i}\n")).collect();

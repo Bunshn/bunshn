@@ -91,6 +91,12 @@ Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, 
 - `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/tern/<thread>/rewound-<ms>`.
 - **Limitation:** the provider conversation cannot be truncated generically, so the provider session is kept. The next prompt after a rewind is prefixed server-side with "Note: the workspace was rewound to before turn N; files changed after that point were reverted." (the timeline shows the original text). The model still remembers the reverted turns. Fork (§9) can later start a fresh provider session from a checkpoint.
 
+### M4 workspaces and git (server half done)
+
+- A thread runs in the project's main checkout or its own **git worktree** (`<data>/worktrees/<project-slug>/<thread-slug>`, branch `tern/<slug>` from HEAD or a requested base). Decided: `CreateWorktree` only works on an Idle thread with no turns (a provider session is tied to its cwd, so moving later would break resume); `RemoveWorktree` returns the thread to the main checkout with a fresh session and a "Worktree removed" system note.
+- Checkpoints key the shadow repo per project but use one index file per thread, so worktrees of one project never share index state. Only `git worktree add/remove`, the user's explicit commit/push, and read-only status touch the user's repository (status runs with `GIT_OPTIONAL_LOCKS=0`).
+- Commits use the user's own identity. Push and every git call run with no prompts (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`) and timeouts. Pull requests: `gh pr create`, else the GitHub REST API via `curl` with a token from `git credential fill` (kept off argv and never logged), else a compare URL (`number: None`, nothing stored). PR state polling (merged/closed) is not built.
+
 ## 7. Open decisions
 
 1. ~~M1 first provider~~ → decided: Claude Code; then OpenCode, Codex, Grok Build (xAI).

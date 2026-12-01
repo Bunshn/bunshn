@@ -20,6 +20,8 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin,
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        gh_bin: None,
+        github_api: None,
     })
     .await
     .unwrap()
@@ -281,6 +283,7 @@ struct Rig {
     project: Project,
     thread: ThreadId,
     dir: PathBuf,
+    pairing: Pairing,
     /// Events seen so far, in order (live and replayed).
     events: Vec<(u64, Event)>,
     deltas: Vec<(String, String)>,
@@ -301,6 +304,7 @@ impl Rig {
             },
             thread: ThreadId(String::new()),
             dir: project_dir.to_path_buf(),
+            pairing: pairing.clone(),
             events: Vec::new(),
             deltas: Vec::new(),
         };
@@ -328,6 +332,7 @@ impl Rig {
             project,
             thread,
             dir: project_dir.to_path_buf(),
+            pairing: pairing.clone(),
             events: Vec::new(),
             deltas: Vec::new(),
         }
@@ -1118,6 +1123,8 @@ async fn opencode_failures_complete_the_turn() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: Some(dir.join("no-such-opencode")),
+        gh_bin: None,
+        github_api: None,
     })
     .await
     .unwrap();
@@ -1153,6 +1160,8 @@ async fn real_opencode_smoke() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        gh_bin: None,
+        github_api: None,
     };
     let server = Server::start(real(&data)).await.unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
@@ -1585,5 +1594,603 @@ async fn real_claude_checkpoint_smoke() {
             .iter()
             .any(|l| l.text.contains("hello from claude"))
     );
+    server.shutdown().await;
+}
+
+// ---- Workspaces and git (M4): worktrees, commit, push, pull requests ----
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A repository on `main` with one commit and a configured identity.
+fn init_repo(dir: &Path) {
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "Test User"]);
+    git_in(dir, &["config", "user.email", "test@example.com"]);
+    git_in(dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "init"]);
+}
+
+/// `init_repo` plus a local bare repository as `origin`, with `main` pushed.
+fn repo_with_origin(dir: &Path) -> PathBuf {
+    init_repo(dir);
+    let bare = temp_dir("bare");
+    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+    bare
+}
+
+/// A fake-claude server whose pull requests can only end in the compare URL.
+async fn start_offline(data: &Path) -> Server {
+    Server::start(Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        gh_bin: Some(data.join("no-such-gh")),
+        github_api: Some(String::new()),
+    })
+    .await
+    .unwrap()
+}
+
+impl Rig {
+    async fn new_thread(&mut self, title: &str) -> ThreadId {
+        let Response::Thread(t) = self
+            .call(Request::CreateThread {
+                project_id: self.project.id.clone(),
+                title: title.into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .await
+        else {
+            panic!("expected thread")
+        };
+        t.id
+    }
+
+    async fn worktree(&mut self, thread: &ThreadId, base: Option<&str>) -> (PathBuf, String) {
+        let Response::Thread(t) = self
+            .call(Request::CreateWorktree {
+                thread_id: thread.clone(),
+                base: base.map(Into::into),
+            })
+            .await
+        else {
+            panic!("expected thread")
+        };
+        let tern_protocol::Workspace::Worktree { path, branch } = t.workspace else {
+            panic!("not moved to a worktree")
+        };
+        assert_eq!(t.branch.as_deref(), Some(branch.as_str()));
+        (PathBuf::from(path), branch)
+    }
+
+    async fn git_status(&mut self, thread: &ThreadId) -> tern_protocol::GitStatus {
+        match self
+            .call(Request::GetGitStatus {
+                thread_id: thread.clone(),
+            })
+            .await
+        {
+            Response::GitStatus(s) => s,
+            other => panic!("expected status, got {other:?}"),
+        }
+    }
+
+    async fn snapshot_thread(&mut self, thread: &ThreadId) -> tern_protocol::Thread {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == *thread)
+            .unwrap()
+    }
+}
+
+async fn turn_in(rig: &mut Rig, t: &ThreadId, wt: &Path, prompt: &str) -> tern_protocol::TurnInfo {
+    rig.thread = t.clone();
+    rig.dir = wt.to_path_buf();
+    rig.turn(prompt).await
+}
+
+fn non_log(files: Vec<FileDiff>) -> Vec<String> {
+    let mut v: Vec<String> = files
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| p != "fake-claude.log")
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_turn_commit_push_pull_request_remove() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let bare = repo_with_origin(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.new_thread("Fix the login!").await;
+
+    // Main checkout status, and the branch is known right after creation.
+    let st = rig.git_status(&thread).await;
+    assert_eq!(st.branch.as_deref(), Some("main"));
+    assert!(!st.is_worktree && st.dirty_files.is_empty());
+    assert_eq!(st.default_branch.as_deref(), Some("main"));
+    assert_eq!(st.remote_url, Some(bare.to_string_lossy().into_owned()));
+    assert_eq!(
+        rig.snapshot_thread(&thread).await.branch.as_deref(),
+        Some("main")
+    );
+    let branches = match rig
+        .call(Request::ListBranches {
+            thread_id: thread.clone(),
+        })
+        .await
+    {
+        Response::Branches(b) => b,
+        other => panic!("{other:?}"),
+    };
+    assert!(branches.contains(&"main".to_owned()) && branches.contains(&"origin/main".to_owned()));
+
+    // Not pushed yet: no pull request.
+    let (wt, branch) = rig.worktree(&thread, None).await;
+    assert_eq!(branch, "tern/fix-the-login");
+    assert!(wt.starts_with(data.join("worktrees")) && wt.is_dir());
+    assert_eq!(wt.file_name().unwrap(), "fix-the-login");
+    let pr = |rig: &Rig, base: Option<&str>| Request::CreatePullRequest {
+        thread_id: rig.thread.clone(),
+        title: "Fix login".into(),
+        body: "Body & more".into(),
+        base: base.map(Into::into),
+        draft: false,
+    };
+    rig.thread = thread.clone();
+    rig.dir = wt.clone();
+    assert!(rig.try_call(pr(&rig, None)).await.is_err());
+
+    // The turn writes into the worktree, not the main checkout.
+    let t1 = rig
+        .turn("[fs write w.txt=hello; write sub/x.txt=1] [text]")
+        .await;
+    assert!(t1.has_checkpoint);
+    assert_eq!(read(&wt, "w.txt"), "hello\n");
+    assert!(!dir.join("w.txt").exists() && !dir.join("sub").exists());
+    assert_eq!(
+        non_log(rig.diff(DiffScope::Turn(t1.turn_id.clone())).await),
+        ["sub/x.txt", "w.txt"]
+    );
+    assert_eq!(git_in(&dir, &["status", "--porcelain"]), "");
+    let Event::GitStatusChanged { status, .. } = rig
+        .wait_event(|e| matches!(e, Event::GitStatusChanged { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(status.is_worktree);
+    assert!(
+        status
+            .dirty_files
+            .iter()
+            .any(|f| f.path == "w.txt" && f.status == tern_protocol::DirtyStatus::Untracked)
+    );
+
+    // Commit one path, then everything, with the user's identity.
+    let r = rig
+        .call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "feat: add w".into(),
+            paths: Some(vec!["w.txt".into()]),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert_eq!(
+        git_in(&wt, &["log", "-1", "--format=%an <%ae>|%s"]),
+        "Test User <test@example.com>|feat: add w"
+    );
+    assert_eq!(
+        git_in(&wt, &["show", "--name-only", "--format=", "HEAD"]),
+        "w.txt"
+    );
+    let st = rig.git_status(&thread).await;
+    assert!(st.dirty_files.iter().all(|f| f.path != "w.txt"));
+    assert!(st.dirty_files.iter().any(|f| f.path == "sub/x.txt"));
+    assert!(
+        rig.try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "  ".into(),
+            paths: None,
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        rig.try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "x".into(),
+            paths: Some(vec!["../escape".into()]),
+        })
+        .await
+        .is_err()
+    );
+    rig.call(Request::Commit {
+        thread_id: thread.clone(),
+        message: "chore: the rest".into(),
+        paths: None,
+    })
+    .await;
+    let st = rig.git_status(&thread).await;
+    assert!(st.dirty_files.is_empty() && st.ahead == 0 && st.upstream.is_none());
+    let err = rig
+        .try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "again".into(),
+            paths: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("nothing to commit"), "{err:?}");
+    // The main checkout stayed on main with its own history.
+    assert_eq!(git_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git_in(&dir, &["rev-list", "--count", "HEAD"]), "1");
+
+    // Push creates the branch upstream.
+    rig.events.clear();
+    assert_eq!(
+        rig.call(Request::Push {
+            thread_id: thread.clone()
+        })
+        .await,
+        Response::Ok
+    );
+    git_in(
+        &bare,
+        &["rev-parse", "--verify", "refs/heads/tern/fix-the-login"],
+    );
+    let Event::GitStatusChanged { status, .. } = rig
+        .wait_event(|e| matches!(e, Event::GitStatusChanged { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        status.upstream.as_deref(),
+        Some("origin/tern/fix-the-login")
+    );
+    assert_eq!((status.ahead, status.behind), (0, 0));
+
+    // A non-GitHub remote cannot take a pull request; a GitHub one falls back to the compare
+    // URL when neither gh nor the API is usable (no network is touched).
+    assert!(rig.try_call(pr(&rig, None)).await.is_err());
+    git_in(
+        &dir,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    let Response::PullRequest { url, number } = rig.call(pr(&rig, None)).await else {
+        panic!("expected a pull request response")
+    };
+    assert_eq!(number, None);
+    assert_eq!(
+        url,
+        "https://github.com/acme/widgets/compare/main...tern/fix-the-login?expand=1&title=Fix%20login&body=Body%20%26%20more"
+    );
+    assert_eq!(rig.snapshot_thread(&thread).await.pr, None);
+
+    // Removal: refused with uncommitted changes, allowed forced; the branch goes when asked.
+    std::fs::write(wt.join("dirty.txt"), "x\n").unwrap();
+    let remove = |force, delete_branch| Request::RemoveWorktree {
+        thread_id: thread.clone(),
+        delete_branch,
+        force,
+    };
+    let err = rig.try_call(remove(false, true)).await.unwrap_err();
+    assert!(err.message.contains("uncommitted"), "{err:?}");
+    assert!(wt.is_dir());
+    assert_eq!(rig.call(remove(true, true)).await, Response::Ok);
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", "tern/*"]), "");
+    assert_eq!(
+        git_in(&dir, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    let th = rig.snapshot_thread(&thread).await;
+    assert_eq!(th.workspace, tern_protocol::Workspace::Main);
+    assert_eq!(th.branch.as_deref(), Some("main"));
+    // Back in the main checkout: the next turn runs there with a fresh provider session.
+    rig.dir = dir.clone();
+    rig.turn("[fs write back.txt=1] [text]").await;
+    assert!(dir.join("back.txt").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktrees_of_one_project_do_not_interfere() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "shared"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (a, b, m) = (
+        rig.new_thread("Same title").await,
+        rig.new_thread("Same title").await,
+        rig.new_thread("In main").await,
+    );
+    let (wa, ba) = rig.worktree(&a, None).await;
+    let (wb, bb) = rig.worktree(&b, Some("main")).await;
+    // Same title: slugs and branches are de-duplicated.
+    assert_eq!(
+        (ba.as_str(), bb.as_str()),
+        ("tern/same-title", "tern/same-title-2")
+    );
+    assert_ne!(wa, wb);
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: a.clone(),
+            base: None
+        })
+        .await
+        .is_err(),
+        "a thread gets one worktree"
+    );
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: m.clone(),
+            base: Some("no-such-branch".into())
+        })
+        .await
+        .is_err()
+    );
+
+    let ta = turn_in(
+        &mut rig,
+        &a,
+        &wa,
+        "[fs write only-a.txt=A; write shared.txt=from a] [text]",
+    )
+    .await;
+    let tb = turn_in(&mut rig, &b, &wb, "[fs write only-b.txt=B] [text]").await;
+    let tm = turn_in(&mut rig, &m, &dir, "[fs write only-m.txt=M] [text]").await;
+    assert!(ta.has_checkpoint && tb.has_checkpoint && tm.has_checkpoint);
+
+    rig.thread = a.clone();
+    assert_eq!(
+        non_log(rig.diff(DiffScope::Thread).await),
+        ["only-a.txt", "shared.txt"]
+    );
+    rig.thread = b.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-b.txt"]);
+    rig.thread = m.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-m.txt"]);
+    assert_eq!(read(&wb, "shared.txt").trim(), "base");
+    assert_eq!(read(&dir, "shared.txt").trim(), "base");
+    assert!(!wa.join("only-b.txt").exists() && !wb.join("only-a.txt").exists());
+
+    // Each thread has its own checkpoint index in the project's shadow repository.
+    let shadow = std::fs::read_dir(data.join("checkpoints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for t in [&a, &b, &m] {
+        assert!(shadow.join(format!("tern-index-{}", t.0)).is_file());
+    }
+
+    // Reverting and rewinding in one worktree leaves the others alone.
+    rig.thread = a.clone();
+    rig.call(Request::RevertFile {
+        thread_id: a.clone(),
+        scope: DiffScope::Thread,
+        path: "shared.txt".into(),
+    })
+    .await;
+    assert_eq!(read(&wa, "shared.txt").trim(), "base");
+    rig.call(Request::RewindToTurn {
+        thread_id: a.clone(),
+        turn_id: ta.turn_id.clone(),
+    })
+    .await;
+    assert!(!wa.join("only-a.txt").exists());
+    assert!(wb.join("only-b.txt").exists() && dir.join("only-m.txt").exists());
+    rig.thread = b.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-b.txt"]);
+
+    // A clean worktree is removed without force, and its branch is deleted.
+    let c = rig.new_thread("Scratch").await;
+    let (wc, _) = rig.worktree(&c, None).await;
+    assert_eq!(
+        rig.call(Request::RemoveWorktree {
+            thread_id: c.clone(),
+            delete_branch: true,
+            force: false
+        })
+        .await,
+        Response::Ok
+    );
+    assert!(!wc.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", "tern/scratch"]), "");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_requests_fail_cleanly() {
+    let (data, plain) = (temp_dir("data"), temp_dir("plain"));
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &plain).await;
+    let t = rig.thread.clone();
+
+    // Not a git repository.
+    for req in [
+        Request::GetGitStatus {
+            thread_id: t.clone(),
+        },
+        Request::ListBranches {
+            thread_id: t.clone(),
+        },
+        Request::CreateWorktree {
+            thread_id: t.clone(),
+            base: None,
+        },
+        Request::Push {
+            thread_id: t.clone(),
+        },
+        Request::Commit {
+            thread_id: t.clone(),
+            message: "x".into(),
+            paths: None,
+        },
+        Request::GenerateCommitMessage {
+            thread_id: t.clone(),
+        },
+    ] {
+        let err = rig.try_call(req).await.unwrap_err();
+        assert!(err.message.contains("not a git repository"), "{err:?}");
+    }
+    assert!(
+        rig.try_call(Request::RemoveWorktree {
+            thread_id: t.clone(),
+            delete_branch: false,
+            force: false
+        })
+        .await
+        .is_err()
+    );
+    let missing = rig
+        .try_call(Request::GetGitStatus {
+            thread_id: ThreadId("nope".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, tern_protocol::ErrorCode::NotFound);
+
+    // A repository without commits or remotes.
+    let empty = temp_dir("empty");
+    git_in(&empty, &["init", "-q", "-b", "main"]);
+    let mut rig2 = Rig::new(server.pairing(), &empty).await;
+    let t2 = rig2.thread.clone();
+    let err = rig2
+        .try_call(Request::CreateWorktree {
+            thread_id: t2.clone(),
+            base: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("no commits"), "{err:?}");
+
+    // No remote: push fails with a clear message instead of hanging.
+    let repo = temp_dir("repo");
+    init_repo(&repo);
+    let mut rig3 = Rig::new(server.pairing(), &repo).await;
+    let t3 = rig3.thread.clone();
+    let err = rig3
+        .try_call(Request::Push {
+            thread_id: t3.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("no git remote"), "{err:?}");
+    let err = rig3
+        .try_call(Request::CreatePullRequest {
+            thread_id: t3.clone(),
+            title: "t".into(),
+            body: String::new(),
+            base: None,
+            draft: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("remote"), "{err:?}");
+    // A worktree is only possible before the first turn.
+    rig3.turn("[text]").await;
+    let err = rig3
+        .try_call(Request::CreateWorktree {
+            thread_id: t3.clone(),
+            base: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("first turn"), "{err:?}");
+    // An unreachable remote fails fast (no credential prompt).
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &data.join("missing.git").to_string_lossy(),
+        ],
+    );
+    let err = rig3
+        .try_call(Request::Push { thread_id: t3 })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("git push"), "{err:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_removal_is_refused_while_working() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Busy").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    rig.thread = t.clone();
+    rig.dir = wt.clone();
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let remove = Request::RemoveWorktree {
+        thread_id: t.clone(),
+        delete_branch: true,
+        force: true,
+    };
+    let err = rig.try_call(remove.clone()).await.unwrap_err();
+    assert!(err.message.contains("in progress"), "{err:?}");
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: t.clone(),
+            base: None
+        })
+        .await
+        .is_err()
+    );
+    rig.call(Request::Interrupt {
+        thread_id: t.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    // Idle again (a turn was run, so the session process exists and is stopped first).
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
     server.shutdown().await;
 }

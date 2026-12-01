@@ -93,6 +93,35 @@ pub struct Thread {
     pub permission_mode: PermissionMode,
     pub parent_id: Option<ThreadId>,
     pub origin: Option<ThreadOrigin>,
+    /// Where the thread's agent runs: the project's main checkout or its own git worktree.
+    pub workspace: Workspace,
+    /// Current branch of the thread's checkout; `None` when not a git repository, detached, or
+    /// not yet read (the server refreshes it on thread creation, after turns and git actions).
+    pub branch: Option<String>,
+    /// The pull request created for this thread, if any.
+    pub pr: Option<PrInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Workspace {
+    /// The project directory itself.
+    Main,
+    /// A git worktree owned by the server (`<data>/worktrees/<project>/<thread>`).
+    Worktree { path: String, branch: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrInfo {
+    pub url: String,
+    pub number: Option<u64>,
+    pub state: PrState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -246,6 +275,52 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: TurnId,
     },
+    /// Move a thread to its own git worktree on a new branch `tern/<slug>`, created from `base`
+    /// (a branch or commit; default: the project's current HEAD). Only for an Idle thread with
+    /// no turns yet, in a project that is a git repository root. Responds `Thread`.
+    CreateWorktree {
+        thread_id: ThreadId,
+        base: Option<String>,
+    },
+    /// Branch, upstream, ahead/behind and changed files of the thread's checkout.
+    GetGitStatus {
+        thread_id: ThreadId,
+    },
+    /// Local and remote-tracking branches (`origin/x`) of the thread's repository.
+    ListBranches {
+        thread_id: ThreadId,
+    },
+    /// Commit in the thread's checkout with the user's own git identity. `paths: None` commits
+    /// all changes (`git add -A`); otherwise only those project-relative paths.
+    Commit {
+        thread_id: ThreadId,
+        message: String,
+        paths: Option<Vec<String>>,
+    },
+    /// Push the thread's branch (`-u origin <branch>` when it has no upstream).
+    Push {
+        thread_id: ThreadId,
+    },
+    /// Open a pull request for the thread's pushed branch. Responds `PullRequest`.
+    CreatePullRequest {
+        thread_id: ThreadId,
+        title: String,
+        body: String,
+        base: Option<String>,
+        draft: bool,
+    },
+    /// Remove the thread's worktree and return it to the main checkout. Refused while the thread
+    /// is not Idle or the worktree has uncommitted changes, unless `force`.
+    RemoveWorktree {
+        thread_id: ThreadId,
+        delete_branch: bool,
+        force: bool,
+    },
+    /// Draft a conventional commit message for the thread's changes with a cheap Claude call.
+    /// Responds `CommitMessage`; fails when `claude` is unavailable.
+    GenerateCommitMessage {
+        thread_id: ThreadId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +333,15 @@ pub enum Response {
     Timeline(Timeline),
     Turns(Vec<TurnInfo>),
     Diff(Vec<FileDiff>),
+    GitStatus(GitStatus),
+    Branches(Vec<String>),
+    /// `number` is `None` when `url` is only a compare link for the user to open (no PR exists
+    /// yet, and none is recorded on the thread).
+    PullRequest {
+        url: String,
+        number: Option<u64>,
+    },
+    CommitMessage(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +427,18 @@ pub enum Event {
     ThreadRewound {
         thread_id: ThreadId,
         turn_id: TurnId,
+    },
+    /// Emitted (when the thread's project is a git repository) after each turn checkpoint,
+    /// commit, push and worktree change.
+    GitStatusChanged {
+        thread_id: ThreadId,
+        status: GitStatus,
+    },
+    /// A pull request was opened; also stored as `Thread.pr` (see the following `ThreadUpdated`).
+    PullRequestCreated {
+        thread_id: ThreadId,
+        url: String,
+        number: Option<u64>,
     },
 }
 
@@ -493,4 +589,39 @@ pub struct FileDiff {
     /// Hunks cut short (about 2000 lines per file, about 4 MB per response).
     pub truncated: bool,
     pub hunks: Vec<Hunk>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirtyStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyFile {
+    /// Relative to the checkout root, `/` separated.
+    pub path: String,
+    pub status: DirtyStatus,
+    /// Has a change in the index (staged).
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatus {
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Capped at 5000 entries.
+    pub dirty_files: Vec<DirtyFile>,
+    pub is_worktree: bool,
+    /// `origin`'s URL with any credentials removed.
+    pub remote_url: Option<String>,
+    /// The remote's default branch (from `origin/HEAD`, else `main` or `master` if present).
+    pub default_branch: Option<String>,
 }

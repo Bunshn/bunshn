@@ -12,9 +12,10 @@ use std::{
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
-    Approval, ApprovalId, DiffScope, EphemeralEvent, ErrorCode, Event, Message, PermissionMode,
-    Project, ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Approval, ApprovalId, DiffScope, EphemeralEvent, ErrorCode, Event, GitStatus, Message,
+    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, Request, Response,
+    Role, Snapshot, Thread, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
+    TurnInfo, Workspace,
 };
 use tokio::sync::broadcast;
 
@@ -34,17 +35,32 @@ pub struct Store {
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
     checkpoints: Arc<Checkpoints>,
+    data_dir: PathBuf,
 }
 
 /// What a provider adapter needs to run a turn.
 #[derive(Debug, Clone)]
 pub struct ThreadCtx {
     pub thread: Thread,
+    /// The directory the agent runs in: the thread's worktree, else the project directory.
     pub cwd: String,
+    pub project_path: String,
     /// The provider's own session id, once the first turn has started.
     pub session_id: Option<String>,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
     pub rewind_note: Option<String>,
+}
+
+impl ThreadCtx {
+    /// The checkpoint target for this thread's work tree.
+    pub fn target(&self) -> Target {
+        Target {
+            project_id: self.thread.project_id.0.clone(),
+            thread_id: self.thread.id.0.clone(),
+            path: PathBuf::from(&self.cwd),
+            project_path: PathBuf::from(&self.project_path),
+        }
+    }
 }
 
 /// Everything a new connection needs, captured atomically.
@@ -121,6 +137,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("messages", "message_id", "TEXT"),
     ("tool_calls", "started_at", "INTEGER NOT NULL DEFAULT 0"),
     ("tool_calls", "finished_at", "INTEGER"),
+    ("threads", "workspace_path", "TEXT"),
+    ("threads", "workspace_branch", "TEXT"),
+    ("threads", "branch", "TEXT"),
+    ("threads", "pr_url", "TEXT"),
+    ("threads", "pr_number", "INTEGER"),
+    ("threads", "pr_state", "INTEGER"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -225,11 +247,29 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         permission_mode: permission_from_i(r.get(8)?),
         parent_id: r.get::<_, Option<String>>(9)?.map(ThreadId),
         origin: r.get::<_, Option<i64>>(10)?.and_then(origin_from_i),
+        workspace: match (
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, Option<String>>(12)?,
+        ) {
+            (Some(path), Some(branch)) => Workspace::Worktree { path, branch },
+            _ => Workspace::Main,
+        },
+        branch: r.get(13)?,
+        pr: r.get::<_, Option<String>>(14)?.map(|url| PrInfo {
+            url,
+            number: r.get::<_, Option<i64>>(15).ok().flatten().map(|n| n as u64),
+            state: match r.get::<_, Option<i64>>(16).ok().flatten() {
+                Some(1) => PrState::Merged,
+                Some(2) => PrState::Closed,
+                _ => PrState::Open,
+            },
+        }),
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
-     permission_mode, parent_id, origin";
+     permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
+     pr_number, pr_state";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -274,6 +314,7 @@ impl Store {
             bus,
             eph,
             checkpoints,
+            data_dir: data_dir.to_path_buf(),
         };
         store.recover()?;
         Ok(store)
@@ -436,7 +477,15 @@ impl Store {
             | Request::AnswerApproval { .. }
             | Request::GetDiff { .. }
             | Request::RevertFile { .. }
-            | Request::RewindToTurn { .. } => Err(bad("request needs a provider")),
+            | Request::RewindToTurn { .. }
+            | Request::CreateWorktree { .. }
+            | Request::GetGitStatus { .. }
+            | Request::ListBranches { .. }
+            | Request::Commit { .. }
+            | Request::Push { .. }
+            | Request::CreatePullRequest { .. }
+            | Request::RemoveWorktree { .. }
+            | Request::GenerateCommitMessage { .. } => Err(bad("request needs the server core")),
         }
     }
 
@@ -714,15 +763,23 @@ impl Store {
         self.db
             .query_row(
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
-                        t.model, t.permission_mode, t.parent_id, t.origin, p.path, t.session_id, t.rewind_note
+                        t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
+                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state,
+                        p.path, t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
+                    let thread = thread_row(r)?;
+                    let project_path: String = r.get(17)?;
                     Ok(ThreadCtx {
-                        thread: thread_row(r)?,
-                        cwd: r.get(11)?,
-                        session_id: r.get(12)?,
-                        rewind_note: r.get(13)?,
+                        cwd: match &thread.workspace {
+                            Workspace::Worktree { path, .. } => path.clone(),
+                            Workspace::Main => project_path.clone(),
+                        },
+                        thread,
+                        project_path,
+                        session_id: r.get(18)?,
+                        rewind_note: r.get(19)?,
                     })
                 },
             )
@@ -873,11 +930,7 @@ impl Store {
     }
 
     fn target(&self, thread_id: &ThreadId) -> Result<Target, ProtoError> {
-        let ctx = self.ctx(thread_id)?;
-        Ok(Target {
-            project_id: ctx.thread.project_id.0,
-            path: PathBuf::from(ctx.cwd),
-        })
+        Ok(self.ctx(thread_id)?.target())
     }
 
     /// (turn_id, before, after, reverted) of the thread's turns, oldest first.
@@ -985,6 +1038,110 @@ impl Store {
         })
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn turn_count(&self, thread_id: &ThreadId) -> Result<usize, ProtoError> {
+        Ok(self.turns(thread_id)?.len())
+    }
+
+    /// Move an Idle thread without turns into a worktree (`Some`), or back to the main checkout
+    /// (`None`, which also drops the provider session since it was tied to the old directory).
+    pub fn set_workspace(
+        &mut self,
+        thread_id: &ThreadId,
+        worktree: Option<(&str, &str)>,
+    ) -> Result<Thread, ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if worktree.is_some() {
+            if ctx.thread.workspace != Workspace::Main {
+                return Err(bad("thread already has a worktree"));
+            }
+            if self.turn_count(thread_id)? > 0 {
+                return Err(bad(
+                    "a worktree can only be created before the thread's first turn",
+                ));
+            }
+        }
+        self.mutate(|tx, events| {
+            let (path, branch) = worktree.unzip();
+            tx.execute(
+                "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
+                                    session_id = NULL WHERE id = ?1",
+                params![thread_id.0, path, branch],
+            )
+            .map_err(internal)?;
+            if worktree.is_none() {
+                let note = Event::MessageAppended {
+                    thread_id: thread_id.clone(),
+                    role: Role::System,
+                    text: "Worktree removed; continuing in the main checkout".to_owned(),
+                    message_id: None,
+                };
+                record(tx, events, note)?;
+            }
+            touch(tx, events, thread_id)?;
+            thread_by_id(tx, thread_id)
+        })
+    }
+
+    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change.
+    pub fn set_branch(
+        &mut self,
+        thread_id: &ThreadId,
+        branch: Option<&str>,
+    ) -> Result<(), ProtoError> {
+        let current = self.ctx(thread_id)?.thread.branch;
+        if current.as_deref() == branch {
+            return Ok(());
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET branch = ?2 WHERE id = ?1",
+                params![thread_id.0, branch],
+            )
+            .map_err(internal)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
+    pub fn record_git_status(&mut self, thread_id: &ThreadId, status: GitStatus) {
+        let ev = Event::GitStatusChanged {
+            thread_id: thread_id.clone(),
+            status,
+        };
+        if let Err(e) = self.emit(thread_id, None, vec![ev]) {
+            eprintln!("git: failed to record status: {}", e.message);
+        }
+    }
+
+    /// Store the thread's pull request and broadcast `PullRequestCreated` then `ThreadUpdated`.
+    pub fn set_pr(
+        &mut self,
+        thread_id: &ThreadId,
+        url: &str,
+        number: Option<u64>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0 WHERE id = ?1",
+                params![thread_id.0, url, number.map(|n| n as i64)],
+            )
+            .map_err(internal)?;
+            let ev = Event::PullRequestCreated {
+                thread_id: thread_id.clone(),
+                url: url.to_owned(),
+                number,
+            };
+            append(tx, events, ev)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
     pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
         self.db.execute(
             "UPDATE threads SET session_id = ?2 WHERE id = ?1",
@@ -1029,6 +1186,9 @@ fn insert_thread_row(
         permission_mode,
         parent_id: None,
         origin: None,
+        workspace: Workspace::Main,
+        branch: None,
+        pr: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
