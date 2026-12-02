@@ -447,6 +447,8 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 const FONT_SIZE: f32 = 13.;
 const LINE_H: f32 = 18.;
+/// The shortest gap between redraws caused by terminal output (about 30 per second).
+const TERM_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 const DRAWER_MIN: f32 = 120.;
 
 impl TernApp {
@@ -530,6 +532,30 @@ impl TernApp {
         self.request(Request::TerminalInput { thread_id, data }, cx, |_, _, _| {});
     }
 
+    /// Redraw for new output at most once per `TERM_FRAME`: a flood otherwise re-renders
+    /// the whole window every frame. The first chunk after a quiet spell draws at once.
+    fn term_redraw(&mut self, cx: &mut Context<Self>) {
+        if self.term_redraw_pending {
+            return;
+        }
+        let wait = TERM_FRAME.saturating_sub(self.term_drawn.elapsed());
+        if wait.is_zero() {
+            self.term_drawn = std::time::Instant::now();
+            return cx.notify();
+        }
+        self.term_redraw_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |app, cx| {
+                app.term_redraw_pending = false;
+                app.term_drawn = std::time::Instant::now();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn apply_terminal_event(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
         match ev {
             EphemeralEvent::TerminalOutput {
@@ -551,6 +577,10 @@ impl TernApp {
                 }
                 let answer = v.feed(offset, &data);
                 self.term_send(thread_id.clone(), answer, cx);
+                if self.term_open && self.selected.as_ref() == Some(&thread_id) {
+                    self.term_redraw(cx);
+                }
+                return;
             }
             EphemeralEvent::TerminalExited { thread_id, code } => {
                 if let Some(v) = self.terms.get_mut(&thread_id) {

@@ -147,7 +147,7 @@ counted.
 | Server alone, no client | – | – | 13.7 / 3.5 MB | 0% |
 | Idle, connected to 2 servers | 103 / 82 MB | 0.6% | 11.5 / 5.9 MB (each ~12) | 0% |
 | Terminal drawer open, idle | 104 / 86 MB | 1.5% | 11.5 / 5.9 MB | 0% |
-| Terminal printing ~6,500 lines/s | 121 / 103 MB | 124% | 12.4 / 6.6 MB | 47% |
+| Terminal printing ~8,400 lines/s | 121 / 103 MB | 54% (was 124%) | 22 / 5.5 MB | 45% |
 | After an agent turn, terminal open | 119 / 101 MB | 0.7% | 12.7 / 6.4 MB | 0.1% |
 
 Binary sizes: `tern-desktop.exe` 38 MB, `tern-server.exe` 7.7 MB.
@@ -158,8 +158,11 @@ frame. Before the fix the desktop idled at 0.5% with the terminal closed but **7
 core with the terminal drawer open** (each frame re-laid out the terminal grid); after it,
 1.5%. Idle redraws went from ~77 per second to none.
 
-Not yet optimised: a terminal flood costs about a core on the desktop, because every output
-chunk is parsed and triggers a redraw; batching output per frame would cut that. The
+Terminal floods: output is still parsed as it arrives, but redraws it causes are spaced at
+least 33 ms apart (`terminal.rs` `term_redraw`; the first chunk after a quiet spell draws at
+once, so typing has no added delay), and output for a hidden terminal redraws nothing. That
+took a flood from 124% to 54% of a core, and the flood itself ran faster. The rest is the
+whole window re-rendering ~30 times a second; a terminal view of its own would cut it. The
 desktop's ~100 MB is mostly GPUI (GPU buffers, glyph atlases, fonts); the timeline, sidebar
 and terminal state are small by comparison.
 
