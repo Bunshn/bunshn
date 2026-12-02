@@ -55,6 +55,8 @@ pub struct TermView {
     pub exited: Option<Option<i32>>,
     pub cols: u16,
     pub rows: u16,
+    /// Last cell a drag reported, so motion goes out once per cell.
+    last_mouse: Option<(usize, usize)>,
 }
 
 impl TermView {
@@ -76,6 +78,7 @@ impl TermView {
             exited: None,
             cols,
             rows,
+            last_mouse: None,
         }
     }
 
@@ -321,6 +324,55 @@ fn indexed(i: u8, ansi: &[Hsla; 16]) -> Hsla {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MouseAct {
+    Down,
+    Drag,
+    Up,
+}
+
+/// A mouse report for cell (`col`, `row`): SGR (`ESC [ < b ; x ; y M|m`) when the program
+/// asked for it, else the classic `ESC [ M` form (which can't say which button was released,
+/// nor reach past column 223).
+fn mouse_report(
+    mode: TermMode,
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+) -> Option<Vec<u8>> {
+    let (x, y) = (col + 1, row + 1);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{button};{x};{y}{end}").into_bytes());
+    }
+    if x > 223 || y > 223 {
+        return None;
+    }
+    let b = if pressed { button } else { 3 };
+    Some(vec![0x1b, b'[', b'M', 32 + b, 32 + x as u8, 32 + y as u8])
+}
+
+/// What the wheel sends, or `None` to scroll the scrollback. `lines` > 0 is up.
+fn wheel_bytes(mode: TermMode, lines: i32, col: usize, row: usize) -> Option<Vec<u8>> {
+    let n = lines.unsigned_abs() as usize;
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        let button = if lines > 0 { 64 } else { 65 };
+        let one = mouse_report(mode, button, col, row, true)?;
+        return Some(one.repeat(n));
+    }
+    if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        let key = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+            (true, true) => "\x1bOA",
+            (true, false) => "\x1b[A",
+            (false, true) => "\x1bOB",
+            (false, false) => "\x1b[B",
+        };
+        return Some(key.repeat(n).into_bytes());
+    }
+    None
+}
+
 /// Bytes a key press sends to the shell, as xterm does. `None` for keys it ignores.
 pub fn key_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     let m = &ks.modifiers;
@@ -499,6 +551,84 @@ impl TernApp {
             EphemeralEvent::TextDelta { .. } => return,
         }
         cx.notify();
+    }
+
+    /// A left-button press, drag or release: reported to the program when it asked for the
+    /// mouse (Shift bypasses that), else it selects text.
+    fn term_mouse(
+        &mut self,
+        act: MouseAct,
+        pos: Point<Pixels>,
+        shift: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((c, r)) = self.term_cell_at(pos, window) else {
+            return;
+        };
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(v) = self.terms.get_mut(&id) else {
+            return;
+        };
+        let mode = v.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) && !shift {
+            let report = match act {
+                MouseAct::Down => mouse_report(mode, 0, c, r, true),
+                // Motion with the button held, once per cell.
+                MouseAct::Drag if v.last_mouse != Some((c, r)) => {
+                    v.last_mouse = Some((c, r));
+                    if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                        mouse_report(mode, 32, c, r, true)
+                    } else {
+                        None
+                    }
+                }
+                MouseAct::Drag => None,
+                MouseAct::Up => mouse_report(mode, 0, c, r, false),
+            };
+            if let Some(b) = report {
+                self.term_send(id, b, cx);
+            }
+            return;
+        }
+        match act {
+            MouseAct::Down => v.select_start(c, r),
+            MouseAct::Drag => v.select_to(c, r),
+            // A click without a drag leaves nothing selected.
+            MouseAct::Up => {
+                if v.selected_text().is_none() {
+                    v.clear_selection();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The wheel: to the program when it takes the mouse, as arrow keys on the alternate
+    /// screen (less, vim), else through the scrollback.
+    fn term_wheel(
+        &mut self,
+        lines: i32,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cell = self.term_cell_at(pos, window).unwrap_or((0, 0));
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(v) = self.terms.get_mut(&id) else {
+            return;
+        };
+        match wheel_bytes(v.mode(), lines, cell.0, cell.1) {
+            Some(b) => self.term_send(id, b, cx),
+            None => {
+                v.scroll(lines);
+                cx.notify();
+            }
+        }
     }
 
     /// The screen cell (column, row) under a window position, if it is over the terminal.
@@ -712,45 +842,25 @@ impl TernApp {
                 MouseButton::Left,
                 cx.listener(|app, ev: &MouseDownEvent, window, cx| {
                     window.focus(&app.term_focus, cx);
-                    if let Some((c, r)) = app.term_cell_at(ev.position, window)
-                        && let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
-                    {
-                        v.select_start(c, r);
-                        cx.notify();
-                    }
+                    app.term_mouse(MouseAct::Down, ev.position, ev.modifiers.shift, window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                if let Some((c, r)) = app.term_cell_at(ev.position, window)
-                    && let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
-                {
-                    v.select_to(c, r);
-                    cx.notify();
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    app.term_mouse(MouseAct::Drag, ev.position, ev.modifiers.shift, window, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|app, _: &MouseUpEvent, _, cx| {
-                    // A click without a drag leaves nothing selected.
-                    if let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
-                        && v.selected_text().is_none()
-                    {
-                        v.clear_selection();
-                        cx.notify();
-                    }
+                cx.listener(|app, ev: &MouseUpEvent, window, cx| {
+                    app.term_mouse(MouseAct::Up, ev.position, ev.modifiers.shift, window, cx);
                 }),
             )
-            .on_scroll(cx.listener(|app, ev: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|app, ev: &ScrollEvent, window, cx| {
                 let dy = ev.delta.pixel_delta(px(LINE_H)).y.as_f32();
                 let lines = (dy / LINE_H).round() as i32;
-                if let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
-                    && lines != 0
-                {
-                    v.scroll(lines);
-                    cx.notify();
+                if lines != 0 {
+                    app.term_wheel(lines, ev.position, window, cx);
                 }
             }))
             .child(
@@ -874,6 +984,25 @@ mod tests {
         // A cursor position query gets an answer to send back.
         let reply = v.feed(11, b"\x1b[6n");
         assert_eq!(reply, b"\x1b[1;12R");
+    }
+
+    #[core::prelude::v1::test]
+    fn mouse_reports_and_wheel() {
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(mouse_report(sgr, 0, 4, 2, true).unwrap(), b"\x1b[<0;5;3M");
+        assert_eq!(mouse_report(sgr, 0, 4, 2, false).unwrap(), b"\x1b[<0;5;3m");
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            mouse_report(x10, 0, 0, 0, true).unwrap(),
+            [0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert_eq!(
+            wheel_bytes(sgr, 2, 0, 0).unwrap(),
+            b"\x1b[<64;1;1M\x1b[<64;1;1M"
+        );
+        let alt = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(wheel_bytes(alt, -1, 0, 0).unwrap(), b"\x1b[B");
+        assert_eq!(wheel_bytes(TermMode::empty(), 3, 0, 0), None);
     }
 
     #[core::prelude::v1::test]
