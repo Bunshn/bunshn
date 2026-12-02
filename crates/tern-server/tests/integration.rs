@@ -24,6 +24,7 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: None,
         github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     })
     .await
     .unwrap()
@@ -1249,6 +1250,7 @@ async fn opencode_failures_complete_the_turn() {
         grok_bin: Some(dir.join("no-such-grok")),
         gh_bin: None,
         github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     })
     .await
     .unwrap();
@@ -1530,6 +1532,7 @@ async fn codex_interrupt_failures_and_resume() {
         grok_bin: None,
         gh_bin: None,
         github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     })
     .await
     .unwrap();
@@ -1723,6 +1726,7 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
         grok_bin: None,
         gh_bin: None,
         github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     };
     let server = Server::start(real(&data)).await.unwrap();
     let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
@@ -1791,6 +1795,7 @@ async fn real_opencode_smoke() {
         grok_bin: None,
         gh_bin: None,
         github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     };
     let server = Server::start(real(&data)).await.unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
@@ -2279,6 +2284,7 @@ async fn start_offline(data: &Path) -> Server {
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: Some(data.join("no-such-gh")),
         github_api: Some(String::new()),
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
     })
     .await
     .unwrap()
@@ -3229,5 +3235,333 @@ async fn spawned_children_report_back_and_forks_carry_the_conversation() {
         .filter(|m| m.role == Role::System)
         .count();
     assert_eq!(notes, 1);
+    server.shutdown().await;
+}
+
+// ---- Agent tools over MCP (`tern-server mcp`) and automations ----
+
+/// A `tern-server mcp` shim speaking JSON-RPC on its stdio.
+struct Mcp {
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    next: u64,
+}
+
+impl Mcp {
+    fn start(data: &Path, token: &str) -> Mcp {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tern-server"))
+            .args(["mcp", "--data-dir"])
+            .arg(data)
+            .env("TERN_MCP_TOKEN", token)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        use tokio::io::AsyncBufReadExt;
+        Mcp {
+            stdin: child.stdin.take().unwrap(),
+            lines: tokio::io::BufReader::new(child.stdout.take().unwrap()).lines(),
+            _child: child,
+            next: 0,
+        }
+    }
+
+    async fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use tokio::io::AsyncWriteExt;
+        self.next += 1;
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params});
+        self.stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+            .await
+            .expect("mcp timed out")
+            .unwrap()
+            .expect("mcp closed");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], self.next, "{v}");
+        v
+    }
+
+    /// Call a tool: `Ok(structured result)` or `Err(error text)`.
+    async fn tool(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let v = self
+            .rpc(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": args}),
+            )
+            .await;
+        let r = &v["result"];
+        if r["isError"] == true {
+            Err(r["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        } else {
+            Ok(r["structuredContent"].clone())
+        }
+    }
+}
+
+/// The token Claude Code was given for `thread` (from its `--mcp-config` file).
+fn mcp_token(data: &Path, thread: &ThreadId) -> String {
+    let cfg = std::fs::read_to_string(data.join("mcp").join(format!("{}.json", thread.0))).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+    v["mcpServers"]["tern"]["env"]["TERN_MCP_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_spawn_wait_message_and_automate() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let parent = rig.thread.clone();
+    // Claude got the config and may run the read-only tools unasked.
+    let log = rig.fake_log();
+    assert!(
+        log.contains("--mcp-config") && log.contains("mcp__tern__wait_thread"),
+        "{log}"
+    );
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let init = mcp
+        .rpc("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}))
+        .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "tern");
+    let tools = mcp.rpc("tools/list", serde_json::json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"spawn_thread") && names.contains(&"wait_thread"),
+        "{names:?}"
+    );
+
+    // Spawn a child and wait for its answer.
+    let spawned = mcp
+        .tool(
+            "spawn_thread",
+            serde_json::json!({"prompt": "child work [text]", "title": "Worker"}),
+        )
+        .await
+        .unwrap();
+    let child = ThreadId(spawned["thread_id"].as_str().unwrap().to_owned());
+    let done = mcp
+        .tool(
+            "wait_thread",
+            serde_json::json!({"thread_id": child.0, "timeout_seconds": 20}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "idle", "{done}");
+    assert_eq!(done["last_reply"], "pong", "{done}");
+    let created = rig
+        .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.id == child))
+        .await;
+    let Event::ThreadCreated(c) = created else {
+        unreachable!()
+    };
+    assert_eq!(c.origin, Some(ThreadOrigin::Agent));
+    assert_eq!(c.parent_id.as_ref(), Some(&parent));
+
+    let read = mcp
+        .tool("read_thread", serde_json::json!({"thread_id": child.0}))
+        .await
+        .unwrap();
+    assert_eq!(read["messages"][1]["text"], "child work [text]", "{read}");
+    let list = mcp
+        .tool("list_threads", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == child.0.as_str())
+    );
+    // Never itself.
+    let own = mcp
+        .tool(
+            "send_message",
+            serde_json::json!({"thread_id": parent.0, "text": "x"}),
+        )
+        .await;
+    assert!(own.is_err());
+
+    // Auto-continue: the child's next report becomes the parent's prompt.
+    assert_eq!(
+        rig.call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: true
+        })
+        .await,
+        Response::Ok
+    );
+    let sent = mcp
+        .tool(
+            "send_message",
+            serde_json::json!({"thread_id": child.0, "text": "more [text]"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "sent");
+    rig.wait_event(|e| matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. } if *thread_id == parent && text.starts_with("[Tern] Child thread")))
+        .await;
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == parent))
+        .await;
+
+    // Automations: create, list, delete; a Tree thread may not target a new top thread.
+    let a = mcp
+        .tool(
+            "create_automation",
+            serde_json::json!({"name": "Nightly", "prompt": "check [text]", "daily_at": "03:00"}),
+        )
+        .await
+        .unwrap();
+    let id = a["id"].as_str().unwrap().to_owned();
+    let saved = rig
+        .wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.id == id))
+        .await;
+    let Event::AutomationSaved(saved) = saved else {
+        unreachable!()
+    };
+    assert!(saved.next_run.is_some() && saved.created_by.as_ref() == Some(&parent));
+    let all = mcp
+        .tool("list_automations", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(all["automations"].as_array().unwrap().len(), 1);
+    assert!(
+        mcp.tool(
+            "create_automation",
+            serde_json::json!({"name": "x", "prompt": "y", "every_minutes": 1})
+        )
+        .await
+        .is_err()
+    );
+    mcp.tool("delete_automation", serde_json::json!({"id": id}))
+        .await
+        .unwrap();
+
+    // An event automation: when the child ends a turn, a new child of the parent gets a prompt.
+    let a = mcp
+        .tool(
+            "create_automation",
+            serde_json::json!({"name": "Follow-up", "prompt": "review {title} [text]", "when_thread_ends": child.0, "target": "new_child"}),
+        )
+        .await
+        .unwrap();
+    assert!(a["trigger"].as_str().unwrap().contains("when a turn"));
+    assert_eq!(
+        rig.call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: false
+        })
+        .await,
+        Response::Ok
+    );
+    mcp.tool(
+        "send_message",
+        serde_json::json!({"thread_id": child.0, "text": "again [text]"}),
+    )
+    .await
+    .unwrap();
+    rig.wait_event(|e| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "review Worker [text]"))
+        .await;
+
+    // Access Off: no tools.
+    assert_eq!(
+        rig.call(Request::SetAgentAccess {
+            thread_id: parent.clone(),
+            access: Some(tern_protocol::AgentAccess::Off)
+        })
+        .await,
+        Response::Ok
+    );
+    let tools = mcp.rpc("tools/list", serde_json::json!({})).await;
+    assert!(tools["result"]["tools"].as_array().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+/// Real Claude (haiku) spawns a child through the Tern tools (approved, as the thread's
+/// permission mode asks), waits on it and reports its reply.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude CLI"]
+async fn real_claude_agent_tools() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::Default,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let parent = rig.thread.clone();
+    rig.prompt(
+        "Use the tern spawn_thread tool to start a child thread with the prompt \
+         \"Reply with exactly the word: banana\". Then call the tern wait_thread tool on it \
+         and tell me the child's reply.",
+    )
+    .await;
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        let e = rig
+            .wait_event(|e| {
+                matches!(e, Event::ApprovalRequested { approval_id, .. } if !answered.contains(approval_id))
+                    || matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == parent)
+            })
+            .await;
+        match e {
+            Event::ApprovalRequested {
+                approval_id,
+                tool_name,
+                ..
+            } => {
+                eprintln!("approving {tool_name}");
+                answered.insert(approval_id.clone());
+                rig.answer(&approval_id, ApprovalDecision::AllowOnce, None)
+                    .await;
+            }
+            Event::TurnCompleted { ok, error, .. } => {
+                assert!(ok, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let child = rig.events.iter().find_map(|(_, e)| match e {
+        Event::ThreadCreated(t) if t.origin == Some(ThreadOrigin::Agent) => Some(t.clone()),
+        _ => None,
+    });
+    assert!(child.is_some_and(|c| c.parent_id.as_ref() == Some(&parent)));
+    let reply = rig.events.iter().rev().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            thread_id,
+            role: Role::Assistant,
+            text,
+            ..
+        } if *thread_id == parent => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(
+        reply.as_deref().is_some_and(|t| t.contains("banana")),
+        "{reply:?}"
+    );
     server.shutdown().await;
 }

@@ -166,7 +166,9 @@ impl TernApp {
         if let Some(block) = self.render_changes_block(cx) {
             c = c.child(block);
         }
-        c.children(self.render_cost(t, cx)).into_any_element()
+        c.children(self.render_cost(t, cx))
+            .child(self.render_agent_tools(t, cx))
+            .into_any_element()
     }
 
     /// Cost of the thread: the total, tokens, and a column per turn (hover for the turn). Turns

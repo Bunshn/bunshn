@@ -220,8 +220,13 @@ impl AcpAdapter {
         let can_load = init["agentCapabilities"]["loadSession"]
             .as_bool()
             .unwrap_or(false);
+        let mcp: Vec<Value> = lock(&self.0.store)
+            .mcp_server(&ctx.thread)
+            .map(|s| s.acp())
+            .into_iter()
+            .collect();
         let params = |extra: Option<&str>| {
-            let mut p = json!({"cwd": ctx.cwd, "mcpServers": []});
+            let mut p = json!({"cwd": ctx.cwd, "mcpServers": mcp});
             if let Some(id) = extra {
                 p["sessionId"] = json!(id);
             }

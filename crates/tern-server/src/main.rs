@@ -6,6 +6,7 @@ use tern_server::{Config, Server};
 const USAGE: &str = "\
 usage: tern-server [--data-dir DIR] [--addr HOST:PORT] [--stdio]
        tern-server pair [--data-dir DIR]
+       tern-server mcp [--data-dir DIR]   (started by agent harnesses; needs TERN_MCP_TOKEN)
 
   --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
   --stdio    speak the protocol on stdin/stdout (for `ssh host tern-server --stdio`)
@@ -16,7 +17,7 @@ async fn main() -> Result<()> {
     let mut data_dir =
         tern_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
     let mut addr: SocketAddr = tern_protocol::DEFAULT_ADDR.parse()?;
-    let (mut stdio, mut pair) = (false, false);
+    let (mut stdio, mut pair, mut mcp) = (false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -24,6 +25,7 @@ async fn main() -> Result<()> {
             "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
             "--stdio" => stdio = true,
             "pair" => pair = true,
+            "mcp" => mcp = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -34,6 +36,9 @@ async fn main() -> Result<()> {
     if pair {
         return print_pairing(&data_dir);
     }
+    if mcp {
+        return tern_server::mcp::shim(data_dir).await;
+    }
     let config = Config {
         data_dir: data_dir.clone(),
         addr,
@@ -43,6 +48,7 @@ async fn main() -> Result<()> {
         grok_bin: None,
         gh_bin: None,
         github_api: None,
+        mcp_bin: None,
     };
     if stdio {
         return tern_server::stdio::run(config).await;
