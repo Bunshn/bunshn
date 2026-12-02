@@ -75,6 +75,8 @@ struct ThreadRow {
     muted: bool,
     chip: Chip,
     project: SharedString,
+    /// Index of the project in `TernApp::projects` (its tile colour).
+    project_ix: usize,
     is_default: bool,
     branch: Option<String>,
     worktree: bool,
@@ -243,6 +245,11 @@ impl Emit<'_> {
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
                 .into(),
+            project_ix: self
+                .projects
+                .iter()
+                .position(|p| p.id == t.project_id)
+                .unwrap_or(0),
             is_default: self.defaults.contains(&t.id),
             branch: t.branch.clone(),
             worktree: matches!(t.workspace, Workspace::Worktree { .. }),
@@ -798,7 +805,22 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(status),
+                    // A row that stands for its project carries the project's tile while idle;
+                    // working and needs-you still show their status.
+                    .map(|d| {
+                        if names_project(t) && t.status == ThreadStatus::Idle {
+                            let letter: String = t
+                                .project
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_default();
+                            let tone = [pal.primary, pal.success, pal.warning_fg][t.project_ix % 3];
+                            d.child(monogram(&letter, 14., tone))
+                        } else {
+                            d.child(status)
+                        }
+                    }),
             )
             .child(
                 div()
@@ -812,7 +834,7 @@ impl TernApp {
                     })
                     .child(display_title(t)),
             )
-            .when(t.is_default, |d| {
+            .when(t.is_default && !names_project(t), |d| {
                 d.child(
                     icon("pin")
                         .with_size(Size::Size(px(11.)))
@@ -1115,10 +1137,15 @@ fn display_title(t: &ThreadRow) -> SharedString {
     }
 }
 
+/// The row stands for its project: an untouched default thread outside its project's heading.
+fn names_project(t: &ThreadRow) -> bool {
+    t.chip != Chip::None && t.is_default && t.title.as_ref() == t.project.as_ref()
+}
+
 /// The project chip on line 2, unless the row sits under its project or already shows the
 /// project's name as its title.
 fn show_project_chip(t: &ThreadRow) -> bool {
-    t.chip != Chip::None && !(t.is_default && t.title.as_ref() == t.project.as_ref())
+    t.chip != Chip::None && !names_project(t)
 }
 
 fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
