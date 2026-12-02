@@ -3095,3 +3095,28 @@ async fn terminal_runs_reattaches_and_closes() {
     let _ = (&mut tx, &mut rx);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harnesses_are_listed_with_the_server_binaries() {
+    let data = temp_dir("harness");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(&mut tx, &mut rx, 1, Request::ListHarnesses, 0).await;
+    let Response::Harnesses(list) = res else {
+        panic!("{res:?}")
+    };
+    let providers: Vec<Provider> = list.iter().map(|h| h.provider).collect();
+    assert_eq!(
+        providers,
+        [
+            Provider::ClaudeCode,
+            Provider::OpenCode,
+            Provider::Codex,
+            Provider::Grok
+        ]
+    );
+    // The configured executables are what is reported (the fakes, here).
+    assert_eq!(list[1].path, env!("CARGO_BIN_EXE_fake-acp"));
+    assert_eq!(list[2].path, env!("CARGO_BIN_EXE_fake-codex"));
+    server.shutdown().await;
+}

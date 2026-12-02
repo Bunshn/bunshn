@@ -112,8 +112,6 @@ struct TernApp {
     prefs: prefs::PrefSelects,
     /// Project shown in Settings > "New thread opens".
     opens_project: Option<ProjectId>,
-    /// `--version` results, by `providers::HARNESSES` row.
-    detect: Vec<providers::Detect>,
     /// Keeps keyboard focus inside the window so shortcuts always reach the root.
     focus: FocusHandle,
     renaming: bool,
@@ -356,21 +354,6 @@ impl TernApp {
             }
         })
         .detach();
-        // Detect installed harnesses once, off the UI thread.
-        for (i, h) in providers::HARNESSES.iter().enumerate() {
-            cx.spawn(async move |this, cx| {
-                let found = cx
-                    .background_executor()
-                    .spawn(async move { providers::detect(h) })
-                    .await;
-                this.update(cx, |app, cx| {
-                    app.detect[i] = found;
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
             .chain(settings.environments.iter().cloned())
@@ -384,7 +367,6 @@ impl TernApp {
             palette: None,
             prefs,
             opens_project: None,
-            detect: vec![providers::Detect::Checking; providers::HARNESSES.len()],
             focus,
             renaming: false,
             focus_rename: false,
@@ -530,6 +512,37 @@ impl TernApp {
         Some(rx)
     }
 
+    /// Ask one environment which harnesses it has.
+    fn fetch_harnesses(&self, env_id: env::EnvId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.env(&env_id) else {
+            return;
+        };
+        let (reply, rx) = async_channel::bounded(1);
+        if e.cmds
+            .try_send(Cmd {
+                req: Request::ListHarnesses,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Response::Harnesses(list))) = rx.recv().await {
+                this.update_in(cx, |app, window, cx| {
+                    if let Some(e) = app.env_mut(&env_id) {
+                        e.harnesses = Some(list);
+                    }
+                    // The harness select marks what this environment lacks.
+                    app.sync_selects(window, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Queue a request; `done` runs on the UI thread with the reply (`None` if the connection dropped).
     fn request(
         &self,
@@ -617,11 +630,16 @@ impl TernApp {
             s.set_selected_value(&model, window, cx);
         });
         let harness = SharedString::from(composer::provider_label(v.provider));
-        let offered = opts(
-            self.enabled_providers(Some(v.provider))
-                .iter()
-                .map(|(l, _)| *l),
-        );
+        // Harnesses the thread's environment lacks are listed but can't be picked.
+        let env = self.env_of_project(&v.project_id);
+        let offered: Vec<composer::Opt> = self
+            .enabled_providers(Some(v.provider))
+            .iter()
+            .map(|(l, p)| composer::Opt {
+                disabled: *p != v.provider && env.has(*p) == Some(false),
+                ..composer::Opt::new(*l)
+            })
+            .collect();
         self.harness_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(offered), window, cx);
             s.set_selected_value(&harness, window, cx)
@@ -829,6 +847,9 @@ impl TernApp {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.status = s;
                 }
+                if self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.fetch_harnesses(env_id.clone(), window, cx);
+                }
                 // The host select lists environments with their connection dots.
                 self.sync_selects(window, cx);
                 if self.connected() && self.current_env().cfg.id == env_id {
@@ -963,6 +984,7 @@ fn start_env(
         status: Status::Connecting,
         version: None,
         cmds: cmd_tx,
+        harnesses: None,
     }
 }
 

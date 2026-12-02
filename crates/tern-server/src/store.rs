@@ -500,7 +500,8 @@ impl Store {
             | Request::OpenTerminal { .. }
             | Request::TerminalInput { .. }
             | Request::ResizeTerminal { .. }
-            | Request::CloseTerminal { .. } => Err(bad("request needs the server core")),
+            | Request::CloseTerminal { .. }
+            | Request::ListHarnesses => Err(bad("request needs the server core")),
         }
     }
 
