@@ -4,6 +4,7 @@ mod chrome;
 mod composer;
 mod diff;
 mod env;
+mod files;
 mod git;
 mod inspector;
 mod keymap;
@@ -126,6 +127,7 @@ struct TernApp {
     /// Turns of the selected thread, oldest first.
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
+    files: files::FilesState,
     turn_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
@@ -383,6 +385,7 @@ impl TernApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            files: Default::default(),
             turn_sel,
             latest: None,
             git: HashMap::new(),
@@ -606,6 +609,7 @@ impl TernApp {
         }
         self.fetch_turns(window, cx);
         self.fetch_git(cx);
+        self.files_sync(cx);
         cx.notify();
     }
 
@@ -890,6 +894,7 @@ impl TernApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
+                    self.files_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
                     // Output may have been missed while away: attach again for the scrollback.
@@ -950,6 +955,10 @@ impl TernApp {
                         _ => {}
                     }
                     self.fetch_turns(window, cx);
+                    // A turn, revert or rewind changed files on disk.
+                    if self.files.thread.as_ref() == Some(thread_id) {
+                        self.files_refresh(window, cx);
+                    }
                 }
             }
             NetEvent::Event(ev) => {
@@ -1070,7 +1079,8 @@ impl Render for TernApp {
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
-        let dock_kind = if self.diff.open {
+        let wide = self.diff.open || self.viewing_file();
+        let dock_kind = if wide {
             Some(layout::Dock {
                 min: 380.,
                 max: 960.,
@@ -1085,7 +1095,7 @@ impl Render for TernApp {
         };
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
         let dock_w = match dock_kind {
-            Some(d) => (if self.diff.open {
+            Some(d) => (if wide {
                 theme::layout::DIFF
             } else {
                 theme::layout::DETAILS
@@ -1156,7 +1166,11 @@ impl Render for TernApp {
                 .into_any_element(),
         };
         let details = self.render_details(selected.as_ref(), cx);
-        let diff_panel = self.render_diff_panel(cx);
+        let diff_panel = if self.diff.open {
+            self.render_diff_panel(cx)
+        } else {
+            self.render_file_view(cx)
+        };
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(cx),
@@ -1166,7 +1180,7 @@ impl Render for TernApp {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
                 };
-                let dock = if self.diff.open {
+                let dock = if wide {
                     "diff"
                 } else if self.settings.details_open {
                     "details"

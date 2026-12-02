@@ -547,6 +547,8 @@ impl Store {
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
             | Request::GenerateCommitMessage { .. }
+            | Request::ListDir { .. }
+            | Request::ReadFile { .. }
             | Request::ListAgents { .. }
             | Request::ListModels { .. }
             | Request::OpenTerminal { .. }
