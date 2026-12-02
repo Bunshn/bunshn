@@ -163,6 +163,25 @@ impl ClaudeAdapter {
         if let Some(model) = &ctx.thread.model {
             cmd.args(["--model", model]);
         }
+        // The Tern tools, from a per-thread config file (JSON on a Windows command line is
+        // fragile). Read-only tools run without asking; the rest follow the permission mode.
+        if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
+            let dir = spec.data_dir.join("mcp");
+            let file = dir.join(format!("{}.json", ctx.thread.id.0));
+            let written = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&file, spec.claude_config().to_string()));
+            match written {
+                Ok(()) => {
+                    cmd.arg("--mcp-config").arg(&file);
+                    cmd.arg("--allowedTools").arg(
+                        crate::mcp::READ_TOOLS
+                            .map(|t| format!("mcp__{}__{t}", crate::mcp::NAME))
+                            .join(","),
+                    );
+                }
+                Err(e) => eprintln!("claude: writing the MCP config: {e}"),
+            }
+        }
         match &ctx.session_id {
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),

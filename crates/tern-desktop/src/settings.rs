@@ -33,6 +33,7 @@ pub enum PanelTab {
     Activity,
     Diff,
     Files,
+    Automations,
 }
 
 /// How the sidebar groups threads.

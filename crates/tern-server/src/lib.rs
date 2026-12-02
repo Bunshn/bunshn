@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod automation;
 mod checkpoint;
 mod claude;
 mod codex;
@@ -10,6 +11,7 @@ mod git;
 mod grok;
 mod harness;
 mod identity;
+pub mod mcp;
 mod opencode;
 mod provider;
 pub mod stdio;
@@ -59,6 +61,9 @@ pub struct Config {
     /// GitHub REST API base for pull requests when `gh` is unavailable; `None` means
     /// `https://api.github.com`, an empty string disables the REST fallback.
     pub github_api: Option<String>,
+    /// The executable harnesses start as the Tern MCP server (`<bin> mcp`); defaults to this
+    /// executable.
+    pub mcp_bin: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -79,6 +84,7 @@ struct Core {
     terminals: terminal::Terminals,
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
+    auto: automation::Auto,
 }
 
 impl Core {
@@ -115,25 +121,39 @@ impl Core {
         }
     }
 
+    /// Start a turn: snapshot, then hand the prompt to the thread's harness.
+    async fn send_prompt(
+        &self,
+        thread_id: tern_protocol::ThreadId,
+        text: String,
+    ) -> Result<(), ProtoError> {
+        let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
+        self.snapshot_before(&ctx, &turn_id).await;
+        let text = match &ctx.rewind_note {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text,
+        };
+        match ctx.thread.provider {
+            Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
+            Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
+            Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
+            Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
+        }
+        Ok(())
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::SendPrompt { thread_id, text } => {
-                let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
-                self.snapshot_before(&ctx, &turn_id).await;
-                let text = match &ctx.rewind_note {
-                    Some(note) => format!(
-                        "{note}
-
-{text}"
-                    ),
-                    None => text,
-                };
-                match ctx.thread.provider {
-                    Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
-                    Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
-                    Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
-                    Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
-                }
+                self.auto.user_wrote(&thread_id);
+                self.send_prompt(thread_id, text).await?;
+                Ok(Response::Ok)
+            }
+            Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
+            Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
+            Request::RunAutomation { id } => {
+                let a = lock(&self.store).automation(&id)?;
+                self.run_automation(a, None).await;
                 Ok(Response::Ok)
             }
             Request::Interrupt { thread_id } => {
@@ -353,8 +373,17 @@ impl Server {
             grok: AcpAdapter::new(store.clone(), grok_spec),
             bins,
             terminals: terminal::Terminals::new(store.clone()),
+            auto: automation::Auto::default(),
             store,
         });
+        let mcp_bin = match config.mcp_bin {
+            Some(b) => Some(b.into_os_string()),
+            None => std::env::current_exe().ok().map(PathBuf::into_os_string),
+        };
+        if let Some(bin) = mcp_bin {
+            lock(&core.store).set_mcp_launch(mcp::Launch { bin });
+        }
+        tokio::spawn(automation::run(core.clone()));
         let ep = endpoint.clone();
         let accept_core = core.clone();
         tokio::spawn(async move {
@@ -384,6 +413,7 @@ impl Server {
 
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
+        self.core.auto.stop();
         self.core.claude.shutdown().await;
         self.core.opencode.shutdown().await;
         self.core.codex.shutdown().await;
@@ -466,6 +496,7 @@ async fn serve_connection(
         }
     });
 
+    let (done_tx, mut done_rx) = mpsc::channel::<(u64, Result<Response, ProtoError>)>(8);
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
     let mut last_sent = attach.head;
@@ -478,6 +509,14 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
+                // MCP calls can wait for minutes (`wait_thread`): answer them out of band.
+                if matches!(req, Request::Mcp { .. }) {
+                    let (core, done) = (core.clone(), done_tx.clone());
+                    tokio::spawn(async move {
+                        let _ = done.send((id, core.handle(req).await)).await;
+                    });
+                    continue;
+                }
                 let result = core.handle(req).await;
                 // Anything the response reflects was broadcast before the store lock was
                 // released, so flush those events first: a client can then treat events that
@@ -497,6 +536,9 @@ async fn serve_connection(
                         Err(TryRecvError::Closed) => return Ok(()),
                     }
                 }
+                write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+            }
+            Some((id, result)) = done_rx.recv() => {
                 write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
             }
             ev = ephemeral.recv() => match ev {

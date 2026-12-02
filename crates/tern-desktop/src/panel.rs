@@ -55,11 +55,12 @@ pub(crate) fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + '
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 4] = [
+    pub(crate) const ALL: [PanelTab; 5] = [
         PanelTab::Context,
         PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
+        PanelTab::Automations,
     ];
 
     fn label(self) -> &'static str {
@@ -68,6 +69,7 @@ impl PanelTab {
             PanelTab::Activity => "Activity",
             PanelTab::Diff => "Diff",
             PanelTab::Files => "Files",
+            PanelTab::Automations => "Automations",
         }
     }
 
@@ -77,6 +79,7 @@ impl PanelTab {
             PanelTab::Activity => "activity",
             PanelTab::Diff => "diff",
             PanelTab::Files => "folder-tree",
+            PanelTab::Automations => "zap",
         }
     }
 }
@@ -178,7 +181,7 @@ impl TernApp {
             }
             PanelTab::Files => self.files_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
-            PanelTab::Activity => {}
+            PanelTab::Activity | PanelTab::Automations => {}
         }
         self.save_settings();
         cx.notify();
@@ -237,6 +240,7 @@ impl TernApp {
                 // Diff and Files lay out and scroll their own parts.
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(cx),
+                PanelTab::Automations => self.render_automations(t, cx),
                 PanelTab::Context | PanelTab::Activity => div()
                     .id("panel-body")
                     .size_full()

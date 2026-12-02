@@ -15,6 +15,7 @@ tern-client = { version = "0.1.0", path = "../tern-client", features = ["tokio"]
 tern-protocol = { version = "0.1.0", path = "../tern-protocol" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
 portable-pty = "0.9.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
 
 # Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.

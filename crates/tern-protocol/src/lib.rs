@@ -106,6 +106,90 @@ pub struct Thread {
     /// The harness agent (an ACP session mode, e.g. an OpenCode agent) picked for this thread;
     /// `None` uses the harness default. Cleared when the harness changes.
     pub agent: Option<String>,
+    /// How far the thread's agent may reach through the Tern MCP tools; `None` is the default
+    /// for its kind (see `AgentAccess::default_for`).
+    pub agent_access: Option<AgentAccess>,
+    /// When a child this thread spawned finishes a turn, send the child's report to this
+    /// thread's agent as its next prompt.
+    pub auto_continue: bool,
+}
+
+/// What a thread's agent may do to other threads through the Tern MCP tools. Every level can
+/// list and read what it may touch; spawned threads are always children of the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentAccess {
+    /// No Tern tools.
+    Off,
+    /// Its own descendants: spawn children, message, interrupt and wait on them.
+    Tree,
+    /// Any thread in its project.
+    Project,
+    /// Any thread in any project, and children in other projects.
+    All,
+}
+
+impl AgentAccess {
+    /// A project's default thread orchestrates its project; other threads their own tree.
+    pub fn default_for(is_default_thread: bool) -> Self {
+        if is_default_thread {
+            AgentAccess::Project
+        } else {
+            AgentAccess::Tree
+        }
+    }
+}
+
+/// When an automation runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trigger {
+    /// Every `minutes` (at least 5), from when it was saved.
+    Every { minutes: u32 },
+    /// At `minute` past local midnight (0..1440) on the given weekdays (bit 0 Monday .. bit 6
+    /// Sunday; 0 means every day).
+    Daily { minute: u16, days: u8 },
+    /// When a turn of `source` (or, with `children`, of any thread below it) ends; `ok`
+    /// limits it to turns that succeeded (`Some(true)`) or failed (`Some(false)`).
+    TurnEnded {
+        source: ThreadId,
+        children: bool,
+        ok: Option<bool>,
+    },
+    /// When `source` (or a thread below it) starts waiting for the user's approval.
+    NeedsApproval { source: ThreadId, children: bool },
+}
+
+/// Where an automation's prompt goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutomationTarget {
+    /// Sent to this thread (queued while it is busy).
+    Thread(ThreadId),
+    /// A new child of this thread, each run.
+    NewChild(ThreadId),
+    /// A new top-level thread in the automation's project, each run.
+    NewThread,
+}
+
+/// A scheduled or event-driven prompt, run by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Automation {
+    /// Empty when saving a new one.
+    pub id: String,
+    pub project_id: ProjectId,
+    pub name: String,
+    /// `{title}`, `{result}` and `{thread_id}` are filled in from the thread that fired an
+    /// event trigger.
+    pub prompt: String,
+    pub trigger: Trigger,
+    pub target: AutomationTarget,
+    pub enabled: bool,
+    /// The thread whose agent created it, if any.
+    pub created_by: Option<ThreadId>,
+    /// Unix milliseconds.
+    pub last_run: Option<i64>,
+    /// Unix milliseconds; `None` for event triggers and disabled automations.
+    pub next_run: Option<i64>,
+    /// Why the last run failed, if it did.
+    pub last_error: Option<String>,
 }
 
 /// One entry of `Response::Dir`.
@@ -179,6 +263,7 @@ pub struct PrInfo {
 pub struct Snapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
+    pub automations: Vec<Automation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +532,30 @@ pub enum Request {
         thread_id: ThreadId,
         path: String,
     },
+    /// `None` restores the default for the thread's kind. Responds `Ok`.
+    SetAgentAccess {
+        thread_id: ThreadId,
+        access: Option<AgentAccess>,
+    },
+    SetAutoContinue {
+        thread_id: ThreadId,
+        on: bool,
+    },
+    /// One MCP JSON-RPC message from `tern-server mcp`, on behalf of the thread `token` belongs
+    /// to. Responds `Mcp` with the JSON-RPC reply (empty for a notification).
+    Mcp {
+        token: String,
+        message: String,
+    },
+    /// Create (empty `id`) or replace an automation. Responds `Automation`.
+    SaveAutomation(Box<Automation>),
+    DeleteAutomation {
+        id: String,
+    },
+    /// Run an automation now, whatever its trigger. Responds `Ok`.
+    RunAutomation {
+        id: String,
+    },
 }
 
 impl Request {
@@ -481,13 +590,19 @@ impl Request {
             | Request::CloseTerminal { thread_id, .. }
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
-            | Request::ReadFile { thread_id, .. } => Some(thread_id),
+            | Request::ReadFile { thread_id, .. }
+            | Request::SetAgentAccess { thread_id, .. }
+            | Request::SetAutoContinue { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
             | Request::AnswerApproval { .. }
-            | Request::ListHarnesses => None,
+            | Request::ListHarnesses
+            | Request::Mcp { .. }
+            | Request::SaveAutomation(_)
+            | Request::DeleteAutomation { .. }
+            | Request::RunAutomation { .. } => None,
         }
     }
 }
@@ -532,6 +647,9 @@ pub enum Response {
     Harnesses(Vec<HarnessInfo>),
     Dir(Vec<DirEntry>),
     File(FileText),
+    /// A JSON-RPC reply; empty when the message was a notification.
+    Mcp(String),
+    Automation(Automation),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,6 +747,11 @@ pub enum Event {
         thread_id: ThreadId,
         url: String,
         number: Option<u64>,
+    },
+    /// Created, edited, or run (new `last_run` / `next_run` / `last_error`).
+    AutomationSaved(Automation),
+    AutomationDeleted {
+        id: String,
     },
 }
 

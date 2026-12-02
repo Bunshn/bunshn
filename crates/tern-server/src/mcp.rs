@@ -1,0 +1,793 @@
+//! Tern's MCP tools: let a thread's agent list, read, spawn, message, interrupt and wait on
+//! other threads, and manage automations.
+//!
+//! Harnesses start `tern-server mcp` as a stdio MCP server with a per-thread token in
+//! `TERN_MCP_TOKEN`. The shim (`shim`) connects to the local server like a desktop and
+//! forwards each JSON-RPC line as `Request::Mcp`; everything else happens here, on the server,
+//! where the token maps to the calling thread and its `AgentAccess` decides what it may touch.
+//! Approvals follow the harness: each tool call goes through the thread's permission mode.
+
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result};
+use serde_json::{Value, json};
+use tern_protocol::{
+    AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProtoError, Provider, Request,
+    Response, Role, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+use crate::{Core, store::lock};
+
+/// The name harnesses list the tools under (`mcp__tern__spawn_thread` in Claude Code).
+pub const NAME: &str = "tern";
+/// Tools that only read; Claude Code runs these without asking.
+pub const READ_TOOLS: [&str; 4] = [
+    "list_threads",
+    "read_thread",
+    "wait_thread",
+    "list_automations",
+];
+const WAIT_DEFAULT: u64 = 50;
+const WAIT_MAX: u64 = 600;
+/// Characters of a message `read_thread` and `wait_thread` return.
+const TEXT_MAX: usize = 8000;
+
+/// How to start the shim.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub bin: OsString,
+}
+
+/// One thread's MCP server entry, in the shapes each harness wants.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub token: String,
+    /// The server's data directory.
+    pub data_dir: PathBuf,
+}
+
+impl Launch {
+    pub fn spec(&self, data_dir: &Path, token: String) -> Spec {
+        Spec {
+            command: self.bin.to_string_lossy().into_owned(),
+            args: vec![
+                "mcp".into(),
+                "--data-dir".into(),
+                data_dir.to_string_lossy().into_owned(),
+            ],
+            token,
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Spec {
+    /// Claude Code's `--mcp-config` file.
+    pub fn claude_config(&self) -> Value {
+        json!({"mcpServers": {NAME: {
+            "type": "stdio",
+            "command": self.command,
+            "args": self.args,
+            "env": {"TERN_MCP_TOKEN": self.token},
+        }}})
+    }
+
+    /// An ACP `mcpServers` entry (`session/new`, `session/load`).
+    pub fn acp(&self) -> Value {
+        json!({
+            "name": NAME,
+            "command": self.command,
+            "args": self.args,
+            "env": [{"name": "TERN_MCP_TOKEN", "value": self.token}],
+        })
+    }
+
+    /// Codex's per-thread `config` override (`thread/start`, `thread/resume`).
+    pub fn codex_config(&self) -> Value {
+        json!({"mcp_servers": {NAME: {
+            "command": self.command,
+            "args": self.args,
+            "env": {"TERN_MCP_TOKEN": self.token},
+            "tool_timeout_sec": WAIT_MAX + 60,
+        }}})
+    }
+}
+
+// ---- the shim --------------------------------------------------------------------------------
+
+/// `tern-server mcp`: stdio MCP on one side, the local Tern server on the other.
+pub async fn shim(data_dir: PathBuf) -> Result<()> {
+    let token = std::env::var("TERN_MCP_TOKEN").context("TERN_MCP_TOKEN is not set")?;
+    let pairing =
+        tern_client::load_pairing(&data_dir).context("no pairing.json; is tern-server running?")?;
+    let (mut tx, mut rx, _) = tern_client::connect(&pairing, None).await?;
+
+    // Request id -> JSON-RPC id, to answer with an error if the server refuses the request.
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<u64, Value>::new()));
+    let down = {
+        let pending = pending.clone();
+        async move {
+            let mut out = tokio::io::stdout();
+            loop {
+                let ServerMsg::Response { id, result } = rx.recv().await? else {
+                    continue;
+                };
+                let rpc_id = pending.lock().expect("pending").remove(&id);
+                let line = match result {
+                    Ok(Response::Mcp(s)) => s,
+                    Ok(_) => continue,
+                    Err(e) => match rpc_id {
+                        Some(rpc_id) => rpc_error(rpc_id, -32603, &e.message).to_string(),
+                        None => continue,
+                    },
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                out.write_all(line.as_bytes()).await?;
+                out.write_all(b"\n").await?;
+                out.flush().await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    let up = async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        let mut next = 0u64;
+        while let Some(line) = lines.next_line().await? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            next += 1;
+            if let Some(id) = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("id").cloned())
+            {
+                pending.lock().expect("pending").insert(next, id);
+            }
+            tx.send(&ClientMsg::Request {
+                id: next,
+                req: Request::Mcp {
+                    token: token.clone(),
+                    message: line,
+                },
+            })
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+    }
+}
+
+// ---- JSON-RPC ----------------------------------------------------------------------------------
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// Answer one MCP message from the agent of the thread `token` belongs to.
+pub(crate) async fn handle(
+    core: &Core,
+    token: &str,
+    message: &str,
+) -> Result<Response, ProtoError> {
+    let Some(caller) = lock(&core.store).mcp_thread(token) else {
+        return Err(ProtoError {
+            code: tern_protocol::ErrorCode::NotFound,
+            message: "unknown MCP token".into(),
+        });
+    };
+    let msg: Value = match serde_json::from_str(message) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(Response::Mcp(
+                rpc_error(Value::Null, -32700, &e.to_string()).to_string(),
+            ));
+        }
+    };
+    // Notifications get no answer.
+    let Some(id) = msg.get("id").cloned() else {
+        return Ok(Response::Mcp(String::new()));
+    };
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match msg["method"].as_str().unwrap_or("") {
+        "initialize" => Ok(json!({
+            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
+            "instructions": INSTRUCTIONS,
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let access = caller_access(core, &caller);
+            Ok(json!({"tools": tools(access)}))
+        }
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or("").to_owned();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let out = call(core, &caller, &name, &args).await;
+            Ok(match out {
+                Ok(v) => json!({
+                    "content": [{"type": "text", "text": text_of(&v)}],
+                    "structuredContent": v,
+                    "isError": false,
+                }),
+                Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+            })
+        }
+        other => Err(rpc_error(
+            id.clone(),
+            -32601,
+            &format!("unknown method {other}"),
+        )),
+    };
+    let reply = match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => e,
+    };
+    Ok(Response::Mcp(reply.to_string()))
+}
+
+fn text_of(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+const INSTRUCTIONS: &str = "Tern threads are conversations with coding agents. These tools let \
+you start child threads, give them work, wait for their results and read them, and set up \
+automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
+wait_thread to block until it finishes. What you may reach is limited by your thread's access \
+level.";
+
+// ---- tools -----------------------------------------------------------------------------------
+
+fn caller_access(core: &Core, caller: &ThreadId) -> AgentAccess {
+    let st = lock(&core.store);
+    st.ctx(caller)
+        .map(|c| st.access(&c.thread))
+        .unwrap_or(AgentAccess::Off)
+}
+
+fn tools(access: AgentAccess) -> Vec<Value> {
+    if access == AgentAccess::Off {
+        return Vec::new();
+    }
+    let id =
+        json!({"type": "string", "description": "Thread id (from list_threads or spawn_thread)."});
+    let mut out = vec![
+        json!({
+            "name": "list_threads",
+            "description": "List the threads you can reach (your children, or more with wider access): id, title, status, harness, parent.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "read_thread",
+            "description": "Read a thread's latest messages and status.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": id,
+                "last": {"type": "integer", "description": "How many messages (default 10, max 50)."},
+            }, "required": ["thread_id"]},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "spawn_thread",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once; use wait_thread for the result. The child works in your workspace.",
+            "inputSchema": {"type": "object", "properties": {
+                "prompt": {"type": "string"},
+                "title": {"type": "string"},
+                "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
+                "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
+            }, "required": ["prompt"]},
+        }),
+        json!({
+            "name": "send_message",
+            "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": id, "text": {"type": "string"},
+            }, "required": ["thread_id", "text"]},
+        }),
+        json!({
+            "name": "interrupt_thread",
+            "description": "Stop a thread's current turn.",
+            "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
+        }),
+        json!({
+            "name": "wait_thread",
+            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": id,
+                "timeout_seconds": {"type": "integer", "description": "Default 50, max 600."},
+            }, "required": ["thread_id"]},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "create_automation",
+            "description": "Create an automation: a prompt the server sends on a schedule or when an event happens. Give exactly one trigger: every_minutes, daily_at, when_thread_ends or when_needs_approval. In the prompt, {title}, {result} and {thread_id} are filled in from the thread that fired an event trigger.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "prompt": {"type": "string"},
+                "every_minutes": {"type": "integer", "description": "At least 5."},
+                "daily_at": {"type": "string", "description": "Local time HH:MM."},
+                "weekdays": {"type": "array", "items": {"type": "integer"}, "description": "With daily_at: 1 Monday .. 7 Sunday. Default every day."},
+                "when_thread_ends": {"type": "string", "description": "Thread id: fire when a turn of it ends."},
+                "when_needs_approval": {"type": "string", "description": "Thread id: fire when it waits for the user's approval."},
+                "include_children": {"type": "boolean", "description": "Also fire for threads below the source."},
+                "only": {"type": "string", "enum": ["success", "failure"], "description": "With when_thread_ends: only turns that succeeded or failed."},
+                "target": {"type": "string", "description": "Where the prompt goes: \"self\" (default, this thread), \"new_child\" (a new child of this thread each run), \"new_thread\" (a new top-level thread each run) or a thread id."},
+            }, "required": ["name", "prompt"]},
+        }),
+        json!({
+            "name": "list_automations",
+            "description": "List the automations in your project.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "delete_automation",
+            "description": "Delete an automation by id.",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        }),
+    ];
+    out.iter_mut().for_each(|t| {
+        if t.get("annotations").is_none() {
+            t["annotations"] = json!({"readOnlyHint": false});
+        }
+    });
+    out
+}
+
+type ToolResult = Result<Value, String>;
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("missing {key}"))
+}
+
+/// The caller's thread and access, and every thread (for scope checks).
+struct Scope {
+    me: Thread,
+    access: AgentAccess,
+    threads: Vec<Thread>,
+}
+
+impl Scope {
+    fn load(core: &Core, caller: &ThreadId) -> Result<Self, String> {
+        let st = lock(&core.store);
+        let me = st.ctx(caller).map_err(|e| e.message)?.thread;
+        let access = st.access(&me);
+        let threads = st.threads().map_err(|e| e.message)?;
+        Ok(Self {
+            me,
+            access,
+            threads,
+        })
+    }
+
+    fn get(&self, id: &str) -> Result<&Thread, String> {
+        self.threads
+            .iter()
+            .find(|t| t.id.0 == id)
+            .ok_or_else(|| format!("no thread {id}"))
+    }
+
+    /// `t` is `ancestor` or below it.
+    fn below(&self, t: &Thread, ancestor: &ThreadId) -> bool {
+        let mut cur = Some(t);
+        for _ in 0..16 {
+            let Some(c) = cur else { return false };
+            if &c.id == ancestor {
+                return true;
+            }
+            cur = c
+                .parent_id
+                .as_ref()
+                .and_then(|p| self.threads.iter().find(|x| &x.id == p));
+        }
+        false
+    }
+
+    /// The caller may read `t` (itself included).
+    fn sees(&self, t: &Thread) -> bool {
+        match self.access {
+            AgentAccess::Off => false,
+            AgentAccess::Tree => self.below(t, &self.me.id),
+            AgentAccess::Project => t.project_id == self.me.project_id,
+            AgentAccess::All => true,
+        }
+    }
+
+    /// The caller may prompt, interrupt or wait on `id` (never itself).
+    fn reach(&self, id: &str) -> Result<&Thread, String> {
+        let t = self.get(id)?;
+        if t.id == self.me.id {
+            return Err("that is your own thread".into());
+        }
+        if !self.sees(t) {
+            return Err(format!(
+                "thread {id} is outside your access ({:?}); ask the user to widen it",
+                self.access
+            ));
+        }
+        Ok(t)
+    }
+}
+
+fn thread_json(t: &Thread, me: &ThreadId) -> Value {
+    json!({
+        "id": t.id.0,
+        "title": t.title,
+        "status": status_str(t.status),
+        "harness": harness_str(t.provider),
+        "model": t.model,
+        "parent_id": t.parent_id.as_ref().map(|p| &p.0),
+        "you": &t.id == me,
+    })
+}
+
+fn status_str(s: ThreadStatus) -> &'static str {
+    match s {
+        ThreadStatus::Idle => "idle",
+        ThreadStatus::Working => "working",
+        ThreadStatus::NeedsYou => "needs_approval",
+    }
+}
+
+fn harness_str(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "claude",
+        Provider::OpenCode => "opencode",
+        Provider::Codex => "codex",
+        Provider::Grok => "grok",
+    }
+}
+
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}… [{} more chars]", &s[..i], s[i..].chars().count()),
+        None => s.to_owned(),
+    }
+}
+
+async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
+    let scope = Scope::load(core, caller)?;
+    if scope.access == AgentAccess::Off {
+        return Err("Tern tools are off for this thread".into());
+    }
+    match name {
+        "list_threads" => {
+            let list: Vec<Value> = scope
+                .threads
+                .iter()
+                .rev()
+                .filter(|t| scope.sees(t))
+                .take(100)
+                .map(|t| thread_json(t, &scope.me.id))
+                .collect();
+            Ok(json!({"access": format!("{:?}", scope.access), "threads": list}))
+        }
+        "read_thread" => {
+            let t = scope.get(arg_str(args, "thread_id")?)?;
+            if !scope.sees(t) {
+                return Err("that thread is outside your access".into());
+            }
+            let n = args["last"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+            let msgs = lock(&core.store)
+                .recent_messages(&t.id, n)
+                .map_err(|e| e.message)?;
+            let msgs: Vec<Value> = msgs
+                .iter()
+                .map(|m| {
+                    json!({
+                        "role": match m.role { Role::User => "user", Role::Assistant => "assistant", Role::System => "note" },
+                        "text": clip(&m.text, TEXT_MAX),
+                    })
+                })
+                .collect();
+            Ok(json!({"thread": thread_json(t, &scope.me.id), "messages": msgs}))
+        }
+        "spawn_thread" => {
+            let prompt = arg_str(args, "prompt")?.to_owned();
+            let title = args["title"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::store::title_from(&prompt));
+            let provider = match args["harness"].as_str() {
+                None => None,
+                Some("claude") => Some(Provider::ClaudeCode),
+                Some("opencode") => Some(Provider::OpenCode),
+                Some("codex") => Some(Provider::Codex),
+                Some("grok") => Some(Provider::Grok),
+                Some(o) => return Err(format!("unknown harness {o}")),
+            };
+            let model = args["model"].as_str().map(str::to_owned);
+            let child = lock(&core.store)
+                .agent_child(caller, title, provider, model)
+                .map_err(|e| e.message)?;
+            core.deliver(&child.id, prompt)
+                .await
+                .map_err(|e| e.message)?;
+            Ok(json!({"thread_id": child.id.0, "title": child.title, "status": "working"}))
+        }
+        "send_message" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            let text = arg_str(args, "text")?.to_owned();
+            let sent = core.deliver(&t, text).await.map_err(|e| e.message)?;
+            Ok(json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }}))
+        }
+        "interrupt_thread" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            Box::pin(core.handle(Request::Interrupt {
+                thread_id: t.clone(),
+            }))
+            .await
+            .map_err(|e| e.message)?;
+            Ok(json!({"thread_id": t.0, "interrupted": true}))
+        }
+        "wait_thread" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            let secs = args["timeout_seconds"]
+                .as_u64()
+                .unwrap_or(WAIT_DEFAULT)
+                .clamp(1, WAIT_MAX);
+            wait(core, &t, Duration::from_secs(secs)).await
+        }
+        "create_automation" => {
+            let a = automation_from(&scope, args)?;
+            let a = core.save_automation(a).await.map_err(|e| e.message)?;
+            Ok(automation_json(&a, &scope.me.id))
+        }
+        "list_automations" => {
+            let all = lock(&core.store).automations().map_err(|e| e.message)?;
+            let list: Vec<Value> = all
+                .iter()
+                .filter(|a| scope.access == AgentAccess::All || a.project_id == scope.me.project_id)
+                .map(|a| automation_json(a, &scope.me.id))
+                .collect();
+            Ok(json!({"automations": list}))
+        }
+        "delete_automation" => {
+            let id = arg_str(args, "id")?;
+            let a = lock(&core.store).automation(id).map_err(|e| e.message)?;
+            let mine = a
+                .created_by
+                .as_ref()
+                .and_then(|c| scope.threads.iter().find(|t| &t.id == c))
+                .is_some_and(|t| scope.below(t, &scope.me.id));
+            let allowed = match scope.access {
+                AgentAccess::Off => false,
+                AgentAccess::Tree => mine,
+                AgentAccess::Project => a.project_id == scope.me.project_id,
+                AgentAccess::All => true,
+            };
+            if !allowed {
+                return Err("that automation is outside your access".into());
+            }
+            lock(&core.store)
+                .delete_automation(id)
+                .map_err(|e| e.message)?;
+            Ok(json!({"deleted": id}))
+        }
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+/// Block until `thread` is idle with nothing queued, or needs approval, or `limit` passes.
+async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
+    let mut rx = lock(&core.store).subscribe();
+    let _waiting = core.auto.waiting(thread);
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let status = lock(&core.store)
+            .ctx(thread)
+            .map_err(|e| e.message)?
+            .thread
+            .status;
+        let settled = match status {
+            ThreadStatus::Idle => !core.auto.has_queued(thread),
+            ThreadStatus::NeedsYou => true,
+            ThreadStatus::Working => false,
+        };
+        if settled {
+            let reply = lock(&core.store).last_reply(thread);
+            return Ok(json!({
+                "thread_id": thread.0,
+                "status": status_str(status),
+                "timed_out": false,
+                "last_reply": reply.map(|r| clip(&r, TEXT_MAX)),
+            }));
+        }
+        // Wake on anything about the thread, or re-check every few seconds.
+        let next = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(5)),
+            async {
+                loop {
+                    match rx.recv().await {
+                        Ok((_, Event::ThreadUpdated(t))) if &t.id == thread => break,
+                        Ok((_, Event::TurnCompleted { thread_id, .. })) if &thread_id == thread => {
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            },
+        )
+        .await;
+        if next.is_err() && tokio::time::Instant::now() >= deadline {
+            return Ok(
+                json!({"thread_id": thread.0, "status": status_str(status), "timed_out": true}),
+            );
+        }
+    }
+}
+
+fn automation_json(a: &Automation, me: &ThreadId) -> Value {
+    let who = |t: &ThreadId| {
+        if t == me {
+            "you (this thread)".to_owned()
+        } else {
+            format!("thread {}", t.0)
+        }
+    };
+    let trigger = match &a.trigger {
+        Trigger::Every { minutes } => format!("every {minutes} min"),
+        Trigger::Daily { minute, days } => {
+            format!(
+                "daily at {:02}:{:02} (days mask {days:#09b})",
+                minute / 60,
+                minute % 60
+            )
+        }
+        Trigger::TurnEnded {
+            source,
+            children,
+            ok,
+        } => format!(
+            "when a turn of {}{} ends{}",
+            who(source),
+            if *children {
+                " or a thread below it"
+            } else {
+                ""
+            },
+            match ok {
+                Some(true) => " successfully",
+                Some(false) => " with a failure",
+                None => "",
+            }
+        ),
+        Trigger::NeedsApproval { source, children } => format!(
+            "when {}{} needs approval",
+            who(source),
+            if *children {
+                " or a thread below it"
+            } else {
+                ""
+            }
+        ),
+    };
+    let target = match &a.target {
+        AutomationTarget::Thread(t) => who(t),
+        AutomationTarget::NewChild(t) => format!("a new child of {}", who(t)),
+        AutomationTarget::NewThread => "a new thread".into(),
+    };
+    json!({
+        "id": a.id, "name": a.name, "prompt": a.prompt, "trigger": trigger, "target": target,
+        "enabled": a.enabled, "last_error": a.last_error,
+    })
+}
+
+fn automation_from(scope: &Scope, args: &Value) -> Result<Automation, String> {
+    let name = arg_str(args, "name")?.to_owned();
+    let prompt = arg_str(args, "prompt")?.to_owned();
+    let children = args["include_children"].as_bool().unwrap_or(false);
+    let source = |key: &str| -> Result<Option<ThreadId>, String> {
+        match args[key].as_str() {
+            None => Ok(None),
+            Some(id) => {
+                let t = scope.get(id)?;
+                if !scope.sees(t) {
+                    return Err(format!("thread {id} is outside your access"));
+                }
+                Ok(Some(t.id.clone()))
+            }
+        }
+    };
+    let mut triggers = Vec::new();
+    if let Some(m) = args["every_minutes"].as_u64() {
+        if m < 5 {
+            return Err("every_minutes must be at least 5".into());
+        }
+        triggers.push(Trigger::Every { minutes: m as u32 });
+    }
+    if let Some(at) = args["daily_at"].as_str() {
+        let (h, m) = at
+            .split_once(':')
+            .and_then(|(h, m)| Some((h.parse::<u16>().ok()?, m.parse::<u16>().ok()?)))
+            .filter(|(h, m)| *h < 24 && *m < 60)
+            .ok_or("daily_at must be HH:MM")?;
+        let mut days = 0u8;
+        for d in args["weekdays"].as_array().into_iter().flatten() {
+            match d.as_u64() {
+                Some(n @ 1..=7) => days |= 1 << (n - 1),
+                _ => return Err("weekdays are 1 (Monday) .. 7 (Sunday)".into()),
+            }
+        }
+        triggers.push(Trigger::Daily {
+            minute: h * 60 + m,
+            days,
+        });
+    }
+    if let Some(src) = source("when_thread_ends")? {
+        let ok = match args["only"].as_str() {
+            None => None,
+            Some("success") => Some(true),
+            Some("failure") => Some(false),
+            Some(o) => return Err(format!("unknown only {o}")),
+        };
+        triggers.push(Trigger::TurnEnded {
+            source: src,
+            children,
+            ok,
+        });
+    }
+    if let Some(src) = source("when_needs_approval")? {
+        triggers.push(Trigger::NeedsApproval {
+            source: src,
+            children,
+        });
+    }
+    let trigger =
+        match triggers.len() {
+            1 => triggers.remove(0),
+            0 => return Err(
+                "give a trigger: every_minutes, daily_at, when_thread_ends or when_needs_approval"
+                    .into(),
+            ),
+            _ => return Err("give only one trigger".into()),
+        };
+    let target = match args["target"].as_str().unwrap_or("self") {
+        "self" => AutomationTarget::Thread(scope.me.id.clone()),
+        "new_child" => AutomationTarget::NewChild(scope.me.id.clone()),
+        "new_thread" => {
+            if matches!(scope.access, AgentAccess::Tree) {
+                return Err("new_thread needs Project or All access".into());
+            }
+            AutomationTarget::NewThread
+        }
+        id => AutomationTarget::Thread(scope.reach(id)?.id.clone()),
+    };
+    // A thread prompting itself on its own turn ending would never stop.
+    if let (Trigger::TurnEnded { source, .. }, AutomationTarget::Thread(t)) = (&trigger, &target)
+        && source == t
+    {
+        return Err("an automation cannot prompt the thread whose turns trigger it".into());
+    }
+    Ok(Automation {
+        id: String::new(),
+        project_id: scope.me.project_id.clone(),
+        name,
+        prompt,
+        trigger,
+        target,
+        enabled: true,
+        created_by: Some(scope.me.id.clone()),
+        last_run: None,
+        next_run: None,
+        last_error: None,
+    })
+}

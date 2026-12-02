@@ -1,4 +1,5 @@
 mod activity;
+mod automations;
 mod cards;
 mod children;
 mod chrome;
@@ -85,6 +86,9 @@ struct TernApp {
     add_env: env::EnvId,
     projects: Vec<Project>,
     threads: Vec<Thread>,
+    /// Automations of every connected environment.
+    automations: Vec<tern_protocol::Automation>,
+    auto_form: Option<automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
     usage: HashMap<ThreadId, Usage>,
@@ -424,6 +428,8 @@ impl TernApp {
             net_tx,
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
+            automations: Vec::new(),
+            auto_form: None,
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),
@@ -914,8 +920,17 @@ impl TernApp {
                     }
                 }
             }
-            NetEvent::Snapshot(Snapshot { projects, threads }) => {
+            NetEvent::Snapshot(Snapshot {
+                projects,
+                threads,
+                automations,
+            }) => {
                 self.replace_env_state(&env_id, projects, threads);
+                // Keep the other environments' automations.
+                let envs = &self.project_env;
+                self.automations
+                    .retain(|a| envs.get(&a.project_id).is_some_and(|e| *e != env_id));
+                self.automations.extend(automations);
                 if self.selected.is_none()
                     && self.draft.is_none()
                     && let Some(p) = self.projects.first()
@@ -938,6 +953,10 @@ impl TernApp {
                 if is_selected {
                     self.sync_selects(window, cx);
                 }
+            }
+            NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
+            NetEvent::Event(Event::AutomationDeleted { id }) => {
+                self.automations.retain(|a| a.id != id);
             }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 self.git.insert(thread_id, status);

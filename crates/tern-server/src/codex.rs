@@ -183,6 +183,9 @@ impl CodexAdapter {
             "approvalsReviewer": "user",
             "sandbox": sandbox,
         });
+        if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
+            p["config"] = spec.codex_config();
+        }
         if let Some(m) = &ctx.thread.model {
             p["model"] = json!(m);
         }

@@ -1,0 +1,73 @@
+# Agent tools (Tern MCP) and automations
+
+Agents control other threads through an MCP server Tern gives every harness.
+
+## How it is wired
+
+- `tern-server mcp --data-dir DIR` is a stdio MCP shim. Harnesses start it with `TERN_MCP_TOKEN`. It connects to the local server like a desktop does (it reads `pairing.json`) and forwards each JSON-RPC line as `Request::Mcp{token, message}`.
+- The logic lives server-side in `crates/tern-server/src/mcp.rs`. The server answers MCP calls out of band, so a `wait_thread` call doesn't hold up the connection.
+- Tokens are random, one per thread, and live as long as the server (`Store::mcp_server`). Harness processes don't outlive the server, so tokens never need to persist.
+- How each harness gets the server:
+
+  | Harness | Injection |
+  |---|---|
+  | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the read-only tools |
+  | OpenCode / Grok (ACP) | `mcpServers` in `session/new` and `session/load` |
+  | Codex | `config.mcp_servers.tern` on `thread/start` and `thread/resume` |
+
+- `Config.mcp_bin` picks the shim executable. It defaults to the server's own executable.
+
+## Tools
+
+| Tool | Does |
+|---|---|
+| `list_threads`, `read_thread` | List and read the threads the caller can see |
+| `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt |
+| `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
+| `interrupt_thread` | Stops the thread's current turn |
+| `wait_thread` | Returns when the thread is idle with nothing queued, or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
+| `create_automation`, `list_automations`, `delete_automation` | Manage automations |
+
+Approvals follow the thread's permission mode. Claude runs the read-only tools without asking.
+
+## Guardrails
+
+`Thread.agent_access` sets what an agent may reach:
+
+| Level | Reach |
+|---|---|
+| `Off` | No tools |
+| `Tree` | The thread's own descendants (the default for ordinary threads) |
+| `Project` | Any thread in its project (the default for the project's default thread) |
+| `All` | Any thread |
+
+Further limits:
+
+- No thread may message, interrupt or wait on itself.
+- The existing depth limit (3) and busy-children limit (8) still apply.
+- Loop guard: after 25 automatic prompts to a thread without the user writing to it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`).
+
+## Automations (`automation.rs`)
+
+- **Triggers:**
+  - `Every{minutes ≥ 5}`.
+  - `Daily{minute, days}` in local time.
+  - `TurnEnded{source, children, ok}`.
+  - `NeedsApproval{source, children}`.
+- **Targets:**
+  - A thread (prompts are queued while it is busy).
+  - A new child each run.
+  - A new top-level thread each run.
+- The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
+- Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
+- **Auto-continue** (`Thread.auto_continue`): when a spawned child finishes, its reply becomes the parent's next prompt. This is skipped while the parent is blocked in `wait_thread` on that child.
+
+## Desktop
+
+- The Context tab has an **Agent tools** section with an access menu and the auto-continue switch.
+- The **Automations** tab lists the project's automations, with enable, run now and delete, and has a form for new ones.
+
+## Tests
+
+- `agent_tools_spawn_wait_message_and_automate` runs the real shim against the fake Claude.
+- `real_claude_agent_tools` (ignored) has haiku spawn a child, wait on it and report back.
