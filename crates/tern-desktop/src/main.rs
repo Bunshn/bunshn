@@ -5,6 +5,7 @@ mod composer;
 mod diff;
 mod env;
 mod git;
+mod inspector;
 mod keymap;
 mod layout;
 mod net;

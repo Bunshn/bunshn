@@ -459,7 +459,7 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Ok,
     Projects(Vec<Project>),
@@ -678,7 +678,7 @@ pub struct Pairing {
 }
 
 /// A turn and the summary of what it changed on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnInfo {
     pub turn_id: TurnId,
     pub thread_id: ThreadId,
@@ -695,6 +695,8 @@ pub struct TurnInfo {
     pub files_changed: u32,
     pub additions: u32,
     pub deletions: u32,
+    /// Tokens and cost of the turn, when the harness reported them (appended).
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
