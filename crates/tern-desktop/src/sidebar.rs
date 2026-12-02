@@ -53,6 +53,11 @@ enum Chip {
     Env,
 }
 
+/// Indent per nesting level, and the deepest level that still indents: deeper threads line up
+/// with their parent so titles keep their room.
+const INDENT: f32 = 12.;
+const MAX_INDENT: usize = 2;
+
 struct ThreadRow {
     id: ThreadId,
     title: SharedString,
@@ -63,11 +68,6 @@ struct ThreadRow {
     /// Left padding of the root level.
     base_lp: f32,
     depth: usize,
-    /// For each ancestor below the root level: it has later siblings, so its guide continues.
-    guides: Vec<bool>,
-    is_last: bool,
-    /// Expanded with visible children: draw the stub down to the first child.
-    stub: bool,
     /// Children are visible (chevron shown).
     has_kids: bool,
     collapsed: bool,
@@ -209,7 +209,7 @@ impl Emit<'_> {
             .sum::<usize>()
     }
 
-    fn tree(&self, t: &Thread, depth: usize, guides: Vec<bool>, is_last: bool, out: &mut Vec<Row>) {
+    fn tree(&self, t: &Thread, depth: usize, out: &mut Vec<Row>) {
         let kids = self.visible_kids(t);
         let collapsed = !kids.is_empty() && self.collapsed.contains(&t.id);
         let status = if collapsed {
@@ -226,9 +226,6 @@ impl Emit<'_> {
             origin: t.origin,
             base_lp: self.base_lp,
             depth,
-            guides: guides.clone(),
-            is_last,
-            stub: !kids.is_empty() && !collapsed,
             has_kids: !kids.is_empty(),
             collapsed,
             hidden_count: if collapsed {
@@ -258,13 +255,8 @@ impl Emit<'_> {
         if collapsed {
             return;
         }
-        let n = kids.len();
-        for (i, k) in kids.into_iter().enumerate() {
-            let mut g = guides.clone();
-            if depth >= 1 {
-                g.push(!is_last);
-            }
-            self.tree(k, depth + 1, g, i + 1 == n, out);
+        for k in kids {
+            self.tree(k, depth + 1, out);
         }
     }
 
@@ -272,7 +264,7 @@ impl Emit<'_> {
         let mut n = 0;
         for r in roots.into_iter().filter(|r| self.has(r)) {
             n += self.count(r);
-            self.tree(r, 0, Vec::new(), true, out);
+            self.tree(r, 0, out);
         }
         n
     }
@@ -416,7 +408,8 @@ impl TernApp {
                         project: p.clone(),
                         open,
                         count,
-                        env_chip: !env,
+                        // Only worth saying when there is more than one environment.
+                        env_chip: !env && self.envs.len() > 1,
                     });
                     if open {
                         mk(
@@ -729,18 +722,20 @@ impl TernApp {
         t: &ThreadRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const CONN: f32 = 1.5;
-        let (row_h, pad) = match self.settings.density {
-            Density::Comfortable => (44., 5.),
-            Density::Compact => (38., 3.),
+        let child = t.depth > 0;
+        // Children are one line; a root has a second line only for its project, branch or PR.
+        let two_lines = !child && (show_project_chip(t) || t.branch.is_some() || t.pr.is_some());
+        let (row_h, pad) = match (self.settings.density, two_lines) {
+            (Density::Comfortable, true) => (44., 5.),
+            (Density::Compact, true) => (38., 3.),
+            (Density::Comfortable, false) => (30., 6.),
+            (Density::Compact, false) => (26., 4.),
         };
-        // Vertical centre of the title line, where connectors meet the row.
-        let mid = pad + 9.;
         let selected = self.selected.as_ref() == Some(&t.id);
-        let lp = t.base_lp + 16. * t.depth as f32;
+        let lp = t.base_lp + INDENT * t.depth.min(MAX_INDENT) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
-        let conn = pal.muted_fg.opacity(0.55);
+        let rail = pal.border;
         let hover = pal.accent.opacity(0.5);
         let mut wrap = div()
             .id(("thread", ix))
@@ -749,43 +744,18 @@ impl TernApp {
             .h(px(row_h + 1.))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)));
-        // Tree connectors.
-        let line = |x: f32, y: f32, w: f32, h: f32| {
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .bg(conn)
-        };
-        let guide_x = |level: usize| t.base_lp + 16. * level as f32 + 7. - CONN / 2.;
-        for (i, cont) in t.guides.iter().enumerate() {
-            if *cont {
-                wrap = wrap.child(line(guide_x(i), 0., CONN, row_h + 1.));
-            }
-        }
-        if t.depth >= 1 {
-            let x = guide_x(t.depth - 1);
-            let end = if t.is_last {
-                mid + CONN / 2.
-            } else {
-                row_h + 1.
-            };
-            wrap = wrap.child(line(x, 0., CONN, end)).child(line(
-                x + CONN,
-                mid - CONN / 2.,
-                lp - 2. - (x + CONN),
-                CONN,
-            ));
-        }
-        if t.stub {
-            wrap = wrap.child(line(
-                guide_x(t.depth),
-                mid + 9.,
-                CONN,
-                row_h + 1. - mid - 9.,
-            ));
+        // One straight rail per indent level, under the parent's leading glyph; consecutive
+        // children join into a continuous line.
+        for level in 0..t.depth.min(MAX_INDENT) {
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .left(px(t.base_lp + INDENT * level as f32 + 6.5))
+                    .top_0()
+                    .w(px(1.))
+                    .h(px(row_h + 1.))
+                    .bg(rail),
+            );
         }
         let fg = if t.muted {
             pal.muted_fg
@@ -799,7 +769,16 @@ impl TernApp {
                 .rounded_full()
                 .bg(pal.warning_fg)
                 .into_any_element(),
-            ThreadStatus::Idle => div().into_any_element(),
+            // Idle: how a child started, or a root's harness.
+            ThreadStatus::Idle => icon(match (t.origin, child) {
+                (Some(ThreadOrigin::Fork), true) => "git-fork",
+                (Some(ThreadOrigin::Spawn), true) => "split",
+                (Some(ThreadOrigin::Agent), true) => "bot",
+                _ => crate::providers::glyph(t.provider),
+            })
+            .with_size(Size::Size(px(12.)))
+            .text_color(pal.muted_fg)
+            .into_any_element(),
         };
         let line1 = div()
             .flex()
@@ -909,8 +888,6 @@ impl TernApp {
         };
         // Width left for the branch and PR badge after the fixed parts of the line.
         let fixed = 20.
-            + t.origin.map_or(0., |_| 16.)
-            + 16.
             + if show_project_chip(t) {
                 (t.project.chars().count() as f32 * 5.5 + 16.).min(110.) + 5.
             } else {
@@ -958,14 +935,6 @@ impl TernApp {
             .overflow_hidden()
             .text_size(px(11.))
             .text_color(pal.muted_fg)
-            .when_some(t.origin, |d, o| {
-                d.child(small(match o {
-                    ThreadOrigin::Fork => "git-fork",
-                    ThreadOrigin::Spawn => "split",
-                    ThreadOrigin::Agent => "bot",
-                }))
-            })
-            .child(small(crate::providers::glyph(t.provider)))
             .when(show_project_chip(t), |d| {
                 d.child(tag_icon(
                     pal,
@@ -1010,7 +979,7 @@ impl TernApp {
                 .when(selected, |d| d.bg(pal.accent))
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .child(line1)
-                .child(line2),
+                .when(two_lines, |d| d.child(line2)),
         )
         .into_any_element()
     }
