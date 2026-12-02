@@ -483,8 +483,8 @@ impl TernApp {
 
     // ---- rendering --------------------------------------------------------------------------
 
-    /// The Diff tab's header controls: scope and turn on the left, view toggles on the right.
-    pub(crate) fn render_diff_actions(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    /// The Diff tab's toolbar: scope and turn on the left, view toggles on the right.
+    fn render_diff_actions(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let app = cx.entity();
         let all = self.diff.all;
         let live_turns = self.turns.iter().filter(|t| t.has_checkpoint).count();
@@ -591,9 +591,11 @@ impl TernApp {
             .flex()
             .items_center()
             .gap_2()
+            .flex_wrap()
             .flex_none()
-            .h(px(52.))
+            .min_h(px(52.))
             .px_4()
+            .py_2()
             .border_t_1()
             .border_color(pal.border)
             .child(div().text_size(px(12.)).text_color(pal.muted_fg).child(
@@ -631,11 +633,17 @@ impl TernApp {
                 )
             });
 
+        let (left, right) = self.render_diff_actions(cx);
+        let toolbar = crate::panel::toolbar(&pal)
+            .child(left)
+            .child(div().flex_1())
+            .child(right);
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(pal.background)
+            .child(toolbar)
             .child(body)
             .child(footer)
             .into_any_element()

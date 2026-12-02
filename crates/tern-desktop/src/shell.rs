@@ -1,7 +1,7 @@
 //! App shell pieces around the timeline: chat header, details dock and status bar.
 
 use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _, Size,
+    Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::Input,
     status_bar::StatusBar,
@@ -160,45 +160,11 @@ impl TernApp {
             .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
             .when_some(branch, |d, b| d.child(chip("git-branch", b)))
             .child(chrome::drag_region(div().flex_1().h_full()))
-            .child(
-                Button::new("toggle-terminal")
-                    .icon(icon("terminal"))
-                    .ghost()
-                    .selected(self.term_open)
-                    .disabled(self.selected.is_none())
-                    .tooltip(format!(
-                        "Toggle terminal ({})",
-                        hint(Cmd::ToggleTerminal).unwrap_or("")
-                    ))
-                    .on_click(cx.listener(|app, _, window, cx| app.toggle_terminal(window, cx))),
-            )
-            .child(self.render_git_button(cx))
-            .child(
-                Button::new("toggle-diff")
-                    .icon(icon("diff"))
-                    .ghost()
-                    .selected(self.diff_open())
-                    .tooltip(format!(
-                        "Show diff ({})",
-                        hint(Cmd::ToggleDiff).unwrap_or("")
-                    ))
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.run(Cmd::ToggleDiff, window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("toggle-details")
-                    .icon(icon("panel-right"))
-                    .ghost()
-                    .selected(self.settings.details_open)
-                    .tooltip(format!(
-                        "Toggle tool panel ({})",
-                        hint(Cmd::ToggleDetails).unwrap_or("")
-                    ))
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.run(Cmd::ToggleDetails, window, cx)),
-                    ),
-            )
+            // With the tool panel shown, "+" and its toggle live in the panel's tab row.
+            .when(rightmost, |d| {
+                d.child(self.render_tools_menu(cx))
+                    .child(self.render_panel_toggle(cx))
+            })
             .into_any_element()
     }
 
