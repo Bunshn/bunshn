@@ -41,6 +41,8 @@ enum Act {
     Project(ProjectId),
     Run(Cmd),
     Rename,
+    NewChild,
+    Fork,
     AddProject,
     Pick(Mode),
     SetModel(Option<String>),
@@ -400,6 +402,8 @@ impl TernApp {
                 );
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
+                    cmd("New child thread", "list-tree", Right::None, Act::NewChild);
+                    cmd("Fork thread", "git-fork", Right::None, Act::Fork);
                 }
                 cmd(
                     "Toggle details panel",
@@ -721,6 +725,8 @@ impl TernApp {
             }
             Act::Run(cmd) => self.run(cmd, window, cx),
             Act::Rename => self.start_rename(window, cx),
+            Act::NewChild => self.new_child_draft(window, cx),
+            Act::Fork => self.fork_draft(None, None, window, cx),
             Act::AddProject => {
                 self.view = crate::View::Chat;
                 self.settings.sidebar_open = true;

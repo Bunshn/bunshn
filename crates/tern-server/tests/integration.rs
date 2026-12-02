@@ -4,7 +4,7 @@ use tern_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use tern_protocol::{
     ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
     FileStatus, Pairing, PermissionMode, Project, Provider, Request, Response, Role, ServerMsg,
-    ThreadId, ThreadStatus,
+    ThreadId, ThreadOrigin, ThreadStatus,
 };
 use tern_server::{Config, Server};
 
@@ -3118,5 +3118,112 @@ async fn harnesses_are_listed_with_the_server_binaries() {
     // The configured executables are what is reported (the fakes, here).
     assert_eq!(list[1].path, env!("CARGO_BIN_EXE_fake-acp"));
     assert_eq!(list[2].path, env!("CARGO_BIN_EXE_fake-codex"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawned_children_report_back_and_forks_carry_the_conversation() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let parent = rig.thread.clone();
+    let is_note = |e: &Event, id: &ThreadId| matches!(e, Event::MessageAppended { thread_id, role: Role::System, .. } if thread_id == id);
+
+    // Spawn: a child of the parent, which hears about each of the child's turns.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    assert_eq!(child.parent_id.as_ref(), Some(&parent));
+    assert_eq!(child.origin, Some(ThreadOrigin::Spawn));
+    assert_eq!(child.project_id, rig.project.id);
+    rig.thread = child.id.clone();
+    rig.prompt("do it [text]").await;
+    rig.wait_idle_after_turn().await;
+    let note = rig.wait_event(|e| is_note(e, &parent)).await;
+    let Event::MessageAppended { text, .. } = note else {
+        unreachable!()
+    };
+    assert!(
+        text.contains("\u{201c}Child\u{201d} finished") && text.contains("pong"),
+        "{text}"
+    );
+
+    // Three levels at most.
+    let grandchild = match rig
+        .call(Request::SpawnThread {
+            parent_id: child.id.clone(),
+            title: "Grandchild".into(),
+        })
+        .await
+    {
+        Response::Thread(t) => t,
+        other => panic!("{other:?}"),
+    };
+    let too_deep = rig
+        .try_call(Request::SpawnThread {
+            parent_id: grandchild.id.clone(),
+            title: "Too deep".into(),
+        })
+        .await;
+    assert!(too_deep.is_err());
+
+    // Fork before the parent's second prompt: the fork's first prompt carries the
+    // conversation up to there.
+    rig.thread = parent.clone();
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: parent.clone(),
+            before_user_message: Some(1),
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    assert_eq!(fork.origin, Some(ThreadOrigin::Fork));
+    assert!(fork.title.ends_with("(fork)"));
+    rig.thread = fork.id.clone();
+    rig.prompt("next [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let seeded = log
+        .split("user: ")
+        .find(|p| p.contains("next [text]"))
+        .expect("fork prompt");
+    assert!(seeded.contains("is a fork of the thread"), "{seeded}");
+    assert!(seeded.contains("User: hello [text]") && seeded.contains("Assistant: pong"));
+    assert!(
+        !seeded.contains("do it") && !seeded.contains("again"),
+        "only the parent's first exchange: {seeded}"
+    );
+    // The fork shows the user's own words; the seed goes only to the agent.
+    let tl = rig.timeline().await;
+    let users: Vec<_> = tl
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(users, vec!["next [text]"]);
+    // A fork does not report to its parent.
+    rig.thread = parent.clone();
+    let notes = rig
+        .timeline()
+        .await
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::System)
+        .count();
+    assert_eq!(notes, 1);
     server.shutdown().await;
 }

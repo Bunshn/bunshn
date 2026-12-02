@@ -947,6 +947,7 @@ impl TernApp {
             provider,
             model,
             mode: PermissionMode::Default,
+            child: None,
         });
         self.ws = crate::git::WsDraft::default();
         self.sync_selects(window, cx);

@@ -1,4 +1,5 @@
 mod cards;
+mod children;
 mod chrome;
 mod composer;
 mod diff;
@@ -59,6 +60,8 @@ struct Draft {
     provider: Provider,
     model: Option<String>,
     mode: PermissionMode,
+    /// Set when the draft becomes a child of another thread.
+    child: Option<children::ChildOf>,
 }
 
 struct TernApp {
@@ -587,7 +590,7 @@ impl TernApp {
         .detach();
     }
 
-    fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -736,20 +739,41 @@ impl TernApp {
         if let Some(d) = &self.draft {
             // Create the thread now, then send the first message into it.
             let title = title_from_prompt(&text);
-            let req = Request::CreateThread {
-                project_id: d.project_id.clone(),
-                title,
-                provider: d.provider,
-                model: d.model.clone(),
-                permission_mode: d.mode,
+            let req = match d.child.clone() {
+                None => Request::CreateThread {
+                    project_id: d.project_id.clone(),
+                    title,
+                    provider: d.provider,
+                    model: d.model.clone(),
+                    permission_mode: d.mode,
+                },
+                Some(children::ChildOf::Spawn(parent_id)) => {
+                    Request::SpawnThread { parent_id, title }
+                }
+                Some(children::ChildOf::Fork(thread_id, before)) => Request::ForkThread {
+                    thread_id,
+                    before_user_message: before,
+                    title,
+                },
             };
+            let wanted = (d.provider, d.model.clone(), d.mode);
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
             self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
                 Some(Ok(Response::Thread(t))) => {
                     let id = t.id.clone();
+                    // A child starts with its parent's settings; apply the draft's if changed.
+                    let change = children::settings_change(&t, wanted);
                     upsert(&mut app.threads, t, |t| &t.id);
                     app.select(id.clone(), window, cx);
-                    app.start_turn(id, wt, text, window, cx);
+                    match change {
+                        Some(req) => {
+                            app.request_in(req, window, cx, move |app, reply, window, cx| {
+                                app.on_reply(reply, cx);
+                                app.start_turn(id, wt, text, window, cx);
+                            })
+                        }
+                        None => app.start_turn(id, wt, text, window, cx),
+                    }
                 }
                 other => app.on_reply(other, cx),
             });
@@ -1089,7 +1113,7 @@ impl Render for TernApp {
             });
         let title = match (&selected, &self.draft) {
             (Some(t), _) => Some(t.title.clone()),
-            (None, Some(_)) => Some("New thread".to_owned()),
+            (None, Some(d)) => Some(self.draft_title(d)),
             (None, None) => None,
         };
         let view = self.cview();

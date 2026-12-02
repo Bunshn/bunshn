@@ -166,6 +166,37 @@ fn permission_from_i(i: i64) -> PermissionMode {
     }
 }
 
+/// Thread levels: a top-level thread, its children and their children.
+const MAX_DEPTH: usize = 3;
+/// Children of one thread that may be working or waiting at once.
+const MAX_BUSY_CHILDREN: usize = 8;
+/// A fork's copy of the conversation is cut to about this many bytes (oldest first)...
+const FORK_SEED_MAX: usize = 60_000;
+/// ...and each message in it to this many.
+const FORK_MESSAGE_MAX: usize = 4_000;
+/// The child's reply quoted in a report to its parent.
+const REPORT_MAX: usize = 1_500;
+
+/// `s` cut to at most `max` bytes at a character boundary, with an ellipsis when cut.
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn origin_to_i(o: ThreadOrigin) -> i64 {
+    match o {
+        ThreadOrigin::Fork => 0,
+        ThreadOrigin::Spawn => 1,
+        ThreadOrigin::Agent => 2,
+    }
+}
+
 fn origin_from_i(i: i64) -> Option<ThreadOrigin> {
     match i {
         0 => Some(ThreadOrigin::Fork),
@@ -465,6 +496,23 @@ impl Store {
                 model,
                 permission_mode,
             } => self.create_thread(project_id, title, provider, model, permission_mode),
+            Request::SpawnThread { parent_id, title } => {
+                self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None)
+            }
+            Request::ForkThread {
+                thread_id,
+                before_user_message,
+                title,
+            } => {
+                let ctx = self.ctx(&thread_id)?;
+                let seed = self.fork_seed(&ctx.thread, before_user_message)?;
+                let title = if title.trim().is_empty() {
+                    format!("{} (fork)", ctx.thread.title)
+                } else {
+                    title
+                };
+                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed)
+            }
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
             Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
             Request::SetThreadOptions {
@@ -568,6 +616,176 @@ impl Store {
             append(tx, events, Event::ThreadCreated(default_thread))?;
             Ok(Response::Project(project))
         })
+    }
+
+    /// Levels above a thread: 0 for a top-level one.
+    fn depth(&self, thread_id: &ThreadId) -> Result<usize, ProtoError> {
+        let mut depth = 0;
+        let mut id = self.ctx(thread_id)?.thread.parent_id;
+        while let Some(p) = id {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                break;
+            }
+            id = self.ctx(&p)?.thread.parent_id;
+        }
+        Ok(depth)
+    }
+
+    /// A child of `parent_id` with its settings and workspace; `note` is put before the
+    /// child's first prompt.
+    fn child_thread(
+        &mut self,
+        parent_id: &ThreadId,
+        origin: ThreadOrigin,
+        title: String,
+        note: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let parent = self.ctx(parent_id)?.thread;
+        if self.depth(parent_id)? + 1 >= MAX_DEPTH {
+            return Err(bad("threads nest at most 3 levels deep"));
+        }
+        let live = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE parent_id = ?1 AND status != ?2",
+                params![parent_id.0, status_to_i(ThreadStatus::Idle)],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(internal)?;
+        if live as usize >= MAX_BUSY_CHILDREN {
+            return Err(bad("this thread already has 8 child threads running"));
+        }
+        let what = match origin {
+            ThreadOrigin::Fork => "Forked from",
+            _ => "Started from",
+        };
+        let started = format!("{what} \u{201c}{}\u{201d}", parent.title);
+        self.mutate(|tx, events| {
+            let child = insert_thread_row(
+                tx,
+                parent.project_id.clone(),
+                title,
+                parent.provider,
+                parent.model.clone(),
+                parent.permission_mode,
+            )?;
+            tx.execute(
+                "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
+                    (workspace_path, workspace_branch, branch, agent) =
+                    (SELECT workspace_path, workspace_branch, branch, agent
+                     FROM threads WHERE id = ?2)
+                 WHERE id = ?1",
+                params![child.id.0, parent_id.0, origin_to_i(origin), note],
+            )
+            .map_err(internal)?;
+            let child = thread_by_id(tx, &child.id)?;
+            append(tx, events, Event::ThreadCreated(child.clone()))?;
+            let note = Event::MessageAppended {
+                thread_id: child.id.clone(),
+                role: Role::System,
+                text: started,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            Ok(Response::Thread(child))
+        })
+    }
+
+    /// The conversation of `thread` before its `before`-th user message, as text for a
+    /// fork's first prompt; `None` when there is none. Long messages are cut, and the oldest are dropped past `FORK_SEED_MAX`.
+    fn fork_seed(
+        &self,
+        thread: &Thread,
+        before: Option<u32>,
+    ) -> Result<Option<String>, ProtoError> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut users = 0;
+        for m in self.messages(&thread.id)? {
+            if m.role == Role::User {
+                if before == Some(users) {
+                    break;
+                }
+                users += 1;
+            }
+            let who = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::System => continue,
+            };
+            lines.push(format!("{who}: {}", clip(&m.text, FORK_MESSAGE_MAX)));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let mut size = 0;
+        let keep = lines
+            .iter()
+            .rev()
+            .take_while(|l| {
+                size += l.len() + 2;
+                size <= FORK_SEED_MAX
+            })
+            .count();
+        let dropped = lines.len() - keep;
+        let mut seed = format!(
+            "Context: this conversation is a fork of the thread \u{201c}{}\u{201d}. \
+             The conversation so far{}:\n\n",
+            thread.title,
+            if dropped > 0 {
+                format!(" (the first {dropped} messages left out)")
+            } else {
+                String::new()
+            }
+        );
+        seed.push_str(&lines[dropped..].join("\n\n"));
+        seed.push_str("\n\n(End of the earlier conversation. The new message follows.)");
+        Ok(Some(seed))
+    }
+
+    /// When a turn of a spawned child ends, tell its parent.
+    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
+        let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
+            return;
+        };
+        let (Some(parent), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
+            (child.parent_id.clone(), child.origin)
+        else {
+            return;
+        };
+        let last: Option<String> = self
+            .db
+            .query_row(
+                "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![thread_id.0, role_to_i(Role::Assistant)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let text = match (ok, last) {
+            (true, Some(reply)) => format!(
+                "\u{201c}{}\u{201d} finished:\n\n{}",
+                child.title,
+                clip(&reply, REPORT_MAX)
+            ),
+            (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
+            (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+        };
+        let res = self.mutate(|tx, events| {
+            let note = Event::MessageAppended {
+                thread_id: parent.clone(),
+                role: Role::System,
+                text,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, &parent)
+        });
+        if let Err(e) = res {
+            eprintln!("reporting to the parent thread: {}", e.message);
+        }
     }
 
     fn create_thread(

@@ -738,6 +738,7 @@ fn finish_turn(
     if let Err(e) = s.emit(thread_id, status, tail) {
         eprintln!("checkpoint: failed to record events: {}", e.message);
     }
+    s.report_to_parent(thread_id, ok);
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
 }
