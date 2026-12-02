@@ -162,35 +162,37 @@ fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
 impl TernApp {
     /// Overview / Activity / Diff, in the dock's header.
     pub(crate) fn render_inspector_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        const TABS: [InspectorTab; 3] = [
+            InspectorTab::Overview,
+            InspectorTab::Activity,
+            InspectorTab::Files,
+        ];
         let ix = if self.diff.open {
-            2
+            TABS.len()
         } else {
-            match self.settings.inspector_tab {
-                InspectorTab::Overview => 0,
-                InspectorTab::Activity => 1,
-            }
+            TABS.iter()
+                .position(|t| *t == self.settings.inspector_tab)
+                .unwrap_or(0)
         };
         TabBar::new("inspector-tabs")
             .underline()
             .selected_index(ix)
             .child("Overview")
             .child("Activity")
+            .child("Files")
             .child("Diff")
             .on_click(cx.listener(|app, ix: &usize, window, cx| {
-                if *ix == 2 {
+                let Some(tab) = TABS.get(*ix).copied() else {
                     if !app.diff.open {
                         app.toggle_diff(window, cx);
                     }
                     return;
-                }
-                app.settings.inspector_tab = if *ix == 0 {
-                    InspectorTab::Overview
-                } else {
-                    InspectorTab::Activity
                 };
+                app.settings.inspector_tab = tab;
                 if app.diff.open {
                     app.toggle_diff(window, cx);
                 }
+                app.files_sync(cx);
                 app.save_settings();
                 cx.notify();
             }))

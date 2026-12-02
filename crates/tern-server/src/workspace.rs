@@ -105,9 +105,27 @@ impl Core {
             })?
     }
 
-    /// Git and workspace requests.
+    /// Git, workspace and file requests.
     pub(crate) async fn git_request(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
+            Request::ListDir { thread_id, path } => {
+                self.blocking_ok(move |store| {
+                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
+                    crate::files::list_dir(&root, &path)
+                        .map(Response::Dir)
+                        .map_err(git_err)
+                })
+                .await
+            }
+            Request::ReadFile { thread_id, path } => {
+                self.blocking_ok(move |store| {
+                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
+                    crate::files::read_file(&root, &path)
+                        .map(Response::File)
+                        .map_err(git_err)
+                })
+                .await
+            }
             Request::GetGitStatus { thread_id } => {
                 self.blocking_ok(move |store| {
                     let ctx = ctx(store, &thread_id)?;

@@ -379,6 +379,7 @@ impl TernApp {
         let body: Option<AnyElement> = match self.settings.inspector_tab {
             InspectorTab::Overview => body.map(IntoElement::into_any_element),
             InspectorTab::Activity => thread.map(|_| self.render_activity(cx)),
+            InspectorTab::Files => thread.map(|_| self.render_files(cx)),
         };
         div()
             .flex()

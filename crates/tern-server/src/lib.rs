@@ -5,6 +5,7 @@ mod acp_adapter;
 mod checkpoint;
 mod claude;
 mod codex;
+mod files;
 mod git;
 mod grok;
 mod harness;
@@ -268,7 +269,9 @@ impl Core {
             | Request::Push { .. }
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
-            | Request::GenerateCommitMessage { .. }) => {
+            | Request::GenerateCommitMessage { .. }
+            | Request::ListDir { .. }
+            | Request::ReadFile { .. }) => {
                 // A terminal keeps its old directory; end it when the workspace moves.
                 let moved = match &req {
                     Request::CreateWorktree { thread_id, .. }

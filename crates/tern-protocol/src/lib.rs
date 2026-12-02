@@ -108,6 +108,26 @@ pub struct Thread {
     pub agent: Option<String>,
 }
 
+/// One entry of `Response::Dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    /// Bytes; 0 for directories.
+    pub size: u64,
+}
+
+/// A file read for viewing (`Response::File`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileText {
+    pub path: String,
+    pub size: u64,
+    /// `None` for a binary file.
+    pub text: Option<String>,
+    /// Only the first `text.len()` bytes were read (large file).
+    pub truncated: bool,
+}
+
 /// A harness on the server's machine (see `Request::ListHarnesses`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessInfo {
@@ -416,6 +436,17 @@ pub enum Request {
         /// Empty for "<parent title> (fork)".
         title: String,
     },
+    /// Entries of a directory in the thread's workspace (`path` relative to it, "" for the root;
+    /// `.git` is left out). Responds `Dir`.
+    ListDir {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// A file in the thread's workspace, read-only. Responds `File`.
+    ReadFile {
+        thread_id: ThreadId,
+        path: String,
+    },
 }
 
 impl Request {
@@ -448,7 +479,9 @@ impl Request {
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
             | Request::CloseTerminal { thread_id, .. }
-            | Request::ForkThread { thread_id, .. } => Some(thread_id),
+            | Request::ForkThread { thread_id, .. }
+            | Request::ListDir { thread_id, .. }
+            | Request::ReadFile { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -497,6 +530,8 @@ pub enum Response {
         fresh: bool,
     },
     Harnesses(Vec<HarnessInfo>),
+    Dir(Vec<DirEntry>),
+    File(FileText),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

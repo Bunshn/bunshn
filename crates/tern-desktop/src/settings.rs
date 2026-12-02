@@ -31,6 +31,7 @@ pub enum InspectorTab {
     #[default]
     Overview,
     Activity,
+    Files,
 }
 
 /// How the sidebar groups threads.
