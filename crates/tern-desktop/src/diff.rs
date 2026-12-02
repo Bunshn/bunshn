@@ -126,7 +126,7 @@ fn counts(pal: &theme::Palette, add: u32, del: u32, size: f32) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .font_family(theme::MONO)
+        .font_family(theme::mono())
         .text_size(px(size))
         .child(div().text_color(pal.success_fg).child(format!("+{add}")))
         .child(
@@ -733,7 +733,7 @@ impl TernApp {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family(theme::MONO)
+                        .font_family(theme::mono())
                         .child(shown_path(f)),
                 )
                 .when(self.diff.reverted.contains(&f.path), |d| {
@@ -792,7 +792,7 @@ impl TernApp {
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family(theme::MONO)
+                        .font_family(theme::mono())
                         .text_size(px(12.5))
                         .child(shown_path(f)),
                 )
@@ -853,7 +853,7 @@ impl TernApp {
         div()
             .flex()
             .flex_col()
-            .font_family(theme::MONO)
+            .font_family(theme::mono())
             .text_size(px(12.5))
             .child(
                 div()
@@ -946,7 +946,7 @@ impl TernApp {
         div()
             .flex()
             .flex_col()
-            .font_family(theme::MONO)
+            .font_family(theme::mono())
             .text_size(px(12.5))
             .child(
                 div()
@@ -1101,7 +1101,7 @@ impl TernApp {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family(theme::MONO)
+                        .font_family(theme::mono())
                         .child(basename(&f.path).to_owned()),
                 )
                 .child(counts(&pal, f.additions, f.deletions, 12.))

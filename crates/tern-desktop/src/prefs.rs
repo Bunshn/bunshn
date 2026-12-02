@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::composer::{DEFAULT_MODEL, models_for};
 use crate::keymap::KEYMAP;
 use crate::providers::HARNESSES;
-use crate::settings::{Density, Group, InboxMode, NewOpens, ThemeChoice};
+use crate::settings::{Density, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice};
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 use crate::{Choice, TernApp, choice, opts};
@@ -111,6 +111,7 @@ pub struct PrefSelects {
     group: Entity<Choice>,
     opens_project: Entity<Choice>,
     opens_mode: Entity<Choice>,
+    code_font: Entity<Choice>,
     /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
     models: Vec<Option<Entity<Choice>>>,
 }
@@ -188,6 +189,28 @@ impl PrefSelects {
         )
         .detach();
 
+        let fonts = theme::code_fonts(cx);
+        let code_font = choice(opts(fonts.iter().map(String::as_str)), window, cx);
+        code_font.update(cx, |s, cx| {
+            let cur = if app.code_font.is_empty() {
+                theme::MONO
+            } else {
+                &app.code_font
+            };
+            s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
+        });
+        cx.subscribe_in(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.settings.code_font = if v.as_ref() == theme::MONO {
+                    String::new()
+                } else {
+                    v.to_string()
+                };
+                this.apply_style(cx);
+            }
+        })
+        .detach();
+
         let models = HARNESSES
             .iter()
             .map(|h| {
@@ -223,6 +246,7 @@ impl PrefSelects {
             group,
             opens_project,
             opens_mode,
+            code_font,
             models,
         }
     }
@@ -356,6 +380,19 @@ impl TernApp {
 
     pub(crate) fn apply_font_size(&self, cx: &mut App) {
         gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+    }
+
+    /// Re-register the themes after a palette or code font change, then save.
+    fn apply_style(&mut self, cx: &mut Context<Self>) {
+        theme::set_style(
+            self.settings.theme,
+            self.settings.palette,
+            &self.settings.code_font,
+            cx,
+        );
+        self.apply_font_size(cx);
+        self.save_settings();
+        cx.notify();
     }
 
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -588,7 +625,7 @@ impl TernApp {
             div()
                 .max_w(px(320.))
                 .truncate()
-                .font_family(theme::MONO)
+                .font_family(theme::mono())
                 .text_size(px(12.))
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -736,7 +773,7 @@ impl TernApp {
             div()
                 .max_w(px(360.))
                 .truncate()
-                .font_family(theme::MONO)
+                .font_family(theme::mono())
                 .text_size(px(12.))
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -857,7 +894,7 @@ impl TernApp {
     fn page_git(&self, pal: &Palette) -> AnyElement {
         let mono = |t: String| {
             div()
-                .font_family(theme::MONO)
+                .font_family(theme::mono())
                 .text_size(px(12.))
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -916,7 +953,7 @@ impl TernApp {
             div()
                 .max_w(px(360.))
                 .truncate()
-                .font_family(theme::MONO)
+                .font_family(theme::mono())
                 .text_size(px(12.))
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -1014,10 +1051,13 @@ impl TernApp {
                 .child(div().flex_1().overflow_hidden().child(mini(latte)))
                 .child(div().flex_1().overflow_hidden().child(mini(mocha))),
         };
-        let label = match c {
-            ThemeChoice::Latte => "Catppuccin Latte",
-            ThemeChoice::Mocha => "Catppuccin Mocha",
-            ThemeChoice::System => "System",
+        let neutral = self.settings.palette == PaletteChoice::Neutral;
+        let label = match (c, neutral) {
+            (ThemeChoice::Latte, false) => "Catppuccin Latte",
+            (ThemeChoice::Mocha, false) => "Catppuccin Mocha",
+            (ThemeChoice::Latte, true) => "Light",
+            (ThemeChoice::Mocha, true) => "Dark",
+            (ThemeChoice::System, _) => "System",
         };
         div()
             .id(id)
@@ -1129,6 +1169,20 @@ impl TernApp {
                 app.save_settings();
                 cx.notify();
             }));
+        let family = RadioGroup::horizontal("palette")
+            .child(Radio::new("p-catppuccin").label("Catppuccin"))
+            .child(Radio::new("p-neutral").label("Neutral"))
+            .selected_index(Some(
+                (self.settings.palette == PaletteChoice::Neutral) as usize,
+            ))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.palette = if *ix == 0 {
+                    PaletteChoice::Catppuccin
+                } else {
+                    PaletteChoice::Neutral
+                };
+                app.apply_style(cx);
+            }));
         let orchestrator = self.switch(
             "set-global",
             self.settings.global_thread,
@@ -1189,7 +1243,19 @@ impl TernApp {
             .child(card(
                 pal,
                 vec![
+                    row(
+                        pal,
+                        "Palette",
+                        Some("Colours of the light and dark themes"),
+                        family,
+                    ),
                     row(pal, "UI font size", Some("Messages and controls"), stepper),
+                    row(
+                        pal,
+                        "Code font",
+                        Some("Code, diffs and the terminal"),
+                        pick(&self.prefs.code_font, 220.),
+                    ),
                     row(
                         pal,
                         "Reduce motion",

@@ -1,4 +1,4 @@
-//! Catppuccin Latte (light) and Mocha (dark): the design roles of `docs/design/tokens.js`,
+//! Catppuccin Latte/Mocha and a neutral light/dark pair: the design roles of `docs/design/tokens.js`,
 //! mapped onto gpui-kit's theme slots, plus fonts and the type scale.
 //!
 //! Components read gpui-kit's `cx.theme()`. Tern's own widgets that need a role gpui-kit has no
@@ -7,16 +7,20 @@
 use std::{
     borrow::Cow,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
 };
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, theme::ThemeConfig};
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::settings::ThemeChoice;
+use crate::settings::{PaletteChoice, ThemeChoice};
 
 pub const SANS: &str = "Inter";
+/// The bundled code font, used when no other is chosen.
 pub const MONO: &str = "JetBrains Mono";
 
 /// Type scale (px): 2xs, xs, sm, base, lg, xl.
@@ -124,6 +128,90 @@ const MOCHA: Roles = [
     ("terminal-cursor", 0xF5E0DC),
 ];
 
+/// Neutral light: zinc greys with a blue accent, like t3code's stock theme.
+const NEUTRAL_LIGHT: Roles = [
+    ("background", 0xFFFFFF),
+    ("foreground", 0x09090B),
+    ("card", 0xFAFAFA),
+    ("popover", 0xFFFFFF),
+    ("primary", 0x2563EB),
+    ("primary-fg", 0xFFFFFF),
+    ("muted", 0xF4F4F5),
+    ("muted-fg", 0x71717A),
+    ("accent", 0xF4F4F5),
+    ("border", 0xE4E4E7),
+    ("input", 0xD4D4D8),
+    ("sidebar", 0xFAFAFA),
+    ("message-surface", 0xF4F4F5),
+    ("code-bg", 0xF4F4F5),
+    ("error", 0xDC2626),
+    ("error-fg", 0xDC2626),
+    ("success", 0x16A34A),
+    ("success-fg", 0x16A34A),
+    ("warning", 0xCA8A04),
+    ("warning-fg", 0xEA580C),
+    ("info", 0x0891B2),
+    ("info-fg", 0x2563EB),
+    ("terminal-cursor", 0x27272A),
+];
+
+/// Neutral dark.
+const NEUTRAL_DARK: Roles = [
+    ("background", 0x09090B),
+    ("foreground", 0xFAFAFA),
+    ("card", 0x0F0F12),
+    ("popover", 0x111114),
+    ("primary", 0x3B82F6),
+    ("primary-fg", 0xFAFAFA),
+    ("muted", 0x18181B),
+    ("muted-fg", 0xA1A1AA),
+    ("accent", 0x27272A),
+    ("border", 0x27272A),
+    ("input", 0x3F3F46),
+    ("sidebar", 0x0F0F12),
+    ("message-surface", 0x27272A),
+    ("code-bg", 0x111114),
+    ("error", 0xF87171),
+    ("error-fg", 0xF87171),
+    ("success", 0x4ADE80),
+    ("success-fg", 0x4ADE80),
+    ("warning", 0xFACC15),
+    ("warning-fg", 0xFB923C),
+    ("info", 0x38BDF8),
+    ("info-fg", 0x60A5FA),
+    ("terminal-cursor", 0xE4E4E7),
+];
+
+/// The palette family in use (0 Catppuccin, 1 Neutral).
+static FAMILY: AtomicU8 = AtomicU8::new(0);
+/// The chosen code font; `None` is the bundled [`MONO`].
+static CODE_FONT: Mutex<Option<SharedString>> = Mutex::new(None);
+
+fn family() -> PaletteChoice {
+    match FAMILY.load(Ordering::Relaxed) {
+        1 => PaletteChoice::Neutral,
+        _ => PaletteChoice::Catppuccin,
+    }
+}
+
+fn roles(dark: bool) -> &'static Roles {
+    match (family(), dark) {
+        (PaletteChoice::Catppuccin, false) => &LATTE,
+        (PaletteChoice::Catppuccin, true) => &MOCHA,
+        (PaletteChoice::Neutral, false) => &NEUTRAL_LIGHT,
+        (PaletteChoice::Neutral, true) => &NEUTRAL_DARK,
+    }
+}
+
+/// The code font: terminal, diffs, code blocks, commands.
+pub fn mono() -> SharedString {
+    CODE_FONT
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .unwrap_or_else(|| MONO.into())
+}
+
 fn palette_of(r: &Roles) -> Palette {
     let c = |i: usize| -> Hsla { rgb(r[i].1).into() };
     Palette {
@@ -164,14 +252,14 @@ pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
-/// `(latte, mocha)` roles, for theme previews.
+/// `(light, dark)` roles of the current family, for theme previews.
 pub fn palettes() -> (Palette, Palette) {
-    (palette_of(&LATTE), palette_of(&MOCHA))
+    (palette_of(roles(false)), palette_of(roles(true)))
 }
 
 /// The active theme's design roles.
 pub fn palette(cx: &App) -> Palette {
-    palette_of(if cx.theme().is_dark() { &MOCHA } else { &LATTE })
+    palette_of(roles(cx.theme().is_dark()))
 }
 
 fn hex(roles: &Roles, name: &str) -> String {
@@ -283,7 +371,7 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "mode": if dark { "dark" } else { "light" },
         "font.size": size::SM,
         "font.family": SANS,
-        "mono_font.family": MONO,
+        "mono_font.family": mono().to_string(),
         "mono_font.size": 13.,
         "radius": 6,
         "radius.lg": 8,
@@ -302,24 +390,65 @@ const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf"),
 ];
 
-/// Register the bundled fonts and the two themes, then apply `choice`. Call after `init`.
-pub fn install(choice: ThemeChoice, cx: &mut App) {
+/// Register the bundled fonts and the light and dark themes of `family`, then apply `choice`.
+/// An empty `code_font` is the bundled one. Call after `init`.
+pub fn install(choice: ThemeChoice, family: PaletteChoice, code_font: &str, cx: &mut App) {
     if let Err(e) = cx
         .text_system()
         .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
     {
         eprintln!("font registration failed: {e:#}");
     }
-    let (latte, mocha) = (
-        Rc::new(config("Catppuccin Latte", false, &LATTE)),
-        Rc::new(config("Catppuccin Mocha", true, &MOCHA)),
+    set_style(choice, family, code_font, cx);
+}
+
+/// Switch palette family and code font, keeping `choice`.
+pub fn set_style(choice: ThemeChoice, family: PaletteChoice, code_font: &str, cx: &mut App) {
+    FAMILY.store(family as u8, Ordering::Relaxed);
+    if let Ok(mut f) = CODE_FONT.lock() {
+        *f = (!code_font.is_empty()).then(|| SharedString::from(code_font.to_owned()));
+    }
+    let names = match family {
+        PaletteChoice::Catppuccin => ("Catppuccin Latte", "Catppuccin Mocha"),
+        PaletteChoice::Neutral => ("Neutral Light", "Neutral Dark"),
+    };
+    let (light, dark) = (
+        Rc::new(config(names.0, false, roles(false))),
+        Rc::new(config(names.1, true, roles(true))),
     );
     {
         let t = Theme::global_mut(cx);
-        t.light_theme = latte;
-        t.dark_theme = mocha;
+        t.light_theme = light;
+        t.dark_theme = dark;
     }
     apply(choice, cx);
+}
+
+/// Monospace families installed on this machine, plus the bundled one, sorted.
+pub fn code_fonts(cx: &App) -> Vec<String> {
+    const WORDS: [&str; 7] = [
+        "mono",
+        "code",
+        "consolas",
+        "console",
+        "courier",
+        "menlo",
+        "monospace",
+    ];
+    let mut v: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .filter(|n| {
+            n.to_lowercase()
+                .split([' ', '-'])
+                .any(|w| WORDS.contains(&w) || w.ends_with("mono"))
+        })
+        .collect();
+    v.push(MONO.to_owned());
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Switch to `choice`; `System` follows the OS light/dark setting.

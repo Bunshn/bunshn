@@ -1382,7 +1382,7 @@ fn main() {
     let settings = Settings::load(&dir);
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
-        theme::install(settings.theme, cx);
+        theme::install(settings.theme, settings.palette, &settings.code_font, cx);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
         open_window(chrome::window_options(), cx, |window, cx| {
