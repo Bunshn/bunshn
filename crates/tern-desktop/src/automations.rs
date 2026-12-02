@@ -243,7 +243,7 @@ impl TernApp {
         self.auto_form = Some(AutoForm {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
             prompt: cx.new(|cx| {
-                TextareaState::new(window, cx).auto_grow(3, 8).placeholder(
+                TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
                     "Prompt ({title}, {result}, {thread_id} come from the thread that fired it)",
                 )
             }),
