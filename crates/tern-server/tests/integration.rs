@@ -258,7 +258,7 @@ async fn rejects_bad_credentials() {
         .await
         .err()
         .expect("bad token must fail");
-    assert!(format!("{err:#}").contains("bad token"), "{err:#}");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
 
     let bad_fp = Pairing {
         cert_sha256: "00".repeat(32),
@@ -2821,5 +2821,100 @@ async fn worktree_removal_is_refused_while_working() {
     // Idle again (a turn was run, so the session process exists and is stopped first).
     assert_eq!(rig.call(remove).await, Response::Ok);
     assert!(!wt.exists());
+    server.shutdown().await;
+}
+
+// ---- Remote: `tern-server --stdio` (what `ssh host tern-server --stdio` runs) and probe ----
+
+/// Run `tern-server --stdio` against `data` and drive one project add through it. The pipes
+/// are blocking std ones wrapped for async, so this runs on a blocking thread.
+fn stdio_round_trip(data: PathBuf) {
+    use futures_lite::io::AssertAsync;
+    use std::process::{Command, Stdio};
+    // Through the ssh stand-in, as the desktop runs it: ssh -T … -- HOST COMMAND.
+    let remote = format!(
+        "\"{}\" --stdio --data-dir \"{}\"",
+        env!("CARGO_BIN_EXE_tern-server"),
+        data.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake-ssh"))
+        .args(["-T", "-o", "BatchMode=yes", "--", "devbox", &remote])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut tx, mut rx) = tern_client::from_stream(
+        AssertAsync::new(child.stdout.take().unwrap()),
+        AssertAsync::new(child.stdin.take().unwrap()),
+        (),
+    );
+    futures_lite::future::block_on(async {
+        // SSH authenticated the user; the token is replaced by the proxy.
+        let w = tern_client::handshake(&mut tx, &mut rx, "", None)
+            .await
+            .unwrap();
+        assert!(w.snapshot.is_some());
+        let work = temp_dir("stdio-work");
+        let (res, events) = call(
+            &mut tx,
+            &mut rx,
+            1,
+            Request::AddProject {
+                path: work.to_string_lossy().into_owned(),
+            },
+            1,
+        )
+        .await;
+        assert!(matches!(res, Response::Project(_)), "{res:?}");
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, Event::ProjectAdded(_))),
+            "{events:?}"
+        );
+    });
+    drop(tx);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_proxies_to_the_running_server() {
+    let data = temp_dir("stdio");
+    let server = start(&data).await;
+    let d = data.clone();
+    tokio::task::spawn_blocking(move || stdio_round_trip(d))
+        .await
+        .unwrap();
+    // The project went to the running server.
+    let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
+    let _ = (&mut tx, &mut rx);
+    assert_eq!(w.snapshot.unwrap().projects.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_starts_a_server_when_none_runs() {
+    let data = temp_dir("stdio-own");
+    tokio::task::spawn_blocking(move || stdio_round_trip(data))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_reports_the_pinned_fingerprint() {
+    let data = temp_dir("probe");
+    let server = start(&data).await;
+    let p = server.pairing().clone();
+    assert_eq!(tern_client::probe(&p.addr).await.unwrap(), p.cert_sha256);
+    // Names resolve too.
+    let port = p.addr.rsplit(':').next().unwrap();
+    assert_eq!(
+        tern_client::probe(&format!("localhost:{port}"))
+            .await
+            .unwrap(),
+        p.cert_sha256
+    );
     server.shutdown().await;
 }

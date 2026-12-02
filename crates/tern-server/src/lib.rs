@@ -10,6 +10,7 @@ mod grok;
 mod identity;
 mod opencode;
 mod provider;
+pub mod stdio;
 mod store;
 mod workspace;
 
@@ -38,6 +39,7 @@ use tokio::sync::{
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub struct Config {
     pub data_dir: PathBuf,
     pub addr: SocketAddr,

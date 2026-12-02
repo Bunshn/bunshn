@@ -95,6 +95,8 @@ pub struct Settings {
     pub disabled_harnesses: Vec<String>,
     /// Default model per harness key; absent means the harness default.
     pub default_models: HashMap<String, String>,
+    /// Remote environments (Local is implicit).
+    pub environments: Vec<crate::env::EnvConfig>,
 }
 
 impl Default for Settings {
@@ -113,6 +115,7 @@ impl Default for Settings {
             new_opens: HashMap::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
+            environments: Vec::new(),
         }
     }
 }
@@ -140,7 +143,14 @@ impl Settings {
     pub fn save(&self, dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(dir);
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(Self::path(dir), b);
+            let path = Self::path(dir);
+            let _ = std::fs::write(&path, b);
+            // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 }

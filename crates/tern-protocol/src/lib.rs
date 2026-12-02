@@ -364,6 +364,40 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// The thread a request is about, if any (clients with several servers route by it).
+    pub fn thread_id(&self) -> Option<&ThreadId> {
+        match self {
+            Request::SendPrompt { thread_id, .. }
+            | Request::GetMessages { thread_id, .. }
+            | Request::Interrupt { thread_id, .. }
+            | Request::SetThreadOptions { thread_id, .. }
+            | Request::GetTimeline { thread_id, .. }
+            | Request::SetThreadProvider { thread_id, .. }
+            | Request::RenameThread { thread_id, .. }
+            | Request::GetTurns { thread_id, .. }
+            | Request::GetDiff { thread_id, .. }
+            | Request::RevertFile { thread_id, .. }
+            | Request::RewindToTurn { thread_id, .. }
+            | Request::CreateWorktree { thread_id, .. }
+            | Request::GetGitStatus { thread_id, .. }
+            | Request::ListBranches { thread_id, .. }
+            | Request::Commit { thread_id, .. }
+            | Request::Push { thread_id, .. }
+            | Request::CreatePullRequest { thread_id, .. }
+            | Request::RemoveWorktree { thread_id, .. }
+            | Request::GenerateCommitMessage { thread_id, .. }
+            | Request::ListAgents { thread_id, .. }
+            | Request::SetThreadAgent { thread_id, .. }
+            | Request::ListModels { thread_id, .. } => Some(thread_id),
+            Request::ListProjects
+            | Request::AddProject { .. }
+            | Request::CreateThread { .. }
+            | Request::AnswerApproval { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Ok,
