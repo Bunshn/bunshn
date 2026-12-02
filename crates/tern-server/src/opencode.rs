@@ -39,8 +39,15 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     // ACP sessions start on `build` and do not load plugin agents (OpenCode 2.0.6), so a setup
     // that disables `build` in favour of a plugin's agents leaves the session with no agent and
     // every prompt hangs. Keep `build` on for Tern's sessions; the user's own config is untouched.
+    // Tern's tools follow the thread's mode like Claude's: they ask unless permissions are
+    // bypassed (the adapter answers the read-only ones itself).
+    let tern = if ctx.thread.permission_mode == PermissionMode::BypassPermissions {
+        "allow"
+    } else {
+        "ask"
+    };
     let config = json!({
-        "permission": {"edit": edit, "bash": bash},
+        "permission": {"edit": edit, "bash": bash, "tern_*": tern},
         "agent": {"build": {"disable": false}},
     });
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
