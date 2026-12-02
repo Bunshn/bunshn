@@ -18,13 +18,13 @@ use tern_protocol::{
 
 use crate::TernApp;
 use crate::composer::Opt;
-use crate::keymap::{Cmd, hint};
+
+use crate::settings::PanelTab;
 use crate::sidebar::icon;
-use crate::theme::{self, layout, palette};
+use crate::theme::{self, palette};
 
 /// What the diff panel shows and has fetched.
 pub struct DiffPanel {
-    pub open: bool,
     /// "All changes" instead of "This turn".
     pub all: bool,
     /// A turn picked by hand (or from the timeline); `None` follows the latest live turn.
@@ -47,7 +47,6 @@ pub struct DiffPanel {
 impl DiffPanel {
     pub fn new() -> Self {
         Self {
-            open: false,
             all: false,
             picked: None,
             files: Vec::new(),
@@ -64,9 +63,7 @@ impl DiffPanel {
 
     /// Forget everything fetched (a different thread was opened).
     pub fn reset(&mut self) {
-        let open = self.open;
         *self = Self::new();
-        self.open = open;
     }
 }
 
@@ -252,15 +249,16 @@ impl TernApp {
         }
     }
 
-    // ---- the panel --------------------------------------------------------------------------
+    // ---- the tab --------------------------------------------------------------------------
 
     pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.diff.open = !self.diff.open;
-        if self.diff.open {
-            self.sync_turn_sel(window, cx);
-            self.refresh_diff(cx);
+        if self.diff_open() {
+            self.settings.details_open = false;
+            self.save_settings();
+            cx.notify();
+        } else {
+            self.set_panel_tab(PanelTab::Diff, window, cx);
         }
-        cx.notify();
     }
 
     /// Open the panel on one turn ("View diff" in the timeline).
@@ -270,13 +268,10 @@ impl TernApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diff.open = true;
         self.diff.all = false;
         self.diff.reverted.clear();
         self.diff.picked = turn;
-        self.sync_turn_sel(window, cx);
-        self.refresh_diff(cx);
-        cx.notify();
+        self.set_panel_tab(PanelTab::Diff, window, cx);
     }
 
     pub(crate) fn set_diff_all(&mut self, all: bool, cx: &mut Context<Self>) {
@@ -290,7 +285,7 @@ impl TernApp {
 
     /// Fetch the diff of the current scope (no-op while the panel is closed).
     pub(crate) fn refresh_diff(&mut self, cx: &mut Context<Self>) {
-        if !self.diff.open {
+        if !self.diff_open() {
             return;
         }
         let Some(thread_id) = self.selected.clone() else {
@@ -488,8 +483,8 @@ impl TernApp {
 
     // ---- rendering --------------------------------------------------------------------------
 
-    pub(crate) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pal = palette(cx);
+    /// The Diff tab's header controls: scope and turn on the left, view toggles on the right.
+    pub(crate) fn render_diff_actions(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
         let app = cx.entity();
         let all = self.diff.all;
         let live_turns = self.turns.iter().filter(|t| t.has_checkpoint).count();
@@ -504,41 +499,22 @@ impl TernApp {
                     app.update(cx, |a, cx| a.set_diff_all(all, cx));
                 }
             });
-        let header = div()
+        let left =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(seg)
+                .when(!all && live_turns > 1, |d| {
+                    d.child(
+                        div()
+                            .w(px(104.))
+                            .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
+                    )
+                });
+        let right = div()
             .flex()
             .items_center()
-            .gap_2()
-            .flex_none()
-            .h(px(layout::TOPBAR))
-            .px_4()
-            .pr(px(crate::chrome::reserved_right() + 8.))
-            .border_b_1()
-            .border_color(pal.border)
-            .child(
-                Button::new("diff-back")
-                    .icon(icon("chevron-left"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Back to Overview and Activity")
-                    .on_click(
-                        cx.listener(|app, _, window, cx| app.close_diff_to_inspector(window, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Changes"),
-            )
-            .child(seg)
-            .when(!all && live_turns > 1, |d| {
-                d.child(
-                    div()
-                        .w(px(104.))
-                        .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
-                )
-            })
-            .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .child(
                 Button::new("diff-unified")
                     .icon(icon("rows-3"))
@@ -579,17 +555,14 @@ impl TernApp {
                         }
                         cx.notify();
                     })),
-            )
-            .child(
-                Button::new("diff-close")
-                    .icon(icon("x"))
-                    .ghost()
-                    .tooltip(format!(
-                        "Close ({})",
-                        hint(Cmd::ToggleDiff).unwrap_or_default()
-                    ))
-                    .on_click(cx.listener(|app, _, window, cx| app.toggle_diff(window, cx))),
             );
+        (left.into_any_element(), right.into_any_element())
+    }
+
+    /// The Diff tab: file list, per-file sections and the revert / rewind footer.
+    pub(crate) fn render_diff_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let all = self.diff.all;
 
         let body: AnyElement = if self.diff.files.is_empty() {
             self.render_diff_empty(&pal)
@@ -663,7 +636,6 @@ impl TernApp {
             .flex_col()
             .size_full()
             .bg(pal.background)
-            .child(header)
             .child(body)
             .child(footer)
             .into_any_element()
