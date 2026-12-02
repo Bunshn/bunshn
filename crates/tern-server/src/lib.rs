@@ -7,6 +7,7 @@ mod claude;
 mod codex;
 mod git;
 mod grok;
+mod harness;
 mod identity;
 mod opencode;
 mod provider;
@@ -75,6 +76,8 @@ struct Core {
     claude_bin: std::ffi::OsString,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
+    /// The executable of each harness, for `ListHarnesses`.
+    bins: Vec<(Provider, std::ffi::OsString)>,
 }
 
 impl Core {
@@ -198,6 +201,7 @@ impl Core {
                 };
                 Ok(Response::Models { models, current })
             }
+            Request::ListHarnesses => Ok(Response::Harnesses(harness::list(&self.bins).await)),
             Request::OpenTerminal {
                 thread_id,
                 cols,
@@ -320,6 +324,15 @@ impl Server {
         let claude_bin = config
             .claude_bin
             .map_or_else(claude::resolve_bin, PathBuf::into_os_string);
+        let opencode_spec = opencode::spec(config.opencode_bin.map(PathBuf::into_os_string));
+        let grok_spec = grok::spec(config.grok_bin.map(PathBuf::into_os_string));
+        let codex_bin = codex::resolve(config.codex_bin.map(PathBuf::into_os_string));
+        let bins = vec![
+            (Provider::ClaudeCode, claude_bin.clone()),
+            (Provider::OpenCode, opencode_spec.bin.clone()),
+            (Provider::Codex, codex_bin.clone()),
+            (Provider::Grok, grok_spec.bin.clone()),
+        ];
         let core = Arc::new(Core {
             pr: workspace::PrTools {
                 gh_bin: config.gh_bin.map_or_else(
@@ -332,18 +345,10 @@ impl Server {
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
             claude_bin,
-            opencode: AcpAdapter::new(
-                store.clone(),
-                opencode::spec(config.opencode_bin.map(PathBuf::into_os_string)),
-            ),
-            codex: CodexAdapter::new(
-                store.clone(),
-                codex::resolve(config.codex_bin.map(PathBuf::into_os_string)),
-            ),
-            grok: AcpAdapter::new(
-                store.clone(),
-                grok::spec(config.grok_bin.map(PathBuf::into_os_string)),
-            ),
+            opencode: AcpAdapter::new(store.clone(), opencode_spec),
+            codex: CodexAdapter::new(store.clone(), codex_bin),
+            grok: AcpAdapter::new(store.clone(), grok_spec),
+            bins,
             terminals: terminal::Terminals::new(store.clone()),
             store,
         });

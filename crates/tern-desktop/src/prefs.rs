@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use crate::composer::{DEFAULT_MODEL, models_for};
 use crate::keymap::KEYMAP;
-use crate::providers::{Detect, HARNESSES};
+use crate::providers::HARNESSES;
 use crate::settings::{Density, Group, InboxMode, NewOpens, ThemeChoice};
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -73,7 +73,7 @@ impl Page {
         match self {
             Page::General => "Connection, panels and shortcuts.",
             Page::Appearance => "Theme, fonts and density for the Tern window.",
-            Page::Providers => "Coding-agent harnesses on this machine.",
+            Page::Providers => "Coding-agent harnesses in each environment.",
             Page::Models => "Which model each harness starts with.",
             Page::Keybindings => "Keyboard shortcuts in Tern.",
             Page::Environments => "Machines running a Tern server.",
@@ -1107,24 +1107,42 @@ impl TernApp {
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
             let wired = h.provider.is_some();
-            let status: AnyElement = match (&self.detect[i], wired) {
-                (_, false) => div().child("Coming soon").into_any_element(),
-                (Detect::Checking, _) => div().child("Checking…").into_any_element(),
-                (Detect::Installed(v), _) => div()
+            // One entry per environment: where the harness would run.
+            let many = self.envs.len() > 1;
+            let status: AnyElement = match h.provider {
+                None => div().child("Coming soon").into_any_element(),
+                Some(p) => div()
                     .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_color(pal.success_fg)
-                    .child(icon("check").with_size(Size::Size(px(13.))))
-                    .child(format!("Installed · v{v}"))
-                    .into_any_element(),
-                (Detect::NotFound, _) => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_color(pal.warning_fg)
-                    .child(icon("circle-alert").with_size(Size::Size(px(13.))))
-                    .child("Not found")
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .children(self.envs.iter().map(|e| {
+                        let found = e.harnesses.as_ref().and_then(|l| {
+                            l.iter()
+                                .find(|x| x.provider == p)
+                                .map(|x| x.version.clone())
+                        });
+                        let (glyph, colour, text) = match (found, e.connected()) {
+                            (Some(Some(v)), _) => ("check", pal.success_fg, format!("v{v}")),
+                            (Some(None), _) => {
+                                ("circle-alert", pal.warning_fg, "not found".to_owned())
+                            }
+                            (None, true) => ("loader-circle", pal.muted_fg, "checking…".to_owned()),
+                            (None, false) => ("circle-off", pal.muted_fg, "offline".to_owned()),
+                        };
+                        let label = match (many, text.as_str()) {
+                            (true, t) => format!("{} · {t}", e.cfg.name),
+                            (false, t) if t.starts_with('v') => format!("Installed · {t}"),
+                            (false, "not found") => "Not found".to_owned(),
+                            (false, t) => t.to_owned(),
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(colour)
+                            .child(icon(glyph).with_size(Size::Size(px(13.))))
+                            .child(label)
+                    }))
                     .into_any_element(),
             };
             let key = h.key;
@@ -1205,9 +1223,8 @@ impl TernApp {
                     .text_size(px(12.))
                     .text_color(pal.muted_fg)
                     .child(
-                        "Detected on this computer. Harnesses run where the server runs, so \
-                         this will come from the server later. Disabled harnesses are hidden \
-                         from the composer.",
+                        "Each environment's server reports what it has installed; harnesses \
+                         run there. Disabled harnesses are hidden from the composer.",
                     ),
             )
             .into_any_element()

@@ -107,6 +107,16 @@ pub struct Thread {
     pub agent: Option<String>,
 }
 
+/// A harness on the server's machine (see `Request::ListHarnesses`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessInfo {
+    pub provider: Provider,
+    /// The executable the server runs.
+    pub path: String,
+    /// From `--version`; `None` when it is not installed or did not answer.
+    pub version: Option<String>,
+}
+
 /// A model a harness offers (see `Request::ListModels`). `id` is what `Thread.model` holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -383,6 +393,8 @@ pub enum Request {
     CloseTerminal {
         thread_id: ThreadId,
     },
+    /// Which harnesses are installed where the server runs. Responds `Harnesses`.
+    ListHarnesses,
 }
 
 impl Request {
@@ -418,7 +430,8 @@ impl Request {
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
-            | Request::AnswerApproval { .. } => None,
+            | Request::AnswerApproval { .. }
+            | Request::ListHarnesses => None,
         }
     }
 }
@@ -460,6 +473,7 @@ pub enum Response {
         end: u64,
         fresh: bool,
     },
+    Harnesses(Vec<HarnessInfo>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

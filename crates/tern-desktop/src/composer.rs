@@ -507,10 +507,26 @@ impl TernApp {
         });
         let footer = if compact {
             // Icon-only buttons with tooltips; each opens a menu of the same choices.
+            let env_id = self.env_of_project(&view.project_id).cfg.id.clone();
+            let host_items: Vec<(String, bool)> = self
+                .envs
+                .iter()
+                .map(|e| (e.cfg.name.clone(), e.cfg.id == env_id))
+                .chain([(ADD_HOST.to_owned(), false)])
+                .collect();
             let project_items: Vec<(String, bool)> = self
                 .projects
                 .iter()
+                .filter(|p| self.project_env.get(&p.id) == Some(&env_id))
                 .map(|p| (p.name.clone(), p.id == view.project_id))
+                .collect();
+            let pick_host: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_host(l, window, cx));
+            let env = self.env_of_project(&view.project_id);
+            let missing_harnesses: Vec<String> = self
+                .enabled_providers(Some(view.provider))
+                .iter()
+                .filter(|(_, p)| *p != view.provider && env.has(*p) == Some(false))
+                .map(|(l, _)| (*l).to_owned())
                 .collect();
             let harness_items: Vec<(String, bool)> = self
                 .enabled_providers(Some(view.provider))
@@ -535,12 +551,23 @@ impl TernApp {
                 .gap(px(2.))
                 .ml(px(-8.))
                 .child(self.compact_menu(
+                    "c-host",
+                    "monitor",
+                    format!("Environment: {host_name}"),
+                    host_items,
+                    !view.draft,
+                    pick_host,
+                    Vec::new(),
+                    cx,
+                ))
+                .child(self.compact_menu(
                     "c-project",
                     "folder",
                     format!("Project: {project}"),
                     project_items,
                     !live || !view.draft,
                     pick_project,
+                    Vec::new(),
                     cx,
                 ))
                 .child(self.compact_menu(
@@ -550,6 +577,7 @@ impl TernApp {
                     harness_items,
                     !live || working,
                     pick_harness,
+                    missing_harnesses.clone(),
                     cx,
                 ))
                 .child(self.compact_menu(
@@ -559,6 +587,7 @@ impl TernApp {
                     model_items,
                     !live,
                     pick_model,
+                    Vec::new(),
                     cx,
                 ))
                 .when_some(self.agent_label(), |d, label| {
@@ -569,6 +598,7 @@ impl TernApp {
                         agent_items,
                         !live || working,
                         pick_agent,
+                        Vec::new(),
                         cx,
                     ))
                 })
@@ -579,6 +609,7 @@ impl TernApp {
                     mode_items,
                     !live,
                     pick_mode,
+                    Vec::new(),
                     cx,
                 ))
                 .child(div().flex_1())
@@ -708,6 +739,8 @@ impl TernApp {
         items: Vec<(String, bool)>,
         disabled: bool,
         pick: Rc<PickFn>,
+        // Items listed but not pickable (e.g. harnesses the environment lacks).
+        unavailable: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let app = cx.entity();
@@ -722,11 +755,15 @@ impl TernApp {
                 let menu = menu.scrollable(true).max_h(px(420.));
                 items.iter().fold(menu, |m, (label, on)| {
                     let (app, pick, name) = (app.clone(), pick.clone(), label.clone());
-                    m.item(PopupMenuItem::new(label.clone()).checked(*on).on_click(
-                        move |_, window, cx| {
-                            app.update(cx, |a, cx| pick(a, &name, window, cx));
-                        },
-                    ))
+                    let off = unavailable.contains(label);
+                    m.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*on)
+                            .disabled(off)
+                            .on_click(move |_, window, cx| {
+                                app.update(cx, |a, cx| pick(a, &name, window, cx));
+                            }),
+                    )
                 })
             })
             .into_any_element()

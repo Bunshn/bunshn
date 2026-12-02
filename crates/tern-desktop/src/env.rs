@@ -70,6 +70,16 @@ pub struct Env {
     pub status: Status,
     pub version: Option<String>,
     pub cmds: Sender<Cmd>,
+    /// Harnesses installed on that machine, once asked (`ListHarnesses` after connecting).
+    pub harnesses: Option<Vec<tern_protocol::HarnessInfo>>,
+}
+
+impl Env {
+    /// Whether `p` is installed there: `None` while unknown.
+    pub fn has(&self, p: tern_protocol::Provider) -> Option<bool> {
+        let list = self.harnesses.as_ref()?;
+        Some(list.iter().any(|h| h.provider == p && h.version.is_some()))
+    }
 }
 
 impl Env {
