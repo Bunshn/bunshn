@@ -799,31 +799,76 @@ impl TernApp {
                         .child(c.target.clone()),
                 );
             }
-            for (label, value) in &c.fields {
+            let label_el = |label: &str| {
+                div()
+                    .text_size(px(crate::theme::text::XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.muted_fg)
+                    .child(label.to_uppercase())
+            };
+            // Short settings (harness, model, schedule) share one row; prompts, messages and
+            // code get a full block that keeps their line breaks and scrolls when long.
+            let (long, short): (Vec<_>, Vec<_>) = c
+                .fields
+                .iter()
+                .partition(|(l, _)| matches!(*l, "Prompt" | "Message" | "Code"));
+            if !short.is_empty() {
+                body = body.child(div().flex().flex_wrap().gap(px(16.)).children(
+                    short.iter().map(|(label, value)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(label_el(label))
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::text::SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(value.clone()),
+                            )
+                    }),
+                ));
+            }
+            for (i, (label, value)) in long.iter().enumerate() {
+                let lines = value.lines().count().max(1);
                 body = body.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(4.))
+                        .child(label_el(&format!(
+                            "{label}{}",
+                            if lines > 1 {
+                                format!(" · {lines} lines")
+                            } else {
+                                String::new()
+                            }
+                        )))
                         .child(
                             div()
-                                .text_size(px(crate::theme::text::XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.muted_fg)
-                                .child(label.to_uppercase()),
-                        )
-                        .child(
-                            div()
-                                .px(px(10.))
+                                .id(SharedString::from(format!("tern-field-{}-{i}", a.id.0)))
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .pl(px(12.))
+                                .pr(px(8.))
                                 .py(px(6.))
-                                .rounded(px(8.))
+                                .border_l_2()
+                                .border_color(pal.primary.opacity(0.5))
                                 .bg(pal.code_bg)
-                                .border_1()
-                                .border_color(pal.border)
-                                .text_size(px(crate::theme::text::SM))
-                                .when(*label == "Code", |d| d.font_family(theme::mono()))
-                                .line_clamp(8)
-                                .child(value.clone()),
+                                .rounded_r(px(6.))
+                                .text_size(px(crate::theme::text::MD))
+                                .line_height(px(20.))
+                                .when(*label == "Code", |d| {
+                                    d.font_family(theme::mono())
+                                        .text_size(px(crate::theme::text::SM))
+                                })
+                                .children(value.lines().map(|l| {
+                                    div().min_h(px(20.)).child(if l.is_empty() {
+                                        " ".to_owned()
+                                    } else {
+                                        l.to_owned()
+                                    })
+                                })),
                         ),
                 );
             }
