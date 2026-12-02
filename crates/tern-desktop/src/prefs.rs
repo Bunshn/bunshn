@@ -543,6 +543,7 @@ impl TernApp {
                     crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
                     crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
                     crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
+                    crate::keymap::Cmd::ToggleTerminal => "Toggle terminal",
                 };
                 row(pal, name, None, kbd(pal, label))
             })

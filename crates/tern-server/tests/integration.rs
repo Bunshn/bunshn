@@ -54,6 +54,8 @@ async fn call(
                 response = Some(result.unwrap());
             }
             ServerMsg::Event { seq, event } => events.push((seq, event)),
+            // Live-only output (e.g. a terminal printing meanwhile).
+            ServerMsg::Ephemeral(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -369,7 +371,7 @@ impl Rig {
             ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
                 message_id, text, ..
             }) => self.deltas.push((message_id, text)),
-            ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+            ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
         }
     }
 
@@ -2916,5 +2918,180 @@ async fn probe_reports_the_pinned_fingerprint() {
             .unwrap(),
         p.cert_sha256
     );
+    server.shutdown().await;
+}
+
+// ---- Terminal: a shell per thread on a pseudo-terminal ----
+
+/// Read until a terminal event for which `done` holds, collecting `TerminalOutput` bytes
+/// from `from` on. Other messages are skipped.
+async fn terminal_until(
+    rx: &mut ClientRx,
+    from: u64,
+    out: &mut Vec<u8>,
+    done: impl Fn(&EphemeralEvent, &[u8]) -> bool,
+) {
+    let wait = async {
+        loop {
+            if let ServerMsg::Ephemeral(ev) = rx.recv().await.unwrap() {
+                if let EphemeralEvent::TerminalOutput { offset, data, .. } = &ev {
+                    // Join by offset: skip what was already seen.
+                    let seen = (from + out.len() as u64).saturating_sub(*offset) as usize;
+                    if seen < data.len() {
+                        out.extend_from_slice(&data[seen..]);
+                    }
+                }
+                if done(&ev, out) {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("terminal: timed out; got {}", String::from_utf8_lossy(out)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_runs_reattaches_and_closes() {
+    let data = temp_dir("term");
+    let work = temp_dir("term-work");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(
+        &mut tx,
+        &mut rx,
+        1,
+        Request::AddProject {
+            path: work.to_string_lossy().into_owned(),
+        },
+        1,
+    )
+    .await;
+    let Response::Project(p) = res else { panic!() };
+    let thread_id = p.default_thread_id.clone();
+
+    let (res, _) = call(
+        &mut tx,
+        &mut rx,
+        2,
+        Request::OpenTerminal {
+            thread_id: thread_id.clone(),
+            cols: 100,
+            rows: 30,
+        },
+        0,
+    )
+    .await;
+    let Response::Terminal { fresh, end, .. } = res else {
+        panic!("{res:?}")
+    };
+    assert!(fresh);
+    assert_eq!(end, 0);
+
+    // The shell starts in the project directory and runs what is typed.
+    let mut out = Vec::new();
+    let mut input = Vec::new();
+    if cfg!(windows) {
+        // ConPTY first asks where the cursor is (ESC[6n) and waits for the terminal's
+        // answer, as a terminal emulator gives it.
+        terminal_until(&mut rx, 0, &mut out, |_, o| {
+            String::from_utf8_lossy(o).contains("\x1b[6n")
+        })
+        .await;
+        input.extend_from_slice(b"\x1b[1;1R");
+    }
+    input.extend_from_slice(b"echo tern-term-$((6*7))\r");
+    tx.send(&ClientMsg::Request {
+        id: 3,
+        req: Request::TerminalInput {
+            thread_id: thread_id.clone(),
+            data: input,
+        },
+    })
+    .await
+    .unwrap();
+    // `$((6*7))` is arithmetic in sh; PowerShell prints it as is. Either way the marker shows.
+    terminal_until(&mut rx, 0, &mut out, |_, o| {
+        String::from_utf8_lossy(o).matches("tern-term-").count() >= 2
+    })
+    .await;
+
+    // A second client attaches and gets the scrollback, not a new shell.
+    let (mut tx2, mut rx2, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        1,
+        Request::OpenTerminal {
+            thread_id: thread_id.clone(),
+            cols: 80,
+            rows: 24,
+        },
+        0,
+    )
+    .await;
+    let Response::Terminal {
+        scrollback,
+        end,
+        fresh,
+    } = res
+    else {
+        panic!("{res:?}")
+    };
+    assert!(!fresh);
+    assert!(end >= scrollback.len() as u64 && end > 0);
+    assert!(String::from_utf8_lossy(&scrollback).contains("tern-term-"));
+
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        2,
+        Request::ResizeTerminal {
+            thread_id: thread_id.clone(),
+            cols: 120,
+            rows: 40,
+        },
+        0,
+    )
+    .await;
+    assert_eq!(res, Response::Ok);
+
+    // Closing ends the shell for everyone.
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        3,
+        Request::CloseTerminal {
+            thread_id: thread_id.clone(),
+        },
+        0,
+    )
+    .await;
+    assert_eq!(res, Response::Ok);
+    let mut rest = Vec::new();
+    terminal_until(&mut rx2, end, &mut rest, |ev, _| {
+        matches!(ev, EphemeralEvent::TerminalExited { thread_id: t, .. } if *t == thread_id)
+    })
+    .await;
+    // Input after the end is refused.
+    let (tx2_res, _) = {
+        tx2.send(&ClientMsg::Request {
+            id: 4,
+            req: Request::TerminalInput {
+                thread_id: thread_id.clone(),
+                data: b"x".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+        loop {
+            if let ServerMsg::Response { id: 4, result } = rx2.recv().await.unwrap() {
+                break (result, ());
+            }
+        }
+    };
+    assert!(tx2_res.is_err());
+    let _ = (&mut tx, &mut rx);
     server.shutdown().await;
 }

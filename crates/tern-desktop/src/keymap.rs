@@ -15,6 +15,7 @@ pub enum Cmd {
     ToggleSidebar,
     ToggleDetails,
     ToggleDiff,
+    ToggleTerminal,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -27,6 +28,8 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::ToggleSidebar, "ctrl-b", "Ctrl+B"),
     (Cmd::ToggleDetails, "ctrl-shift-d", "Ctrl+Shift+D"),
     (Cmd::ToggleDiff, "ctrl-shift-g", "Ctrl+Shift+G"),
+    (Cmd::ToggleTerminal, "ctrl-`", "Ctrl+`"),
+    (Cmd::ToggleTerminal, "ctrl-j", "Ctrl+J"),
 ];
 
 actions!(
@@ -38,7 +41,8 @@ actions!(
         ToggleTheme,
         ToggleSidebar,
         ToggleDetails,
-        ToggleDiff
+        ToggleDiff,
+        ToggleTerminal
     ]
 );
 
@@ -47,15 +51,20 @@ pub fn hint(cmd: Cmd) -> Option<&'static str> {
     KEYMAP.iter().find(|(c, ..)| *c == cmd).map(|(.., l)| *l)
 }
 
+/// Keys a shell needs (readline's Ctrl+N/P/B/K): inside the terminal they go to the shell.
+const SHELL_KEYS: [&str; 4] = ["ctrl-n", "ctrl-p", "ctrl-b", "ctrl-k"];
+
 fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
+    let ctx = SHELL_KEYS.contains(&keys).then_some("!Terminal");
     match cmd {
-        Cmd::NewThread => KeyBinding::new(keys, NewThread, None),
-        Cmd::Palette => KeyBinding::new(keys, OpenPalette, None),
-        Cmd::Settings => KeyBinding::new(keys, OpenSettings, None),
-        Cmd::ToggleTheme => KeyBinding::new(keys, ToggleTheme, None),
-        Cmd::ToggleSidebar => KeyBinding::new(keys, ToggleSidebar, None),
-        Cmd::ToggleDetails => KeyBinding::new(keys, ToggleDetails, None),
-        Cmd::ToggleDiff => KeyBinding::new(keys, ToggleDiff, None),
+        Cmd::NewThread => KeyBinding::new(keys, NewThread, ctx),
+        Cmd::Palette => KeyBinding::new(keys, OpenPalette, ctx),
+        Cmd::Settings => KeyBinding::new(keys, OpenSettings, ctx),
+        Cmd::ToggleTheme => KeyBinding::new(keys, ToggleTheme, ctx),
+        Cmd::ToggleSidebar => KeyBinding::new(keys, ToggleSidebar, ctx),
+        Cmd::ToggleDetails => KeyBinding::new(keys, ToggleDetails, ctx),
+        Cmd::ToggleDiff => KeyBinding::new(keys, ToggleDiff, ctx),
+        Cmd::ToggleTerminal => KeyBinding::new(keys, ToggleTerminal, ctx),
     }
 }
 
@@ -75,5 +84,6 @@ pub fn handlers(root: Div, cx: &mut Context<TernApp>) -> Div {
     let root = on::<ToggleTheme>(root, Cmd::ToggleTheme, cx);
     let root = on::<ToggleSidebar>(root, Cmd::ToggleSidebar, cx);
     let root = on::<ToggleDetails>(root, Cmd::ToggleDetails, cx);
-    on::<ToggleDiff>(root, Cmd::ToggleDiff, cx)
+    let root = on::<ToggleDiff>(root, Cmd::ToggleDiff, cx);
+    on::<ToggleTerminal>(root, Cmd::ToggleTerminal, cx)
 }

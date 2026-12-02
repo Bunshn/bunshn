@@ -105,6 +105,13 @@ Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, 
 - **Onboarding.** With no projects anywhere, the chat area shows "Connect to an environment" (each environment and its state, Add environment, Add project, steps 1–3). It moves on by itself when a server comes up.
 - Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time); harness detection in Settings > Providers checks this machine only.
 
+### M6 terminal (done)
+
+- **Server** (`terminal.rs`): one shell per thread on a pseudo-terminal (`portable-pty`: ConPTY on Windows), started in the thread's workspace (worktree or project). Shell: `TERN_SHELL`, else `pwsh` or `powershell` on Windows, `$SHELL` elsewhere; `TERM=xterm-256color`. Requests (append-only, all keyed by `thread_id`): `OpenTerminal{cols,rows}` (start, or attach to the running one) → `Response::Terminal{scrollback,end,fresh}`, `TerminalInput{data}`, `ResizeTerminal`, `CloseTerminal`. Output is live-only: `EphemeralEvent::TerminalOutput{offset,data}` and `TerminalExited{code}`. The last 256 KiB stay as scrollback; every chunk carries its byte offset, so a client joins replay and live output without gaps or repeats. The shell outlives the client (re-attach gets the scrollback); it ends with `CloseTerminal`, when the thread's worktree is created or removed, or at server shutdown.
+- **Desktop** (`terminal.rs`): `alacritty_terminal` parses the bytes (and answers queries such as ConPTY's opening `ESC[6n`); the grid is drawn as GPUI text runs with Catppuccin ANSI colours, a block cursor, bold, italic, underline, inverse and the 256-colour cube. A 300px drawer under the composer (header button, Ctrl+J or Ctrl+`, palette "Toggle terminal"), sized in cells from its laid-out box and kept in step with `ResizeTerminal`; wheel scrolls the 5000-line history, typing returns to the bottom; Ctrl+Shift+V pastes (bracketed when asked). Inside the terminal, Ctrl+N/P/B/K go to the shell (app bindings carry `!Terminal`). Restart and hide in the drawer header; after a shell exits, Enter starts a new one. On reconnect the drawer attaches again for the scrollback.
+- Tests: `terminal_runs_reattaches_and_closes` (real shell; answers ESC[6n on Windows), desktop unit tests for key bytes, offset joining and query answers.
+- Not done: mouse selection and copy, mouse reporting to TUIs, a resizable drawer height, several terminals per thread.
+
 ## 7. Open decisions
 
 1. ~~M1 first provider~~ → decided: Claude Code; then OpenCode, Codex, Grok Build (xAI).
