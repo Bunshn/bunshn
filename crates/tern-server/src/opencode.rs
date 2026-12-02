@@ -36,7 +36,13 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
         PermissionMode::AcceptEdits => ("allow", "ask"),
         PermissionMode::BypassPermissions => ("allow", "allow"),
     };
-    let config = json!({"permission": {"edit": edit, "bash": bash}});
+    // ACP sessions start on `build` and do not load plugin agents (OpenCode 2.0.6), so a setup
+    // that disables `build` in favour of a plugin's agents leaves the session with no agent and
+    // every prompt hangs. Keep `build` on for Tern's sessions; the user's own config is untouched.
+    let config = json!({
+        "permission": {"edit": edit, "bash": bash},
+        "agent": {"build": {"disable": false}},
+    });
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
 }
 

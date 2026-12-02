@@ -189,6 +189,9 @@ pub(crate) async fn handle(
             message: "unknown MCP token".into(),
         });
     };
+    if std::env::var_os("TERN_MCP_DEBUG").is_some() {
+        eprintln!("mcp <- {}", message.chars().take(300).collect::<String>());
+    }
     let msg: Value = match serde_json::from_str(message) {
         Ok(v) => v,
         Err(e) => {
