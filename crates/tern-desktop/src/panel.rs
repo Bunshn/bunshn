@@ -1,10 +1,11 @@
 //! The right panel: one dock of tool tabs (Context, Activity, Diff, Files), each its own
-//! component with a title and actions in the panel's header. Diff and Files make the dock wide.
+//! component with its own toolbar. The user sizes the dock; maximise fills the window up to
+//! the sidebar.
 
 use gpui_kit::component::{
-    Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    tab::TabBar,
+    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,9 +14,25 @@ use tern_protocol::Thread;
 
 use crate::TernApp;
 use crate::chrome;
+use crate::keymap::{Cmd, hint};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, layout, palette};
+
+/// A tab's toolbar row (actions for that tool), under the tab strip.
+pub(crate) fn toolbar(pal: &Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_wrap()
+        .flex_none()
+        .min_h(px(40.))
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(pal.border)
+}
 
 pub(crate) fn section(pal: &Palette, label: &str, body: impl IntoElement) -> Div {
     div()
@@ -62,17 +79,89 @@ impl PanelTab {
             PanelTab::Files => "folder-tree",
         }
     }
-
-    /// Diff and Files need room for code; they use the wide dock.
-    pub(crate) fn wide(self) -> bool {
-        matches!(self, PanelTab::Diff | PanelTab::Files)
-    }
 }
 
 impl TernApp {
     /// The panel is showing the Diff tab.
     pub(crate) fn diff_open(&self) -> bool {
         self.settings.details_open && self.settings.panel_tab == PanelTab::Diff
+    }
+
+    /// Show or hide the tool panel (in the chat header while it is hidden, beside maximise
+    /// while it is shown).
+    pub(crate) fn render_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.settings.details_open;
+        Button::new("toggle-details")
+            .icon(icon("panel-right"))
+            .ghost()
+            .when(open, |b| b.xsmall())
+            .selected(open)
+            .tooltip(format!(
+                "{} tool panel ({})",
+                if open { "Hide" } else { "Show" },
+                hint(Cmd::ToggleDetails).unwrap_or("")
+            ))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.settings.panel_max = false;
+                app.run(Cmd::ToggleDetails, window, cx)
+            }))
+            .into_any_element()
+    }
+
+    /// "+": the thread's tools that are not tabs (terminal, git) and the diff.
+    pub(crate) fn render_tools_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let off = self.selected.is_none();
+        let git_off = off || !self.connected();
+        let term = self.term_open;
+        let diff = self.diff_open();
+        Button::new("tools-menu")
+            .icon(icon("plus"))
+            .ghost()
+            .when(self.settings.details_open, |b| b.xsmall())
+            .disabled(off)
+            .tooltip("Tools")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
+                let on = |f: fn(&mut TernApp, &mut Window, &mut Context<TernApp>)| {
+                    let app = app.clone();
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        app.update(cx, |a, cx| f(a, window, cx));
+                    }
+                };
+                let git = app.clone();
+                let menu = menu
+                    .min_w(px(220.))
+                    .item(
+                        PopupMenuItem::new(format!(
+                            "Terminal  {}",
+                            hint(Cmd::ToggleTerminal).unwrap_or("")
+                        ))
+                        .icon(icon("terminal"))
+                        .checked(term)
+                        .on_click(on(|a, w, cx| a.toggle_terminal(w, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!(
+                            "Diff  {}",
+                            hint(Cmd::ToggleDiff).unwrap_or("")
+                        ))
+                        .icon(icon("diff"))
+                        .checked(diff)
+                        .on_click(on(|a, w, cx| a.run(Cmd::ToggleDiff, w, cx))),
+                    )
+                    .separator();
+                if git_off {
+                    return menu;
+                }
+                menu.submenu_with_icon(
+                    Some(icon("git-commit-horizontal")),
+                    "Git",
+                    window,
+                    cx,
+                    move |m, _, cx| TernApp::git_menu(git.clone(), m, cx),
+                )
+            })
+            .into_any_element()
     }
 
     /// Open the panel on `tab`, loading what the tab needs.
@@ -97,67 +186,41 @@ impl TernApp {
         cx.notify();
     }
 
-    /// The right panel: header (the tab's title and actions), the tab strip, then the tab.
+    /// The right panel: the tab strip (caption-button high, with maximise), then the tab.
     pub(crate) fn render_panel(
         &self,
         thread: Option<&Thread>,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
         let tab = self.settings.panel_tab;
-        let (left, right) = match (tab, thread) {
-            (PanelTab::Diff, Some(_)) => {
-                let (l, r) = self.render_diff_actions(cx);
-                (Some(l), Some(r))
-            }
-            (PanelTab::Files, Some(_)) => (None, Some(self.render_files_actions(cx))),
-            _ => (None, None),
-        };
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_none()
-            .h(px(layout::TOPBAR))
-            .pl_4()
-            .pr(px(chrome::reserved_right() + 8.))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tab.label()),
-            )
-            .children(left)
-            .child(chrome::drag_region(div().flex_1().h_full()))
-            .children(right)
-            // Under the caption buttons the header toggle closes the panel instead.
-            .when(chrome::reserved_right() == 0., |d| {
-                d.child(
-                    Button::new("close-panel")
-                        .icon(icon("x"))
-                        .ghost()
-                        .xsmall()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.settings.details_open = false;
-                            app.save_settings();
-                            cx.notify();
-                        })),
-                )
-            });
-        let tabs = TabBar::new("panel-tabs")
-            .underline()
-            .selected_index(PanelTab::ALL.iter().position(|t| *t == tab).unwrap_or(0))
-            .children(PanelTab::ALL.map(|t| {
-                gpui_kit::component::tab::Tab::new()
-                    .label(t.label())
-                    .prefix(icon(t.glyph()).xsmall())
-            }))
-            .on_click(cx.listener(|app, ix: &usize, window, cx| {
-                if let Some(t) = PanelTab::ALL.get(*ix) {
-                    app.set_panel_tab(*t, window, cx);
-                }
-            }));
+        let max = self.settings.panel_max;
+        // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
+        // the line, so they sat below the header's centre. These fill the header height, centre
+        // their labels on it and draw the underline on its border.
+        let tabs = div().flex().h_full().children(PanelTab::ALL.map(|t| {
+            let on = t == tab;
+            div()
+                .id(SharedString::from(format!("panel-tab-{}", t.label())))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h_full()
+                .px(px(if compact { 10. } else { 8. }))
+                .border_b_2()
+                .border_color(if on { pal.primary } else { transparent_black() })
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if on { pal.foreground } else { pal.muted_fg })
+                .cursor_pointer()
+                .hover(|s| s.text_color(pal.foreground))
+                .child(icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(14.))))
+                // A narrow panel shows icons only, so the strip clears the caption buttons.
+                .when(!compact, |d| d.child(t.label()))
+                .when(compact, |d| d.tooltip(tip(t.label().to_owned())))
+                .on_click(cx.listener(move |app, _, window, cx| app.set_panel_tab(t, window, cx)))
+        }));
         let body: AnyElement = match thread {
             None => div()
                 .p_4()
@@ -190,14 +253,53 @@ impl TernApp {
             .flex_col()
             .size_full()
             .bg(pal.background)
-            .child(header)
             .child(
+                // Same height as the chat header; the caption buttons keep their corner.
                 div()
+                    .flex()
+                    .items_center()
                     .flex_none()
-                    .px_2()
+                    .h(px(layout::TOPBAR))
+                    .pl_2()
+                    .pr(px(chrome::reserved_right() + 8.))
                     .border_b_1()
                     .border_color(pal.border)
-                    .child(tabs),
+                    // Clip the tabs before they reach the buttons.
+                    .child(
+                        div()
+                            .flex()
+                            .h_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(tabs),
+                    )
+                    .child(div().pl_1().child(self.render_tools_menu(cx)))
+                    .child(chrome::drag_region(div().flex_1().h_full()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h_full()
+                            .child(
+                                Button::new("max-panel")
+                                    .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(max)
+                                    .tooltip(if max {
+                                        "Restore panel"
+                                    } else {
+                                        "Maximise panel"
+                                    })
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.settings.panel_max = !app.settings.panel_max;
+                                        app.save_settings();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.render_panel_toggle(cx)),
+                    ),
             )
             .child(div().flex().flex_col().flex_1().min_h_0().child(body))
             .into_any_element()

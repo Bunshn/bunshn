@@ -49,6 +49,12 @@ use tern_protocol::{
 };
 use timeline::TimelineState;
 
+/// Range the user may drag the tool panel in.
+const PANEL_MIN: f32 = 360.;
+const PANEL_MAX: f32 = 1200.;
+/// Narrower than this, the panel's tabs show icons only.
+const PANEL_LABELS: f32 = 560.;
+
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
 /// What fills the window: the thread view or the settings screen.
@@ -1081,29 +1087,21 @@ impl Render for TernApp {
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
-        let wide = self.settings.panel_tab.wide();
-        let dock_kind = if !self.settings.details_open {
-            None
-        } else if wide {
-            Some(layout::Dock {
-                min: 380.,
-                max: 960.,
-            })
-        } else {
-            Some(layout::Dock {
-                min: 220.,
-                max: 520.,
-            })
-        };
+        // One user-sized dock for every tab; maximised, it takes the chat's place.
+        let open = self.settings.details_open;
+        let max = open && self.settings.panel_max;
+        let dock_kind = (open && !max).then_some(layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        });
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
+        self.remember_panel_width(plan.dock_max, cx);
         let dock_w = match dock_kind {
-            Some(d) => (if wide {
-                theme::layout::DIFF
-            } else {
-                theme::layout::DETAILS
-            })
-            .min(plan.dock_max)
-            .max(d.min.min(plan.dock_max)),
+            Some(d) => self
+                .settings
+                .panel_width
+                .min(plan.dock_max)
+                .max(d.min.min(plan.dock_max)),
             None => 0.,
         };
         self.chat_w = layout::chat_width(
@@ -1167,7 +1165,7 @@ impl Render for TernApp {
                 .child(self.render_no_thread(cx))
                 .into_any_element(),
         };
-        let panel = self.render_panel(selected.as_ref(), cx);
+        let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(cx),
@@ -1177,10 +1175,10 @@ impl Render for TernApp {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
                 };
-                let dock = match (self.settings.details_open, wide) {
+                let dock = match (open, max) {
                     (false, _) => "none",
-                    (true, true) => "wide",
-                    (true, false) => "narrow",
+                    (true, true) => "max",
+                    (true, false) => "dock",
                 };
                 let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
                 let state = self
@@ -1199,26 +1197,22 @@ impl Render for TernApp {
                             .child(sidebar),
                     );
                 }
-                group = group.child(
-                    resizable_panel()
-                        .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
-                        .child(main),
-                );
+                if !max {
+                    group = group.child(
+                        resizable_panel()
+                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
+                            .child(main),
+                    );
+                }
                 match dock {
-                    "narrow" => group.child(
+                    "dock" => group.child(
                         resizable_panel()
-                            .size(px(theme::layout::DETAILS))
-                            .size_range(range(220., 520.))
+                            .size(px(dock_w))
+                            .size_range(range(PANEL_MIN, PANEL_MAX))
                             .fixed()
                             .child(panel),
                     ),
-                    "wide" => group.child(
-                        resizable_panel()
-                            .size(px(theme::layout::DIFF))
-                            .size_range(range(380., 960.))
-                            .fixed()
-                            .child(panel),
-                    ),
+                    "max" => group.child(resizable_panel().child(panel)),
                     _ => group,
                 }
                 .into_any_element()
@@ -1280,6 +1274,24 @@ impl TernApp {
             .and_then(|s| s.read(cx).sizes().first().map(|s| s.as_f32()))
             .filter(|w| (200.0..=420.0).contains(w))
             .unwrap_or(theme::layout::SIDEBAR)
+    }
+
+    /// Keep the width the user dragged the tool panel to (not one the window squeezed it to).
+    fn remember_panel_width(&mut self, dock_max: f32, cx: &App) {
+        if !self.shell_key.ends_with("-dock") {
+            return;
+        }
+        let Some(w) = self
+            .shells
+            .get(&self.shell_key)
+            .and_then(|s| s.read(cx).sizes().last().map(|s| s.as_f32()))
+        else {
+            return;
+        };
+        if (PANEL_MIN..dock_max - 1.).contains(&w) && (w - self.settings.panel_width).abs() > 0.5 {
+            self.settings.panel_width = w;
+            self.save_settings();
+        }
     }
 
     fn save_settings(&self) {

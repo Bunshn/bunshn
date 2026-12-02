@@ -126,6 +126,10 @@ pub struct Settings {
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
     pub panel_tab: PanelTab,
+    /// Tool panel width in px (the user drags it).
+    pub panel_width: f32,
+    /// Tool panel fills the window up to the sidebar.
+    pub panel_max: bool,
 }
 
 impl Default for Settings {
@@ -151,6 +155,8 @@ impl Default for Settings {
             palette: PaletteChoice::default(),
             code_font: String::new(),
             panel_tab: PanelTab::default(),
+            panel_width: 440.,
+            panel_max: false,
         }
     }
 }

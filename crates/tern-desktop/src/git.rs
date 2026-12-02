@@ -6,7 +6,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::PopupMenuItem,
     notification::Notification,
     searchable_list::SearchableVec,
     switch::Switch,
@@ -313,84 +313,79 @@ impl TernApp {
         );
     }
 
-    /// The header's git button: a menu with branch, sync state and the git actions.
-    pub(crate) fn render_git_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let app = cx.entity();
-        let off = !self.connected() || self.selected_thread().is_none();
-        Button::new("git")
-            .icon(icon("git-commit-horizontal"))
-            .ghost()
-            .disabled(off)
-            .tooltip("Git")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-                let a = app.read(cx);
-                let thread = a.selected_thread().cloned();
-                let st = thread.as_ref().and_then(|t| a.git.get(&t.id)).cloned();
-                let is_worktree = thread
-                    .as_ref()
-                    .is_some_and(|t| matches!(t.workspace, Workspace::Worktree { .. }));
-                let go = |cmd: GitCmd| {
-                    let app = app.clone();
-                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                        app.update(cx, |a, cx| a.run_git(cmd, window, cx));
-                    }
-                };
-                let mut menu = menu.min_w(px(260.));
-                let Some(st) = st else {
-                    return menu.item(PopupMenuItem::label("Not a git repository"));
-                };
-                let branch = st.branch.clone().unwrap_or_else(|| "detached HEAD".into());
-                menu = menu
-                    .item(PopupMenuItem::label(format!(
-                        "{}{branch}",
-                        if is_worktree { "worktree · " } else { "" }
-                    )))
-                    .item(PopupMenuItem::label(format!(
-                        "{} · {} changed file{}",
-                        if st.remote_url.is_none() {
-                            "no remote".to_owned()
-                        } else if st.upstream.is_none() {
-                            "not pushed".to_owned()
-                        } else {
-                            sync_label(st.ahead, st.behind)
-                        },
-                        st.dirty_files.len(),
-                        if st.dirty_files.len() == 1 { "" } else { "s" }
-                    )))
-                    .separator();
-                let can_push = st.remote_url.is_some()
-                    && st.branch.is_some()
-                    && (st.ahead > 0 || st.upstream.is_none());
-                menu = menu
-                    .item(
-                        PopupMenuItem::new("Commit…")
-                            .icon(icon("git-commit-horizontal"))
-                            .disabled(st.dirty_files.is_empty())
-                            .on_click(go(GitCmd::Commit)),
-                    )
-                    .item(
-                        PopupMenuItem::new("Push")
-                            .icon(icon("upload"))
-                            .disabled(!can_push)
-                            .on_click(go(GitCmd::Push)),
-                    )
-                    .item(
-                        PopupMenuItem::new("Create pull request…")
-                            .icon(icon("git-pull-request-create"))
-                            .disabled(st.branch.is_none() || st.remote_url.is_none())
-                            .on_click(go(GitCmd::PullRequest)),
-                    );
-                if is_worktree {
-                    menu = menu.separator().item(
-                        PopupMenuItem::new("Remove worktree…")
-                            .icon(icon("trash-2"))
-                            .danger()
-                            .on_click(go(GitCmd::RemoveWorktree)),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
+    /// The Git menu (branch, sync state and the git actions), a submenu of the tool panel's
+    /// "+" menu.
+    pub(crate) fn git_menu(
+        app: Entity<Self>,
+        menu: gpui_kit::component::menu::PopupMenu,
+        cx: &App,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let a = app.read(cx);
+        let thread = a.selected_thread().cloned();
+        let st = thread.as_ref().and_then(|t| a.git.get(&t.id)).cloned();
+        let is_worktree = thread
+            .as_ref()
+            .is_some_and(|t| matches!(t.workspace, Workspace::Worktree { .. }));
+        let go = |cmd: GitCmd| {
+            let app = app.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                app.update(cx, |a, cx| a.run_git(cmd, window, cx));
+            }
+        };
+        let mut menu = menu.min_w(px(260.));
+        let Some(st) = st else {
+            return menu.item(PopupMenuItem::label("Not a git repository"));
+        };
+        let branch = st.branch.clone().unwrap_or_else(|| "detached HEAD".into());
+        menu = menu
+            .item(PopupMenuItem::label(format!(
+                "{}{branch}",
+                if is_worktree { "worktree · " } else { "" }
+            )))
+            .item(PopupMenuItem::label(format!(
+                "{} · {} changed file{}",
+                if st.remote_url.is_none() {
+                    "no remote".to_owned()
+                } else if st.upstream.is_none() {
+                    "not pushed".to_owned()
+                } else {
+                    sync_label(st.ahead, st.behind)
+                },
+                st.dirty_files.len(),
+                if st.dirty_files.len() == 1 { "" } else { "s" }
+            )))
+            .separator();
+        let can_push = st.remote_url.is_some()
+            && st.branch.is_some()
+            && (st.ahead > 0 || st.upstream.is_none());
+        menu = menu
+            .item(
+                PopupMenuItem::new("Commit…")
+                    .icon(icon("git-commit-horizontal"))
+                    .disabled(st.dirty_files.is_empty())
+                    .on_click(go(GitCmd::Commit)),
+            )
+            .item(
+                PopupMenuItem::new("Push")
+                    .icon(icon("upload"))
+                    .disabled(!can_push)
+                    .on_click(go(GitCmd::Push)),
+            )
+            .item(
+                PopupMenuItem::new("Create pull request…")
+                    .icon(icon("git-pull-request-create"))
+                    .disabled(st.branch.is_none() || st.remote_url.is_none())
+                    .on_click(go(GitCmd::PullRequest)),
+            );
+        if is_worktree {
+            menu = menu.separator().item(
+                PopupMenuItem::new("Remove worktree…")
+                    .icon(icon("trash-2"))
+                    .danger()
+                    .on_click(go(GitCmd::RemoveWorktree)),
+            );
+        }
+        menu
     }
 
     fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {

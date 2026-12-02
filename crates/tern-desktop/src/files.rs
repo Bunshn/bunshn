@@ -252,7 +252,9 @@ impl TernApp {
         let tree = div()
             .id("files-tree")
             .flex_none()
-            .w(px(230.))
+            .w(relative(0.32))
+            .min_w(px(150.))
+            .max_w(px(280.))
             .h_full()
             .overflow_y_scroll()
             .border_r_1()
@@ -267,10 +269,13 @@ impl TernApp {
             .child(tree)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.render_file_view(&pal)),
+                    .child(self.render_files_actions(cx))
+                    .child(div().flex_1().min_h_0().child(self.render_file_view(&pal))),
             )
             .into_any_element()
     }
@@ -356,13 +361,10 @@ impl TernApp {
         }
     }
 
-    /// Header actions: the viewed file's path and size, and Reload.
-    pub(crate) fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The viewer's toolbar: the viewed file's path and size, and Reload.
+    fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
+        crate::panel::toolbar(&pal)
             .min_w_0()
             .when_some(self.files.view.as_ref(), |d, v| {
                 d.child(
@@ -384,6 +386,7 @@ impl TernApp {
                     )
                 })
             })
+            .child(div().flex_1())
             .child(
                 Button::new("files-reload")
                     .icon(icon("refresh-cw"))
