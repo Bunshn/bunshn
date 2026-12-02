@@ -217,6 +217,9 @@ pub struct Timeline {
     pub approvals: Vec<Approval>,
     /// The agent's latest plan, if it has sent one.
     pub plan: Option<Vec<PlanEntry>>,
+    /// Where the plan first appeared: after the message with this id (0: before any).
+    /// `None` from servers that did not record it.
+    pub plan_after_message_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

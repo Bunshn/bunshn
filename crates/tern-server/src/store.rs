@@ -144,6 +144,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pr_url", "TEXT"),
     ("threads", "pr_number", "INTEGER"),
     ("threads", "pr_state", "INTEGER"),
+    // Where a plan first appeared (the last message id then).
+    ("plans", "after_message_id", "INTEGER"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -680,21 +682,23 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
-        let plan = self
+        let row = self
             .db
             .query_row(
-                "SELECT entries FROM plans WHERE thread_id = ?1",
+                "SELECT entries, after_message_id FROM plans WHERE thread_id = ?1",
                 [&thread_id.0],
-                |r| r.get::<_, Vec<u8>>(0),
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
             .optional()
-            .map_err(internal)?
-            .and_then(|b| postcard::from_bytes(&b).ok());
+            .map_err(internal)?;
+        let plan_after_message_id = row.as_ref().and_then(|r| r.1);
+        let plan = row.and_then(|(b, _)| postcard::from_bytes(&b).ok());
         Ok(Response::Timeline(Timeline {
             messages,
             tool_calls,
             approvals,
             plan,
+            plan_after_message_id,
         }))
     }
 
@@ -1352,7 +1356,11 @@ fn record(
         }
         Event::PlanUpdated { thread_id, entries } => {
             tx.execute(
-                "INSERT OR REPLACE INTO plans(thread_id, entries) VALUES (?1, ?2)",
+                // The plan keeps the position where it first appeared; later updates replace
+                // only its entries.
+                "INSERT INTO plans(thread_id, entries, after_message_id)
+                 VALUES (?1, ?2, COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0))
+                 ON CONFLICT(thread_id) DO UPDATE SET entries = excluded.entries",
                 params![thread_id.0, postcard::to_stdvec(entries).map_err(internal)?],
             )
             .map_err(internal)?;
@@ -1428,11 +1436,27 @@ mod tests {
             ],
         )
         .unwrap();
+        // A later update replaces the entries but keeps where the plan first appeared.
+        let entries2 = vec![PlanEntry {
+            content: "step".into(),
+            status: PlanStatus::Completed,
+        }];
+        s.emit(
+            &t,
+            None,
+            vec![Event::PlanUpdated {
+                thread_id: t.clone(),
+                entries: entries2.clone(),
+            }],
+        )
+        .unwrap();
         let Response::Timeline(tl) = s.handle(Request::GetTimeline { thread_id: t }).unwrap()
         else {
             panic!("timeline")
         };
-        assert_eq!(tl.plan, Some(entries));
+        assert_eq!(tl.plan, Some(entries2));
+        assert_eq!(tl.plan_after_message_id, Some(0));
+        let _ = entries;
         let c = &tl.tool_calls[0];
         assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
         std::fs::remove_dir_all(dir).ok();

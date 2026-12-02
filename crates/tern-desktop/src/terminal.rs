@@ -540,6 +540,15 @@ impl TernApp {
                 let Some(v) = self.terms.get_mut(&thread_id) else {
                     return;
                 };
+                // A gap means live output was dropped (this client fell behind): attach
+                // again, which replays the scrollback, rather than draw a corrupt screen.
+                if offset > v.end {
+                    self.terms.remove(&thread_id);
+                    if self.selected.as_ref() == Some(&thread_id) {
+                        self.ensure_terminal(cx);
+                    }
+                    return;
+                }
                 let answer = v.feed(offset, &data);
                 self.term_send(thread_id.clone(), answer, cx);
             }

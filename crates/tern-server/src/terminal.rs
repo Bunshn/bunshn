@@ -119,7 +119,8 @@ impl Terminals {
         // Reader: until the pty closes.
         let (store, t, id) = (self.store.clone(), term.clone(), thread_id.clone());
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
+            // 16 KiB chunks: the live-event channel holds up to 1024 of them for slow clients.
+            let mut buf = vec![0u8; 16 * 1024];
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
