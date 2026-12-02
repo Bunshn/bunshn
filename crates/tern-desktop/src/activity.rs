@@ -1,14 +1,11 @@
-//! The right dock's Inspector tabs. Overview holds the thread's facts plus cost per turn;
-//! Activity shows what the agent did, built from the timeline's tool calls; Diff opens the diff
-//! panel in the dock's place.
+//! Activity tab: what the agent did, built from the timeline's tool calls: totals, calls by
+//! tool, a waterfall per turn and the slowest calls.
 
-use gpui_kit::component::tab::TabBar;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
-use tern_protocol::{Role, Thread, Usage};
+use tern_protocol::Role;
 
 use crate::TernApp;
-use crate::settings::InspectorTab;
+use crate::panel::{section, tip};
 use crate::theme::{Palette, palette};
 use crate::timeline::Item;
 
@@ -112,21 +109,6 @@ fn tool_tone(pal: &Palette, name: &str) -> Hsla {
     }
 }
 
-pub(crate) fn section(pal: &Palette, label: &str, body: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.muted_fg)
-                .child(label.to_uppercase()),
-        )
-        .child(body)
-}
-
 fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
     div()
         .flex_1()
@@ -155,184 +137,7 @@ fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
         )
 }
 
-fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-}
-
 impl TernApp {
-    /// Overview / Activity / Diff, in the dock's header.
-    pub(crate) fn render_inspector_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        const TABS: [InspectorTab; 3] = [
-            InspectorTab::Overview,
-            InspectorTab::Activity,
-            InspectorTab::Files,
-        ];
-        let ix = if self.diff.open {
-            TABS.len()
-        } else {
-            TABS.iter()
-                .position(|t| *t == self.settings.inspector_tab)
-                .unwrap_or(0)
-        };
-        TabBar::new("inspector-tabs")
-            .underline()
-            .selected_index(ix)
-            .child("Overview")
-            .child("Activity")
-            .child("Files")
-            .child("Diff")
-            .on_click(cx.listener(|app, ix: &usize, window, cx| {
-                let Some(tab) = TABS.get(*ix).copied() else {
-                    if !app.diff.open {
-                        app.toggle_diff(window, cx);
-                    }
-                    return;
-                };
-                app.settings.inspector_tab = tab;
-                if app.diff.open {
-                    app.toggle_diff(window, cx);
-                }
-                app.files_sync(cx);
-                app.save_settings();
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    /// Back from the diff panel to the Inspector tab it came from.
-    pub(crate) fn close_diff_to_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.details_open = true;
-        if self.diff.open {
-            self.toggle_diff(window, cx);
-        }
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Cost of the thread: the total, tokens, and a column per turn (hover for the turn). Turns
-    /// from before usage was stored fall back to what this session saw.
-    pub(crate) fn render_cost(&self, t: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pal = palette(cx);
-        let per_turn: Vec<(usize, &Usage, bool)> = self
-            .turns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tr)| tr.usage.as_ref().map(|u| (i + 1, u, tr.ok == Some(false))))
-            .collect();
-        let (input, output, total, n) = if per_turn.is_empty() {
-            let (u, n) = self.usage_sum.get(&t.id)?;
-            (u.input_tokens, u.output_tokens, u.cost_usd, *n)
-        } else {
-            per_turn
-                .iter()
-                .fold((0, 0, 0., 0), |(i, o, c, n), (_, u, _)| {
-                    (
-                        i + u.input_tokens,
-                        o + u.output_tokens,
-                        c + u.cost_usd,
-                        n + 1,
-                    )
-                })
-        };
-        let max = per_turn
-            .iter()
-            .map(|(_, u, _)| u.cost_usd)
-            .fold(0., f64::max)
-            .max(1e-9);
-        // The last 32 turns, oldest on the left.
-        let shown = &per_turn[per_turn.len().saturating_sub(32)..];
-        let first = shown.first().map_or(1, |s| s.0);
-        let last = shown.last().map_or(1, |s| s.0);
-        let columns = (!shown.is_empty()).then(|| {
-            div()
-                .flex()
-                .items_end()
-                .gap(px(4.))
-                .h(px(56.))
-                .w_full()
-                .border_b_1()
-                .border_color(pal.border)
-                .children(shown.iter().map(|(n, u, failed)| {
-                    let h = (u.cost_usd / max).clamp(0.04, 1.) as f32;
-                    let text = format!(
-                        "Turn {n} · {} · in {} · out {}",
-                        crate::shell::cost(u.cost_usd),
-                        crate::tokens(u.input_tokens),
-                        crate::tokens(u.output_tokens)
-                    );
-                    // A full-height slot per turn, so cheap turns still have a target to hover.
-                    div()
-                        .id(("cost-bar", *n))
-                        .flex_1()
-                        .max_w(px(16.))
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .rounded_t(px(3.))
-                        .hover(|s| s.bg(pal.muted))
-                        .tooltip(tip(text))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(relative(h))
-                                .rounded_t(px(3.))
-                                .bg(if *failed { pal.error } else { pal.primary }),
-                        )
-                }))
-        });
-        let chart = columns.map(|c| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .pt(px(4.))
-                .child(c)
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_size(px(10.5))
-                        .text_color(pal.muted_fg)
-                        .child(format!("Turn {first}"))
-                        .child(format!("Turn {last}")),
-                )
-        });
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::shell::cost(total)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(pal.muted_fg)
-                            .child(format!("{n} turn{}", if n == 1 { "" } else { "s" })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .text_size(px(12.))
-                    .text_color(pal.muted_fg)
-                    .child(format!("In {}", crate::tokens(input)))
-                    .child(format!("Out {}", crate::tokens(output))),
-            )
-            .children(chart)
-            .children(self.render_context_bar(&t.id, cx));
-        Some(section(&pal, "Cost", body).into_any_element())
-    }
-
     /// What the agent did: totals, calls by tool, a waterfall per turn and the slowest calls.
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);

@@ -14,9 +14,9 @@ use gpui_kit::*;
 use tern_protocol::{DirEntry, DirtyStatus, Request, Response, ThreadId};
 
 use crate::TernApp;
-use crate::settings::InspectorTab;
+use crate::settings::PanelTab;
 use crate::sidebar::icon;
-use crate::theme::{Palette, layout, palette};
+use crate::theme::{Palette, palette};
 
 #[derive(Default)]
 pub(crate) struct FilesState {
@@ -84,16 +84,9 @@ fn size_label(n: u64) -> String {
 }
 
 impl TernApp {
-    /// A file is open in the viewer, which then takes the wide dock.
-    pub(crate) fn viewing_file(&self) -> bool {
-        self.settings.details_open
-            && self.settings.inspector_tab == InspectorTab::Files
-            && self.files.view.is_some()
-    }
-
     /// Load the root of the selected thread's tree when it is not loaded yet.
     pub(crate) fn files_sync(&mut self, cx: &mut Context<Self>) {
-        if self.settings.inspector_tab != InspectorTab::Files || !self.settings.details_open {
+        if self.settings.panel_tab != PanelTab::Files || !self.settings.details_open {
             return;
         }
         if self.files.thread != self.selected {
@@ -256,13 +249,29 @@ impl TernApp {
         };
         let mut rows = Vec::new();
         self.file_rows(&pal, "", root, 0, &mut rows, cx);
-        div()
-            .flex()
-            .flex_col()
+        let tree = div()
+            .id("files-tree")
+            .flex_none()
+            .w(px(230.))
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(pal.border)
             .py_2()
             .px_1()
             .text_size(px(13.))
-            .children(rows)
+            .children(rows);
+        div()
+            .flex()
+            .size_full()
+            .child(tree)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.render_file_view(&pal)),
+            )
             .into_any_element()
     }
 
@@ -347,59 +356,47 @@ impl TernApp {
         }
     }
 
-    /// The viewer: path, size, and the file in a read-only editor.
-    pub(crate) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Header actions: the viewed file's path and size, and Reload.
+    pub(crate) fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let Some(v) = &self.files.view else {
-            return div().into_any_element();
-        };
-        let header = div()
+        div()
             .flex()
             .items_center()
             .gap_2()
-            .flex_none()
-            .h(px(layout::TOPBAR))
-            .px_3()
-            .pr(px(crate::chrome::reserved_right() + 8.))
-            .border_b_1()
-            .border_color(pal.border)
-            .child(
-                Button::new("file-back")
-                    .icon(icon("chevron-left"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Back to files")
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.files.view = None;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(crate::theme::mono())
-                    .text_size(px(13.))
-                    .child(v.path.clone()),
-            )
-            .when(v.size > 0, |d| {
+            .min_w_0()
+            .when_some(self.files.view.as_ref(), |d, v| {
                 d.child(
                     div()
-                        .flex_none()
-                        .text_size(px(12.))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(crate::theme::mono())
+                        .text_size(px(12.5))
                         .text_color(pal.muted_fg)
-                        .child(size_label(v.size)),
+                        .child(v.path.clone()),
                 )
+                .when(v.size > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(pal.muted_fg)
+                            .child(size_label(v.size)),
+                    )
+                })
             })
-            .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .child(
-                Button::new("file-reload")
+                Button::new("files-reload")
                     .icon(icon("refresh-cw"))
                     .ghost()
                     .xsmall()
                     .tooltip("Reload")
                     .on_click(cx.listener(|app, _, window, cx| app.files_refresh(window, cx))),
-            );
+            )
+            .into_any_element()
+    }
+
+    /// The viewed file in a read-only editor, or a hint.
+    fn render_file_view(&self, pal: &Palette) -> AnyElement {
         let note = |text: String| {
             div()
                 .p_4()
@@ -407,6 +404,9 @@ impl TernApp {
                 .text_color(pal.muted_fg)
                 .child(text)
                 .into_any_element()
+        };
+        let Some(v) = &self.files.view else {
+            return note("Pick a file to view it.".into());
         };
         let body: AnyElement = match (&v.editor, &v.error) {
             (_, Some(e)) => note(e.clone()),
@@ -424,8 +424,6 @@ impl TernApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(pal.background)
-            .child(header)
             .when(v.truncated, |d| {
                 d.child(
                     div()

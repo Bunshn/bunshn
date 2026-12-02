@@ -1,16 +1,18 @@
+mod activity;
 mod cards;
 mod children;
 mod chrome;
 mod composer;
+mod context;
 mod diff;
 mod env;
 mod files;
 mod git;
-mod inspector;
 mod keymap;
 mod layout;
 mod net;
 mod palette;
+mod panel;
 mod prefs;
 mod providers;
 mod remote;
@@ -1079,19 +1081,19 @@ impl Render for TernApp {
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
-        let wide = self.diff.open || self.viewing_file();
-        let dock_kind = if wide {
+        let wide = self.settings.panel_tab.wide();
+        let dock_kind = if !self.settings.details_open {
+            None
+        } else if wide {
             Some(layout::Dock {
                 min: 380.,
                 max: 960.,
             })
-        } else if self.settings.details_open {
+        } else {
             Some(layout::Dock {
                 min: 220.,
                 max: 520.,
             })
-        } else {
-            None
         };
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
         let dock_w = match dock_kind {
@@ -1165,12 +1167,7 @@ impl Render for TernApp {
                 .child(self.render_no_thread(cx))
                 .into_any_element(),
         };
-        let details = self.render_details(selected.as_ref(), cx);
-        let diff_panel = if self.diff.open {
-            self.render_diff_panel(cx)
-        } else {
-            self.render_file_view(cx)
-        };
+        let panel = self.render_panel(selected.as_ref(), cx);
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(cx),
@@ -1180,12 +1177,10 @@ impl Render for TernApp {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
                 };
-                let dock = if wide {
-                    "diff"
-                } else if self.settings.details_open {
-                    "details"
-                } else {
-                    "none"
+                let dock = match (self.settings.details_open, wide) {
+                    (false, _) => "none",
+                    (true, true) => "wide",
+                    (true, false) => "narrow",
                 };
                 let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
                 let state = self
@@ -1210,19 +1205,19 @@ impl Render for TernApp {
                         .child(main),
                 );
                 match dock {
-                    "details" => group.child(
+                    "narrow" => group.child(
                         resizable_panel()
                             .size(px(theme::layout::DETAILS))
                             .size_range(range(220., 520.))
                             .fixed()
-                            .child(details),
+                            .child(panel),
                     ),
-                    "diff" => group.child(
+                    "wide" => group.child(
                         resizable_panel()
                             .size(px(theme::layout::DIFF))
                             .size_range(range(380., 960.))
                             .fixed()
-                            .child(diff_panel),
+                            .child(panel),
                     ),
                     _ => group,
                 }

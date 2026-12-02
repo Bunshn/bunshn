@@ -8,14 +8,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{Thread, ThreadOrigin, ThreadStatus, Workspace};
+use tern_protocol::{Thread, ThreadOrigin};
 
 use crate::TernApp;
 use crate::chrome;
-use crate::composer::{mode_label, model_label, provider_label};
 use crate::keymap::{Cmd, hint};
 use crate::net::Status;
-use crate::settings::InspectorTab;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
 
@@ -69,7 +67,7 @@ impl TernApp {
                 .child(text)
         };
         // The rightmost header leaves room for the caption buttons.
-        let rightmost = !self.settings.details_open && !self.diff.open;
+        let rightmost = !self.settings.details_open;
         div()
             .flex()
             .items_center()
@@ -179,9 +177,9 @@ impl TernApp {
                 Button::new("toggle-diff")
                     .icon(icon("diff"))
                     .ghost()
-                    .selected(self.diff.open)
+                    .selected(self.diff_open())
                     .tooltip(format!(
-                        "Toggle diff panel ({})",
+                        "Show diff ({})",
                         hint(Cmd::ToggleDiff).unwrap_or("")
                     ))
                     .on_click(
@@ -194,250 +192,13 @@ impl TernApp {
                     .ghost()
                     .selected(self.settings.details_open)
                     .tooltip(format!(
-                        "Toggle details panel ({})",
+                        "Toggle tool panel ({})",
                         hint(Cmd::ToggleDetails).unwrap_or("")
                     ))
                     .on_click(
                         cx.listener(|app, _, window, cx| app.run(Cmd::ToggleDetails, window, cx)),
                     ),
             )
-            .into_any_element()
-    }
-
-    /// Right dock: provider, workspace, status and usage of the selected thread. Branch and
-    /// "Changes this turn" are left out until the protocol carries git and diff data (M3).
-    pub(crate) fn render_details(
-        &self,
-        thread: Option<&Thread>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let section = |label: &str, body: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.muted_fg)
-                        .child(label.to_uppercase()),
-                )
-                .child(body)
-        };
-        let lead = |glyph: &str, text: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .min_w_0()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(
-                    icon(glyph)
-                        .with_size(Size::Size(px(15.)))
-                        .text_color(pal.muted_fg),
-                )
-                .child(div().min_w_0().truncate().whitespace_nowrap().child(text))
-        };
-        let sub = |text: String| {
-            div()
-                .text_size(px(12.))
-                .text_color(pal.muted_fg)
-                .truncate()
-                .child(text)
-        };
-        let body = thread.map(|t| {
-            let project = self.projects.iter().find(|p| p.id == t.project_id);
-            let (dot, status) = match t.status {
-                ThreadStatus::Idle => (pal.muted_fg, "Idle"),
-                ThreadStatus::Working => (pal.primary, "Working"),
-                ThreadStatus::NeedsYou => (pal.warning_fg, "Needs you"),
-            };
-            let path = project.map_or_else(String::new, |p| {
-                ellipsize_middle(&crate::palette::short_path(&p.path), 30)
-            });
-            let worktree = matches!(t.workspace, Workspace::Worktree { .. });
-            let git = self.git.get(&t.id);
-            let branch_el = self.branch_of(t).map(|b| {
-                let mut row = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .child(
-                        icon(crate::git::branch_glyph(worktree))
-                            .with_size(Size::Size(px(14.)))
-                            .text_color(pal.foreground),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(crate::theme::mono())
-                            .text_size(px(12.))
-                            .child(b),
-                    );
-                if let Some(g) = git
-                    && (g.ahead > 0 || g.behind > 0)
-                {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(pal.muted_fg)
-                            .child(format!("· {}", crate::git::sync_label(g.ahead, g.behind))),
-                    );
-                }
-                if worktree {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .px(px(5.))
-                            .h(px(16.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(pal.input)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.muted_fg)
-                            .child("worktree"),
-                    );
-                }
-                let mut col = div().flex().flex_col().gap(px(4.)).child(row);
-                if let Some(g) = git {
-                    let n = g.dirty_files.len();
-                    col = col.child(sub(if n == 0 {
-                        "Working tree clean".to_owned()
-                    } else {
-                        format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" })
-                    }));
-                }
-                section("Branch", col.into_any_element())
-            });
-            let mut c = div()
-                .flex()
-                .flex_col()
-                .gap(px(18.))
-                .p_4()
-                .child(section(
-                    "Provider",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(lead(
-                            crate::providers::glyph(t.provider),
-                            provider_label(t.provider).to_owned(),
-                        ))
-                        .child(sub(format!(
-                            "{} · {}",
-                            model_label(&t.model),
-                            mode_label(t.permission_mode)
-                        )))
-                        .into_any_element(),
-                ))
-                .child(section(
-                    "Workspace",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(lead("folder-git-2", path))
-                        .child(sub(format!(
-                            "{} · {}",
-                            self.env_of_project(&t.project_id).cfg.describe(),
-                            if worktree {
-                                "git worktree"
-                            } else {
-                                "main checkout"
-                            }
-                        )))
-                        .into_any_element(),
-                ))
-                .children(branch_el)
-                .child(section(
-                    "Status",
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(div().size(px(7.)).rounded_full().bg(dot))
-                        .child(status)
-                        .into_any_element(),
-                ));
-            if let Some(block) = self.render_changes_block(cx) {
-                c = c.child(block);
-            }
-            c.children(self.render_cost(t, cx))
-        });
-        let body: Option<AnyElement> = match self.settings.inspector_tab {
-            InspectorTab::Overview => body.map(IntoElement::into_any_element),
-            InspectorTab::Activity => thread.map(|_| self.render_activity(cx)),
-            InspectorTab::Files => thread.map(|_| self.render_files(cx)),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(pal.background)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .h(px(layout::TOPBAR))
-                    .px_4()
-                    .pr(px(chrome::reserved_right() + 8.))
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Inspector")
-                    .child(chrome::drag_region(div().flex_1().h_full()))
-                    // Under the caption buttons the header toggle closes the panel instead.
-                    .when(chrome::reserved_right() == 0., |d| {
-                        d.child(
-                            Button::new("close-details")
-                                .icon(icon("x"))
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.settings.details_open = false;
-                                    app.save_settings();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .child(self.render_inspector_tabs(cx)),
-            )
-            .child(
-                div()
-                    .id("inspector-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(body),
-            )
-            .when(thread.is_none() && self.draft.is_some(), |d| {
-                d.child(
-                    div()
-                        .p_4()
-                        .text_size(px(13.))
-                        .text_color(pal.muted_fg)
-                        .child("Details appear once the first message is sent."),
-                )
-            })
             .into_any_element()
     }
 
