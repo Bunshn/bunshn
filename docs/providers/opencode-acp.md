@@ -100,3 +100,9 @@ Switching a thread's harness clears the stored session id and records a "Switche
 ## Custom agent setups
 
 Example: OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin, whose config disables the built-in `build` agent. This OpenCode's ACP still offers modes `build` (current) and `plan`, so prompts on the default fail with `-32603 Internal service failure` (opencode.log: `AgentNotFoundError: Agent not found: "build"`) and OpenCode never answers `session/cancel` while stuck. With the agent picker the user selects `plan` and turns work. The plugin's own agents (`orchestrator`, from `opencode debug agents`) are not offered over ACP by this version, so they cannot be picked. `set_config_option mode=orchestrator` answers "mode not found". Stop now works regardless: an agent that has not ended a cancelled turn after 5 s is killed and the turn ends as interrupted.
+
+## Disabled `build` agent (OpenCode 2.0.6)
+
+`opencode acp` starts sessions on `build` and does not load plugin agents (`session/set_mode` to a plugin agent fails with "mode not found"). With `agent.build.disable: true` in the user's config (e.g. oh-my-opencode-slim setups), the session has no agent: OpenCode logs `AgentNotFoundError: Agent not found: "build"` and `session/prompt` never answers. Tern's `OPENCODE_CONFIG_CONTENT` therefore sets `agent.build.disable = false` for its own sessions.
+
+MCP tools from `mcpServers` run without a permission request under the `edit`/`bash` policy Tern sets; only those two ask.

@@ -360,13 +360,16 @@ impl Rig {
     }
 
     async fn next_msg(&mut self) -> ServerMsg {
-        tokio::time::timeout(Duration::from_secs(20), self.rx.recv())
+        tokio::time::timeout(Duration::from_secs(90), self.rx.recv())
             .await
             .expect("timed out waiting for the server")
             .unwrap()
     }
 
     fn absorb(&mut self, msg: ServerMsg) {
+        if std::env::var_os("RIG_DEBUG").is_some() {
+            eprintln!("rig: {msg:?}");
+        }
         match msg {
             ServerMsg::Event { seq, event } => self.events.push((seq, event)),
             ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
@@ -3501,13 +3504,46 @@ async fn agent_tools_spawn_wait_message_and_automate() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs the real claude CLI"]
 async fn real_claude_agent_tools() {
+    real_agent_tools(Provider::ClaudeCode, "haiku").await;
+}
+
+/// The same with real OpenCode (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real opencode CLI"]
+async fn real_opencode_agent_tools() {
+    real_agent_tools(Provider::OpenCode, "opencode-go/glm-5.3-flash").await;
+}
+
+async fn real_agent_tools(provider: Provider, model: &str) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start(&data).await;
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+    })
+    .await
+    .unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    if provider != Provider::ClaudeCode {
+        let r = rig
+            .call(Request::SetThreadProvider {
+                thread_id: rig.thread.clone(),
+                provider,
+                model: Some(model.into()),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
     let r = rig
         .call(Request::SetThreadOptions {
             thread_id: rig.thread.clone(),
-            model: Some("haiku".into()),
+            model: Some(model.into()),
             permission_mode: PermissionMode::Default,
         })
         .await;

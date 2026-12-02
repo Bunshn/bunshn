@@ -70,4 +70,4 @@ Further limits:
 ## Tests
 
 - `agent_tools_spawn_wait_message_and_automate` runs the real shim against the fake Claude.
-- `real_claude_agent_tools` (ignored) has haiku spawn a child, wait on it and report back.
+- `real_claude_agent_tools` and `real_opencode_agent_tools` (ignored) have a real agent (haiku, glm-5.3-flash) spawn a child, wait on it and report back.
