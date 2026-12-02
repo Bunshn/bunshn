@@ -147,7 +147,7 @@ counted.
 | Server alone, no client | – | – | 13.7 / 3.5 MB | 0% |
 | Idle, connected to 2 servers | 103 / 82 MB | 0.6% | 11.5 / 5.9 MB (each ~12) | 0% |
 | Terminal drawer open, idle | 104 / 86 MB | 1.5% | 11.5 / 5.9 MB | 0% |
-| Terminal printing ~8,400 lines/s | 121 / 103 MB | 54% (was 124%) | 22 / 5.5 MB | 45% |
+| Terminal printing ~8,400 lines/s | 124 / 103 MB | 11% (was 124%) | 23 / 5.7 MB | 15% (was 47%) |
 | After an agent turn, terminal open | 119 / 101 MB | 0.7% | 12.7 / 6.4 MB | 0.1% |
 
 Binary sizes: `tern-desktop.exe` 38 MB, `tern-server.exe` 7.7 MB.
@@ -158,11 +158,21 @@ frame. Before the fix the desktop idled at 0.5% with the terminal closed but **7
 core with the terminal drawer open** (each frame re-laid out the terminal grid); after it,
 1.5%. Idle redraws went from ~77 per second to none.
 
-Terminal floods: output is still parsed as it arrives, but redraws it causes are spaced at
-least 33 ms apart (`terminal.rs` `term_redraw`; the first chunk after a quiet spell draws at
-once, so typing has no added delay), and output for a hidden terminal redraws nothing. That
-took a flood from 124% to 54% of a core, and the flood itself ran faster. The rest is the
-whole window re-rendering ~30 times a second; a terminal view of its own would cut it. The
+Terminal floods, three fixes (124% → 54% → 11% of a core on the desktop):
+
+1. Redraws caused by output are spaced at least 33 ms apart (desktop `terminal.rs`
+   `term_redraw`; the first chunk after a quiet spell draws at once), and output for a hidden
+   terminal redraws nothing.
+2. ConPTY hands over output about one line at a time, so a flood was ~10,000 events a second
+   of ~48 bytes. Measured with redraws off, parsing took 1% and applying 4%; the rest was
+   per-event overhead (QUIC frames, waking the UI thread). The server now gathers reads that
+   follow each other within 2 ms (at most 8 ms, up to 16 KiB) into one event (server
+   `terminal.rs` `gather`): ~120 events a second. A keystroke's echo waits at most 2 ms.
+3. The desktop applies every queued network event in one UI-thread pass (`main.rs`).
+
+Profiling showed no single panel dominates a frame (sidebar, timeline, details and the
+terminal grid each cost a few percent), so splitting the terminal into its own cached view is
+not worth it now. The
 desktop's ~100 MB is mostly GPUI (GPU buffers, glyph atlases, fonts); the timeline, sidebar
 and terminal state are small by comparison.
 
