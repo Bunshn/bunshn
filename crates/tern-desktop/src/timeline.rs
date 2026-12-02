@@ -293,7 +293,7 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .px(px(12.))
         .py(px(8.))
         .font_family(theme::mono())
-        .text_size(px(13.));
+        .text_size(px(crate::theme::text::MD));
     TextViewStyle::default()
         .paragraph_gap(rems(0.6))
         .heading_font_size(|level, base| match level {
@@ -309,7 +309,7 @@ fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextV
     let inline = StyleRefinement::default()
         .bg(pal.code_bg)
         .font_family(theme::mono())
-        .text_size(px(12.5));
+        .text_size(px(crate::theme::text::SM));
     TextView::markdown(id, text.to_owned())
         .style(md_style(pal))
         .inline_code_style(inline)
@@ -320,7 +320,7 @@ fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextV
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(11.))
+                .text_size(px(crate::theme::text::XS))
                 .text_color(pal.muted_fg)
                 .children(cb.lang().filter(|l| !l.is_empty()).map(|l| div().child(l)))
                 .child(
@@ -336,7 +336,7 @@ fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextV
 pub(crate) fn hover_time(at: i64, group: SharedString, pal: &theme::Palette) -> Div {
     div()
         .h(px(16.))
-        .text_size(px(11.5))
+        .text_size(px(crate::theme::text::XS))
         .text_color(pal.muted_fg)
         .opacity(0.)
         .group_hover(group, |s| s.opacity(1.))
@@ -429,7 +429,7 @@ impl TernApp {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .text_color(pal.muted_fg)
                             .child(icon("list-tree").with_size(px(13.)))
                             .child(head.to_owned()),
@@ -447,7 +447,7 @@ impl TernApp {
                 } => div()
                     .flex()
                     .justify_center()
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(text.clone())
                     .into_any_element(),
@@ -499,7 +499,7 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
                     .child(crate::sidebar::spinner(&pal, 14.))
                     .child(format!("Working for {}", crate::cards::fmt_secs(secs)))
@@ -517,9 +517,9 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .text_color(pal.error_fg)
-                    .child(icon("circle-x").with_size(Size::Size(px(14.))))
+                    .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
                     .child(text)
                     .into_any_element(),
             );
@@ -568,18 +568,18 @@ impl TernApp {
             .items_center()
             .gap(px(8.))
             .text_color(pal.muted_fg)
-            .child(icon("message-square").with_size(Size::Size(px(28.))))
+            .child(icon("message-square").with_size(Size::Size(px(crate::theme::glyph::XL))))
             .child(
                 div()
                     .mt(px(6.))
-                    .text_size(px(16.))
+                    .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.foreground)
                     .child("No thread selected"),
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .child("Pick one from the sidebar, or press Ctrl+N to start a new thread."),
             )
             .into_any_element()
@@ -611,7 +611,7 @@ impl TernApp {
                         .border_color(pal.border)
                         .bg(pal.card)
                         .font_family(theme::mono())
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .child(k),
                 )
                 .child(what)
@@ -626,13 +626,13 @@ impl TernApp {
             .text_color(pal.muted_fg)
             .child(
                 icon("sparkles")
-                    .with_size(Size::Size(px(28.)))
+                    .with_size(Size::Size(px(crate::theme::glyph::XL)))
                     .text_color(pal.primary),
             )
             .child(
                 div()
                     .mt(px(6.))
-                    .text_size(px(18.))
+                    .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.foreground)
                     .child(if project.is_empty() {
@@ -643,7 +643,7 @@ impl TernApp {
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .child("Describe a task, or mention files with @."),
             )
             .child(
@@ -652,7 +652,7 @@ impl TernApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .child(key("Ctrl+N", "New thread"))
                     .child(key("Enter", "Send, Shift+Enter for a new line"))
                     .child(key("Ctrl+K", "Command palette")),

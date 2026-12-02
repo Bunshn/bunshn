@@ -445,7 +445,7 @@ impl TernApp {
                 .text_color(pal.muted_fg)
                 .child(
                     icon(glyph)
-                        .with_size(Size::Size(px(14.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.muted_fg),
                 )
                 .child(
@@ -666,7 +666,7 @@ impl TernApp {
             .flex()
             .items_center()
             .gap(px(2.))
-            .text_size(px(12.))
+            .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .child(ghost(
                 if view.worktree || self.ws.new_worktree {
@@ -696,7 +696,7 @@ impl TernApp {
                         .px(px(6.))
                         .child(
                             icon(crate::git::branch_glyph(view.worktree))
-                                .with_size(Size::Size(px(13.))),
+                                .with_size(Size::Size(px(crate::theme::glyph::MD))),
                         )
                         .child(div().min_w_0().truncate().child(b)),
                 )

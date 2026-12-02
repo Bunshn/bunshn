@@ -22,18 +22,18 @@ impl TernApp {
                 .items_center()
                 .gap(px(8.))
                 .min_w_0()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .font_weight(FontWeight::MEDIUM)
                 .child(
                     icon(glyph)
-                        .with_size(Size::Size(px(15.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.muted_fg),
                 )
                 .child(div().min_w_0().truncate().whitespace_nowrap().child(text))
         };
         let sub = |text: String| {
             div()
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .truncate()
                 .child(text)
@@ -57,7 +57,7 @@ impl TernApp {
                 .min_w_0()
                 .child(
                     icon(crate::git::branch_glyph(worktree))
-                        .with_size(Size::Size(px(14.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.foreground),
                 )
                 .child(
@@ -65,7 +65,7 @@ impl TernApp {
                         .min_w_0()
                         .truncate()
                         .font_family(crate::theme::mono())
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .child(b),
                 );
             if let Some(g) = git
@@ -74,7 +74,7 @@ impl TernApp {
                 row = row.child(
                     div()
                         .flex_none()
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
                         .child(format!("· {}", crate::git::sync_label(g.ahead, g.behind))),
                 );
@@ -90,7 +90,7 @@ impl TernApp {
                         .rounded(px(3.))
                         .border_1()
                         .border_color(pal.input)
-                        .text_size(px(10.5))
+                        .text_size(px(crate::theme::text::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.muted_fg)
                         .child("worktree"),
@@ -157,7 +157,7 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .font_weight(FontWeight::MEDIUM)
                     .child(div().size(px(7.)).rounded_full().bg(dot))
                     .child(status)
@@ -251,7 +251,7 @@ impl TernApp {
                     div()
                         .flex()
                         .justify_between()
-                        .text_size(px(10.5))
+                        .text_size(px(crate::theme::text::XS))
                         .text_color(pal.muted_fg)
                         .child(format!("Turn {first}"))
                         .child(format!("Turn {last}")),
@@ -268,13 +268,13 @@ impl TernApp {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(crate::theme::text::XL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(crate::shell::cost(total)),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .text_color(pal.muted_fg)
                             .child(format!("{n} turn{}", if n == 1 { "" } else { "s" })),
                     ),
@@ -283,7 +283,7 @@ impl TernApp {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(format!("In {}", crate::tokens(input)))
                     .child(format!("Out {}", crate::tokens(output))),

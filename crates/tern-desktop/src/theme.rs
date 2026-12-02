@@ -35,6 +35,30 @@ pub mod size {
 }
 
 /// Layout scale (px).
+/// Text sizes: every UI text size is one of these (code views and the terminal have their own).
+pub mod text {
+    /// Section labels, tags, badges, counts.
+    pub const XS: f32 = 11.;
+    /// Secondary text and metadata.
+    pub const SM: f32 = 12.;
+    /// Panel, list and menu body.
+    pub const MD: f32 = 13.;
+    /// Titles and primary rows.
+    pub const LG: f32 = 14.;
+    /// Headline figures and empty-state or page headings.
+    pub const XL: f32 = 18.;
+}
+
+/// Icon sizes.
+pub mod glyph {
+    /// Inline with `text::XS` / `text::SM`.
+    pub const SM: f32 = 12.;
+    /// Inline with body and title text.
+    pub const MD: f32 = 14.;
+    /// Empty states.
+    pub const XL: f32 = 28.;
+}
+
 pub mod layout {
     pub const SIDEBAR: f32 = 256.;
     pub const TOPBAR: f32 = 52.;

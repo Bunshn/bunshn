@@ -234,7 +234,7 @@ impl TernApp {
         if let Some(e) = &self.files.error {
             return div()
                 .p_4()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.error_fg)
                 .child(e.clone())
                 .into_any_element();
@@ -242,7 +242,7 @@ impl TernApp {
         let Some(root) = self.files.dirs.get("") else {
             return div()
                 .p_4()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.muted_fg)
                 .child("Loading…")
                 .into_any_element();
@@ -261,7 +261,7 @@ impl TernApp {
             .border_color(pal.border)
             .py_2()
             .px_1()
-            .text_size(px(13.))
+            .text_size(px(crate::theme::text::MD))
             .children(rows);
         div()
             .flex()
@@ -326,13 +326,13 @@ impl TernApp {
                             } else {
                                 "chevron-right"
                             })
-                            .with_size(Size::Size(px(12.)))
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
                             .text_color(pal.muted_fg),
                         )
                     }))
                     .child(
                         icon(glyph)
-                            .with_size(Size::Size(px(14.)))
+                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
                             .text_color(if is_dir { pal.info } else { pal.muted_fg }),
                     )
                     .child(
@@ -372,7 +372,7 @@ impl TernApp {
                         .min_w_0()
                         .truncate()
                         .font_family(crate::theme::mono())
-                        .text_size(px(12.5))
+                        .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
                         .child(v.path.clone()),
                 )
@@ -380,7 +380,7 @@ impl TernApp {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .text_color(pal.muted_fg)
                             .child(size_label(v.size)),
                     )
@@ -391,7 +391,7 @@ impl TernApp {
                 Button::new("files-reload")
                     .icon(icon("refresh-cw"))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .tooltip("Reload")
                     .on_click(cx.listener(|app, _, window, cx| app.files_refresh(window, cx))),
             )
@@ -403,7 +403,7 @@ impl TernApp {
         let note = |text: String| {
             div()
                 .p_4()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.muted_fg)
                 .child(text)
                 .into_any_element()
@@ -417,7 +417,7 @@ impl TernApp {
                 .flex_1()
                 .min_h_0()
                 .font_family(crate::theme::mono())
-                .text_size(px(12.5))
+                .text_size(px(crate::theme::text::SM))
                 .child(Editor::new(ed).readonly(true).bordered(false).h_full())
                 .into_any_element(),
             (None, None) if v.binary => note("Binary file, not shown.".into()),
@@ -432,7 +432,7 @@ impl TernApp {
                     div()
                         .px_4()
                         .py_1()
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .bg(pal.muted)
                         .text_color(pal.warning_fg)
                         .child("Large file: showing the first 1 MB."),

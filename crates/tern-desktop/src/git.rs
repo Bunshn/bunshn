@@ -616,7 +616,7 @@ impl Render for CommitView {
                     div()
                         .w(px(14.))
                         .flex_none()
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.muted_fg)
                         .child(status_letter(f.status)),
@@ -625,7 +625,7 @@ impl Render for CommitView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_size(px(crate::theme::text::SM))
                         .child(f.path.clone()),
                 )
         });
@@ -648,7 +648,7 @@ impl Render for CommitView {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(format!("{picked} of {} files", self.files.len())),
             )
@@ -666,7 +666,12 @@ impl Render for CommitView {
                     .children(files),
             )
             .when_some(self.error.clone(), |d, e| {
-                d.child(div().text_size(px(12.)).text_color(pal.error_fg).child(e))
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
             })
             .child(
                 div()
@@ -805,7 +810,7 @@ impl Render for PrView {
         let busy = self.busy;
         let label = |t: &'static str| {
             div()
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -830,7 +835,12 @@ impl Render for PrView {
                     })),
             )
             .when_some(self.error.clone(), |d, e| {
-                d.child(div().text_size(px(12.)).text_color(pal.error_fg).child(e))
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
             })
             .child(
                 div()
@@ -914,7 +924,7 @@ impl Render for RemoveView {
             .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
                     .child("The thread returns to the project's main checkout."),
             )
@@ -939,15 +949,20 @@ impl Render for RemoveView {
                     })),
             )
             .when_some(self.error.clone(), |d, e| {
-                d.child(div().text_size(px(12.)).text_color(pal.error_fg).child(e))
-                    .when(dirty && !self.force, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(pal.muted_fg)
-                                .child("Tick Force to remove it anyway."),
-                        )
-                    })
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
+                .when(dirty && !self.force, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(crate::theme::text::SM))
+                            .text_color(pal.muted_fg)
+                            .child("Tick Force to remove it anyway."),
+                    )
+                })
             })
             .child(
                 div()

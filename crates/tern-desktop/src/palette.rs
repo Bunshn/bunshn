@@ -125,7 +125,7 @@ fn kbd_box(pal: &Palette, text: &str) -> Div {
         .rounded(px(4.))
         .border_1()
         .border_color(pal.input)
-        .text_size(px(11.))
+        .text_size(px(crate::theme::text::XS))
         .text_color(pal.muted_fg)
         .child(text.to_owned())
 }
@@ -150,7 +150,7 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
         .h(px(28.))
         .child(
             icon(r.glyph)
-                .with_size(gpui_kit::component::Size::Size(px(15.)))
+                .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD)))
                 .text_color(pal.muted_fg),
         )
         .child(
@@ -159,7 +159,7 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
                 .flex_none()
                 .max_w(px(360.))
                 .overflow_hidden()
-                .text_size(px(14.))
+                .text_size(px(crate::theme::text::LG))
                 .children(runs.into_iter().map(move |(s, hit)| {
                     div()
                         .flex_none()
@@ -176,7 +176,7 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(s),
             )
@@ -186,7 +186,7 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
             Right::None => div().into_any_element(),
             Right::Text(t) => div()
                 .flex_none()
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(t.clone())
                 .into_any_element(),
@@ -605,7 +605,7 @@ impl TernApp {
                     .py_6()
                     .flex()
                     .justify_center()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .child("No results")
             })
             .footer(move |_, _, cx| {
@@ -626,7 +626,7 @@ impl TernApp {
                     .px_3()
                     .border_t_1()
                     .border_color(pal.border)
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(item("↑↓", "navigate"))
                     .child(item("↵", "open"))

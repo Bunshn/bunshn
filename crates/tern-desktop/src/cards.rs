@@ -252,7 +252,7 @@ fn lines_block(
         .flex_col()
         .text_color(color)
         .font_family(theme::mono())
-        .text_size(px(12.))
+        .text_size(px(crate::theme::text::SM))
         .line_height(px(17.))
         .children(all[..shown].iter().map(|l| {
             div()
@@ -313,7 +313,7 @@ impl TernApp {
             .gap(px(6.))
             .h(px(22.))
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.tl.group_open.insert(key.clone(), !open);
@@ -390,7 +390,7 @@ impl TernApp {
             .rounded(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(pal.accent.opacity(0.4)))
-            .text_size(px(12.))
+            .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .on_click(cx.listener(move |app, _, _, cx| {
                 if let Some(Item::Tool(t)) = app.tl.items.get_mut(ix) {
@@ -442,7 +442,7 @@ impl TernApp {
                         .rounded(px(4.))
                         .bg(pal.error_fg.opacity(0.16))
                         .text_color(pal.error_fg)
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .child(format!("exit {c}")),
                 )
             })
@@ -523,7 +523,7 @@ impl TernApp {
                             .gap(px(4.))
                             .h(px(22.))
                             .cursor_pointer()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.primary)
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -564,7 +564,7 @@ impl TernApp {
                 .gap(px(6.))
                 .h(px(24.))
                 .px(px(2.))
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(glyph(name, 14., color))
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
@@ -600,7 +600,7 @@ impl TernApp {
             .px(px(7.))
             .rounded_full()
             .bg(pal.warning_fg.opacity(0.16))
-            .text_size(px(11.))
+            .text_size(px(crate::theme::text::XS))
             .font_weight(FontWeight::MEDIUM)
             .text_color(pal.warning_fg)
             .child(div().size(px(5.)).rounded_full().bg(pal.warning_fg))
@@ -628,7 +628,7 @@ impl TernApp {
                         .items_center()
                         .gap(px(6.))
                         .h(px(18.))
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .child(glyph("file-code", 13., pal.muted_fg))
                         .child(mono(shorten(path, &root), 12.).min_w_0().truncate())
                         .when(!old.is_empty() || !new.is_empty(), |r| {
@@ -667,7 +667,7 @@ impl TernApp {
                     .items_center()
                     .gap(px(6.))
                     .h(px(18.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(glyph("folder", 13., pal.muted_fg))
                     .child("in")
@@ -682,7 +682,7 @@ impl TernApp {
                 .rounded(px(4.))
                 .bg(bg)
                 .text_color(fg)
-                .text_size(px(10.5))
+                .text_size(px(crate::theme::text::XS))
                 .child(label)
         };
         let id = a.id.clone();
@@ -744,7 +744,7 @@ impl TernApp {
                     .child(tile)
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(crate::theme::text::LG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
@@ -796,7 +796,7 @@ impl TernApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.5))
+                        .text_size(px(crate::theme::text::MD))
                         .map(|d| match e.status {
                             PlanStatus::Completed => d.text_color(pal.muted_fg).line_through(),
                             PlanStatus::InProgress => d.font_weight(FontWeight::MEDIUM),
@@ -815,7 +815,7 @@ impl TernApp {
                             .rounded(px(5.))
                             .bg(pal.primary.opacity(0.16))
                             .text_color(pal.primary)
-                            .text_size(px(11.))
+                            .text_size(px(crate::theme::text::XS))
                             .font_weight(FontWeight::MEDIUM)
                             .child("In progress"),
                     )
@@ -840,14 +840,14 @@ impl TernApp {
                     .child(glyph("list-checks", 15., pal.muted_fg))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(px(crate::theme::text::LG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Plan"),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.muted_fg)
                             .child(format!("{done} of {}", plan.len())),
@@ -951,7 +951,7 @@ fn diff_preview(old: &str, new: &str, pal: &Palette) -> Div {
             .min_h(px(19.))
             .when_some(tint, |d, t| d.bg(t.opacity(0.14)))
             .font_family(theme::mono())
-            .text_size(px(12.5))
+            .text_size(px(crate::theme::text::SM))
             .line_height(px(19.))
             .child(div().flex_none().w(px(10.)).text_color(fg).child(marker))
             .child(div().min_w_0().child(text.to_owned()))

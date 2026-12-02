@@ -464,12 +464,12 @@ impl TernApp {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(3.))
+                .gap(px(2.))
                 .h(px(22.))
-                .px(px(4.))
+                .px(px(3.))
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(px(10.))
+                .text_size(px(crate::theme::text::XS))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -488,10 +488,10 @@ impl TernApp {
         // An animated spinner redraws the whole window every frame, so it only spins while a
         // thread is actually working.
         let spin = if counts(Filter::Working) > 0 {
-            spinner(&pal, 11.)
+            spinner(&pal, crate::theme::glyph::SM)
         } else {
             icon("loader-circle")
-                .with_size(Size::Size(px(11.)))
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg)
                 .into_any_element()
         };
@@ -503,7 +503,6 @@ impl TernApp {
         let new_thread = Button::new("new-thread")
             .icon(icon("square-pen"))
             .ghost()
-            .small()
             .tooltip(format!(
                 "New thread ({})",
                 hint(Cmd::NewThread).unwrap_or("")
@@ -512,7 +511,6 @@ impl TernApp {
         let search = Button::new("search")
             .icon(icon("search"))
             .ghost()
-            .small()
             .selected(self.searching)
             .tooltip("Search threads")
             .on_click(cx.listener(|app, _, window, cx| {
@@ -536,7 +534,7 @@ impl TernApp {
             .child(monogram("T", 20., pal.primary))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(px(crate::theme::text::LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Tern"),
             )
@@ -676,7 +674,7 @@ impl TernApp {
                 } else {
                     "chevron-right"
                 })
-                .with_size(Size::Size(px(12.)))
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg),
             )
             .child(monogram(&letter, 16., tone))
@@ -708,7 +706,7 @@ impl TernApp {
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(count.to_string()),
             )
@@ -776,7 +774,7 @@ impl TernApp {
                 (Some(ThreadOrigin::Agent), true) => "bot",
                 _ => crate::providers::glyph(t.provider),
             })
-            .with_size(Size::Size(px(12.)))
+            .with_size(Size::Size(px(crate::theme::glyph::SM)))
             .text_color(pal.muted_fg)
             .into_any_element(),
         };
@@ -825,7 +823,7 @@ impl TernApp {
             .when(t.is_default && !names_project(t), |d| {
                 d.child(
                     icon("pin")
-                        .with_size(Size::Size(px(11.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
                         .text_color(pal.muted_fg),
                 )
             })
@@ -838,7 +836,7 @@ impl TernApp {
                         .px(px(5.))
                         .rounded_full()
                         .bg(if selected { pal.input } else { pal.accent })
-                        .text_size(px(10.5))
+                        .text_size(px(crate::theme::text::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.muted_fg)
                         .flex()
@@ -857,7 +855,7 @@ impl TernApp {
                             } else {
                                 "chevron-down"
                             })
-                            .with_size(Size::Size(px(12.)))
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
                             .text_color(pal.muted_fg),
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -876,14 +874,14 @@ impl TernApp {
                         .min_w(px(24.))
                         .flex()
                         .justify_end()
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .text_color(pal.muted_fg)
                         .child(rel_time(t.updated_at)),
                 )
             });
         let small = |name: &str| {
             icon(name)
-                .with_size(Size::Size(px(11.)))
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg)
         };
         // Width left for the branch and PR badge after the fixed parts of the line.
@@ -917,7 +915,11 @@ impl TernApp {
                 .cursor_pointer()
                 .text_color(col)
                 .font_weight(FontWeight::MEDIUM)
-                .child(icon(glyph).with_size(Size::Size(px(11.))).text_color(col))
+                .child(
+                    icon(glyph)
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                        .text_color(col),
+                )
                 .when_some(pr.number.filter(|_| show_n), |d, n| {
                     d.child(format!("#{n}"))
                 })
@@ -933,7 +935,7 @@ impl TernApp {
             .h(px(16.))
             .pl(px(20.))
             .overflow_hidden()
-            .text_size(px(11.))
+            .text_size(px(crate::theme::text::XS))
             .text_color(pal.muted_fg)
             .when(show_project_chip(t), |d| {
                 d.child(tag_icon(
@@ -1056,7 +1058,7 @@ fn tag(pal: &Palette, text: &str) -> Div {
         .rounded(px(3.))
         .border_1()
         .border_color(pal.input)
-        .text_size(px(10.))
+        .text_size(px(crate::theme::text::XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(pal.muted_fg)
         .child(text.to_owned())
@@ -1076,13 +1078,13 @@ fn tag_icon(pal: &Palette, text: &str, glyph: Option<&str>) -> Div {
         .border_1()
         .border_color(pal.input)
         .bg(pal.muted)
-        .text_size(px(10.))
+        .text_size(px(crate::theme::text::XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(pal.muted_fg);
     if let Some(g) = glyph {
         d = d.child(
             icon(g)
-                .with_size(Size::Size(px(9.)))
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg),
         );
     }
@@ -1096,7 +1098,7 @@ fn label_row(pal: &Palette, text: &str, dot: Option<Hsla>, count: usize) -> AnyE
         .gap(px(6.))
         .h(px(24.))
         .px_2()
-        .text_size(px(11.))
+        .text_size(px(crate::theme::text::XS))
         .text_color(pal.muted_fg)
         .when_some(dot, |d, c| d.child(div().size(px(6.)).rounded_full().bg(c)))
         .child(div().font_weight(FontWeight::MEDIUM).child(text.to_owned()))
@@ -1138,7 +1140,7 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
         .gap(px(6.))
         .h(px(26.))
         .px_2()
-        .text_size(px(12.))
+        .text_size(px(crate::theme::text::SM))
         .child(div().size(px(7.)).rounded_full().bg(dot))
         .child(
             div()
@@ -1148,12 +1150,12 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
         .child(div().flex_1())
         .child(
             icon(env.cfg.icon())
-                .with_size(Size::Size(px(12.)))
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(crate::theme::text::XS))
                 .text_color(pal.muted_fg)
                 .child(count.to_string()),
         )
@@ -1181,7 +1183,7 @@ fn menu_row(
         .hover(move |s| s.bg(hover))
         .child(
             icon(glyph)
-                .with_size(Size::Size(px(14.)))
+                .with_size(Size::Size(px(crate::theme::glyph::MD)))
                 .text_color(pal.muted_fg),
         )
         .child(text)
@@ -1196,7 +1198,7 @@ fn menu_row(
                     .rounded(px(4.))
                     .border_1()
                     .border_color(pal.input)
-                    .text_size(px(11.))
+                    .text_size(px(crate::theme::text::XS))
                     .text_color(pal.muted_fg)
                     .child(h),
             )

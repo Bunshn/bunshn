@@ -218,7 +218,7 @@ impl TernApp {
                         .bg(pal.muted)
                         .child(
                             icon(e.cfg.icon())
-                                .with_size(Size::Size(px(15.)))
+                                .with_size(Size::Size(px(crate::theme::glyph::MD)))
                                 .text_color(pal.foreground),
                         ),
                 )
@@ -243,7 +243,7 @@ impl TernApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .text_size(px(12.))
+                                .text_size(px(crate::theme::text::SM))
                                 .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
                                 .child(div().truncate().font_family(theme::mono()).child(state)),
                         ),
@@ -261,14 +261,14 @@ impl TernApp {
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .when(on, |d| d.bg(pal.primary).text_color(pal.background))
                         .when(!on, |d| d.border_1().border_color(pal.border))
                         .child(n),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .when(on, |d| d.text_color(pal.foreground))
                         .child(label),
                 )
@@ -288,7 +288,7 @@ impl TernApp {
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(crate::theme::text::XL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.foreground)
                             .child(if any_up {
@@ -297,11 +297,15 @@ impl TernApp {
                                 "Connect to an environment"
                             }),
                     )
-                    .child(div().text_size(px(13.)).child(if any_up {
-                        "Pick a folder on a connected machine; its agents run there."
-                    } else {
-                        "Choose where Tern runs your coding agents."
-                    }))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::text::MD))
+                            .child(if any_up {
+                                "Pick a folder on a connected machine; its agents run there."
+                            } else {
+                                "Choose where Tern runs your coding agents."
+                            }),
+                    )
                     .children(rows)
                     .child(
                         div()
@@ -624,7 +628,7 @@ impl Render for AddEnvView {
         let busy = matches!(self.check, Check::Busy);
         let label = |t: &'static str| {
             div()
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
                 .child(t)
@@ -637,10 +641,10 @@ impl Render for AddEnvView {
                 .p(px(10.))
                 .rounded(px(8.))
                 .bg(bg)
-                .text_size(px(12.5))
+                .text_size(px(crate::theme::text::SM))
                 .child(
                     icon(ic)
-                        .with_size(Size::Size(px(14.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(fg)
                         .mt(px(1.)),
                 )
@@ -668,7 +672,7 @@ impl Render for AddEnvView {
             }));
         let mut body = div().flex().flex_col().gap(px(8.)).child(
             div()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.muted_fg)
                 .child("Connect to a tern-server, or start one over SSH."),
         );
@@ -679,7 +683,9 @@ impl Render for AddEnvView {
                     .child(label("Address"))
                     .child(
                         Input::new(&self.addr)
-                            .prefix(icon("server").with_size(Size::Size(px(14.))))
+                            .prefix(
+                                icon("server").with_size(Size::Size(px(crate::theme::glyph::MD))),
+                            )
                             .disabled(busy),
                     )
                     .child(label("Pairing token"))
@@ -690,7 +696,10 @@ impl Render for AddEnvView {
                             .child(
                                 div().flex_1().child(
                                     Input::new(&self.token)
-                                        .prefix(icon("key-round").with_size(Size::Size(px(14.))))
+                                        .prefix(
+                                            icon("key-round")
+                                                .with_size(Size::Size(px(crate::theme::glyph::MD))),
+                                        )
                                         .disabled(busy),
                                 ),
                             )
@@ -717,7 +726,7 @@ impl Render for AddEnvView {
                             .border_color(pal.border)
                             .child(
                                 icon("shield-check")
-                                    .with_size(Size::Size(px(16.)))
+                                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
                                     .text_color(pal.success_fg),
                             )
                             .child(
@@ -728,21 +737,24 @@ impl Render for AddEnvView {
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(px(crate::theme::text::SM))
                                             .font_weight(FontWeight::MEDIUM)
                                             .child("Server certificate"),
                                     )
                                     .child(
                                         div()
                                             .font_family(theme::mono())
-                                            .text_size(px(11.5))
+                                            .text_size(px(crate::theme::text::XS))
                                             .child(env::full_fingerprint(fp)),
                                     )
                                     .child(
-                                        div().text_size(px(12.)).text_color(pal.muted_fg).child(
-                                            "Check this matches \"tern-server pair\" on the \
+                                        div()
+                                            .text_size(px(crate::theme::text::SM))
+                                            .text_color(pal.muted_fg)
+                                            .child(
+                                                "Check this matches \"tern-server pair\" on the \
                                                  server before trusting it.",
-                                        ),
+                                            ),
                                     ),
                             ),
                     );
@@ -751,7 +763,7 @@ impl Render for AddEnvView {
             Tab::Ssh => {
                 body = body.child(label("Host")).child(
                     Input::new(&self.host)
-                        .prefix(icon("terminal").with_size(Size::Size(px(14.))))
+                        .prefix(icon("terminal").with_size(Size::Size(px(crate::theme::glyph::MD))))
                         .disabled(busy),
                 );
                 if !self.ssh_hosts.is_empty() {
@@ -774,7 +786,7 @@ impl Render for AddEnvView {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(crate::theme::text::SM))
                                     .text_color(pal.muted_fg)
                                     .child("From ~/.ssh/config:"),
                             )

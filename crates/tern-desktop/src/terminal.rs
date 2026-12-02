@@ -836,9 +836,12 @@ impl TernApp {
             .px_3()
             .border_b_1()
             .border_color(pal.border)
-            .text_size(px(12.))
+            .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
-            .child(icon("terminal").with_size(gpui_kit::component::Size::Size(px(13.))))
+            .child(
+                icon("terminal")
+                    .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
+            )
             .child(div().text_color(pal.foreground).child("Terminal"))
             .child(
                 div()

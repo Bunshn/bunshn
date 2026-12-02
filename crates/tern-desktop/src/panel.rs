@@ -41,7 +41,7 @@ pub(crate) fn section(pal: &Palette, label: &str, body: impl IntoElement) -> Div
         .gap(px(8.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(crate::theme::text::XS))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
                 .child(label.to_uppercase()),
@@ -94,7 +94,6 @@ impl TernApp {
         Button::new("toggle-details")
             .icon(icon("panel-right"))
             .ghost()
-            .when(open, |b| b.xsmall())
             .selected(open)
             .tooltip(format!(
                 "{} tool panel ({})",
@@ -118,7 +117,6 @@ impl TernApp {
         Button::new("tools-menu")
             .icon(icon("plus"))
             .ghost()
-            .when(self.settings.details_open, |b| b.xsmall())
             .disabled(off)
             .tooltip("Tools")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
@@ -210,12 +208,15 @@ impl TernApp {
                 .px(px(if compact { 10. } else { 8. }))
                 .border_b_2()
                 .border_color(if on { pal.primary } else { transparent_black() })
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on { pal.foreground } else { pal.muted_fg })
                 .cursor_pointer()
                 .hover(|s| s.text_color(pal.foreground))
-                .child(icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(14.))))
+                .child(
+                    icon(t.glyph())
+                        .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
+                )
                 // A narrow panel shows icons only, so the strip clears the caption buttons.
                 .when(!compact, |d| d.child(t.label()))
                 .when(compact, |d| d.tooltip(tip(t.label().to_owned())))
@@ -224,7 +225,7 @@ impl TernApp {
         let body: AnyElement = match thread {
             None => div()
                 .p_4()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.muted_fg)
                 .child(if self.draft.is_some() {
                     "Tools appear once the first message is sent."
@@ -285,7 +286,6 @@ impl TernApp {
                                 Button::new("max-panel")
                                     .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
                                     .ghost()
-                                    .xsmall()
                                     .selected(max)
                                     .tooltip(if max {
                                         "Restore panel"
