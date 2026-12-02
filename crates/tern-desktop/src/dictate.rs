@@ -1,0 +1,384 @@
+//! Dictation into the composer: the microphone button (and Ctrl+Shift+Space) records, a
+//! second press transcribes locally with Parakeet (`tern-dictate`) and inserts the text at
+//! the cursor. The first press without the weights downloads them with the system `curl`.
+//! The model loads while recording and is dropped after `UNLOAD_AFTER` idle (it is ~0.7 GB).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::*;
+use tern_dictate::{MODEL_BYTES, MODEL_FILE, MODEL_URL, Model, mic::Recorder};
+use tern_protocol::{Request, Response};
+
+use crate::{TernApp, sidebar::icon};
+
+const UNLOAD_AFTER: Duration = Duration::from_secs(300);
+
+type Cache = Arc<Mutex<Option<Arc<Model>>>>;
+
+#[derive(Default)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Recording {
+        rec: Recorder,
+        since: Instant,
+    },
+    Transcribing,
+    /// A harness is rewriting the transcript (see `settings::DictationMode`).
+    Polishing,
+    Downloading {
+        child: std::process::Child,
+        part: PathBuf,
+    },
+}
+
+#[derive(Default)]
+pub struct Dictation {
+    pub phase: Phase,
+    cache: Cache,
+    last_used: Option<Instant>,
+}
+
+/// The weights path: `TERN_DICTATE_MODEL`, else `<data>/models/<file>`.
+fn model_path(data_dir: &std::path::Path) -> PathBuf {
+    std::env::var_os("TERN_DICTATE_MODEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("models").join(MODEL_FILE))
+}
+
+/// The speech model is on disk.
+pub fn model_ready(data_dir: &std::path::Path) -> bool {
+    model_path(data_dir).exists()
+}
+
+/// The cached model, loading it first if needed.
+fn get(cache: &Cache, path: &std::path::Path) -> Result<Arc<Model>, String> {
+    let mut g = cache.lock().map_err(|_| "model lock poisoned".to_owned())?;
+    if let Some(m) = g.as_ref() {
+        return Ok(m.clone());
+    }
+    let m = Arc::new(Model::load(path).map_err(|e| format!("speech model: {e}"))?);
+    *g = Some(m.clone());
+    Ok(m)
+}
+
+/// Run `f` on its own thread (inference blocks for a second or more).
+async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(f());
+    });
+    rx.recv().await.ok()
+}
+
+/// "m:ss".
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Text to insert after `before`: a space between words, none after a space or at the start.
+fn joined(before: &str, text: &str) -> String {
+    match before.chars().last() {
+        Some(c) if !c.is_whitespace() => format!(" {text}"),
+        _ => text.to_owned(),
+    }
+}
+
+impl TernApp {
+    /// Microphone button press or shortcut.
+    pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match std::mem::take(&mut self.dictation.phase) {
+            Phase::Idle => self.start_dictation(window, cx),
+            Phase::Recording { rec, .. } => self.finish_dictation(rec, window, cx),
+            busy => self.dictation.phase = busy,
+        }
+        cx.notify();
+    }
+
+    fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = model_path(&self.data_dir);
+        if !path.exists() {
+            self.download_model(path, cx);
+            return;
+        }
+        let rec = match Recorder::start() {
+            Ok(r) => r,
+            Err(e) => {
+                self.error = Some(format!("Dictation: {e}"));
+                return;
+            }
+        };
+        self.dictation.phase = Phase::Recording {
+            rec,
+            since: Instant::now(),
+        };
+        // Load the model while the user speaks.
+        let cache = self.dictation.cache.clone();
+        std::thread::spawn(move || {
+            let _ = get(&cache, &path);
+        });
+        // Tick the elapsed time while recording.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let go = this.update(cx, |app, cx| {
+                    cx.notify();
+                    matches!(app.dictation.phase, Phase::Recording { .. })
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_dictation(&mut self, rec: Recorder, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.phase = Phase::Transcribing;
+        let cache = self.dictation.cache.clone();
+        let path = model_path(&self.data_dir);
+        cx.spawn_in(window, async move |this, cx| {
+            let out = off_thread(move || {
+                let audio = rec.stop();
+                get(&cache, &path).map(|m| m.transcribe(&audio))
+            })
+            .await
+            .unwrap_or_else(|| Err("transcription failed".into()));
+            this.update_in(cx, |app, window, cx| {
+                app.dictation.phase = Phase::Idle;
+                app.dictation.last_used = Some(Instant::now());
+                match out {
+                    Ok(text) if !text.is_empty() => app.polish(text, window, cx),
+                    Ok(_) => {}
+                    Err(e) => app.error = Some(e),
+                }
+                app.schedule_unload(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Rewrite the transcript per the dictation mode (on the local server's harness), then
+    /// insert it. A failed rewrite inserts the transcript as heard.
+    fn polish(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let d = &self.settings.dictation;
+        let Some(instruction) = d.mode.instruction(&d.custom) else {
+            self.insert_dictation(&text, window, cx);
+            return;
+        };
+        let req = Request::PolishText {
+            provider: d.provider,
+            model: d.model.clone(),
+            effort: d.effort,
+            instruction,
+            text: text.clone(),
+        };
+        let (reply, rx) = async_channel::bounded(1);
+        let sent = self
+            .env(crate::env::LOCAL)
+            .is_some_and(|e| e.cmds.try_send(crate::net::Cmd { req, reply }).is_ok());
+        if !sent {
+            self.error =
+                Some("Dictation: the local server is not connected; kept the transcript".into());
+            self.insert_dictation(&text, window, cx);
+            return;
+        }
+        self.dictation.phase = Phase::Polishing;
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = rx.recv().await.ok();
+            this.update_in(cx, |app, window, cx| {
+                app.dictation.phase = Phase::Idle;
+                match reply {
+                    Some(Ok(Response::Text(t))) if !t.trim().is_empty() => {
+                        app.insert_dictation(&t, window, cx)
+                    }
+                    other => {
+                        let why = match other {
+                            Some(Err(e)) => e,
+                            _ => "no reply".to_owned(),
+                        };
+                        app.error = Some(format!(
+                            "Dictation rewrite failed ({why}); kept the transcript"
+                        ));
+                        app.insert_dictation(&text, window, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn insert_dictation(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| {
+            let v = i.value();
+            let c = i.cursor().min(v.len());
+            let before = if v.is_char_boundary(c) { &v[..c] } else { "" };
+            i.insert(joined(before, text), window, cx);
+            i.focus(window, cx);
+        });
+    }
+
+    /// Drop the model once it has sat unused for `UNLOAD_AFTER`.
+    fn schedule_unload(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNLOAD_AFTER).await;
+            this.update(cx, |app, _| {
+                let d = &mut app.dictation;
+                if matches!(d.phase, Phase::Idle)
+                    && d.last_used.is_some_and(|t| t.elapsed() >= UNLOAD_AFTER)
+                    && let Ok(mut g) = d.cache.lock()
+                {
+                    *g = None;
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fetch the weights with `curl` (resumable) into `<file>.part`, renamed when complete.
+    fn download_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let part = path.with_extension("gguf.part");
+        if let Some(dir) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            self.error = Some(format!("Dictation: {e}"));
+            return;
+        }
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args(["-fsSL", "-C", "-", "-o"])
+            .arg(&part)
+            .arg(MODEL_URL)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(format!(
+                    "Dictation: could not run curl to download the model: {e}"
+                ));
+                return;
+            }
+        };
+        self.dictation.phase = Phase::Downloading { child, part };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let go = this.update(cx, |app, cx| {
+                    cx.notify();
+                    app.poll_download(&path)
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Check the download; false once it has ended.
+    fn poll_download(&mut self, path: &std::path::Path) -> bool {
+        let Phase::Downloading { child, part } = &mut self.dictation.phase else {
+            return false;
+        };
+        let status = match child.try_wait() {
+            Ok(None) => return true,
+            Ok(Some(s)) => Some(s),
+            Err(_) => None,
+        };
+        let size = std::fs::metadata(&*part).map_or(0, |m| m.len());
+        self.error = if status.is_some_and(|s| s.success()) && size == MODEL_BYTES {
+            std::fs::rename(&*part, path)
+                .err()
+                .map(|e| format!("Dictation: {e}"))
+        } else {
+            Some(format!(
+                "Dictation: the speech model download stopped at {} of {} MB; press the microphone to resume",
+                size >> 20,
+                MODEL_BYTES >> 20
+            ))
+        };
+        self.dictation.phase = Phase::Idle;
+        false
+    }
+
+    /// The composer's microphone button.
+    pub(crate) fn render_dictate(&self, cx: &mut Context<Self>) -> AnyElement {
+        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
+        let click = cx.listener(|app, _, window, cx| app.toggle_dictation(window, cx));
+        let base = Button::new("dictate").small().rounded(px(999.));
+        match &self.dictation.phase {
+            Phase::Idle => {
+                let tip = if model_path(&self.data_dir).exists() {
+                    format!("Dictate ({key})")
+                } else {
+                    format!(
+                        "Dictate ({key}): downloads the Parakeet speech model first ({} MB)",
+                        MODEL_BYTES >> 20
+                    )
+                };
+                base.ghost().icon(icon("mic")).tooltip(tip).on_click(click)
+            }
+            Phase::Recording { since, .. } => base
+                .danger()
+                .icon(icon("mic"))
+                .label(clock(since.elapsed()))
+                .tooltip(format!("Stop and transcribe ({key})"))
+                .on_click(click),
+            Phase::Transcribing => base
+                .ghost()
+                .icon(icon("audio-lines"))
+                .label("Transcribing…")
+                .disabled(true),
+            Phase::Polishing => base
+                .ghost()
+                .icon(icon("sparkles"))
+                .label(format!("{}…", self.settings.dictation.mode.label()))
+                .tooltip(format!(
+                    "Rewriting with {}",
+                    crate::composer::provider_label(self.settings.dictation.provider)
+                ))
+                .disabled(true),
+            Phase::Downloading { part, .. } => {
+                let got = std::fs::metadata(part).map_or(0, |m| m.len());
+                base.ghost()
+                    .icon(icon("download"))
+                    .label(format!("{}%", got * 100 / MODEL_BYTES))
+                    .tooltip("Downloading the speech model")
+                    .disabled(true)
+            }
+        }
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, clock, joined};
+
+    #[test]
+    fn spacing_and_clock() {
+        assert_eq!(joined("", "Hi"), "Hi");
+        assert_eq!(joined("fix ", "this"), "this");
+        assert_eq!(joined("fix", "this"), " this");
+        assert_eq!(clock(Duration::from_secs(65)), "1:05");
+    }
+}

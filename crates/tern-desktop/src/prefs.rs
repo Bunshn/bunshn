@@ -12,10 +12,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::composer::{DEFAULT_MODEL, models_for};
+use tern_protocol::{Effort, Provider};
+
+use crate::composer::{DEFAULT_MODEL, PROVIDERS, models_for, provider_label};
 use crate::keymap::KEYMAP;
 use crate::providers::HARNESSES;
-use crate::settings::{Density, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice};
+use crate::settings::{
+    Density, DictationMode, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice,
+};
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 use crate::{Choice, TernApp, choice, opts};
@@ -26,6 +30,7 @@ pub enum Page {
     Appearance,
     Providers,
     Models,
+    Dictation,
     Keybindings,
     Environments,
     Git,
@@ -33,11 +38,12 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 8] = [
+    const ALL: [Page; 9] = [
         Page::General,
         Page::Appearance,
         Page::Providers,
         Page::Models,
+        Page::Dictation,
         Page::Keybindings,
         Page::Environments,
         Page::Git,
@@ -50,6 +56,7 @@ impl Page {
             Page::Appearance => "Appearance",
             Page::Providers => "Providers",
             Page::Models => "Models",
+            Page::Dictation => "Dictation",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
             Page::Git => "Git & worktrees",
@@ -63,6 +70,7 @@ impl Page {
             Page::Appearance => "palette",
             Page::Providers => "plug",
             Page::Models => "globe",
+            Page::Dictation => "mic",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
             Page::Git => "git-branch",
@@ -76,6 +84,9 @@ impl Page {
             Page::Appearance => "Theme, fonts and density for the Tern window.",
             Page::Providers => "Coding-agent harnesses in each environment.",
             Page::Models => "Which model each harness starts with.",
+            Page::Dictation => {
+                "Speech to text in the composer, and how the transcript is rewritten."
+            }
             Page::Keybindings => "Keyboard shortcuts in Tern.",
             Page::Environments => "Machines running a Tern server.",
             Page::Git => "How Tern uses git for worktrees, commits and pull requests.",
@@ -114,6 +125,36 @@ pub struct PrefSelects {
     code_font: Entity<Choice>,
     /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
     models: Vec<Option<Entity<Choice>>>,
+    dict_mode: Entity<Choice>,
+    dict_custom: Entity<gpui_kit::component::input::TextareaState>,
+    dict_harness: Entity<Choice>,
+    dict_model: Entity<Choice>,
+    dict_effort: Entity<Choice>,
+}
+
+/// Effort choices; the first is the harness default.
+const EFFORTS: [(&str, Option<Effort>); 6] = [
+    ("Default", None),
+    ("Low", Some(Effort::Low)),
+    ("Medium", Some(Effort::Medium)),
+    ("High", Some(Effort::High)),
+    ("Extra high", Some(Effort::XHigh)),
+    ("Max", Some(Effort::Max)),
+];
+
+/// The select value of an optional model.
+fn model_value(m: &Option<String>) -> SharedString {
+    SharedString::from(m.clone().unwrap_or_else(|| DEFAULT_MODEL.to_owned()))
+}
+
+/// A select's confirmed value, if any.
+fn confirmed(
+    ev: &SelectEvent<gpui_kit::component::select::SearchableVec<crate::composer::Opt>>,
+) -> Option<String> {
+    match ev {
+        SelectEvent::Confirm(Some(v)) => Some(v.to_string()),
+        _ => None,
+    }
 }
 
 impl PrefSelects {
@@ -241,6 +282,93 @@ impl PrefSelects {
                 Some(sel)
             })
             .collect();
+
+        let d = &app.dictation;
+        let dict_mode = choice(
+            opts(DictationMode::ALL.map(DictationMode::label)),
+            window,
+            cx,
+        );
+        dict_mode.update(cx, |s, cx| {
+            s.set_selected_value(&SharedString::from(d.mode.label()), window, cx)
+        });
+        cx.subscribe_in(&dict_mode, window, |this, _, ev, _, cx| {
+            if let Some(v) = confirmed(ev)
+                && let Some(m) = DictationMode::ALL.into_iter().find(|m| m.label() == v)
+            {
+                this.settings.dictation.mode = m;
+                this.save_settings();
+                cx.notify();
+            }
+        })
+        .detach();
+        let dict_custom = cx.new(|cx| {
+            let mut s = gpui_kit::component::input::TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .placeholder("e.g. Rewrite as a git commit message in the imperative mood.");
+            s.set_value(d.custom.clone(), window, cx);
+            s
+        });
+        cx.subscribe_in(
+            &dict_custom,
+            window,
+            |this, s, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                if let gpui_kit::component::input::InputEvent::Change = ev {
+                    this.settings.dictation.custom = s.read(cx).value().to_string();
+                    this.save_settings();
+                }
+            },
+        )
+        .detach();
+        let dict_harness = choice(opts(PROVIDERS.map(|(l, _)| l)), window, cx);
+        dict_harness.update(cx, |s, cx| {
+            s.set_selected_value(&SharedString::from(provider_label(d.provider)), window, cx)
+        });
+        cx.subscribe_in(&dict_harness, window, |this, _, ev, window, cx| {
+            if let Some(v) = confirmed(ev)
+                && let Some((_, p)) = PROVIDERS.iter().find(|(l, _)| *l == v)
+                && this.settings.dictation.provider != *p
+            {
+                let d = &mut this.settings.dictation;
+                d.provider = *p;
+                // Claude Code's fastest model is a sound default; others use their own.
+                d.model = (*p == Provider::ClaudeCode).then(|| "haiku".to_owned());
+                this.save_settings();
+                this.sync_dict_models(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let dict_model = choice(opts(models_for(d.provider).iter().copied()), window, cx);
+        dict_model.update(cx, |s, cx| {
+            s.set_selected_value(&model_value(&d.model), window, cx)
+        });
+        cx.subscribe_in(&dict_model, window, |this, _, ev, _, cx| {
+            if let Some(v) = confirmed(ev) {
+                this.settings.dictation.model = (v != DEFAULT_MODEL).then_some(v);
+                this.save_settings();
+                cx.notify();
+            }
+        })
+        .detach();
+        let dict_effort = choice(opts(EFFORTS.map(|(l, _)| l)), window, cx);
+        let label = EFFORTS
+            .iter()
+            .find(|(_, e)| *e == d.effort)
+            .map_or("Default", |(l, _)| l);
+        dict_effort.update(cx, |s, cx| {
+            s.set_selected_value(&SharedString::from(label), window, cx)
+        });
+        cx.subscribe_in(&dict_effort, window, |this, _, ev, _, cx| {
+            if let Some(v) = confirmed(ev)
+                && let Some((_, e)) = EFFORTS.iter().find(|(l, _)| *l == v)
+            {
+                this.settings.dictation.effort = *e;
+                this.save_settings();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             inbox,
             group,
@@ -248,6 +376,11 @@ impl PrefSelects {
             opens_mode,
             code_font,
             models,
+            dict_mode,
+            dict_custom,
+            dict_harness,
+            dict_model,
+            dict_effort,
         }
     }
 }
@@ -473,6 +606,7 @@ impl TernApp {
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Models => self.page_models(&pal),
+            Page::Dictation => self.page_dictation(&pal),
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal),
@@ -565,6 +699,7 @@ impl TernApp {
                     crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
                     crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
                     crate::keymap::Cmd::ToggleTerminal => "Toggle terminal",
+                    crate::keymap::Cmd::Dictate => "Dictate into the composer",
                 };
                 row(pal, name, None, kbd(pal, label))
             })
@@ -590,6 +725,103 @@ impl TernApp {
                     .iter()
                     .map(|(n, k)| row(pal, n, None, kbd(pal, k)))
                     .collect(),
+            ))
+            .into_any_element()
+    }
+
+    /// Refill the dictation model select for the chosen harness.
+    fn sync_dict_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let d = &self.settings.dictation;
+        let items = opts(models_for(d.provider).iter().copied());
+        let value = model_value(&d.model);
+        self.prefs.dict_model.update(cx, |s, cx| {
+            s.set_items(
+                gpui_kit::component::searchable_list::SearchableVec::new(items),
+                window,
+                cx,
+            );
+            s.set_selected_value(&value, window, cx);
+        });
+    }
+
+    fn page_dictation(&self, pal: &Palette) -> AnyElement {
+        let d = &self.settings.dictation;
+        let rewrites = d.mode.instruction(&d.custom).is_some();
+        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
+        let mut mode_rows = vec![row(
+            pal,
+            "Mode",
+            Some(d.mode.describe()),
+            pick(&self.prefs.dict_mode, 200.),
+        )];
+        if d.mode == DictationMode::Custom {
+            mode_rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::text::MD))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Instruction"),
+                    )
+                    .child(gpui_kit::component::input::Textarea::new(
+                        &self.prefs.dict_custom,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let model_note = if crate::dictate::model_ready(&self.data_dir) {
+            "Parakeet TDT 0.6B v3, on this computer".to_owned()
+        } else {
+            format!(
+                "Parakeet TDT 0.6B v3, downloaded on first use ({} MB)",
+                tern_dictate::MODEL_BYTES >> 20
+            )
+        };
+        div()
+            .child(heading("Speech", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(
+                        pal,
+                        "Dictate",
+                        Some(&format!(
+                            "Microphone button in the composer, or {key}; press again to finish"
+                        )),
+                        div(),
+                    ),
+                    row(pal, "Speech model", Some(&model_note), div()),
+                ],
+            ))
+            .child(heading("Mode", pal))
+            .child(card(pal, mode_rows))
+            .child(heading("Post-processing", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(
+                        pal,
+                        "Harness",
+                        Some(if rewrites {
+                            "Rewrites the transcript in this computer's environment, with no tools"
+                        } else {
+                            "Not used by this mode"
+                        }),
+                        pick(&self.prefs.dict_harness, 200.),
+                    ),
+                    row(pal, "Model", None, pick(&self.prefs.dict_model, 240.)),
+                    row(
+                        pal,
+                        "Effort",
+                        Some("Lower is faster; each harness uses its nearest level"),
+                        pick(&self.prefs.dict_effort, 200.),
+                    ),
+                ],
             ))
             .into_any_element()
     }

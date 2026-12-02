@@ -16,6 +16,7 @@ pub enum Cmd {
     ToggleDetails,
     ToggleDiff,
     ToggleTerminal,
+    Dictate,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -30,6 +31,7 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::ToggleDiff, "ctrl-shift-g", "Ctrl+Shift+G"),
     (Cmd::ToggleTerminal, "ctrl-`", "Ctrl+`"),
     (Cmd::ToggleTerminal, "ctrl-j", "Ctrl+J"),
+    (Cmd::Dictate, "ctrl-shift-space", "Ctrl+Shift+Space"),
 ];
 
 actions!(
@@ -42,7 +44,8 @@ actions!(
         ToggleSidebar,
         ToggleDetails,
         ToggleDiff,
-        ToggleTerminal
+        ToggleTerminal,
+        Dictate
     ]
 );
 
@@ -65,6 +68,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::ToggleDetails => KeyBinding::new(keys, ToggleDetails, ctx),
         Cmd::ToggleDiff => KeyBinding::new(keys, ToggleDiff, ctx),
         Cmd::ToggleTerminal => KeyBinding::new(keys, ToggleTerminal, ctx),
+        Cmd::Dictate => KeyBinding::new(keys, Dictate, ctx),
     }
 }
 
@@ -85,5 +89,6 @@ pub fn handlers(root: Div, cx: &mut Context<TernApp>) -> Div {
     let root = on::<ToggleSidebar>(root, Cmd::ToggleSidebar, cx);
     let root = on::<ToggleDetails>(root, Cmd::ToggleDetails, cx);
     let root = on::<ToggleDiff>(root, Cmd::ToggleDiff, cx);
-    on::<ToggleTerminal>(root, Cmd::ToggleTerminal, cx)
+    let root = on::<ToggleTerminal>(root, Cmd::ToggleTerminal, cx);
+    on::<Dictate>(root, Cmd::Dictate, cx)
 }

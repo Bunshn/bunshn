@@ -613,6 +613,7 @@ impl TernApp {
                     cx,
                 ))
                 .child(div().flex_1())
+                .child(self.render_dictate(cx))
                 .child(action)
         } else {
             div()
@@ -659,6 +660,7 @@ impl TernApp {
                     Select::new(&self.mode_sel).disabled(!live),
                 ))
                 .child(div().flex_1())
+                .child(self.render_dictate(cx))
                 .child(action)
         };
         let base = self.base_label().unwrap_or_default();

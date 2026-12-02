@@ -96,6 +96,98 @@ pub enum NewOpens {
     Fresh,
 }
 
+/// What happens to a transcript before it reaches the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationMode {
+    /// The transcript as heard.
+    #[default]
+    Verbatim,
+    Clean,
+    Prompt,
+    Concise,
+    Custom,
+}
+
+impl DictationMode {
+    pub const ALL: [DictationMode; 5] = [
+        DictationMode::Verbatim,
+        DictationMode::Clean,
+        DictationMode::Prompt,
+        DictationMode::Concise,
+        DictationMode::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DictationMode::Verbatim => "Verbatim",
+            DictationMode::Clean => "Clean up",
+            DictationMode::Prompt => "Agent prompt",
+            DictationMode::Concise => "Concise",
+            DictationMode::Custom => "Custom",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            DictationMode::Verbatim => "The transcript as heard, no rewrite.",
+            DictationMode::Clean => "Drop fillers and false starts, fix punctuation.",
+            DictationMode::Prompt => "Restructure into a clear instruction for an agent.",
+            DictationMode::Concise => "Shorten while keeping the meaning.",
+            DictationMode::Custom => "Rewrite with your own instruction.",
+        }
+    }
+
+    /// The rewrite instruction; `None` keeps the transcript as is.
+    pub fn instruction(self, custom: &str) -> Option<String> {
+        Some(match self {
+            DictationMode::Verbatim => return None,
+            DictationMode::Clean => {
+                "Clean up this dictated text: remove filler words, false starts \
+                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
+                Keep the speaker's wording, language and meaning; add nothing."
+                    .to_owned()
+            }
+            DictationMode::Prompt => "Turn this dictated request into a clear instruction for a \
+                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
+                technical terms, and use short paragraphs or a list where it helps. Do not invent \
+                requirements or answer the request."
+                .to_owned(),
+            DictationMode::Concise => "Rewrite this dictated text to be concise and direct, \
+                keeping all of its meaning and the speaker's language."
+                .to_owned(),
+            DictationMode::Custom if custom.trim().is_empty() => return None,
+            DictationMode::Custom => custom.trim().to_owned(),
+        })
+    }
+}
+
+/// Dictation mode and the harness call that rewrites the transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DictationSettings {
+    pub mode: DictationMode,
+    /// Instruction of the Custom mode.
+    pub custom: String,
+    pub provider: tern_protocol::Provider,
+    /// `None` is the harness default.
+    pub model: Option<String>,
+    /// `None` is the harness default.
+    pub effort: Option<tern_protocol::Effort>,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            mode: DictationMode::default(),
+            custom: String::new(),
+            provider: tern_protocol::Provider::ClaudeCode,
+            model: Some("haiku".to_owned()),
+            effort: Some(tern_protocol::Effort::Low),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -131,6 +223,7 @@ pub struct Settings {
     pub panel_width: f32,
     /// Tool panel fills the window up to the sidebar.
     pub panel_max: bool,
+    pub dictation: DictationSettings,
 }
 
 impl Default for Settings {
@@ -158,6 +251,7 @@ impl Default for Settings {
             panel_tab: PanelTab::default(),
             panel_width: 440.,
             panel_max: false,
+            dictation: DictationSettings::default(),
         }
     }
 }

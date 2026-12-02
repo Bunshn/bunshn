@@ -62,6 +62,16 @@ pub enum Provider {
     Grok,
 }
 
+/// Reasoning effort for a one-shot harness call; each harness maps it to its nearest level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PermissionMode {
     #[default]
@@ -556,6 +566,15 @@ pub enum Request {
     RunAutomation {
         id: String,
     },
+    /// Rewrite `text` (a dictation) per `instruction` with a one-shot call to `provider`, run on
+    /// the server with no tools. `None` model or effort uses the harness default. Responds `Text`.
+    PolishText {
+        provider: Provider,
+        model: Option<String>,
+        effort: Option<Effort>,
+        instruction: String,
+        text: String,
+    },
 }
 
 impl Request {
@@ -602,7 +621,8 @@ impl Request {
             | Request::Mcp { .. }
             | Request::SaveAutomation(_)
             | Request::DeleteAutomation { .. }
-            | Request::RunAutomation { .. } => None,
+            | Request::RunAutomation { .. }
+            | Request::PolishText { .. } => None,
         }
     }
 }
@@ -650,6 +670,7 @@ pub enum Response {
     /// A JSON-RPC reply; empty when the message was a notification.
     Mcp(String),
     Automation(Automation),
+    Text(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
