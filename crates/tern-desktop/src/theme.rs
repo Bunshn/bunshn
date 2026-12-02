@@ -61,7 +61,7 @@ pub mod glyph {
 
 pub mod layout {
     pub const SIDEBAR: f32 = 256.;
-    pub const TOPBAR: f32 = 52.;
+    pub const TOPBAR: f32 = 40.;
     pub const CHAT_MAX: f32 = 736.;
     pub const STATUSBAR: f32 = 24.;
 }
