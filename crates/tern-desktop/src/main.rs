@@ -150,6 +150,9 @@ struct TernApp {
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Dragging the drawer's top edge: (pointer y, height) at the start.
     term_drag: Option<(f32, f32)>,
+    /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
+    term_drawn: std::time::Instant,
+    term_redraw_pending: bool,
 }
 
 fn choice(
@@ -391,6 +394,8 @@ impl TernApp {
             term_focus: cx.focus_handle(),
             term_bounds: Default::default(),
             term_drag: None,
+            term_drawn: std::time::Instant::now(),
+            term_redraw_pending: false,
             settings,
             data_dir,
             collapsed: HashSet::new(),
