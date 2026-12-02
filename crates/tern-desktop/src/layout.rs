@@ -58,6 +58,11 @@ pub fn composer_compact(chat_w: f32) -> bool {
 
 /// Rough glyph width of the 11px sidebar text.
 const CH: f32 = 5.8;
+
+/// Estimated width of `chars` characters of 11px UI text.
+pub fn text_px(chars: usize) -> f32 {
+    chars as f32 * CH
+}
 const ICON: f32 = 11.;
 const GAP: f32 = 5.;
 

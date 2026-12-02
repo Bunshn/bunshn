@@ -416,7 +416,7 @@ impl TernApp {
                             &base,
                             &|_| false,
                             Chip::None,
-                            if env { 28. } else { 20. },
+                            20.,
                             project_roots(p),
                             &mut out,
                         );
@@ -810,9 +810,15 @@ impl TernApp {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .child(t.title.clone()),
+                    .child(display_title(t)),
             )
-            .when(t.is_default, |d| d.child(tag(pal, "default")))
+            .when(t.is_default, |d| {
+                d.child(
+                    icon("pin")
+                        .with_size(Size::Size(px(11.)))
+                        .text_color(pal.muted_fg),
+                )
+            })
             .child(div().flex_1())
             .when(t.collapsed, |d| {
                 d.child(
@@ -874,18 +880,13 @@ impl TernApp {
         let fixed = 20.
             + t.origin.map_or(0., |_| 16.)
             + 16.
-            + if t.chip == Chip::None {
-                0.
-            } else {
+            + if show_project_chip(t) {
                 (t.project.chars().count() as f32 * 5.5 + 16.).min(110.) + 5.
-            }
-            + if t.is_default {
-                14. + 12. * 5.8 + 5.
             } else {
                 0.
             };
         let row_w = self.sidebar_width(cx) - lp - 8. - 1.;
-        let l2 = t.branch.as_deref().filter(|_| !t.is_default).map(|b| {
+        let l2 = t.branch.as_deref().map(|b| {
             crate::layout::line2(
                 row_w - fixed - 5.,
                 b.chars().count(),
@@ -934,25 +935,19 @@ impl TernApp {
                 }))
             })
             .child(small(crate::providers::glyph(t.provider)))
-            .when(t.chip != Chip::None, |d| {
+            .when(show_project_chip(t), |d| {
                 d.child(tag_icon(
                     pal,
                     &t.project,
                     (t.chip == Chip::Env).then_some("laptop"),
                 ))
             })
-            .when(t.is_default, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .child(small("pin"))
-                        .child("project chat"),
-                )
-            })
-            .when_some(t.branch.clone().filter(|_| !t.is_default), |d, b| {
+            .when_some(t.branch.clone(), |d, b| {
+                // Only cap the branch when the line is short of room; the estimate runs a little
+                // under the real text width, so an uncapped branch that fits is not cut.
+                let full = crate::layout::text_px(b.chars().count());
                 let px_w = l2.map_or(120., |l| l.branch_px);
+                let capped = px_w < full;
                 d.child(
                     div()
                         .flex()
@@ -960,7 +955,13 @@ impl TernApp {
                         .gap(px(3.))
                         .min_w_0()
                         .child(small(crate::git::branch_glyph(t.worktree)))
-                        .child(div().min_w_0().max_w(px(px_w)).truncate().child(b)),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(capped, |d| d.max_w(px(px_w)))
+                                .truncate()
+                                .child(b),
+                        ),
                 )
             })
             .children(pr_badge);
@@ -1102,6 +1103,22 @@ fn label_row(pal: &Palette, text: &str, dot: Option<Hsla>, count: usize) -> AnyE
         .child(div().flex_1())
         .child(count.to_string())
         .into_any_element()
+}
+
+/// A row's title. An untouched default thread is named after its project; under that
+/// project's heading it reads "Project chat" instead of repeating the name.
+fn display_title(t: &ThreadRow) -> SharedString {
+    if t.is_default && t.chip == Chip::None && t.title.as_ref() == t.project.as_ref() {
+        "Project chat".into()
+    } else {
+        t.title.clone()
+    }
+}
+
+/// The project chip on line 2, unless the row sits under its project or already shows the
+/// project's name as its title.
+fn show_project_chip(t: &ThreadRow) -> bool {
+    t.chip != Chip::None && !(t.is_default && t.title.as_ref() == t.project.as_ref())
 }
 
 fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
