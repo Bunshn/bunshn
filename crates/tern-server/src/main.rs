@@ -4,12 +4,13 @@ use anyhow::{Context, Result, bail};
 use tern_server::{Config, Server};
 
 const USAGE: &str = "\
-usage: tern-server [--data-dir DIR] [--addr HOST:PORT] [--stdio]
+usage: tern-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
        tern-server pair [--data-dir DIR]
        tern-server mcp [--data-dir DIR]   (started by agent harnesses; needs TERN_MCP_TOKEN)
 
   --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
   --stdio    speak the protocol on stdin/stdout (for `ssh host tern-server --stdio`)
+  --owned    exit when stdin closes (the desktop that started it has quit)
   pair       print what a desktop on another machine needs to pair with this server";
 
 #[tokio::main]
@@ -17,13 +18,14 @@ async fn main() -> Result<()> {
     let mut data_dir =
         tern_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
     let mut addr: SocketAddr = tern_protocol::DEFAULT_ADDR.parse()?;
-    let (mut stdio, mut pair, mut mcp) = (false, false, false);
+    let (mut stdio, mut pair, mut mcp, mut owned) = (false, false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = args.next().context(USAGE)?.into(),
             "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
             "--stdio" => stdio = true,
+            "--owned" => owned = true,
             "pair" => pair = true,
             "mcp" => mcp = true,
             "-h" | "--help" => {
@@ -56,7 +58,23 @@ async fn main() -> Result<()> {
     let server = Server::start(config).await?;
     println!("tern-server listening on udp {}", server.local_addr());
     println!("pairing: {}", data_dir.join("pairing.json").display());
-    tokio::signal::ctrl_c().await?;
+    // An owned server lives as long as the desktop holding its stdin.
+    let owner_gone = async {
+        if !owned {
+            return std::future::pending().await;
+        }
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stdin, &mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        () = owner_gone => println!("owner closed; shutting down"),
+    }
     server.shutdown().await;
     Ok(())
 }

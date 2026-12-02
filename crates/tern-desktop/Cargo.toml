@@ -18,6 +18,17 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Tray icon (tray.rs); both are already in the lock file through gpui.
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 # Screenshot test (tests/screens.rs); both are already in the lock file through gpui.
 image = { version = "0.25", default-features = false, features = ["png"] }

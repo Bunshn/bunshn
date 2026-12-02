@@ -7050,6 +7050,7 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "image",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "smol",
