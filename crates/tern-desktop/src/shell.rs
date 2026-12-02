@@ -356,12 +356,15 @@ impl TernApp {
                         .flex_col()
                         .gap(px(4.))
                         .child(lead("folder-git-2", path))
-                        .child(sub(if worktree {
-                            "Git worktree"
-                        } else {
-                            "Local environment"
-                        }
-                        .to_owned()))
+                        .child(sub(format!(
+                            "{} · {}",
+                            self.env_of_project(&t.project_id).cfg.describe(),
+                            if worktree {
+                                "git worktree"
+                            } else {
+                                "main checkout"
+                            }
+                        )))
                         .into_any_element(),
                 ))
                 .children(branch_el)
@@ -495,11 +498,26 @@ impl TernApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let (dot, text) = match (&self.status, &self.error) {
-            (Status::Connecting, _) => (pal.warning_fg, "Local · Connecting…".to_owned()),
-            (Status::Connected, None) => (pal.success, "Local · Connected".to_owned()),
-            (Status::Connected, Some(e)) => (pal.warning_fg, format!("Local · Connected: {e}")),
-            (Status::Disconnected(r), _) => (pal.error, format!("Local · Disconnected: {r}")),
+        let name = &self.current_env().cfg.name;
+        let (dot, text) = match (self.status(), &self.error) {
+            (Status::Connecting, _) => (pal.warning_fg, format!("{name} · Connecting…")),
+            (Status::Connected, None) => (pal.success, format!("{name} · Connected")),
+            (Status::Connected, Some(e)) => (pal.warning_fg, format!("{name} · Connected: {e}")),
+            (Status::Disconnected(r), _) => (pal.error, format!("{name} · Disconnected: {r}")),
+        };
+        // Other environments that are down.
+        let down = self
+            .envs
+            .iter()
+            .filter(|e| !e.connected() && e.cfg.id != self.current_env().cfg.id)
+            .count();
+        let text = if down > 0 {
+            format!(
+                "{text}   ·   {down} other environment{} offline",
+                if down == 1 { "" } else { "s" }
+            )
+        } else {
+            text
         };
         let mut bar = StatusBar::new()
             .h(px(layout::STATUSBAR))

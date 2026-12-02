@@ -8,6 +8,8 @@ anyhow = "1.0.105"
 # Already built for gpui; used for local clock times.
 chrono = "0.4.45"
 async-channel = "2.5.0"
+dirs = "7.0.0"
+futures-lite = "2.6.1"
 gpui-kit = "0.12.0"
 smol = "2.0.2"
 tern-client = { version = "0.1.0", path = "../tern-client", features = ["smol"] }

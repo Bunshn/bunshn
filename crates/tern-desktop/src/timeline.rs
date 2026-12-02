@@ -520,6 +520,9 @@ impl TernApp {
     }
 
     pub(crate) fn render_no_thread(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.projects.is_empty() {
+            return self.render_onboarding(cx);
+        }
         let pal = palette(cx);
         div()
             .flex()
@@ -546,6 +549,9 @@ impl TernApp {
 
     /// An empty thread or draft: a hint and the keys that matter.
     pub(crate) fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.projects.is_empty() {
+            return self.render_onboarding(cx);
+        }
         let pal = palette(cx);
         let project = self
             .project_root()

@@ -65,7 +65,6 @@ pub const PROVIDERS: [(&str, Provider); 4] = [
     ("Codex", Provider::Codex),
     ("Grok Build", Provider::Grok),
 ];
-pub const HOST: &str = "Local";
 pub const ADD_HOST: &str = "Add environment…";
 
 /// Model choices per harness; the first entry is the harness's own default.
@@ -458,7 +457,8 @@ impl TernApp {
         };
         let model_now = self.model_display(view);
         // Icon-only menus when the labelled selects would not fit in the composer card.
-        let needed = fit(HOST)
+        let host_name = self.current_env().cfg.name.clone();
+        let needed = fit(&host_name)
             + fit(project)
             + fit(provider_label(view.provider))
             + fit(&model_now).min(260.)
@@ -591,9 +591,9 @@ impl TernApp {
                 .ml(px(-8.))
                 .child(ghost(
                     "monitor",
-                    fit(HOST),
+                    fit(&host_name),
                     200.,
-                    Select::new(&self.host_sel).disabled(!live || view.started),
+                    Select::new(&self.host_sel).disabled(view.started),
                 ))
                 .child(ghost(
                     "folder",
@@ -821,7 +821,16 @@ impl TernApp {
     }
 
     pub(crate) fn set_project(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(p) = self.projects.iter().find(|p| p.name == name) else {
+        // Names can repeat across environments; the current one's wins.
+        let env = self.current_env().cfg.id.clone();
+        let in_env = |p: &&tern_protocol::Project| self.project_env.get(&p.id) == Some(&env);
+        let Some(p) = self
+            .projects
+            .iter()
+            .filter(in_env)
+            .chain(self.projects.iter())
+            .find(|p| p.name == name)
+        else {
             return;
         };
         if let Some(d) = &mut self.draft {

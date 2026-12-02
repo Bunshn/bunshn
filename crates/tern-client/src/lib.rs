@@ -1,16 +1,16 @@
-//! Runtime-agnostic Tern QUIC client: fingerprint-pinned TLS, token auth, framed messages.
+//! Runtime-agnostic Tern client: QUIC with fingerprint-pinned TLS and token auth, or any
+//! byte stream (e.g. `ssh host tern-server --stdio`), carrying framed messages.
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
 use std::{
-    net::SocketAddr,
+    net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
-use quinn::{
-    ClientConfig, Connection, Endpoint, RecvStream, SendStream, crypto::rustls::QuicClientConfig,
-};
+use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -19,7 +19,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use tern_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, read_frame, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, close, read_frame, write_frame,
 };
 
 pub use tern_protocol;
@@ -42,6 +42,24 @@ pub fn fingerprint(der: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn verify12(
+    p: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls12_signature(message, cert, dss, &p.signature_verification_algorithms)
+}
+
+fn verify13(
+    p: &CryptoProvider,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &p.signature_verification_algorithms)
 }
 
 #[derive(Debug)]
@@ -74,12 +92,7 @@ impl ServerCertVerifier for PinnedCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify12(&self.provider, message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -88,12 +101,7 @@ impl ServerCertVerifier for PinnedCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        verify13(&self.provider, message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -103,15 +111,58 @@ impl ServerCertVerifier for PinnedCert {
     }
 }
 
-fn client_config(cert_sha256: &str) -> Result<ClientConfig> {
+/// Accepts any certificate (its handshake signature still has to check out) and remembers
+/// its fingerprint, to show the user before it is pinned.
+#[derive(Debug)]
+struct SeenCert {
+    seen: std::sync::Mutex<Option<String>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for SeenCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint(end_entity));
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify12(&self.provider, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify13(&self.provider, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> {
     let provider = Arc::new(ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedCert {
-            sha256: cert_sha256.to_owned(),
-            provider,
-        }))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -136,15 +187,22 @@ pub struct Welcome {
     pub snapshot: Option<Snapshot>,
 }
 
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+
+/// What keeps a transport alive: the QUIC connection and its socket, or e.g. an `ssh` child.
+enum Keep {
+    Quic(Connection, #[allow(dead_code)] Endpoint),
+    Other(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
+}
+
 pub struct ClientTx {
-    send: SendStream,
-    // Keep the connection and socket alive for as long as either half is used.
-    conn: Connection,
-    _endpoint: Endpoint,
+    send: Writer,
+    keep: Keep,
 }
 
 pub struct ClientRx {
-    recv: RecvStream,
+    recv: Reader,
 }
 
 impl ClientTx {
@@ -153,14 +211,145 @@ impl ClientTx {
         Ok(())
     }
 
+    /// Write bytes as they are (for proxies that forward frames).
+    pub async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        self.send.write_all(bytes).await?;
+        self.send.flush().await?;
+        Ok(())
+    }
+
     pub fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
+        if let Keep::Quic(conn, _) = &self.keep {
+            conn.close(0u32.into(), b"bye");
+        }
+    }
+
+    /// Why the server closed the QUIC connection, in words, if it did.
+    pub fn close_reason(&self) -> Option<String> {
+        let Keep::Quic(conn, _) = &self.keep else {
+            return None;
+        };
+        match conn.close_reason()? {
+            quinn::ConnectionError::ApplicationClosed(c) => Some(
+                match u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX) {
+                    close::UNAUTHORIZED => "the server rejected the pairing token".to_owned(),
+                    close::VERSION_MISMATCH => {
+                        "the server speaks a different protocol version".to_owned()
+                    }
+                    _ => String::from_utf8_lossy(&c.reason).into_owned(),
+                },
+            ),
+            e => Some(e.to_string()),
+        }
     }
 }
 
 impl ClientRx {
     pub async fn recv(&mut self) -> Result<ServerMsg> {
         Ok(read_frame(&mut self.recv).await?)
+    }
+
+    /// Read whatever bytes arrive next; 0 means the stream ended.
+    pub async fn read_raw(&mut self, buf: &mut [u8]) -> Result<usize> {
+        Ok(self.recv.read(buf).await?)
+    }
+}
+
+/// Wrap any byte stream pair (e.g. the pipes of `ssh host tern-server --stdio`). `keep` is
+/// held until the transmit half is dropped.
+pub fn from_stream(
+    reader: impl AsyncRead + Send + Unpin + 'static,
+    writer: impl AsyncWrite + Send + Unpin + 'static,
+    keep: impl std::any::Any + Send,
+) -> (ClientTx, ClientRx) {
+    (
+        ClientTx {
+            send: Box::new(writer),
+            keep: Keep::Other(Box::new(keep)),
+        },
+        ClientRx {
+            recv: Box::new(reader),
+        },
+    )
+}
+
+/// Resolve `host:port` (names too). IPv4 first: tern-server listens on IPv4 by default, and
+/// `localhost` often resolves to `::1` first. Blocks on DNS.
+fn resolve(addr: &str) -> Result<SocketAddr> {
+    let all: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {addr}"))?
+        .collect();
+    all.iter()
+        .find(|a| a.is_ipv4())
+        .or(all.first())
+        .copied()
+        .with_context(|| format!("no address for {addr}"))
+}
+
+fn endpoint_for(addr: SocketAddr) -> Result<Endpoint> {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    Ok(Endpoint::client(bind)?)
+}
+
+/// Open the QUIC stream to a paired server, without the hello.
+pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
+    let addr = resolve(&pairing.addr)?;
+    let mut endpoint = endpoint_for(addr)?;
+    endpoint.set_default_client_config(client_config(Arc::new(PinnedCert {
+        sha256: pairing.cert_sha256.clone(),
+        provider: Arc::new(ring::default_provider()),
+    }))?);
+    let conn = endpoint.connect(addr, "tern")?.await.context("handshake")?;
+    let (send, recv) = conn.open_bi().await?;
+    Ok((
+        ClientTx {
+            send: Box::new(send),
+            keep: Keep::Quic(conn, endpoint),
+        },
+        ClientRx {
+            recv: Box::new(recv),
+        },
+    ))
+}
+
+/// Send the hello and read the `Welcome`.
+pub async fn handshake(
+    tx: &mut ClientTx,
+    rx: &mut ClientRx,
+    token: &str,
+    last_seq: Option<u64>,
+) -> Result<Welcome> {
+    let res = async {
+        tx.send(&ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: token.to_owned(),
+            last_seq,
+        })
+        .await
+        .context("sending hello")?;
+        match rx.recv().await.context("waiting for welcome")? {
+            ServerMsg::Welcome {
+                server_version,
+                seq,
+                snapshot,
+                ..
+            } => Ok(Welcome {
+                server_version,
+                seq,
+                snapshot,
+            }),
+            other => bail!("expected Welcome, got {other:?}"),
+        }
+    }
+    .await;
+    match (res, tx.close_reason()) {
+        (Err(_), Some(why)) => bail!("{why}"),
+        (res, _) => res,
     }
 }
 
@@ -170,44 +359,27 @@ pub async fn connect(
     pairing: &Pairing,
     last_seq: Option<u64>,
 ) -> Result<(ClientTx, ClientRx, Welcome)> {
-    let addr: SocketAddr = pairing.addr.parse().context("bad addr in pairing")?;
-    let bind: SocketAddr = if addr.is_ipv4() {
-        ([0, 0, 0, 0], 0).into()
-    } else {
-        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let mut endpoint = Endpoint::client(bind)?;
-    endpoint.set_default_client_config(client_config(&pairing.cert_sha256)?);
-    let conn = endpoint.connect(addr, "tern")?.await.context("handshake")?;
-    let (send, recv) = conn.open_bi().await?;
-    let mut tx = ClientTx {
-        send,
-        conn,
-        _endpoint: endpoint,
-    };
-    let mut rx = ClientRx { recv };
-    tx.send(&ClientMsg::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        token: pairing.token.clone(),
-        last_seq,
-    })
-    .await
-    .context("sending hello")?;
-    match rx.recv().await.context("waiting for welcome")? {
-        ServerMsg::Welcome {
-            server_version,
-            seq,
-            snapshot,
-            ..
-        } => Ok((
-            tx,
-            rx,
-            Welcome {
-                server_version,
-                seq,
-                snapshot,
-            },
-        )),
-        other => bail!("expected Welcome, got {other:?}"),
-    }
+    let (mut tx, mut rx) = open_quic(pairing).await?;
+    let welcome = handshake(&mut tx, &mut rx, &pairing.token, last_seq).await?;
+    Ok((tx, rx, welcome))
+}
+
+/// The certificate fingerprint the server at `addr` presents. Only the TLS handshake runs;
+/// the caller shows the fingerprint so the user can compare it with `tern-server pair` on
+/// that machine, then pins it.
+pub async fn probe(addr: &str) -> Result<String> {
+    let sock = resolve(addr)?;
+    let mut endpoint = endpoint_for(sock)?;
+    let seen = Arc::new(SeenCert {
+        seen: Default::default(),
+        provider: Arc::new(ring::default_provider()),
+    });
+    endpoint.set_default_client_config(client_config(seen.clone())?);
+    let conn = endpoint
+        .connect(sock, "tern")?
+        .await
+        .context("no tern-server answered")?;
+    conn.close(0u32.into(), b"probe");
+    let fp = seen.seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+    fp.context("server sent no certificate")
 }

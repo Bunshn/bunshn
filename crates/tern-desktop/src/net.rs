@@ -1,16 +1,23 @@
-//! Background network loop: connect, resume from `last_seq`, forward updates to the UI.
+//! Background network loop per environment: connect, resume from `last_seq`, forward updates
+//! to the UI. Transports: the local server (`pairing.json`), a paired QUIC server, or
+//! `ssh host tern-server --stdio`.
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow};
 use async_channel::{Receiver, Sender};
-use tern_client::{connect, load_pairing};
-use tern_protocol::{ClientMsg, EphemeralEvent, Event, Request, Response, ServerMsg, Snapshot};
+use futures_lite::{AsyncBufReadExt as _, AsyncReadExt as _, io::BufReader};
+use tern_client::{ClientRx, ClientTx, Welcome, from_stream, handshake, load_pairing, open_quic};
+use tern_protocol::{
+    ClientMsg, EphemeralEvent, Event, Pairing, Request, Response, ServerMsg, Snapshot,
+};
+
+use crate::env::{EnvId, Kind};
 
 pub enum Status {
     Connecting,
@@ -22,6 +29,8 @@ pub enum Status {
 #[allow(clippy::large_enum_variant)]
 pub enum NetEvent {
     Status(Status),
+    /// The server's version, after each handshake.
+    Version(String),
     Snapshot(Snapshot),
     Event(Event),
     Ephemeral(EphemeralEvent),
@@ -42,22 +51,39 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Reply>>>>;
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Runs forever (until the UI drops its receiver).
-pub async fn run(data_dir: PathBuf, ui: Sender<NetEvent>, cmds: Receiver<Cmd>) {
+/// Runs until the UI drops its receiver or closes `cmds` (the environment was removed).
+pub async fn run(
+    env: EnvId,
+    kind: Kind,
+    data_dir: PathBuf,
+    ui: Sender<(EnvId, NetEvent)>,
+    cmds: Receiver<Cmd>,
+) {
     let mut last_seq = None;
     let mut backoff = MIN_BACKOFF;
+    let send = |ev| ui.send((env.clone(), ev));
     loop {
-        if ui.send(NetEvent::Status(Status::Connecting)).await.is_err() {
+        if cmds.is_closed() || send(NetEvent::Status(Status::Connecting)).await.is_err() {
             return;
         }
-        let reason = match session(&data_dir, &mut last_seq, &mut backoff, &ui, &cmds).await {
+        let reason = match session(
+            &kind,
+            &data_dir,
+            &mut last_seq,
+            &mut backoff,
+            &env,
+            &ui,
+            &cmds,
+        )
+        .await
+        {
             Ok(()) => "connection closed".to_owned(),
             Err(e) => format!("{e:#}"),
         };
-        if ui
-            .send(NetEvent::Status(Status::Disconnected(reason)))
-            .await
-            .is_err()
+        if cmds.is_closed()
+            || send(NetEvent::Status(Status::Disconnected(reason)))
+                .await
+                .is_err()
         {
             return;
         }
@@ -66,22 +92,159 @@ pub async fn run(data_dir: PathBuf, ui: Sender<NetEvent>, cmds: Receiver<Cmd>) {
     }
 }
 
+/// An open transport plus, for SSH, the child's stderr (where `ssh` explains failures).
+struct Open {
+    tx: ClientTx,
+    rx: ClientRx,
+    token: String,
+    stderr: Option<smol::process::ChildStderr>,
+}
+
+/// The `ssh` executable: `TERN_SSH_BIN` or `ssh` on `PATH`.
+fn ssh_bin() -> std::ffi::OsString {
+    std::env::var_os("TERN_SSH_BIN").unwrap_or_else(|| "ssh".into())
+}
+
+async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
+    let quic = |p: Pairing| async move {
+        let (tx, rx) = open_quic(&p).await?;
+        Ok(Open {
+            tx,
+            rx,
+            token: p.token,
+            stderr: None,
+        })
+    };
+    match kind {
+        // Re-read each time: the local server may have been (re)started since.
+        Kind::Local => quic(load_pairing(data_dir)?).await,
+        Kind::Quic {
+            addr,
+            cert_sha256,
+            token,
+        } => {
+            quic(Pairing {
+                addr: addr.clone(),
+                cert_sha256: cert_sha256.clone(),
+                token: token.clone(),
+            })
+            .await
+        }
+        Kind::Ssh { host, command } => {
+            let mut cmd = smol::process::Command::new(ssh_bin());
+            // No terminal, so no password prompt: keys or an agent only. Keep-alives find a
+            // dead link within ~15s.
+            cmd.args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                host,
+                command,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                use smol::process::windows::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().context("starting ssh")?;
+            let (out, inp, err) = (
+                child.stdout.take().context("ssh stdout")?,
+                child.stdin.take().context("ssh stdin")?,
+                child.stderr.take(),
+            );
+            let (tx, rx) = from_stream(out, inp, child);
+            Ok(Open {
+                tx,
+                rx,
+                // SSH authenticated us; the remote `--stdio` proxy supplies the token.
+                token: String::new(),
+                stderr: err,
+            })
+        }
+    }
+}
+
+/// Last lines of `ssh`'s stderr, read until it closes or a second passes.
+async fn ssh_reason(stderr: Option<smol::process::ChildStderr>) -> Option<String> {
+    let mut err = stderr?;
+    let mut text = String::new();
+    let read = async {
+        let _ = err.read_to_string(&mut text).await;
+    };
+    smol::future::or(read, async {
+        smol::Timer::after(Duration::from_secs(1)).await;
+    })
+    .await;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.lines().rev().take(3).collect::<Vec<_>>().join(" · "))
+}
+
+/// Open, authenticate and read the `Welcome`. SSH failures carry `ssh`'s own message.
+async fn connect(
+    kind: &Kind,
+    data_dir: &Path,
+    last_seq: Option<u64>,
+) -> Result<(
+    ClientTx,
+    ClientRx,
+    Option<smol::process::ChildStderr>,
+    Welcome,
+)> {
+    let Open {
+        mut tx,
+        mut rx,
+        token,
+        stderr,
+    } = open(kind, data_dir).await?;
+    match handshake(&mut tx, &mut rx, &token, last_seq).await {
+        Ok(w) => Ok((tx, rx, stderr, w)),
+        Err(e) => {
+            drop((tx, rx));
+            match ssh_reason(stderr).await {
+                Some(why) => Err(anyhow!("{why}")),
+                None => Err(e),
+            }
+        }
+    }
+}
+
+/// Try a connection without keeping it: the server version and its number of projects.
+pub async fn test(kind: Kind, data_dir: PathBuf) -> Result<(String, usize)> {
+    let (tx, _rx, _err, w) = connect(&kind, &data_dir, None).await?;
+    tx.close();
+    Ok((w.server_version, w.snapshot.map_or(0, |s| s.projects.len())))
+}
+
 async fn session(
-    data_dir: &std::path::Path,
+    kind: &Kind,
+    data_dir: &Path,
     last_seq: &mut Option<u64>,
     backoff: &mut Duration,
-    ui: &Sender<NetEvent>,
+    env: &EnvId,
+    ui: &Sender<(EnvId, NetEvent)>,
     cmds: &Receiver<Cmd>,
 ) -> Result<()> {
-    // Re-read each time: the server may have been (re)started and paired since.
-    let pairing = load_pairing(data_dir)?;
-    let (mut tx, mut rx, welcome) = connect(&pairing, *last_seq).await?;
+    let send = |ev| ui.send((env.clone(), ev));
+    let (mut tx, mut rx, stderr, welcome) = connect(kind, data_dir, *last_seq).await?;
     *backoff = MIN_BACKOFF;
+    send(NetEvent::Version(welcome.server_version)).await?;
     if let Some(snapshot) = welcome.snapshot {
         *last_seq = Some(welcome.seq);
-        ui.send(NetEvent::Snapshot(snapshot)).await?;
+        send(NetEvent::Snapshot(snapshot)).await?;
     }
-    ui.send(NetEvent::Status(Status::Connected)).await?;
+    send(NetEvent::Status(Status::Connected)).await?;
     // Requests issued while disconnected are stale; drop them (closing their reply channels).
     while cmds.try_recv().is_ok() {}
     let pending = Pending::default();
@@ -99,7 +262,7 @@ async fn session(
             match rx.recv().await? {
                 ServerMsg::Event { seq, event } => {
                     *last_seq = Some(seq);
-                    ui.send(NetEvent::Event(event)).await?;
+                    send(NetEvent::Event(event)).await?;
                 }
                 ServerMsg::Response { id, result } => {
                     let reply = lock(&pending).remove(&id);
@@ -107,12 +270,20 @@ async fn session(
                         let _ = reply.send(result.map_err(|e| e.message)).await;
                     }
                 }
-                ServerMsg::Ephemeral(ev) => ui.send(NetEvent::Ephemeral(ev)).await?,
+                ServerMsg::Ephemeral(ev) => send(NetEvent::Ephemeral(ev)).await?,
                 ServerMsg::Welcome { .. } => {}
             }
         }
     };
-    smol::future::race(writer, reader).await
+    // The remote server logs to stderr; drain it so `ssh` never blocks on a full pipe.
+    let drain = async {
+        if let Some(err) = stderr {
+            let mut lines = BufReader::new(err).lines();
+            while let Some(Ok(_)) = futures_lite::StreamExt::next(&mut lines).await {}
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    smol::future::race(smol::future::race(writer, reader), drain).await
 }
 
 fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {

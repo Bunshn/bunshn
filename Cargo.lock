@@ -6894,6 +6894,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "futures-lite",
  "quinn",
  "rustls",
  "serde_json",
@@ -6909,6 +6910,8 @@ dependencies = [
  "anyhow",
  "async-channel",
  "chrono",
+ "dirs 7.0.0",
+ "futures-lite",
  "gpui-kit",
  "serde",
  "serde_json",
@@ -6932,6 +6935,7 @@ name = "tern-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-lite",
  "postcard",
  "quinn",
  "rcgen",

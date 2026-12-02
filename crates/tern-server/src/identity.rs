@@ -46,6 +46,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn write_pairing(dir: &Path, id: &Identity, addr: SocketAddr) -> Result<Pairing> {
+    // Listening on every interface still means a local client dials loopback.
+    let addr = match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        _ => addr,
+    };
     let pairing = Pairing {
         addr: addr.to_string(),
         cert_sha256: fingerprint(&id.cert),

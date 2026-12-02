@@ -436,7 +436,7 @@ impl TernApp {
             Page::Providers => self.page_providers(&pal, cx),
             Page::Models => self.page_models(&pal),
             Page::Keybindings => self.page_keys(&pal),
-            Page::Environments => self.page_environments(&pal),
+            Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal),
             p => div()
                 .flex()
@@ -598,28 +598,102 @@ impl TernApp {
             .into_any_element()
     }
 
-    fn page_environments(&self, pal: &Palette) -> AnyElement {
+    fn page_environments(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = |t: String| {
             div()
-                .max_w(px(360.))
+                .max_w(px(320.))
                 .truncate()
                 .font_family(theme::MONO)
                 .text_size(px(12.))
                 .text_color(pal.muted_fg)
                 .child(t)
         };
+        let rows: Vec<AnyElement> = self
+            .envs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let (dot, state) = match &e.status {
+                    crate::net::Status::Connected => (
+                        pal.success,
+                        e.version
+                            .as_ref()
+                            .map_or("Connected".to_owned(), |v| format!("tern-server {v}")),
+                    ),
+                    crate::net::Status::Connecting => (pal.warning_fg, "Connecting…".to_owned()),
+                    crate::net::Status::Disconnected(r) => (pal.error, r.clone()),
+                };
+                let detail = match &e.cfg.kind {
+                    crate::env::Kind::Quic { cert_sha256, .. } => format!(
+                        "{} · cert {}",
+                        e.cfg.describe(),
+                        crate::env::short_fingerprint(cert_sha256)
+                    ),
+                    _ => e.cfg.describe(),
+                };
+                let id = e.cfg.id.clone();
+                let action = if e.cfg.id == crate::env::LOCAL {
+                    div().into_any_element()
+                } else {
+                    Button::new(("env-rm", i))
+                        .icon(icon("trash"))
+                        .ghost()
+                        .small()
+                        .tooltip("Remove environment")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.confirm_remove_environment(id.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px_4()
+                    .py(px(10.))
+                    .child(
+                        icon(e.cfg.icon())
+                            .with_size(Size::Size(px(16.)))
+                            .text_color(pal.muted_fg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().size(px(7.)).rounded_full().bg(dot))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(e.cfg.name.clone()),
+                                    ),
+                            )
+                            .child(mono(detail))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.muted_fg)
+                                    .truncate()
+                                    .child(state),
+                            ),
+                    )
+                    .child(action)
+                    .into_any_element()
+            })
+            .collect();
         let pairing = tern_client::load_pairing(&self.data_dir).ok();
-        let status = match &self.status {
-            crate::net::Status::Connected => "Connected".to_owned(),
-            crate::net::Status::Connecting => "Connecting…".to_owned(),
-            crate::net::Status::Disconnected(r) => format!("Disconnected: {r}"),
-        };
-        let mut rows = vec![
-            row(pal, "Local", Some("This machine"), mono(status)),
+        let local = vec![
             row(
                 pal,
                 "Server address",
-                Some("QUIC, pinned certificate and token"),
+                Some("Where this machine's tern-server listens"),
                 mono(
                     pairing
                         .as_ref()
@@ -629,11 +703,18 @@ impl TernApp {
             row(
                 pal,
                 "Certificate",
-                Some("SHA-256 the desktop pins"),
+                Some("What other machines pin when they pair"),
                 mono(pairing.as_ref().map_or("unknown".into(), |p| {
-                    let h = &p.cert_sha256;
-                    format!("{}…", &h[..h.len().min(16)])
+                    crate::env::short_fingerprint(&p.cert_sha256)
                 })),
+            ),
+            row(
+                pal,
+                "Pair another machine",
+                Some(
+                    "Run \"tern-server pair\" here, and start the server with --addr 0.0.0.0:7878",
+                ),
+                div(),
             ),
             row(
                 pal,
@@ -642,15 +723,26 @@ impl TernApp {
                 mono(crate::palette::short_path(&self.data_dir.to_string_lossy())),
             ),
         ];
-        rows.push(row(
-            pal,
-            "Remote environments",
-            Some("Pairing over QUIC and SSH arrive with remote support (M5)"),
-            div(),
-        ));
         div()
-            .child(heading("Environments", pal))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(heading("Environments", pal))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("env-add")
+                            .icon(icon("plus"))
+                            .label("Add environment")
+                            .small()
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.open_add_env(window, cx)),
+                            ),
+                    ),
+            )
             .child(card(pal, rows))
+            .child(heading("This computer", pal))
+            .child(card(pal, local))
             .into_any_element()
     }
 
@@ -705,11 +797,12 @@ impl TernApp {
     }
 
     fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let status = match (&self.status, &self.error) {
-            (crate::net::Status::Connected, None) => "Local · Connected".to_owned(),
-            (crate::net::Status::Connected, Some(e)) => format!("Local · Connected: {e}"),
-            (crate::net::Status::Connecting, _) => "Local · Connecting…".to_owned(),
-            (crate::net::Status::Disconnected(r), _) => format!("Local · Disconnected: {r}"),
+        let name = self.current_env().cfg.name.clone();
+        let status = match (self.status(), &self.error) {
+            (crate::net::Status::Connected, None) => format!("{name} · Connected"),
+            (crate::net::Status::Connected, Some(e)) => format!("{name} · Connected: {e}"),
+            (crate::net::Status::Connecting, _) => format!("{name} · Connecting…"),
+            (crate::net::Status::Disconnected(r), _) => format!("{name} · Disconnected: {r}"),
         };
         let mono = |t: String| {
             div()

@@ -88,6 +88,8 @@ enum Row {
         count: usize,
     },
     Env {
+        /// Index into `TernApp::envs`.
+        ix: usize,
         count: usize,
     },
     Project {
@@ -380,12 +382,23 @@ impl TernApp {
             }
             Group::Projects | Group::Environment => {
                 let env = self.settings.group == Group::Environment;
-                if env {
-                    out.push(Row::Env {
-                        count: self.projects.iter().map(project_count).sum(),
-                    });
-                }
+                // Under Environment, each environment heads its own projects.
+                let mut last_env = None;
                 for (ix, p) in self.projects.iter().enumerate() {
+                    if env {
+                        let e = self.env_of_project(&p.id).cfg.id.clone();
+                        if last_env.as_ref() != Some(&e) {
+                            let eix = self.envs.iter().position(|x| x.cfg.id == e).unwrap_or(0);
+                            let count = self
+                                .projects
+                                .iter()
+                                .filter(|q| self.env_of_project(&q.id).cfg.id == e)
+                                .map(project_count)
+                                .sum();
+                            out.push(Row::Env { ix: eix, count });
+                            last_env = Some(e);
+                        }
+                    }
                     let count = project_count(p);
                     if count == 0 && self.filter != Filter::All {
                         continue;
@@ -432,7 +445,7 @@ impl TernApp {
         for (ix, row) in rows.into_iter().enumerate() {
             list = list.child(match row {
                 Row::Label { text, dot, count } => label_row(&pal, text, dot, count),
-                Row::Env { count } => env_row(&pal, count),
+                Row::Env { ix, count } => env_row(&pal, &self.envs[ix], count),
                 Row::Project {
                     ix: pix,
                     project,
@@ -664,7 +677,9 @@ impl TernApp {
                     .truncate()
                     .child(project.name),
             )
-            .when(env_chip, |d| d.child(tag(pal, "Local")))
+            .when(env_chip, |d| {
+                d.child(tag(pal, &self.env_of_project(&project.id).cfg.name))
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -1089,7 +1104,12 @@ fn label_row(pal: &Palette, text: &str, dot: Option<Hsla>, count: usize) -> AnyE
         .into_any_element()
 }
 
-fn env_row(pal: &Palette, count: usize) -> AnyElement {
+fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
+    let dot = match env.status {
+        crate::net::Status::Connected => pal.success,
+        crate::net::Status::Connecting => pal.warning_fg,
+        crate::net::Status::Disconnected(_) => pal.error,
+    };
     div()
         .flex()
         .items_center()
@@ -1097,11 +1117,15 @@ fn env_row(pal: &Palette, count: usize) -> AnyElement {
         .h(px(26.))
         .px_2()
         .text_size(px(12.))
-        .child(div().size(px(7.)).rounded_full().bg(pal.success))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child("Local"))
+        .child(div().size(px(7.)).rounded_full().bg(dot))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(env.cfg.name.clone()),
+        )
         .child(div().flex_1())
         .child(
-            icon("laptop")
+            icon(env.cfg.icon())
                 .with_size(Size::Size(px(12.)))
                 .text_color(pal.muted_fg),
         )

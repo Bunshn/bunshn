@@ -2,6 +2,7 @@ mod cards;
 mod chrome;
 mod composer;
 mod diff;
+mod env;
 mod git;
 mod keymap;
 mod layout;
@@ -9,6 +10,7 @@ mod net;
 mod palette;
 mod prefs;
 mod providers;
+mod remote;
 mod settings;
 mod shell;
 mod sidebar;
@@ -58,7 +60,14 @@ struct Draft {
 }
 
 struct TernApp {
-    status: Status,
+    /// Local first, then the remote ones in `settings.environments` order.
+    envs: Vec<env::Env>,
+    /// Which environment each project lives in.
+    project_env: HashMap<ProjectId, env::EnvId>,
+    /// Where each environment's network loop sends its updates.
+    net_tx: Sender<(env::EnvId, NetEvent)>,
+    /// Environment that "Add project" adds to.
+    add_env: env::EnvId,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     selected: Option<ThreadId>,
@@ -94,7 +103,6 @@ struct TernApp {
     group_sel: Entity<Choice>,
     search: Entity<InputState>,
     searching: bool,
-    cmds: Sender<Cmd>,
     timeline: ScrollHandle,
     view: View,
     page: prefs::Page,
@@ -156,7 +164,7 @@ fn opts<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<composer::Opt> {
 
 impl TernApp {
     fn new(
-        cmds: Sender<Cmd>,
+        net_tx: Sender<(env::EnvId, NetEvent)>,
         data_dir: PathBuf,
         settings: Settings,
         window: &mut Window,
@@ -181,20 +189,17 @@ impl TernApp {
             }
         })
         .detach();
-        let host_sel = choice(
-            vec![
-                composer::Opt {
-                    dot: true,
-                    ..composer::Opt::new(composer::HOST)
-                },
-                composer::Opt {
-                    disabled: true,
-                    ..composer::Opt::new(composer::ADD_HOST)
-                },
-            ],
+        let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
+        cx.subscribe_in(
+            &host_sel,
             window,
-            cx,
-        );
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.set_host(v.as_ref(), window, cx);
+                }
+            },
+        )
+        .detach();
         let project_sel = choice(opts([]), window, cx);
         let harness_sel = choice(opts(composer::PROVIDERS.map(|(l, _)| l)), window, cx);
         let model_sel = choice(
@@ -261,15 +266,18 @@ impl TernApp {
         group_sel.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(settings.group.label()), window, cx)
         });
-        cx.subscribe_in(&group_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
-            {
-                this.settings.group = *g;
-                this.save_settings();
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &group_sel,
+            window,
+            |this, _, ev: &SelectEvent<_>, window, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev
+                    && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
+                {
+                    // Keeps Settings > Default grouping in step.
+                    this.set_group(*g, window, cx);
+                }
+            },
+        )
         .detach();
         let turn_sel = choice(opts([]), window, cx);
         cx.subscribe_in(&turn_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
@@ -355,6 +363,10 @@ impl TernApp {
             .detach();
         }
         theme::set_reduce_motion(settings.reduce_motion);
+        let envs = std::iter::once(env::EnvConfig::local())
+            .chain(settings.environments.iter().cloned())
+            .map(|cfg| start_env(cfg, &data_dir, &net_tx, cx))
+            .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -389,7 +401,10 @@ impl TernApp {
             group_sel,
             search,
             searching: false,
-            status: Status::Connecting,
+            envs,
+            project_env: HashMap::new(),
+            net_tx,
+            add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
             threads: Vec::new(),
             selected: None,
@@ -413,7 +428,6 @@ impl TernApp {
             last_model: None,
             add_input,
             adding: false,
-            cmds,
             timeline: ScrollHandle::new(),
         }
     }
@@ -435,8 +449,60 @@ impl TernApp {
         .detach();
     }
 
+    /// The environment the chat view is in: the selected thread's or the draft's, else the
+    /// one projects are added to.
+    pub(crate) fn current_env(&self) -> &env::Env {
+        let project = match (&self.draft, self.selected_thread()) {
+            (Some(d), _) => Some(&d.project_id),
+            (None, Some(t)) => Some(&t.project_id),
+            _ => None,
+        };
+        let id = project
+            .and_then(|p| self.project_env.get(p))
+            .unwrap_or(&self.add_env);
+        self.env(id).unwrap_or(&self.envs[0])
+    }
+
+    pub(crate) fn env(&self, id: &str) -> Option<&env::Env> {
+        self.envs.iter().find(|e| e.cfg.id == id)
+    }
+
+    fn env_mut(&mut self, id: &str) -> Option<&mut env::Env> {
+        self.envs.iter_mut().find(|e| e.cfg.id == id)
+    }
+
+    /// The environment a project lives in (Local while unknown).
+    pub(crate) fn env_of_project(&self, p: &ProjectId) -> &env::Env {
+        self.project_env
+            .get(p)
+            .and_then(|id| self.env(id))
+            .unwrap_or(&self.envs[0])
+    }
+
+    pub(crate) fn status(&self) -> &Status {
+        &self.current_env().status
+    }
+
     fn connected(&self) -> bool {
-        matches!(self.status, Status::Connected)
+        self.current_env().connected()
+    }
+
+    /// Where a request goes: the environment of the project or thread it is about. Approval
+    /// answers and project adds have neither; they go to the current environment and the
+    /// one picked for adding.
+    fn route(&self, req: &Request) -> &env::Env {
+        let project = match req {
+            Request::CreateThread { project_id, .. } => Some(project_id.clone()),
+            Request::AddProject { .. } => return self.env(&self.add_env).unwrap_or(&self.envs[0]),
+            r => r
+                .thread_id()
+                .and_then(|id| self.threads.iter().find(|t| &t.id == id))
+                .map(|t| t.project_id.clone()),
+        };
+        match project {
+            Some(p) => self.env_of_project(&p),
+            None => self.current_env(),
+        }
     }
 
     fn selected_thread(&self) -> Option<&Thread> {
@@ -447,7 +513,7 @@ impl TernApp {
     /// Queue a request; returns the reply channel (`None` if the command queue is closed).
     fn dispatch(&self, req: Request) -> Option<async_channel::Receiver<Reply>> {
         let (reply, rx) = async_channel::bounded(1);
-        self.cmds.try_send(Cmd { req, reply }).ok()?;
+        self.route(&req).cmds.try_send(Cmd { req, reply }).ok()?;
         Some(rx)
     }
 
@@ -512,7 +578,14 @@ impl TernApp {
             .iter()
             .find(|p| p.id == v.project_id)
             .map(|p| SharedString::from(p.name.clone()));
-        let names = opts(self.projects.iter().map(|p| p.name.as_str()));
+        // Only the projects of the thread's environment.
+        let env = self.env_of_project(&v.project_id).cfg.id.clone();
+        let names = opts(
+            self.projects
+                .iter()
+                .filter(|p| self.project_env.get(&p.id) == Some(&env))
+                .map(|p| p.name.as_str()),
+        );
         self.project_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
             if let Some(p) = &project {
@@ -541,9 +614,20 @@ impl TernApp {
         let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
-        let host = SharedString::from(composer::HOST);
-        self.host_sel
-            .update(cx, |s, cx| s.set_selected_value(&host, window, cx));
+        let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
+        let hosts: Vec<composer::Opt> = self
+            .envs
+            .iter()
+            .map(|e| composer::Opt {
+                dot: e.connected(),
+                ..composer::Opt::new(e.cfg.name.as_str())
+            })
+            .chain([composer::Opt::new(composer::ADD_HOST)])
+            .collect();
+        self.host_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(hosts), window, cx);
+            s.set_selected_value(&host, window, cx)
+        });
         let ws_items = if self.can_new_worktree() {
             opts([git::LOCAL, git::NEW_WORKTREE])
         } else if v.worktree {
@@ -705,11 +789,30 @@ impl TernApp {
         }
     }
 
-    fn apply(&mut self, ev: NetEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(
+        &mut self,
+        env_id: env::EnvId,
+        ev: NetEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.env(&env_id).is_none() {
+            // A removed environment's last words.
+            return;
+        }
         match ev {
+            NetEvent::Version(v) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.version = Some(v);
+                }
+            }
             NetEvent::Status(s) => {
-                self.status = s;
-                if self.connected() {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.status = s;
+                }
+                // The host select lists environments with their connection dots.
+                self.sync_selects(window, cx);
+                if self.connected() && self.current_env().cfg.id == env_id {
                     self.error = None;
                     self.load(cx);
                     self.fetch_turns(window, cx);
@@ -719,8 +822,7 @@ impl TernApp {
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {
-                self.projects = projects;
-                self.threads = threads;
+                self.replace_env_state(&env_id, projects, threads);
                 if self.selected.is_none()
                     && self.draft.is_none()
                     && let Some(p) = self.projects.first()
@@ -732,6 +834,7 @@ impl TernApp {
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p)) => {
+                self.project_env.insert(p.id.clone(), env_id);
                 upsert(&mut self.projects, p, |p| &p.id);
                 self.sync_selects(window, cx);
                 self.sync_prefs_projects(window, cx);
@@ -809,6 +912,31 @@ impl TernApp {
             }
         }
         cx.notify();
+    }
+}
+
+/// Start an environment's network loop.
+fn start_env(
+    cfg: env::EnvConfig,
+    data_dir: &std::path::Path,
+    net_tx: &Sender<(env::EnvId, NetEvent)>,
+    cx: &App,
+) -> env::Env {
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    cx.background_executor()
+        .spawn(net::run(
+            cfg.id.clone(),
+            cfg.kind.clone(),
+            data_dir.to_path_buf(),
+            net_tx.clone(),
+            cmd_rx,
+        ))
+        .detach();
+    env::Env {
+        cfg,
+        status: Status::Connecting,
+        version: None,
+        cmds: cmd_tx,
     }
 }
 
@@ -1173,19 +1301,15 @@ fn main() {
         theme::install(settings.theme, cx);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
-        cx.background_executor()
-            .spawn(net::run(dir.clone(), tx, cmd_rx))
-            .detach();
         open_window(chrome::window_options(), cx, |window, cx| {
-            let view = cx.new(|cx| TernApp::new(cmd_tx, dir, settings, window, cx));
+            let view = cx.new(|cx| TernApp::new(tx, dir, settings, window, cx));
             let weak = view.downgrade();
             keymap::bind(cx);
             window
                 .spawn(cx, async move |cx| {
-                    while let Ok(ev) = rx.recv().await {
+                    while let Ok((env, ev)) = rx.recv().await {
                         let applied =
-                            weak.update_in(cx, |app, window, cx| app.apply(ev, window, cx));
+                            weak.update_in(cx, |app, window, cx| app.apply(env, ev, window, cx));
                         if applied.is_err() {
                             break;
                         }
