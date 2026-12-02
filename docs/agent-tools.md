@@ -71,3 +71,10 @@ Further limits:
 
 - `agent_tools_spawn_wait_message_and_automate` runs the real shim against the fake Claude.
 - `real_claude_agent_tools`, `real_opencode_agent_tools` and `real_grok_agent_tools` (ignored) have a real agent (haiku, glm-5.3-flash, grok-4.7-build-fast) spawn a child, wait on it and report back. Grok asks approval for every tool call (`use_tool`, summary `tern__<tool>`), read-only ones included.
+
+## Approvals and stalls
+
+- Read-only Tern tools never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."tern_*"` in its inline config).
+- OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.tern.spawn_thread(..)`); the adapter reads the Tern calls out of the code, and ACP approvals for Tern tools are renamed `tern__<tool>`.
+- The desktop shows Tern calls in words (`cards.rs` `tern_call`): "Start a child thread?" with the prompt, "Waiting on “title”" in the work log.
+- A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

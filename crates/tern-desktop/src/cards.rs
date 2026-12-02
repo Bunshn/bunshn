@@ -119,12 +119,180 @@ fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
 }
 
+/// A call to one of Tern's agent tools, in words.
+pub(crate) struct TernCall {
+    pub glyph: &'static str,
+    /// The approval question.
+    pub ask: &'static str,
+    pub verb: &'static str,
+    pub verb_run: &'static str,
+    pub target: String,
+    /// Labelled details for the approval card.
+    pub fields: Vec<(&'static str, String)>,
+}
+
+/// The Tern tool a harness tool call is: `mcp__tern__x` (Claude), `tern__x` (Grok and
+/// approvals), `tern_x` (OpenCode), or OpenCode's code-mode `execute` running `tools.tern.x(..)`.
+fn tern_tool(name: &str, v: &Value) -> Option<String> {
+    let bare = name
+        .strip_prefix("mcp__tern__")
+        .or_else(|| name.strip_prefix("tern__"))
+        .or_else(|| name.strip_prefix("tern_"));
+    if let Some(b) = bare {
+        return Some(b.to_owned());
+    }
+    let code = field(v, &["code"])?;
+    let rest = &code[code.find("tools.tern.")? + "tools.tern.".len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| rest[..end].to_owned())
+}
+
+/// Describe a Tern tool call; `thread` names a thread id (its title when known).
+pub(crate) fn tern_call(
+    name: &str,
+    v: &Value,
+    thread: &dyn Fn(&str) -> String,
+) -> Option<TernCall> {
+    let tool = tern_tool(name, v)?;
+    // Grok wraps the call: `{"tool": .., "arguments": {..}}`.
+    let v = v.get("arguments").filter(|a| a.is_object()).unwrap_or(v);
+    let s = |k: &str| field(v, &[k]).unwrap_or_default().to_owned();
+    let th = || thread(field(v, &["thread_id"]).unwrap_or_default());
+    let first_line = |t: String| t.lines().next().unwrap_or_default().to_owned();
+    let mut fields = Vec::new();
+    let (glyph, ask, verb, verb_run, target) = match tool.as_str() {
+        "list_threads" => (
+            "list-tree",
+            "List threads?",
+            "Listed threads",
+            "Listing threads",
+            String::new(),
+        ),
+        "read_thread" => (
+            "book-open",
+            "Read a thread?",
+            "Read thread",
+            "Reading thread",
+            th(),
+        ),
+        "spawn_thread" => {
+            fields.push(("Prompt", s("prompt")));
+            for (label, key) in [("Harness", "harness"), ("Model", "model")] {
+                if !s(key).is_empty() {
+                    fields.push((label, s(key)));
+                }
+            }
+            let title = s("title");
+            (
+                "split",
+                "Start a child thread?",
+                "Started child",
+                "Starting child",
+                if title.is_empty() {
+                    first_line(s("prompt"))
+                } else {
+                    title
+                },
+            )
+        }
+        "send_message" => {
+            fields.push(("Message", s("text")));
+            ("send", "Message a thread?", "Messaged", "Messaging", th())
+        }
+        "interrupt_thread" => (
+            "square",
+            "Stop a thread's turn?",
+            "Stopped",
+            "Stopping",
+            th(),
+        ),
+        "wait_thread" => (
+            "hourglass",
+            "Wait on a thread?",
+            "Waited on",
+            "Waiting on",
+            th(),
+        ),
+        "create_automation" => {
+            let when = if let Some(m) = v["every_minutes"].as_u64() {
+                format!("Every {m} min")
+            } else if !s("daily_at").is_empty() {
+                format!("Daily at {}", s("daily_at"))
+            } else if !s("when_thread_ends").is_empty() {
+                format!("When {} ends a turn", thread(&s("when_thread_ends")))
+            } else if !s("when_needs_approval").is_empty() {
+                format!("When {} needs approval", thread(&s("when_needs_approval")))
+            } else {
+                String::new()
+            };
+            fields.push(("When", when));
+            fields.push(("Prompt", s("prompt")));
+            (
+                "zap",
+                "Create an automation?",
+                "Created automation",
+                "Creating automation",
+                s("name"),
+            )
+        }
+        "list_automations" => (
+            "zap",
+            "List automations?",
+            "Listed automations",
+            "Listing automations",
+            String::new(),
+        ),
+        "delete_automation" => (
+            "trash",
+            "Delete an automation?",
+            "Deleted automation",
+            "Deleting automation",
+            s("id"),
+        ),
+        _ => (
+            "bot",
+            "Use a Tern tool?",
+            "Used Tern",
+            "Using Tern",
+            tool.clone(),
+        ),
+    };
+    fields.retain(|(_, v)| !v.is_empty());
+    // OpenCode's code-mode call carries JavaScript, not arguments: show the code.
+    if fields.is_empty()
+        && let Some(code) = field(v, &["code"])
+    {
+        fields.push(("Code", code.to_owned()));
+    }
+    Some(TernCall {
+        glyph,
+        ask,
+        verb,
+        verb_run,
+        target,
+        fields,
+    })
+}
+
 fn nlines(s: &str) -> usize {
     if s.is_empty() { 0 } else { s.lines().count() }
 }
 
-fn describe(t: &ToolItem, root: &str) -> Described {
+fn describe(t: &ToolItem, root: &str, thread: &dyn Fn(&str) -> String) -> Described {
     let v: Value = serde_json::from_str(&t.input_json).unwrap_or(Value::Null);
+    if let Some(c) = tern_call(&t.name, &v, thread) {
+        return Described {
+            icon: c.glyph,
+            verb: c.verb,
+            verb_run: c.verb_run,
+            target: c.target,
+            scope: None,
+            added: 0,
+            removed: 0,
+        };
+    }
     let path = field(&v, &["file_path", "filePath", "path", "notebook_path"]);
     let (mut added, mut removed) = (0, 0);
     let (icon, verb, verb_run, target, scope) = match t.name.to_ascii_lowercase().as_str() {
@@ -353,7 +521,7 @@ impl TernApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let d = describe(t, root);
+        let d = describe(t, root, &|id| self.thread_label(id));
         let failed = t.ok == Some(false);
         let dur = t
             .finished_at
@@ -548,10 +716,20 @@ impl TernApp {
             .into_any_element()
     }
 
+    /// A thread id as its quoted title, or the id's start when the thread is unknown.
+    pub(crate) fn thread_label(&self, id: &str) -> String {
+        match self.threads.iter().find(|t| t.id.0 == id) {
+            Some(t) => format!("\u{201c}{}\u{201d}", t.title),
+            None => id.chars().take(8).collect(),
+        }
+    }
+
     pub(crate) fn render_approval(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let root = self.project_root();
         let lower = a.tool_name.to_ascii_lowercase();
+        let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
+        let tern = tern_call(&a.tool_name, &v, &|id| self.thread_label(id));
         if let Some(decision) = a.resolved {
             let (name, color, label) = match decision {
                 ApprovalDecision::AllowOnce => ("circle-check", pal.success_fg, "Allowed"),
@@ -569,17 +747,23 @@ impl TernApp {
                 .child(glyph(name, 14., color))
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child("\u{b7}")
-                .child(mono(shorten(&a.summary, &root), 12.).min_w_0().truncate())
+                .child(match &tern {
+                    Some(c) => div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{} {}", c.verb, c.target)),
+                    None => mono(shorten(&a.summary, &root), 12.).min_w_0().truncate(),
+                })
                 .into_any_element();
         }
-        let (glyph_name, title) = match lower.as_str() {
-            "bash" | "shell" | "execute" | "run" => ("terminal", "Run command?".to_owned()),
-            "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch" => {
+        let (glyph_name, title) = match (&tern, lower.as_str()) {
+            (Some(c), _) => (c.glyph, c.ask.to_owned()),
+            (None, "bash" | "shell" | "execute" | "run") => ("terminal", "Run command?".to_owned()),
+            (None, "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch") => {
                 ("file-pen", "Edit file?".to_owned())
             }
-            _ => ("wrench", format!("Use {}?", a.tool_name)),
+            (None, _) => ("wrench", format!("Use {}?", a.tool_name)),
         };
-        let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
         let is_cmd = glyph_name == "terminal";
         let is_edit = glyph_name == "file-pen";
         let tile = div()
@@ -606,7 +790,44 @@ impl TernApp {
             .child(div().size(px(5.)).rounded_full().bg(pal.warning_fg))
             .child("Needs you");
         let mut body = div().flex().flex_col().gap(px(8.)).px(px(14.)).pt(px(10.));
-        if is_cmd {
+        if let Some(c) = &tern {
+            if !c.target.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(crate::theme::text::MD))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(c.target.clone()),
+                );
+            }
+            for (label, value) in &c.fields {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::text::XS))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.muted_fg)
+                                .child(label.to_uppercase()),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .bg(pal.code_bg)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(crate::theme::text::SM))
+                                .when(*label == "Code", |d| d.font_family(theme::mono()))
+                                .line_clamp(8)
+                                .child(value.clone()),
+                        ),
+                );
+            }
+        } else if is_cmd {
             let cmd = field(&v, &["command", "cmd"]).unwrap_or(&a.summary);
             body = body.child(
                 mono(format!("$ {}", shorten_cmd(cmd, &root)), 12.5)
@@ -660,7 +881,7 @@ impl TernApp {
                     .border_color(pal.border),
             );
         }
-        if !root.is_empty() && !is_edit {
+        if !root.is_empty() && !is_edit && tern.is_none() {
             body = body.child(
                 div()
                     .flex()
@@ -988,6 +1209,41 @@ fn diff_preview(old: &str, new: &str, pal: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn tern_calls_read_in_every_harness_shape() {
+        let name = |id: &str| format!("<{id}>");
+        // Claude: arguments as the input.
+        let c = tern_call(
+            "mcp__tern__spawn_thread",
+            &serde_json::json!({"prompt": "Do it\nnow", "harness": "codex"}),
+            &name,
+        )
+        .unwrap();
+        assert_eq!(
+            (c.ask, c.target.as_str()),
+            ("Start a child thread?", "Do it")
+        );
+        assert_eq!(c.fields[1], ("Harness", "codex".to_owned()));
+        // Grok: wrapped arguments.
+        let c = tern_call(
+            "tern__wait_thread",
+            &serde_json::json!({"tool": "tern__wait_thread", "arguments": {"thread_id": "t1"}}),
+            &name,
+        )
+        .unwrap();
+        assert_eq!((c.verb_run, c.target.as_str()), ("Waiting on", "<t1>"));
+        // OpenCode code mode: the code is shown.
+        let c = tern_call(
+            "execute",
+            &serde_json::json!({"code": "await tools.tern.send_message({thread_id: 'x'})"}),
+            &name,
+        )
+        .unwrap();
+        assert_eq!(c.ask, "Message a thread?");
+        assert_eq!(c.fields[0].0, "Code");
+        assert!(tern_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
+    }
 
     #[core::prelude::v1::test]
     fn shortens_paths_against_the_project_root() {

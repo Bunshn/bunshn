@@ -727,11 +727,35 @@ impl AcpAdapter {
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
-        let (name, summary, input) = (
+        let (mut name, summary, input) = (
             tool.name.clone(),
             summarize(&tool.name, &tool.title, &tool.input),
             input_json(&tool.input),
         );
+        // The Tern tools this asks about: a direct MCP call, or calls inside OpenCode's
+        // code-mode `execute`.
+        let tern: Vec<String> = match crate::mcp::tern_tool(&name, &summary) {
+            Some(t) => vec![t.to_owned()],
+            None => crate::mcp::tern_calls(&tool.input)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        };
+        if let Some(first) = tern.first() {
+            name = format!("tern__{first}");
+        }
+        // Tern's read-only tools never ask, whatever the harness's own policy (Grok asks for
+        // every MCP call).
+        if !tern.is_empty()
+            && tern.iter().all(|t| crate::mcp::is_read_tool(t))
+            && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once")
+        {
+            let answer = json!({"outcome": {"outcome": "selected", "optionId": id}});
+            drop(st);
+            s.proc().respond(&rpc_id, answer);
+            self.emit(&s.thread_id, None, events);
+            return;
+        }
         st.pending.insert(
             approval_id.clone(),
             Pending {

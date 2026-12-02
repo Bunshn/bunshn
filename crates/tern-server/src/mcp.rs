@@ -33,6 +33,39 @@ pub const READ_TOOLS: [&str; 4] = [
     "wait_thread",
     "list_automations",
 ];
+
+/// The Tern tool behind a harness's tool name: `mcp__tern__x` (Claude), `tern_x` (OpenCode),
+/// or Grok's generic `use_tool` whose summary is `tern__x`.
+pub fn tern_tool<'a>(name: &'a str, summary: &'a str) -> Option<&'a str> {
+    let bare = |s: &'a str| {
+        s.strip_prefix("mcp__tern__")
+            .or_else(|| s.strip_prefix("tern__"))
+            .or_else(|| s.strip_prefix("tern_"))
+    };
+    bare(name).or_else(|| (name == "use_tool").then(|| bare(summary)).flatten())
+}
+
+/// The Tern tools a code-mode call runs (OpenCode's `execute`: `tools.tern.spawn_thread(..)`).
+pub fn tern_calls(input: &Value) -> Vec<&str> {
+    let Some(code) = input["code"].as_str() else {
+        return Vec::new();
+    };
+    code.split("tools.tern.")
+        .skip(1)
+        .map(|rest| {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+pub fn is_read_tool(tool: &str) -> bool {
+    READ_TOOLS.contains(&tool)
+}
+
 const WAIT_DEFAULT: u64 = 50;
 const WAIT_MAX: u64 = 600;
 /// Characters of a message `read_thread` and `wait_thread` return.

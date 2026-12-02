@@ -280,7 +280,7 @@ fn role_from_i(i: i64) -> Role {
     }
 }
 
-fn provider_name(p: Provider) -> &'static str {
+pub fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "Claude Code",
         Provider::OpenCode => "OpenCode",
@@ -532,6 +532,25 @@ impl Store {
                 ephemeral,
             }),
         }
+    }
+
+    /// Live-only events from now on.
+    pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
+        self.eph.subscribe()
+    }
+
+    /// Append a system note to a thread's timeline.
+    pub fn note(&mut self, thread_id: &ThreadId, text: String) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let note = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::System,
+                text,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, thread_id)
+        })
     }
 
     /// Broadcast a live-only event (never logged).

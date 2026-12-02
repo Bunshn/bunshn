@@ -14,14 +14,14 @@ use std::{
 
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tern_protocol::{
-    Automation, AutomationTarget, ErrorCode, Event, ProtoError, Thread, ThreadId, ThreadOrigin,
-    ThreadStatus, Trigger,
+    Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Trigger,
 };
 use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
     Core,
-    store::{lock, now_ms},
+    store::{lock, now_ms, provider_name},
 };
 
 /// Automatic prompts a thread takes before the user must write to it again.
@@ -364,19 +364,122 @@ fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: b
     false
 }
 
-/// The runner: reacts to turn ends and approvals, and runs scheduled automations.
+/// No sign of life from a working thread's harness for this long (no text, tool or approval
+/// in flight) gets a note on the thread.
+const STALL: Duration = Duration::from_secs(120);
+
+/// Activity of the threads with a turn running, for the stall note.
+#[derive(Default)]
+struct Stalls(HashMap<ThreadId, Live>);
+
+struct Live {
+    last: tokio::time::Instant,
+    /// Tool calls and approvals in flight: waiting on those is not a stall.
+    open: usize,
+    warned: bool,
+}
+
+impl Stalls {
+    fn on_event(&mut self, e: &Event, now: tokio::time::Instant) {
+        let (id, delta): (&ThreadId, isize) = match e {
+            Event::TurnStarted { thread_id, .. } => {
+                self.0.insert(
+                    thread_id.clone(),
+                    Live {
+                        last: now,
+                        open: 0,
+                        warned: false,
+                    },
+                );
+                return;
+            }
+            Event::TurnCompleted { thread_id, .. } => {
+                self.0.remove(thread_id);
+                return;
+            }
+            Event::ToolCallStarted { thread_id, .. }
+            | Event::ApprovalRequested { thread_id, .. } => (thread_id, 1),
+            Event::ToolCallFinished { thread_id, .. }
+            | Event::ApprovalResolved { thread_id, .. } => (thread_id, -1),
+            Event::MessageAppended { thread_id, .. } | Event::PlanUpdated { thread_id, .. } => {
+                (thread_id, 0)
+            }
+            _ => return,
+        };
+        self.touch(id, delta, now);
+    }
+
+    fn touch(&mut self, id: &ThreadId, delta: isize, now: tokio::time::Instant) {
+        if let Some(l) = self.0.get_mut(id) {
+            l.last = now;
+            l.open = l.open.saturating_add_signed(delta);
+        }
+    }
+
+    /// Threads that just went quiet for `STALL`; each is reported once per turn.
+    fn due(&mut self, now: tokio::time::Instant) -> Vec<ThreadId> {
+        self.0
+            .iter_mut()
+            .filter(|(_, l)| !l.warned && l.open == 0 && now.duration_since(l.last) >= STALL)
+            .map(|(id, l)| {
+                l.warned = true;
+                id.clone()
+            })
+            .collect()
+    }
+}
+
+impl Core {
+    fn warn_stalled(&self, thread: &ThreadId) {
+        let mut st = lock(&self.store);
+        let Ok(ctx) = st.ctx(thread) else { return };
+        let name = provider_name(ctx.thread.provider);
+        let text = format!(
+            "No response from {name} for {} minutes. It may be stuck: press Stop, then send \
+             again. If this keeps happening, check {name}'s own logs.",
+            STALL.as_secs() / 60,
+        );
+        if let Err(e) = st.note(thread, text) {
+            eprintln!("stall note: {}", e.message);
+        }
+    }
+}
+
+/// The runner: reacts to turn ends and approvals, runs scheduled automations, and notes
+/// threads whose harness has gone quiet.
 pub async fn run(core: Arc<Core>) {
-    let mut rx = lock(&core.store).subscribe();
+    let (mut rx, mut eph) = {
+        let st = lock(&core.store);
+        (st.subscribe(), st.subscribe_ephemeral())
+    };
     let mut stop = core.auto.stop.subscribe();
     let mut tick = tokio::time::interval(TICK);
+    let mut stalls = Stalls::default();
     loop {
         tokio::select! {
             _ = stop.changed() => return,
-            _ = tick.tick() => core.tick().await,
+            _ = tick.tick() => {
+                core.tick().await;
+                for id in stalls.due(tokio::time::Instant::now()) {
+                    core.warn_stalled(&id);
+                }
+            }
+            ev = eph.recv() => match ev {
+                Ok(EphemeralEvent::TextDelta { thread_id, .. }) => {
+                    stalls.touch(&thread_id, 0, tokio::time::Instant::now());
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
             ev = rx.recv() => match ev {
-                Ok((_, Event::TurnCompleted { thread_id, ok, .. })) => core.turn_ended(&thread_id, ok).await,
-                Ok((_, Event::ApprovalRequested { thread_id, .. })) => core.needs_approval(&thread_id).await,
-                Ok(_) => {}
+                Ok((_, e)) => {
+                    stalls.on_event(&e, tokio::time::Instant::now());
+                    match e {
+                        Event::TurnCompleted { thread_id, ok, .. } => core.turn_ended(&thread_id, ok).await,
+                        Event::ApprovalRequested { thread_id, .. } => core.needs_approval(&thread_id).await,
+                        _ => {}
+                    }
+                }
                 Err(RecvError::Lagged(n)) => eprintln!("automation: missed {n} events"),
                 Err(RecvError::Closed) => return,
             },
@@ -416,5 +519,41 @@ mod tests {
         )
         .unwrap();
         assert!(t - ms > 6 * 86_400_000);
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use tern_protocol::TurnId;
+
+    #[test]
+    fn quiet_turns_are_noted_once_but_not_while_a_tool_runs() {
+        let t = ThreadId("t".into());
+        let start = tokio::time::Instant::now();
+        let mut s = Stalls::default();
+        s.on_event(
+            &Event::TurnStarted {
+                thread_id: t.clone(),
+                turn_id: TurnId("u".into()),
+            },
+            start,
+        );
+        assert!(s.due(start + STALL / 2).is_empty());
+        assert_eq!(s.due(start + STALL), vec![t.clone()]);
+        assert!(s.due(start + STALL * 3).is_empty(), "once per turn");
+
+        // A tool in flight (a long command, wait_thread) is not a stall.
+        s.on_event(
+            &Event::TurnStarted {
+                thread_id: t.clone(),
+                turn_id: TurnId("v".into()),
+            },
+            start,
+        );
+        s.touch(&t, 1, start);
+        assert!(s.due(start + STALL * 3).is_empty());
+        s.touch(&t, -1, start + STALL * 3);
+        assert_eq!(s.due(start + STALL * 4), vec![t.clone()]);
     }
 }
