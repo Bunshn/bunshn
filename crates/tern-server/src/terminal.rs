@@ -7,7 +7,8 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::Receiver},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -18,6 +19,30 @@ use crate::store::Store;
 
 /// Output kept for re-attaching clients.
 const SCROLLBACK: usize = 256 * 1024;
+
+/// The most output one event carries: the live-event channel holds up to 1024 events for
+/// slow clients.
+const CHUNK: usize = 16 * 1024;
+/// How long gathering waits for the next read before sending what it has.
+const GATHER_GAP: Duration = Duration::from_millis(2);
+/// The longest output is held back while more keeps arriving.
+const GATHER_MAX: Duration = Duration::from_millis(8);
+
+/// The next output to send: one read, plus any that follow it closely (each within
+/// `GATHER_GAP`, for at most `GATHER_MAX`, until it reaches `CHUNK` bytes). `None` once the pty
+/// closed and everything was sent. A keystroke's echo waits at most `GATHER_GAP`.
+fn gather(rx: &Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+    let mut data = rx.recv().ok()?;
+    let start = Instant::now();
+    while data.len() < CHUNK {
+        let left = GATHER_MAX.saturating_sub(start.elapsed());
+        match rx.recv_timeout(GATHER_GAP.min(left)) {
+            Ok(more) => data.extend_from_slice(&more),
+            Err(_) => break,
+        }
+    }
+    Some(data)
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,17 +141,26 @@ impl Terminals {
         map.insert(thread_id.clone(), term.clone());
         drop(map);
 
-        // Reader: until the pty closes.
+        // Reader: until the pty closes. ConPTY hands over output about a line at a time, so a
+        // second thread gathers reads into fewer, larger events (see `gather`).
+        let (chunks, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if chunks.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let (store, t, id) = (self.store.clone(), term.clone(), thread_id.clone());
         std::thread::spawn(move || {
-            // 16 KiB chunks: the live-event channel holds up to 1024 of them for slow clients.
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let data = buf[..n].to_vec();
+            while let Some(data) = gather(&rx) {
+                let n = data.len();
                 // Offsets and broadcast order stay in step under the lock.
                 let mut out = lock(&t.out);
                 let offset = out.end;

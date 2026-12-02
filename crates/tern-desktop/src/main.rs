@@ -1367,9 +1367,21 @@ fn main() {
             keymap::bind(cx);
             window
                 .spawn(cx, async move |cx| {
-                    while let Ok((env, ev)) = rx.recv().await {
-                        let applied =
-                            weak.update_in(cx, |app, window, cx| app.apply(env, ev, window, cx));
+                    while let Ok(first) = rx.recv().await {
+                        // Apply whatever else has queued up in the same pass: waking the UI
+                        // thread once per event costs far more than the events themselves.
+                        let mut batch = vec![first];
+                        while batch.len() < 256 {
+                            match rx.try_recv() {
+                                Ok(ev) => batch.push(ev),
+                                Err(_) => break,
+                            }
+                        }
+                        let applied = weak.update_in(cx, |app, window, cx| {
+                            for (env, ev) in batch {
+                                app.apply(env, ev, window, cx);
+                            }
+                        });
                         if applied.is_err() {
                             break;
                         }
