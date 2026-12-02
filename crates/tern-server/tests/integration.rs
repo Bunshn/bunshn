@@ -1968,6 +1968,10 @@ async fn checkpoints_diff_revert_and_rewind() {
         .await;
     assert!(t1.has_checkpoint && t1.ok == Some(true) && !t1.reverted);
     assert_eq!((t1.files_changed, t1.deletions > 0), (5, true));
+    // The turn's usage is stored with it, so cost history survives a restart.
+    let u = t1.usage.clone().expect("usage on the turn");
+    assert!(u.cost_usd > 0. && u.output_tokens > 0);
+    assert_eq!(rig.turns().await[0].usage, Some(u));
 
     let d1 = rig.diff(DiffScope::Turn(t1.turn_id.clone())).await;
     let mut paths: Vec<_> = d1.iter().map(|f| f.path.as_str()).collect();

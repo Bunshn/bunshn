@@ -515,6 +515,16 @@ impl TernApp {
             .border_b_1()
             .border_color(pal.border)
             .child(
+                Button::new("diff-back")
+                    .icon(icon("chevron-left"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Back to Overview and Activity")
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.close_diff_to_inspector(window, cx)),
+                    ),
+            )
+            .child(
                 div()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)

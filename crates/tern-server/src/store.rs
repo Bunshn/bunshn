@@ -15,7 +15,7 @@ use tern_protocol::{
     Approval, ApprovalId, DiffScope, EphemeralEvent, ErrorCode, Event, GitStatus, Message,
     PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, Request, Response,
     Role, Snapshot, Thread, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
-    TurnInfo, Workspace,
+    TurnInfo, Usage, Workspace,
 };
 use tokio::sync::broadcast;
 
@@ -146,6 +146,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pr_state", "INTEGER"),
     // Where a plan first appeared (the last message id then).
     ("plans", "after_message_id", "INTEGER"),
+    // The turn's `Usage` as JSON.
+    ("turns", "usage", "TEXT"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -1140,14 +1142,24 @@ impl Store {
         ok: bool,
         after: Option<&str>,
         (files, adds, dels): (u32, u32, u32),
+        usage: Option<&Usage>,
     ) -> Result<Option<TurnInfo>, ProtoError> {
         let changed = self
             .db
             .execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
-                                  additions = ?6, deletions = ?7
+                                  additions = ?6, deletions = ?7, usage = ?8
                  WHERE turn_id = ?1",
-                params![turn_id.0, now_ms(), ok, after, files, adds, dels],
+                params![
+                    turn_id.0,
+                    now_ms(),
+                    ok,
+                    after,
+                    files,
+                    adds,
+                    dels,
+                    usage.and_then(|u| serde_json::to_string(u).ok())
+                ],
             )
             .map_err(internal)?;
         if changed == 0 {
@@ -1163,7 +1175,7 @@ impl Store {
         self.db
             .prepare(
                 "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
-                        files_changed, additions, deletions
+                        files_changed, additions, deletions, usage
                  FROM turns WHERE thread_id = ?1 ORDER BY rowid",
             )
             .map_err(internal)?
@@ -1180,6 +1192,9 @@ impl Store {
                     files_changed: r.get(7)?,
                     additions: r.get(8)?,
                     deletions: r.get(9)?,
+                    usage: r
+                        .get::<_, Option<String>>(10)?
+                        .and_then(|j| serde_json::from_str(&j).ok()),
                 })
             })
             .map_err(internal)?

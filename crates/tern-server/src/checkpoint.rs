@@ -688,7 +688,10 @@ fn finish_turn(
     status: Option<ThreadStatus>,
     mut tail: Vec<Event>,
 ) {
-    let Some(Event::TurnCompleted { turn_id, ok, .. }) = tail.first().cloned() else {
+    let Some(Event::TurnCompleted {
+        turn_id, ok, usage, ..
+    }) = tail.first().cloned()
+    else {
         return;
     };
     let (cp, target, before) = {
@@ -724,7 +727,14 @@ fn finish_turn(
         }
     }
     let mut s = lock(store);
-    match s.finish_turn(thread_id, &turn_id, ok, after.as_deref(), stats) {
+    match s.finish_turn(
+        thread_id,
+        &turn_id,
+        ok,
+        after.as_deref(),
+        stats,
+        usage.as_ref(),
+    ) {
         Ok(Some(turn)) => tail.insert(
             1,
             Event::TurnCheckpointed {

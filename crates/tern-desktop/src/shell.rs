@@ -15,6 +15,7 @@ use crate::chrome;
 use crate::composer::{mode_label, model_label, provider_label};
 use crate::keymap::{Cmd, hint};
 use crate::net::Status;
+use crate::settings::InspectorTab;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
 
@@ -257,15 +258,6 @@ impl TernApp {
             let path = project.map_or_else(String::new, |p| {
                 ellipsize_middle(&crate::palette::short_path(&p.path), 30)
             });
-            let stat = |label: &str, value: String| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(13.))
-                    .child(div().text_color(pal.muted_fg).child(label.to_owned()))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(value))
-            };
             let worktree = matches!(t.workspace, Workspace::Worktree { .. });
             let git = self.git.get(&t.id);
             let branch_el = self.branch_of(t).map(|b| {
@@ -382,26 +374,12 @@ impl TernApp {
             if let Some(block) = self.render_changes_block(cx) {
                 c = c.child(block);
             }
-            if let Some((u, turns)) = self.usage_sum.get(&t.id) {
-                c = c.child(section(
-                    "Usage",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(stat("Input tokens", crate::tokens(u.input_tokens)))
-                        .child(stat("Output tokens", crate::tokens(u.output_tokens)))
-                        .child(stat("Cost", cost(u.cost_usd)))
-                        .children(self.render_context_bar(&t.id, cx))
-                        .child(sub(format!(
-                            "{turns} turn{} this session",
-                            if *turns == 1 { "" } else { "s" }
-                        )))
-                        .into_any_element(),
-                ));
-            }
-            c
+            c.children(self.render_cost(t, cx))
         });
+        let body: Option<AnyElement> = match self.settings.inspector_tab {
+            InspectorTab::Overview => body.map(IntoElement::into_any_element),
+            InspectorTab::Activity => thread.map(|_| self.render_activity(cx)),
+        };
         div()
             .flex()
             .flex_col()
@@ -415,11 +393,9 @@ impl TernApp {
                     .h(px(layout::TOPBAR))
                     .px_4()
                     .pr(px(chrome::reserved_right() + 8.))
-                    .border_b_1()
-                    .border_color(pal.border)
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Thread details")
+                    .child("Inspector")
                     .child(chrome::drag_region(div().flex_1().h_full()))
                     // Under the caption buttons the header toggle closes the panel instead.
                     .when(chrome::reserved_right() == 0., |d| {
@@ -436,7 +412,22 @@ impl TernApp {
                         )
                     }),
             )
-            .children(body)
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .child(self.render_inspector_tabs(cx)),
+            )
+            .child(
+                div()
+                    .id("inspector-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(body),
+            )
             .when(thread.is_none() && self.draft.is_some(), |d| {
                 d.child(
                     div()
@@ -450,9 +441,18 @@ impl TernApp {
     }
 
     /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
-    fn render_context_bar(&self, thread: &tern_protocol::ThreadId, cx: &App) -> Option<AnyElement> {
+    pub(crate) fn render_context_bar(
+        &self,
+        thread: &tern_protocol::ThreadId,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let pal = palette(cx);
-        let u = self.usage.get(thread)?;
+        // Live usage, else the last stored turn's (after a restart).
+        let u = self.usage.get(thread).or_else(|| {
+            (self.selected.as_ref() == Some(thread))
+                .then(|| self.turns.iter().rev().find_map(|t| t.usage.as_ref()))
+                .flatten()
+        })?;
         let (used, window) = (u.context_used?, u.context_window.filter(|w| *w > 0)?);
         let frac = (used as f32 / window as f32).clamp(0., 1.);
         let colour = if frac > 0.85 {
@@ -533,7 +533,7 @@ impl TernApp {
     }
 }
 
-fn cost(usd: f64) -> String {
+pub(crate) fn cost(usd: f64) -> String {
     if usd < 0.01 {
         format!("${usd:.4}")
     } else {

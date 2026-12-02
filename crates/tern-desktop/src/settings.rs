@@ -24,6 +24,15 @@ pub enum PaletteChoice {
     Neutral,
 }
 
+/// Tab of the right dock (the Diff tab is the diff panel, `diff.open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InspectorTab {
+    #[default]
+    Overview,
+    Activity,
+}
+
 /// How the sidebar groups threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -114,6 +123,7 @@ pub struct Settings {
     pub palette: PaletteChoice,
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
+    pub inspector_tab: InspectorTab,
 }
 
 impl Default for Settings {
@@ -138,6 +148,7 @@ impl Default for Settings {
             diff_split: false,
             palette: PaletteChoice::default(),
             code_font: String::new(),
+            inspector_tab: InspectorTab::default(),
         }
     }
 }
