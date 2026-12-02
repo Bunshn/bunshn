@@ -63,8 +63,8 @@ pub struct TimelineState {
     pub turn_error: Option<String>,
     /// The agent's latest plan.
     pub plan: Option<Vec<PlanEntry>>,
-    /// Item index where the plan was first emitted, known only for plans seen live. The server
-    /// keeps just the latest plan with no position, so a loaded plan renders at the end.
+    /// Item index where the plan was first emitted (live, or from the server's record of the
+    /// message it followed). `None` renders it at the end.
     pub plan_at: Option<usize>,
     /// Work-log groups the user toggled, by first call id (default: open while a call runs).
     pub group_open: std::collections::HashMap<String, bool>,
@@ -96,6 +96,9 @@ impl TimelineState {
     pub fn from_timeline(t: Timeline) -> Self {
         let mut st = Self::default();
         let mut placed = vec![false; t.tool_calls.len()];
+        if t.plan_after_message_id == Some(0) {
+            st.plan_at = Some(0);
+        }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
             st.items.push(Item::Msg {
@@ -103,6 +106,11 @@ impl TimelineState {
                 text: m.text.clone(),
                 at: m.created_at,
             });
+            // The plan comes straight after the message it first followed, ahead of the work
+            // (agents send their plan before acting on it).
+            if t.plan_after_message_id == Some(m.id) {
+                st.plan_at = Some(st.items.len());
+            }
             place(&mut st, &t, &mut placed, m.id);
         }
         // Calls placed after a message that no longer exists go last.
@@ -685,6 +693,7 @@ mod tests {
                 input_json: String::new(),
             }],
             plan: None,
+            plan_after_message_id: None,
         });
         let seq: Vec<String> = st
             .items
