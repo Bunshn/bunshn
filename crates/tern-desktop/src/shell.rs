@@ -45,7 +45,7 @@ impl TernApp {
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
         let branch = thread.and_then(|t| self.branch_of(t));
-        let chip = |glyph: &str, text: String| {
+        let chip = |glyph: Option<&str>, text: String| {
             div()
                 .flex_none()
                 .flex()
@@ -59,11 +59,13 @@ impl TernApp {
                 .text_size(px(crate::theme::text::SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
-                .child(
-                    icon(glyph)
-                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                        .text_color(pal.muted_fg),
-                )
+                .when_some(glyph, |d, g| {
+                    d.child(
+                        icon(g)
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                            .text_color(pal.muted_fg),
+                    )
+                })
                 .child(text)
         };
         // The rightmost header leaves room for the caption buttons.
@@ -140,25 +142,10 @@ impl TernApp {
                     .child(title)
                     .into_any_element()
             })
-            .when(is_default, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(5.))
-                        .h(px(16.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(pal.input)
-                        .text_size(px(crate::theme::text::XS))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.muted_fg)
-                        .child("default"),
-                )
-            })
-            .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
-            .when_some(branch, |d, b| d.child(chip("git-branch", b)))
+            // Same chip as project and branch, so the header row reads as one set.
+            .when(is_default, |d| d.child(chip(None, "default".into())))
+            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)))
+            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)))
             .child(chrome::drag_region(div().flex_1().h_full()))
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost, |d| {
