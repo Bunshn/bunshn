@@ -111,7 +111,8 @@ Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, 
 - **Desktop** (`terminal.rs`): `alacritty_terminal` parses the bytes (and answers queries such as ConPTY's opening `ESC[6n`); the grid is drawn as GPUI text runs with Catppuccin ANSI colours, a block cursor, bold, italic, underline, inverse and the 256-colour cube. A 300px drawer under the composer (header button, Ctrl+J or Ctrl+`, palette "Toggle terminal"), sized in cells from its laid-out box and kept in step with `ResizeTerminal`; wheel scrolls the 5000-line history, typing returns to the bottom; Ctrl+Shift+V pastes (bracketed when asked). Inside the terminal, Ctrl+N/P/B/K go to the shell (app bindings carry `!Terminal`). Restart and hide in the drawer header; after a shell exits, Enter starts a new one. On reconnect the drawer attaches again for the scrollback.
 - Tests: `terminal_runs_reattaches_and_closes` (real shell; answers ESC[6n on Windows), desktop unit tests for key bytes, offset joining and query answers.
 - Selection: drag selects (alacritty `Selection`), Ctrl+Shift+C copies, and Ctrl+C copies when something is selected (else it interrupts), as Windows Terminal does. The drawer's top edge drags its height (120px to 60% of the window), saved as `terminal_height` in `desktop.json`.
-- Not done: mouse reporting to TUIs, several terminals per thread, word/line selection by double/triple click.
+- Mouse for terminal programs: when a program turns on mouse reporting, left clicks, drags (once per cell) and the wheel go to it (SGR, else the classic `ESC [ M` form); Shift+drag still selects. On the alternate screen without mouse reporting the wheel sends arrow keys (alternate scroll, so `less` and `vim` scroll); otherwise it scrolls the scrollback.
+- Not done: right/middle-button reports, several terminals per thread, word/line selection by double/triple click.
 
 ## 7. Open decisions
 
