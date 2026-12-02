@@ -1006,10 +1006,12 @@ impl TernApp {
             .into_any_element()
     }
 
-    /// A user message with its "Edit from here" action and, for a reverted turn, a tag.
+    /// The `n`-th user message with its "Edit from here" and "Fork from here" actions and,
+    /// for a reverted turn, a tag.
     pub(crate) fn render_user_msg(
         &self,
         ix: usize,
+        n: u32,
         text: &str,
         at: i64,
         turn: Option<&TurnInfo>,
@@ -1035,6 +1037,18 @@ impl TernApp {
                     app.confirm_rewind(id.clone(), Some(prompt.clone()), window, cx)
                 }))
         });
+        // A new thread with the conversation before this message, and this prompt to edit.
+        let fork = self.idle().then(|| {
+            let prompt = text.to_owned();
+            Button::new(("fork-from", ix))
+                .ghost()
+                .xsmall()
+                .icon(icon("git-fork"))
+                .tooltip("Fork from here")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.fork_draft(Some(n), Some(prompt.clone()), window, cx)
+                }))
+        });
         div()
             .group(group.clone())
             .flex()
@@ -1043,10 +1057,10 @@ impl TernApp {
             .gap(px(8.))
             .when(reverted, |d| d.child(reverted_tag(&pal)))
             .children(time)
-            .children(edit.map(|b| {
+            .children(edit.into_iter().chain(fork).map(|b| {
                 div()
                     .opacity(0.)
-                    .group_hover(group, |s| s.opacity(1.))
+                    .group_hover(group.clone(), |s| s.opacity(1.))
                     .child(b)
             }))
             .child(

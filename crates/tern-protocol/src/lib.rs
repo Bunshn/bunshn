@@ -71,7 +71,8 @@ pub enum PermissionMode {
     BypassPermissions,
 }
 
-/// How a child thread relates to its parent (PLAN §9). No behaviour yet.
+/// How a child thread relates to its parent (PLAN §9): `Fork` copies its conversation,
+/// `Spawn` starts fresh and reports back, `Agent` (not yet used) is started by an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadOrigin {
     Fork,
@@ -398,6 +399,23 @@ pub enum Request {
     },
     /// Which harnesses are installed where the server runs. Responds `Harnesses`.
     ListHarnesses,
+    /// Start a child thread under `parent_id`, with the parent's project, harness, model,
+    /// permission mode and workspace. Responds `Thread`. Whenever a turn of the child ends,
+    /// the parent gets a system message with the child's last reply.
+    SpawnThread {
+        parent_id: ThreadId,
+        title: String,
+    },
+    /// Copy a thread into a new child with the same settings and workspace. Its first prompt
+    /// is preceded by the conversation before the thread's `before_user_message`-th user
+    /// message (counting from 0; all of it when `None`), so any harness can continue from
+    /// there. Responds `Thread`.
+    ForkThread {
+        thread_id: ThreadId,
+        before_user_message: Option<u32>,
+        /// Empty for "<parent title> (fork)".
+        title: String,
+    },
 }
 
 impl Request {
@@ -429,7 +447,9 @@ impl Request {
             | Request::OpenTerminal { thread_id, .. }
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
-            | Request::CloseTerminal { thread_id, .. } => Some(thread_id),
+            | Request::CloseTerminal { thread_id, .. }
+            | Request::ForkThread { thread_id, .. } => Some(thread_id),
+            Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }

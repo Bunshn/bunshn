@@ -409,7 +409,37 @@ impl TernApp {
                     role: Role::User,
                     text,
                     at,
-                } => self.render_user_msg(ix, text, *at, cur, cx),
+                } => self.render_user_msg(ix, (user_n - 1) as u32, text, *at, cur, cx),
+                // A child thread's report: a heading line, then its reply.
+                Item::Msg {
+                    role: Role::System,
+                    text,
+                    ..
+                } if let Some((head, body)) = text.split_once("\n\n") => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(pal.muted_fg)
+                            .child(icon("list-tree").with_size(px(13.)))
+                            .child(head.to_owned()),
+                    )
+                    .child(markdown(
+                        ElementId::Name(format!("note{ix}").into()),
+                        body,
+                        &pal,
+                    ))
+                    .into_any_element(),
                 Item::Msg {
                     role: Role::System,
                     text,

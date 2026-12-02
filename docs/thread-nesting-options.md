@@ -4,7 +4,7 @@ The UX is decided (PLAN.md §9: children nested under parents, Inbox once per tr
 orchestrator opt-in, per-project default thread). The protocol already carries
 `Thread.parent_id` and `Thread.origin` (Fork / Spawn / Agent), and the sidebar draws the
 tree. What is **not** decided is how each kind of child comes to exist. Three questions,
-each with options and trade-offs. Nothing here is picked.
+each with options and trade-offs.
 
 ## 1. Fork: how does a child get the parent's history?
 
@@ -56,3 +56,25 @@ the child, runs it, and reports back.
 | Agent option B | medium |
 | Agent option A | large (four injections, credentials, timeouts) |
 | Back-flow option B | medium (plus loop guards) |
+
+## First cut (built)
+
+Picked so the owner could try it; any part can still change.
+
+- **Spawn:** palette "New child thread" opens a draft; on first send it becomes a child
+  (`Request::SpawnThread`) with the parent's project, harness, model, mode, agent and
+  workspace (changes made in the draft are applied after). Titled from the first prompt.
+- **Fork, option B (transcript seed):** "Fork from here" on any user message (or palette "Fork
+  thread" for the whole conversation) opens a draft with that prompt to edit
+  (`Request::ForkThread { before_user_message }`). The server puts the parent's conversation
+  before that message (system notes skipped, messages cut at 4 KB, oldest dropped past
+  60 KB) ahead of the child's first prompt, through the same pending-note path a rewind uses,
+  so the timeline shows only the user's own words. Works with any harness, including a
+  different one from the parent's.
+- **Back-flow, option B without auto-continue:** when a turn of a spawned child ends, the
+  parent gets a system message "“child” finished:" with the child's last reply (cut at
+  1.5 KB), shown as a card. Nothing is sent to the parent's agent, so nothing can loop.
+  Forks do not report back.
+- **Limits:** 3 levels; 8 busy (working or waiting) children per thread.
+- **Not built:** agent-started threads (question 2), native forks (1A), auto-continue (3B's
+  second half), archiving rules.
