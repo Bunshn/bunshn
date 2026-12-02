@@ -533,22 +533,25 @@ impl TernApp {
                 Button::new("diff-unified")
                     .icon(icon("rows-3"))
                     .ghost()
-                    .selected(true)
-                    .tooltip("Unified view"),
+                    .selected(!self.settings.diff_split)
+                    .tooltip("Unified view")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.settings.diff_split = false;
+                        app.save_settings();
+                        cx.notify();
+                    })),
             )
             .child(
-                div()
-                    .id("diff-split")
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Split view (coming soon)")
-                            .build(window, cx)
-                    })
-                    .child(
-                        Button::new("diff-split-btn")
-                            .icon(icon("columns-2"))
-                            .ghost()
-                            .disabled(true),
-                    ),
+                Button::new("diff-split-btn")
+                    .icon(icon("columns-2"))
+                    .ghost()
+                    .selected(self.settings.diff_split)
+                    .tooltip("Split view")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.settings.diff_split = true;
+                        app.save_settings();
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new("diff-collapse")
@@ -814,7 +817,13 @@ impl TernApp {
                 .child(header)
                 .when(open, |d| {
                     d.when(f.binary, |d| d.child(note("Binary file")))
-                        .children(f.hunks.iter().map(|h| self.render_hunk(h, pal)))
+                        .children(f.hunks.iter().map(|h| {
+                            if self.settings.diff_split {
+                                self.render_hunk_split(h, pal)
+                            } else {
+                                self.render_hunk(h, pal)
+                            }
+                        }))
                         .when(f.truncated, |d| d.child(note("Diff truncated")))
                 })
         });
@@ -885,6 +894,79 @@ impl TernApp {
                     } else {
                         text
                     }))
+            }))
+    }
+
+    /// Old on the left, new on the right; a run of deletions faces the additions after it.
+    fn render_hunk_split(&self, h: &tern_protocol::Hunk, pal: &theme::Palette) -> Div {
+        let half = |l: Option<&tern_protocol::DiffLine>, left: bool| {
+            let (tint, n) = match l {
+                Some(l) => (
+                    match l.kind {
+                        DiffLineKind::Add => Some(pal.success),
+                        DiffLineKind::Del => Some(pal.error),
+                        DiffLineKind::Context => None,
+                    },
+                    if left { l.old_line } else { l.new_line },
+                ),
+                // Nothing on this side: a hatched-looking muted cell.
+                None => (None, None),
+            };
+            let text = l.map(|l| l.text.replace('\t', "    ")).unwrap_or_default();
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .overflow_hidden()
+                .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
+                .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(44.))
+                        .pr(px(8.))
+                        .text_right()
+                        .text_color(pal.muted_fg)
+                        .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
+                        .child(n.map(|n| n.to_string()).unwrap_or_default()),
+                )
+                .child(
+                    div()
+                        .pl(px(6.))
+                        .whitespace_nowrap()
+                        .child(if text.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            text
+                        }),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .font_family(theme::MONO)
+            .text_size(px(12.5))
+            .child(
+                div()
+                    .px_4()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .bg(pal.code_bg)
+                    .text_color(pal.muted_fg)
+                    .child(h.header.clone()),
+            )
+            .children(split_rows(&h.lines).into_iter().map(|(l, r)| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(20.))
+                    .child(half(l, true))
+                    .child(div().w(px(1.)).h_full().bg(pal.border))
+                    .child(half(r, false))
             }))
     }
 
@@ -1046,8 +1128,75 @@ impl TernApp {
     }
 }
 
+/// Rows for the split view: context on both sides; each run of deletions is paired line by
+/// line with the additions that follow it, the shorter side padded with blanks.
+pub fn split_rows(
+    lines: &[tern_protocol::DiffLine],
+) -> Vec<(
+    Option<&tern_protocol::DiffLine>,
+    Option<&tern_protocol::DiffLine>,
+)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind == DiffLineKind::Context {
+            out.push((Some(&lines[i]), Some(&lines[i])));
+            i += 1;
+            continue;
+        }
+        let dels: Vec<_> = lines[i..]
+            .iter()
+            .take_while(|l| l.kind == DiffLineKind::Del)
+            .collect();
+        i += dels.len();
+        let adds: Vec<_> = lines[i..]
+            .iter()
+            .take_while(|l| l.kind == DiffLineKind::Add)
+            .collect();
+        i += adds.len();
+        for k in 0..dels.len().max(adds.len()) {
+            out.push((dels.get(k).copied(), adds.get(k).copied()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[core::prelude::v1::test]
+    fn split_rows_pair_deletions_with_additions() {
+        use tern_protocol::DiffLine;
+        let l = |kind, o: Option<u32>, n: Option<u32>, t: &str| DiffLine {
+            kind,
+            old_line: o,
+            new_line: n,
+            text: t.into(),
+        };
+        let lines = vec![
+            l(DiffLineKind::Context, Some(1), Some(1), "a"),
+            l(DiffLineKind::Del, Some(2), None, "b"),
+            l(DiffLineKind::Del, Some(3), None, "c"),
+            l(DiffLineKind::Add, None, Some(2), "B"),
+            l(DiffLineKind::Add, None, Some(3), "C"),
+            l(DiffLineKind::Add, None, Some(4), "D"),
+            l(DiffLineKind::Context, Some(4), Some(5), "e"),
+        ];
+        let rows: Vec<(Option<&str>, Option<&str>)> = super::split_rows(&lines)
+            .into_iter()
+            .map(|(a, b)| (a.map(|x| x.text.as_str()), b.map(|x| x.text.as_str())))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("a"), Some("a")),
+                (Some("b"), Some("B")),
+                (Some("c"), Some("C")),
+                (None, Some("D")),
+                (Some("e"), Some("e")),
+            ]
+        );
+    }
+
     use super::*;
 
     fn file(path: &str, old: Option<&str>, status: FileStatus) -> FileDiff {
