@@ -2,3 +2,6 @@
 /target-m2
 /target-ui
 /target-demo
+
+# Logs the fake harnesses write into their working directory
+fake-*.log
