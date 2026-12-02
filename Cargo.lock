@@ -7025,7 +7025,7 @@ dependencies = [
 
 [[package]]
 name = "tern-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -7040,7 +7040,7 @@ dependencies = [
 
 [[package]]
 name = "tern-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7063,7 +7063,7 @@ dependencies = [
 
 [[package]]
 name = "tern-dictate"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -7071,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "tern-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures-lite",
  "postcard",
@@ -7081,7 +7081,7 @@ dependencies = [
 
 [[package]]
 name = "tern-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
