@@ -1,0 +1,12 @@
+[package]
+name = "tern-dictate"
+version = "0.1.1"
+edition = "2024"
+description = "Local speech to text: NVIDIA Parakeet TDT (q8_0 GGUF) in plain Rust, plus microphone capture"
+
+[dependencies]
+thiserror = "2.0.21"
+
+[target.'cfg(windows)'.dependencies]
+# waveIn microphone capture (mic.rs); already in the lock file through gpui.
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio"] }

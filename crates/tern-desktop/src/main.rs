@@ -8,6 +8,7 @@ mod children;
 mod chrome;
 mod composer;
 mod context;
+mod dictate;
 mod diff;
 mod env;
 mod files;
@@ -176,6 +177,8 @@ struct TernApp {
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
+    /// Microphone dictation into the composer.
+    dictation: dictate::Dictation,
 }
 
 fn choice(
@@ -420,6 +423,7 @@ impl TernApp {
             term_drag: None,
             term_drawn: std::time::Instant::now(),
             term_redraw_pending: false,
+            dictation: Default::default(),
             settings,
             data_dir,
             collapsed: HashSet::new(),
@@ -1351,6 +1355,7 @@ impl TernApp {
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
+            Key::Dictate => self.toggle_dictation(window, cx),
         }
     }
 

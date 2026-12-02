@@ -427,6 +427,9 @@ impl TernApp {
                         Act::Run(Cmd::ToggleTerminal),
                     );
                 }
+                if view.is_some() {
+                    cmd("Dictate", "mic", key(Cmd::Dictate), Act::Run(Cmd::Dictate));
+                }
                 cmd(
                     "Toggle sidebar",
                     "panel-left",

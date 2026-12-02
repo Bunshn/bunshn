@@ -13,6 +13,7 @@ mod harness;
 mod identity;
 pub mod mcp;
 mod opencode;
+mod polish;
 mod provider;
 pub mod stdio;
 mod store;
@@ -223,6 +224,34 @@ impl Core {
                 Ok(Response::Models { models, current })
             }
             Request::ListHarnesses => Ok(Response::Harnesses(harness::list(&self.bins).await)),
+            Request::PolishText {
+                provider,
+                model,
+                effort,
+                instruction,
+                text,
+            } => {
+                let bin = self
+                    .bins
+                    .iter()
+                    .find(|(p, _)| *p == provider)
+                    .map(|(_, b)| b.clone())
+                    .ok_or_else(|| {
+                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
+                    })?;
+                tokio::task::spawn_blocking(move || {
+                    polish::run(
+                        &bin,
+                        provider,
+                        model.as_deref(),
+                        effort,
+                        &instruction,
+                        &text,
+                    )
+                })
+                .await
+                .map_err(|e| internal_err(e.into()))?
+            }
             Request::OpenTerminal {
                 thread_id,
                 cols,

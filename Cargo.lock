@@ -7056,7 +7056,16 @@ dependencies = [
  "serde_json",
  "smol",
  "tern-client",
+ "tern-dictate",
  "tern-protocol",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tern-dictate"
+version = "0.1.1"
+dependencies = [
+ "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
 

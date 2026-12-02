@@ -640,6 +640,7 @@ impl Store {
             | Request::ResizeTerminal { .. }
             | Request::CloseTerminal { .. }
             | Request::ListHarnesses
+            | Request::PolishText { .. }
             | Request::Mcp { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. } => Err(bad("request needs the server core")),
