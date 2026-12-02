@@ -1,6 +1,7 @@
 //! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
 //! implemented; Models, Keybindings, Environments and Git & worktrees are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -78,7 +79,7 @@ impl Page {
             Page::Keybindings => "Keyboard shortcuts in Tern.",
             Page::Environments => "Machines running a Tern server.",
             Page::Git => "How Tern uses git for worktrees, commits and pull requests.",
-            Page::Advanced => "",
+            Page::Advanced => "Versions, files and resets.",
         }
     }
 }
@@ -438,24 +439,7 @@ impl TernApp {
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal),
-            p => div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(6.))
-                .pt(px(120.))
-                .text_color(pal.muted_fg)
-                .child(icon(p.glyph()).with_size(Size::Size(px(28.))))
-                .child(
-                    div()
-                        .mt(px(6.))
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.foreground)
-                        .child(p.label()),
-                )
-                .child(div().text_size(px(13.)).child("Coming soon"))
-                .into_any_element(),
+            Page::Advanced => self.page_advanced(&pal, cx),
         };
         let head = div()
             .flex()
@@ -745,6 +729,129 @@ impl TernApp {
             .child(heading("This computer", pal))
             .child(card(pal, local))
             .into_any_element()
+    }
+
+    fn page_advanced(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = |t: String| {
+            div()
+                .max_w(px(360.))
+                .truncate()
+                .font_family(theme::MONO)
+                .text_size(px(12.))
+                .text_color(pal.muted_fg)
+                .child(t)
+        };
+        let mut about = vec![
+            row(
+                pal,
+                "Tern desktop",
+                None,
+                mono(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
+            row(
+                pal,
+                "Protocol",
+                Some("Desktop and servers must speak the same version"),
+                mono(format!("v{}", tern_protocol::PROTOCOL_VERSION)),
+            ),
+        ];
+        for e in &self.envs {
+            about.push(row(
+                pal,
+                &format!("{} server", e.cfg.name),
+                None,
+                mono(match (&e.version, e.connected()) {
+                    (Some(v), true) => format!("tern-server {v}"),
+                    (Some(v), false) => format!("tern-server {v} (offline)"),
+                    (None, _) => "not connected yet".to_owned(),
+                }),
+            ));
+        }
+        let dir = self.data_dir.clone();
+        let files = vec![
+            row(
+                pal,
+                "Data directory",
+                Some("desktop.json (settings and paired environments) lives here"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(mono(crate::palette::short_path(&dir.to_string_lossy())))
+                    .child(
+                        Button::new("adv-open")
+                            .label("Open")
+                            .small()
+                            .on_click(move |_, _, cx| cx.reveal_path(&dir.join("desktop.json"))),
+                    ),
+            ),
+            row(
+                pal,
+                "ssh",
+                Some("TERN_SSH_BIN overrides it"),
+                mono(
+                    std::env::var("TERN_SSH_BIN").unwrap_or_else(|_| "ssh (from PATH)".to_owned()),
+                ),
+            ),
+        ];
+        let app = cx.entity();
+        let reset = row(
+            pal,
+            "Reset desktop settings",
+            Some("Theme, layout and harness choices go back to defaults; paired environments stay"),
+            Button::new("adv-reset")
+                .label("Reset…")
+                .small()
+                .on_click(move |_, window, cx| {
+                    let app = app.clone();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        let app = app.clone();
+                        alert
+                            .title("Reset desktop settings?")
+                            .description(
+                                "Paired environments are kept. Theme, layout and harness choices go back to their defaults.",
+                            )
+                            .confirm()
+                            .ok_text("Reset")
+                            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                            .cancel_text("Cancel")
+                            .on_ok(move |_, window, cx| {
+                                app.update(cx, |app, cx| app.reset_settings(window, cx));
+                                true
+                            })
+                    });
+                }),
+        );
+        div()
+            .child(heading("About", pal))
+            .child(card(pal, about))
+            .child(heading("Files", pal))
+            .child(card(pal, files))
+            .child(heading("Reset", pal))
+            .child(card(pal, vec![reset]))
+            .into_any_element()
+    }
+
+    /// Defaults for everything but the paired environments.
+    fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let envs = std::mem::take(&mut self.settings.environments);
+        self.settings = crate::settings::Settings {
+            environments: envs,
+            ..Default::default()
+        };
+        self.save_settings();
+        crate::theme::apply(self.settings.theme, cx);
+        gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+        crate::theme::set_reduce_motion(self.settings.reduce_motion);
+        let g = self.settings.group;
+        self.set_group(g, window, cx);
+        self.prefs = PrefSelects::new(window, cx, &self.settings);
+        self.sync_selects(window, cx);
+        window.push_notification(
+            gpui_kit::component::notification::Notification::success("Settings reset"),
+            cx,
+        );
+        cx.notify();
     }
 
     fn page_git(&self, pal: &Palette) -> AnyElement {
