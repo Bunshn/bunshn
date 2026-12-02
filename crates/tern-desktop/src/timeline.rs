@@ -292,7 +292,7 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .rounded(px(8.))
         .px(px(12.))
         .py(px(8.))
-        .font_family(theme::MONO)
+        .font_family(theme::mono())
         .text_size(px(13.));
     TextViewStyle::default()
         .paragraph_gap(rems(0.6))
@@ -308,7 +308,7 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
 fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
     let inline = StyleRefinement::default()
         .bg(pal.code_bg)
-        .font_family(theme::MONO)
+        .font_family(theme::mono())
         .text_size(px(12.5));
     TextView::markdown(id, text.to_owned())
         .style(md_style(pal))
@@ -610,7 +610,7 @@ impl TernApp {
                         .border_1()
                         .border_color(pal.border)
                         .bg(pal.card)
-                        .font_family(theme::MONO)
+                        .font_family(theme::mono())
                         .text_size(px(11.))
                         .child(k),
                 )

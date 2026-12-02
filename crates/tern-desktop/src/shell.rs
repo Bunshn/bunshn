@@ -283,7 +283,7 @@ impl TernApp {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_family(crate::theme::MONO)
+                            .font_family(crate::theme::mono())
                             .text_size(px(12.))
                             .child(b),
                     );

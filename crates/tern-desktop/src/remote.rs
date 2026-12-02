@@ -245,7 +245,7 @@ impl TernApp {
                                 .gap(px(6.))
                                 .text_size(px(12.))
                                 .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
-                                .child(div().truncate().font_family(theme::MONO).child(state)),
+                                .child(div().truncate().font_family(theme::mono()).child(state)),
                         ),
                 )
         });
@@ -734,7 +734,7 @@ impl Render for AddEnvView {
                                     )
                                     .child(
                                         div()
-                                            .font_family(theme::MONO)
+                                            .font_family(theme::mono())
                                             .text_size(px(11.5))
                                             .child(env::full_fingerprint(fp)),
                                     )

@@ -26,7 +26,7 @@ fn spinner(pal: &Palette, size: f32) -> AnyElement {
 
 fn mono(text: impl Into<SharedString>, size: f32) -> Div {
     div()
-        .font_family(theme::MONO)
+        .font_family(theme::mono())
         .text_size(px(size))
         .child(text.into())
 }
@@ -251,7 +251,7 @@ fn lines_block(
         .flex()
         .flex_col()
         .text_color(color)
-        .font_family(theme::MONO)
+        .font_family(theme::mono())
         .text_size(px(12.))
         .line_height(px(17.))
         .children(all[..shown].iter().map(|l| {
@@ -950,7 +950,7 @@ fn diff_preview(old: &str, new: &str, pal: &Palette) -> Div {
             .px(px(12.))
             .min_h(px(19.))
             .when_some(tint, |d, t| d.bg(t.opacity(0.14)))
-            .font_family(theme::MONO)
+            .font_family(theme::mono())
             .text_size(px(12.5))
             .line_height(px(19.))
             .child(div().flex_none().w(px(10.)).text_color(fg).child(marker))

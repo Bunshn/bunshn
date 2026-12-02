@@ -14,6 +14,16 @@ pub enum ThemeChoice {
     Latte,
 }
 
+/// Colour family of the light and dark themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaletteChoice {
+    #[default]
+    Catppuccin,
+    /// Zinc greys with a blue accent (t3code's stock look).
+    Neutral,
+}
+
 /// How the sidebar groups threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +111,9 @@ pub struct Settings {
     pub terminal_height: f32,
     /// Diff panel shows old and new side by side.
     pub diff_split: bool,
+    pub palette: PaletteChoice,
+    /// Code font family; empty is the bundled JetBrains Mono.
+    pub code_font: String,
 }
 
 impl Default for Settings {
@@ -123,6 +136,8 @@ impl Default for Settings {
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
             diff_split: false,
+            palette: PaletteChoice::default(),
+            code_font: String::new(),
         }
     }
 }

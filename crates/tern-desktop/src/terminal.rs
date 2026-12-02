@@ -793,8 +793,11 @@ impl TernApp {
         self.sync_term_size(window, cx);
         let pal = palette(cx);
         let dark = cx.theme().mode == ThemeMode::Dark;
-        let tpal = TermPalette::catppuccin(dark, pal.foreground, pal.background);
-        let mono = font(theme::MONO);
+        let tpal = TermPalette {
+            cursor: pal.terminal_cursor,
+            ..TermPalette::catppuccin(dark, pal.foreground, pal.background)
+        };
+        let mono = font(theme::mono());
         let id = self.selected.clone();
         let view = id.as_ref().and_then(|i| self.terms.get(i));
         let cwd = self
@@ -841,7 +844,7 @@ impl TernApp {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(theme::MONO)
+                    .font_family(theme::mono())
                     .child(crate::palette::short_path(&cwd)),
             )
             .child(div().flex_1())
@@ -872,7 +875,7 @@ impl TernApp {
             .py_1()
             .overflow_hidden()
             .bg(pal.background)
-            .font_family(theme::MONO)
+            .font_family(theme::mono())
             .text_size(px(FONT_SIZE))
             .line_height(px(LINE_H))
             .cursor_text()
@@ -984,7 +987,7 @@ impl TernApp {
 /// Width of one cell of the terminal font.
 fn cell_width(window: &Window) -> f32 {
     let ts = window.text_system();
-    let id = ts.resolve_font(&font(theme::MONO));
+    let id = ts.resolve_font(&font(theme::mono()));
     ts.advance(id, px(FONT_SIZE), 'M')
         .map(|s| s.width.as_f32())
         .unwrap_or(FONT_SIZE * 0.6)
