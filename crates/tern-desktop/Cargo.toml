@@ -29,6 +29,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Embeds the app icon on Windows; already in the lock file.
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 # Screenshot test (tests/screens.rs); both are already in the lock file through gpui.
 image = { version = "0.25", default-features = false, features = ["png"] }

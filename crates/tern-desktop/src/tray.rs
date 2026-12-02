@@ -13,13 +13,13 @@ use windows_sys::Win32::{
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
-            AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-            DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-            HICON, IsIconic, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-            RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-            SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-            TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-            WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+            DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+            IMAGE_ICON, IsIconic, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE,
+            SW_SHOW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+            TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
         },
     },
 };
@@ -230,53 +230,17 @@ unsafe fn menu(hwnd: HWND) {
     }
 }
 
-/// A 32px icon drawn here (a white "T" on a blue rounded square), as an in-memory icon
-/// resource: BITMAPINFOHEADER, bottom-up BGRA pixels, then an all-zero AND mask.
+/// The app icon (resource 1, from `build.rs`) at the tray's size; Windows picks the 16-24 px cut.
 fn icon() -> HICON {
-    const N: i32 = 32;
-    let mut res = Vec::with_capacity(40 + 4096 + 128);
-    for v in [40u32, N as u32, (N * 2) as u32] {
-        res.extend_from_slice(&v.to_le_bytes());
-    }
-    res.extend_from_slice(&1u16.to_le_bytes()); // planes
-    res.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-    res.extend_from_slice(&[0; 24]); // compression and the rest
-    let inside = |x: i32, y: i32| {
-        // Rounded square, radius 7, one pixel margin.
-        let (lo, hi, r) = (1, N - 2, 7);
-        let cx = x.clamp(lo + r, hi - r);
-        let cy = y.clamp(lo + r, hi - r);
-        (lo..=hi).contains(&x)
-            && (lo..=hi).contains(&y)
-            && (x - cx).pow(2) + (y - cy).pow(2) <= r * r
-    };
-    let letter = |x: i32, y: i32| {
-        ((8..=23).contains(&x) && (8..=11).contains(&y))
-            || ((14..=17).contains(&x) && (8..=24).contains(&y))
-    };
-    for row in (0..N).rev() {
-        for x in 0..N {
-            let px = if letter(x, row) {
-                [0xff, 0xff, 0xff, 0xff]
-            } else if inside(x, row) {
-                [0xf6, 0x82, 0x3b, 0xff] // #3b82f6 as BGRA
-            } else {
-                [0; 4]
-            };
-            res.extend_from_slice(&px);
-        }
-    }
-    res.extend_from_slice(&[0; 128]);
-    // SAFETY: `res` is a complete icon resource of the stated size.
+    // SAFETY: loads a resource from our own module; a null result just leaves the icon blank.
     unsafe {
-        CreateIconFromResourceEx(
-            res.as_ptr(),
-            res.len() as u32,
-            1,
-            0x0003_0000,
-            N,
-            N,
-            LR_DEFAULTCOLOR,
-        )
+        LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            1 as _,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            0,
+        ) as HICON
     }
 }

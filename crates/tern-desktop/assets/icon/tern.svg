@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 100 100">
+  <!-- Tern app icon: a tern banking, lit from the top left. tern-small.svg is the 16-24 px cut. -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset=".55" stop-color="#2f80ed"/><stop offset="1" stop-color="#1d4ed8"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset=".12" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#e6f0ff"/></linearGradient>
+    <filter id="lift" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="2" stdDeviation="1.6" flood-color="#0b1e4f" flood-opacity=".35"/></filter>
+  </defs>
+  <rect width="100" height="100" rx="22" fill="url(#sky)"/>
+  <rect width="100" height="100" rx="22" fill="url(#rim)"/>
+  <path filter="url(#lift)" fill="url(#wing)" transform="rotate(-12 50 51) translate(50 51) scale(.82) translate(-50 -51)" d="M50 12Q52 17 52.6 24L53.5 34C58 31 63 28 68 28C78 28 88 36 95 46C86 44 74 44 66 46C60 48 56 51 54 54L53 64L62 90L50 74L38 90L47 64L46 54C44 51 40 48 34 46C26 44 14 44 5 46C12 36 22 28 32 28C37 28 42 31 46.5 34L47.4 24Q48 17 50 12Z"/>
+</svg>
