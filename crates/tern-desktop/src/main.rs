@@ -1258,7 +1258,7 @@ impl TernApp {
             Key::NewThread => self.new_draft_here(window, cx),
             Key::Palette => {
                 if self.palette.is_some() {
-                    self.close_palette(cx);
+                    self.close_palette(window, cx);
                 } else {
                     self.open_palette(window, cx);
                 }

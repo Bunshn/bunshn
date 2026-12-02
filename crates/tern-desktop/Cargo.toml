@@ -17,3 +17,16 @@ tern-protocol = { version = "0.1.0", path = "../tern-protocol" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
+
+[dev-dependencies]
+# Screenshot test (tests/screens.rs); both are already in the lock file through gpui.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
