@@ -193,8 +193,8 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     }
 }
 
-/// The server this desktop started, if any. It is left running when the window closes, so
-/// agents and automations carry on; the next desktop reconnects to it.
+/// The server this desktop started, if any. It runs `--owned`: it holds our stdin pipe and
+/// shuts down when this process exits (Quit in the tray), not when the window hides.
 static LOCAL_SERVER: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 /// `TERN_SERVER_BIN`, or `tern-server` beside this executable.
@@ -223,7 +223,8 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("--data-dir")
         .arg(data_dir)
-        .stdin(std::process::Stdio::null())
+        .arg("--owned")
+        .stdin(std::process::Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(windows)]

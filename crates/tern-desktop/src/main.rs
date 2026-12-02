@@ -26,6 +26,8 @@ mod sidebar;
 mod terminal;
 mod theme;
 mod timeline;
+#[cfg(windows)]
+mod tray;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1421,7 +1423,38 @@ fn data_dir() -> PathBuf {
     tern_client::default_data_dir().expect("no platform data dir; pass --data-dir")
 }
 
+/// Close hides the window to the tray; the tray's Quit ends the app, and with it the server
+/// this desktop started.
+#[cfg(windows)]
+fn install_tray(window: &mut Window, cx: &mut App) {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    let Some(hwnd) = window.window_handle().ok().and_then(|h| match h.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
+        _ => None,
+    }) else {
+        return;
+    };
+    let (tx, rx) = async_channel::unbounded();
+    tray::start(hwnd, tx);
+    window.on_window_should_close(cx, move |_, _| {
+        tray::hide(hwnd);
+        false
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(tray::TrayEvent::Quit) = rx.recv().await {
+            tray::remove();
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
 fn main() {
+    // One Tern on the default data dir: a second launch shows the first (from the tray, say).
+    #[cfg(windows)]
+    if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
+        return;
+    }
     let dir = data_dir();
     let settings = Settings::load(&dir);
     application().with_assets(assets::AllAssets).run(move |cx| {
@@ -1433,6 +1466,8 @@ fn main() {
             let view = cx.new(|cx| TernApp::new(tx, dir, settings, window, cx));
             let weak = view.downgrade();
             keymap::bind(cx);
+            #[cfg(windows)]
+            install_tray(window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {
