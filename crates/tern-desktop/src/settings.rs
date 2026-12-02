@@ -99,6 +99,8 @@ pub struct Settings {
     pub environments: Vec<crate::env::EnvConfig>,
     /// Terminal drawer height in px.
     pub terminal_height: f32,
+    /// Diff panel shows old and new side by side.
+    pub diff_split: bool,
 }
 
 impl Default for Settings {
@@ -120,6 +122,7 @@ impl Default for Settings {
             environments: Vec::new(),
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
+            diff_split: false,
         }
     }
 }
