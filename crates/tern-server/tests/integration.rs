@@ -3514,6 +3514,13 @@ async fn real_opencode_agent_tools() {
     real_agent_tools(Provider::OpenCode, "opencode-go/glm-5.3-flash").await;
 }
 
+/// The same with real Grok Build (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real grok CLI"]
+async fn real_grok_agent_tools() {
+    real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
 async fn real_agent_tools(provider: Provider, model: &str) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = Server::start(Config {
@@ -3567,9 +3574,10 @@ async fn real_agent_tools(provider: Provider, model: &str) {
             Event::ApprovalRequested {
                 approval_id,
                 tool_name,
+                input_summary,
                 ..
             } => {
-                eprintln!("approving {tool_name}");
+                eprintln!("approving {tool_name} {input_summary}");
                 answered.insert(approval_id.clone());
                 rig.answer(&approval_id, ApprovalDecision::AllowOnce, None)
                     .await;
