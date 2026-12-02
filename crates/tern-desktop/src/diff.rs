@@ -111,7 +111,7 @@ fn reverted_tag(pal: &theme::Palette) -> Div {
         .rounded(px(4.))
         .border_1()
         .border_color(pal.input)
-        .text_size(px(10.5))
+        .text_size(px(crate::theme::text::XS))
         .font_weight(FontWeight::MEDIUM)
         .text_color(pal.muted_fg)
         .child("Reverted")
@@ -149,7 +149,7 @@ fn badge(pal: &theme::Palette, s: FileStatus) -> Div {
         .rounded(px(9.))
         .bg(tone.opacity(0.18))
         .text_color(tone)
-        .text_size(px(10.5))
+        .text_size(px(crate::theme::text::XS))
         .font_weight(FontWeight::SEMIBOLD)
         .child(status_letter(s))
 }
@@ -519,6 +519,7 @@ impl TernApp {
                 Button::new("diff-unified")
                     .icon(icon("rows-3"))
                     .ghost()
+                    .small()
                     .selected(!self.settings.diff_split)
                     .tooltip("Unified view")
                     .on_click(cx.listener(|app, _, _, cx| {
@@ -531,6 +532,7 @@ impl TernApp {
                 Button::new("diff-split-btn")
                     .icon(icon("columns-2"))
                     .ghost()
+                    .small()
                     .selected(self.settings.diff_split)
                     .tooltip("Split view")
                     .on_click(cx.listener(|app, _, _, cx| {
@@ -543,6 +545,7 @@ impl TernApp {
                 Button::new("diff-collapse")
                     .icon(icon("chevrons-down-up"))
                     .ghost()
+                    .small()
                     .tooltip("Collapse all")
                     .on_click(cx.listener(|app, _, _, cx| {
                         let paths: Vec<String> =
@@ -598,17 +601,20 @@ impl TernApp {
             .py_2()
             .border_t_1()
             .border_color(pal.border)
-            .child(div().text_size(px(12.)).text_color(pal.muted_fg).child(
-                if self.diff.files.is_empty() {
-                    "0 files".to_owned()
-                } else {
-                    format!(
-                        "{} of {} files",
-                        self.diff.selected + 1,
-                        self.diff.files.len()
-                    )
-                },
-            ))
+            .child(
+                div()
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.muted_fg)
+                    .child(if self.diff.files.is_empty() {
+                        "0 files".to_owned()
+                    } else {
+                        format!(
+                            "{} of {} files",
+                            self.diff.selected + 1,
+                            self.diff.files.len()
+                        )
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("revert-file")
@@ -683,8 +689,8 @@ impl TernApp {
             .justify_center()
             .gap(px(8.))
             .text_color(pal.muted_fg)
-            .child(icon(glyph).with_size(Size::Size(px(24.))))
-            .child(div().text_size(px(13.)).child(text))
+            .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::XL))))
+            .child(div().text_size(px(crate::theme::text::MD)).child(text))
             .into_any_element()
     }
 
@@ -701,7 +707,7 @@ impl TernApp {
                 .px(px(8.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(px(crate::theme::text::SM))
                 .when(selected, |d| d.bg(pal.accent.opacity(0.7)))
                 .hover(|s| s.bg(pal.accent.opacity(0.5)))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -715,7 +721,7 @@ impl TernApp {
                 }))
                 .child(
                     icon("file-diff")
-                        .with_size(Size::Size(px(14.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.muted_fg),
                 )
                 .child(
@@ -775,7 +781,7 @@ impl TernApp {
                     } else {
                         "chevron-right"
                     })
-                    .with_size(Size::Size(px(14.)))
+                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
                     .text_color(pal.muted_fg),
                 )
                 .child(
@@ -783,7 +789,7 @@ impl TernApp {
                         .min_w_0()
                         .truncate()
                         .font_family(theme::mono())
-                        .text_size(px(12.5))
+                        .text_size(px(crate::theme::text::SM))
                         .child(shown_path(f)),
                 )
                 .child(badge(pal, f.status))
@@ -796,7 +802,7 @@ impl TernApp {
                 div()
                     .px_4()
                     .py(px(10.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(text.to_owned())
             };
@@ -844,7 +850,7 @@ impl TernApp {
             .flex()
             .flex_col()
             .font_family(theme::mono())
-            .text_size(px(12.5))
+            .text_size(px(crate::theme::text::SM))
             .child(
                 div()
                     .px_4()
@@ -937,7 +943,7 @@ impl TernApp {
             .flex()
             .flex_col()
             .font_family(theme::mono())
-            .text_size(px(12.5))
+            .text_size(px(crate::theme::text::SM))
             .child(
                 div()
                     .px_4()
@@ -972,9 +978,9 @@ impl TernApp {
             .items_center()
             .gap(px(8.))
             .h(px(26.))
-            .text_size(px(12.))
+            .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
-            .child(icon("file-diff").with_size(Size::Size(px(14.))))
+            .child(icon("file-diff").with_size(Size::Size(px(crate::theme::glyph::MD))))
             .child(format!(
                 "Changed {} file{}",
                 t.files_changed,
@@ -1060,7 +1066,7 @@ impl TernApp {
                     .py(px(10.))
                     .rounded(px(16.))
                     .bg(pal.message_surface)
-                    .text_size(px(14.))
+                    .text_size(px(crate::theme::text::LG))
                     .child(text.to_owned()),
             )
             .into_any_element()
@@ -1080,10 +1086,10 @@ impl TernApp {
                 .items_center()
                 .gap(px(8.))
                 .h(px(24.))
-                .text_size(px(12.5))
+                .text_size(px(crate::theme::text::SM))
                 .child(
                     icon("file-diff")
-                        .with_size(Size::Size(px(14.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.muted_fg),
                 )
                 .child(
@@ -1104,7 +1110,7 @@ impl TernApp {
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::text::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.muted_fg)
                         .child("CHANGES THIS TURN"),
@@ -1113,7 +1119,7 @@ impl TernApp {
                 .when(more > 0, |d| {
                     d.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .text_color(pal.muted_fg)
                             .child(format!("+ {more} more")),
                     )

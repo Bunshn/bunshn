@@ -123,14 +123,14 @@ fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
         .border_color(pal.border)
         .child(
             div()
-                .text_size(px(18.))
+                .text_size(px(crate::theme::text::XL))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tone.unwrap_or(pal.foreground))
                 .child(value),
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(crate::theme::text::XS))
                 .text_color(pal.muted_fg)
                 .truncate()
                 .child(label.to_owned()),
@@ -147,7 +147,7 @@ impl TernApp {
         if calls.is_empty() {
             return div()
                 .p_4()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(pal.muted_fg)
                 .child("No tool calls yet. Each call the agent makes shows up here.")
                 .into_any_element();
@@ -193,7 +193,7 @@ impl TernApp {
                         div()
                             .flex()
                             .justify_between()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .child(div().truncate().child(name.clone()))
                             .child(
                                 div()
@@ -278,7 +278,7 @@ impl TernApp {
                             div()
                                 .flex()
                                 .justify_between()
-                                .text_size(px(11.5))
+                                .text_size(px(crate::theme::text::XS))
                                 .text_color(pal.muted_fg)
                                 .child(format!("Turn {}", t.n))
                                 .child(format!(
@@ -295,7 +295,7 @@ impl TernApp {
             .flex()
             .flex_wrap()
             .gap(px(10.))
-            .text_size(px(11.))
+            .text_size(px(crate::theme::text::XS))
             .text_color(pal.muted_fg)
             .children(
                 [
@@ -326,7 +326,7 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .child(
                         div()
                             .flex_none()

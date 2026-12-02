@@ -56,12 +56,12 @@ impl TernApp {
                 .rounded(px(6.))
                 .border_1()
                 .border_color(pal.border)
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
                 .child(
                     icon(glyph)
-                        .with_size(Size::Size(px(12.)))
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
                         .text_color(pal.muted_fg),
                 )
                 .child(text)
@@ -78,7 +78,7 @@ impl TernApp {
             .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
             .border_b_1()
             .border_color(pal.border)
-            .text_size(px(14.))
+            .text_size(px(crate::theme::text::LG))
             .when(!self.settings.sidebar_open, |d| {
                 d.child(
                     Button::new("show-sidebar")
@@ -111,7 +111,7 @@ impl TernApp {
                         ThreadOrigin::Spawn => "split",
                         ThreadOrigin::Agent => "bot",
                     })
-                    .with_size(Size::Size(px(14.)))
+                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
                     .text_color(pal.foreground),
                 )
             })
@@ -151,7 +151,7 @@ impl TernApp {
                         .rounded(px(3.))
                         .border_1()
                         .border_color(pal.input)
-                        .text_size(px(10.5))
+                        .text_size(px(crate::theme::text::XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.muted_fg)
                         .child("default"),
@@ -206,7 +206,7 @@ impl TernApp {
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
                         .child(format!(
                             "Context {} / {}",
@@ -250,7 +250,7 @@ impl TernApp {
             .h(px(layout::STATUSBAR))
             .py_0()
             .px_3()
-            .text_size(px(11.5))
+            .text_size(px(crate::theme::text::XS))
             .bg(pal.sidebar)
             .left(div().size(px(6.)).rounded_full().bg(dot))
             .left(text);

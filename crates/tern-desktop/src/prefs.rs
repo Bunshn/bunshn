@@ -94,7 +94,7 @@ fn kbd(pal: &Palette, label: &str) -> Div {
         .rounded(px(4.))
         .border_1()
         .border_color(pal.input)
-        .text_size(px(11.))
+        .text_size(px(crate::theme::text::XS))
         .text_color(pal.muted_fg)
         .child(label.to_owned())
 }
@@ -277,7 +277,7 @@ fn heading(text: &str, pal: &Palette) -> Div {
     div()
         .mt(px(22.))
         .mb(px(8.))
-        .text_size(px(13.))
+        .text_size(px(crate::theme::text::MD))
         .font_weight(FontWeight::MEDIUM)
         .text_color(pal.foreground)
         .child(text.to_owned())
@@ -300,14 +300,14 @@ fn row(pal: &Palette, title: &str, desc: Option<&str>, control: impl IntoElement
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(crate::theme::text::MD))
                         .font_weight(FontWeight::MEDIUM)
                         .child(title.to_owned()),
                 )
                 .when_some(desc, |d, t| {
                     d.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(crate::theme::text::SM))
                             .text_color(pal.muted_fg)
                             .child(t.to_owned()),
                     )
@@ -408,11 +408,11 @@ impl TernApp {
                 .px_2()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(px(crate::theme::text::MD))
                 .text_color(if active { pal.foreground } else { pal.muted_fg })
                 .when(active, |d| d.bg(pal.accent).font_weight(FontWeight::MEDIUM))
                 .when(!active, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
-                .child(icon(p.glyph()).with_size(Size::Size(px(15.))))
+                .child(icon(p.glyph()).with_size(Size::Size(px(crate::theme::glyph::MD))))
                 .child(p.label())
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
@@ -428,7 +428,7 @@ impl TernApp {
             .bg(pal.sidebar)
             .border_r_1()
             .border_color(pal.border)
-            .text_size(px(13.))
+            .text_size(px(crate::theme::text::MD))
             .child(
                 div()
                     .id("back")
@@ -440,7 +440,7 @@ impl TernApp {
                     .cursor_pointer()
                     .text_color(pal.muted_fg)
                     .hover(|s| s.text_color(pal.foreground))
-                    .child(icon("arrow-left").with_size(Size::Size(px(14.))))
+                    .child(icon("arrow-left").with_size(Size::Size(px(crate::theme::glyph::MD))))
                     .child("Back to threads")
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.view = crate::View::Chat;
@@ -464,7 +464,7 @@ impl TernApp {
                     .items_center()
                     .border_t_1()
                     .border_color(pal.border)
-                    .text_size(px(11.5))
+                    .text_size(px(crate::theme::text::XS))
                     .text_color(pal.muted_fg)
                     .child(format!("Tern {}", env!("CARGO_PKG_VERSION"))),
             );
@@ -485,14 +485,14 @@ impl TernApp {
             .when(self.page.blurb().is_empty(), |d| d.hidden())
             .child(
                 div()
-                    .text_size(px(20.))
+                    .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(pal.foreground)
                     .child(self.page.label()),
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
                     .child(self.page.blurb()),
             );
@@ -626,7 +626,7 @@ impl TernApp {
                 .max_w(px(320.))
                 .truncate()
                 .font_family(theme::mono())
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(t)
         };
@@ -675,7 +675,7 @@ impl TernApp {
                     .py(px(10.))
                     .child(
                         icon(e.cfg.icon())
-                            .with_size(Size::Size(px(16.)))
+                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
                             .text_color(pal.muted_fg),
                     )
                     .child(
@@ -700,7 +700,7 @@ impl TernApp {
                             .child(mono(detail))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(crate::theme::text::SM))
                                     .text_color(pal.muted_fg)
                                     .truncate()
                                     .child(state),
@@ -774,7 +774,7 @@ impl TernApp {
                 .max_w(px(360.))
                 .truncate()
                 .font_family(theme::mono())
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(t)
         };
@@ -895,7 +895,7 @@ impl TernApp {
         let mono = |t: String| {
             div()
                 .font_family(theme::mono())
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(t)
         };
@@ -954,7 +954,7 @@ impl TernApp {
                 .max_w(px(360.))
                 .truncate()
                 .font_family(theme::mono())
-                .text_size(px(12.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
                 .child(t)
         };
@@ -1078,7 +1078,7 @@ impl TernApp {
                     .gap(px(8.))
                     .h(px(38.))
                     .px(px(12.))
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .font_weight(FontWeight::MEDIUM)
                     .child(
                         div()
@@ -1134,7 +1134,7 @@ impl TernApp {
                     .min_w(px(44.))
                     .flex()
                     .justify_center()
-                    .text_size(px(13.))
+                    .text_size(px(crate::theme::text::MD))
                     .child(format!("{size:.0} px")),
             )
             .child(step("fs-plus", "plus", 1., cx));
@@ -1213,7 +1213,7 @@ impl TernApp {
                     .flex()
                     .items_center()
                     .bg(pal.muted)
-                    .text_size(px(11.))
+                    .text_size(px(crate::theme::text::XS))
                     .text_color(pal.muted_fg)
                     .child("PROJECTS")
                     .into_any_element(),
@@ -1313,7 +1313,7 @@ impl TernApp {
                             .items_center()
                             .gap(px(4.))
                             .text_color(colour)
-                            .child(icon(glyph).with_size(Size::Size(px(13.))))
+                            .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::MD))))
                             .child(label)
                     }))
                     .into_any_element(),
@@ -1356,7 +1356,7 @@ impl TernApp {
                             .justify_center()
                             .child(
                                 icon(h.provider.map_or("sparkles", crate::providers::glyph))
-                                    .with_size(Size::Size(px(16.)))
+                                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
                                     .text_color(pal.muted_fg),
                             ),
                     )
@@ -1369,13 +1369,13 @@ impl TernApp {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(crate::theme::text::MD))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(h.name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(crate::theme::text::SM))
                                     .text_color(pal.muted_fg)
                                     .child(status),
                             ),
@@ -1393,7 +1393,7 @@ impl TernApp {
             .child(
                 div()
                     .mt(px(10.))
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(
                         "Each environment's server reports what it has installed; harnesses \

@@ -86,7 +86,9 @@ pub fn caption_buttons(pal: &Palette, window: &Window) -> Option<AnyElement> {
                     }
                 })
             })
-            .child(icon(glyph).with_size(gpui_kit::component::Size::Size(px(14.))))
+            .child(
+                icon(glyph).with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
+            )
     };
     let max_glyph = if window.is_maximized() {
         "window-restore"
