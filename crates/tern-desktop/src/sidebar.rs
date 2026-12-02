@@ -492,7 +492,16 @@ impl TernApp {
                     cx.notify();
                 }))
         };
-        let spin = spinner(&pal, 11.);
+        // An animated spinner redraws the whole window every frame, so it only spins while a
+        // thread is actually working.
+        let spin = if counts(Filter::Working) > 0 {
+            spinner(&pal, 11.)
+        } else {
+            icon("loader-circle")
+                .with_size(Size::Size(px(11.)))
+                .text_color(pal.muted_fg)
+                .into_any_element()
+        };
         let ask = div()
             .size(px(6.))
             .rounded_full()
