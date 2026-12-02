@@ -7049,11 +7049,13 @@ dependencies = [
  "dirs 7.0.0",
  "futures-lite",
  "gpui-kit",
+ "image",
  "serde",
  "serde_json",
  "smol",
  "tern-client",
  "tern-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

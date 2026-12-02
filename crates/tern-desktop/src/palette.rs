@@ -218,18 +218,23 @@ impl TernApp {
         cx.notify();
     }
 
-    pub(crate) fn close_palette(&mut self, cx: &mut Context<Self>) {
+    /// Close the palette and give focus back to the app: the palette's input keeps it
+    /// otherwise, and shortcuts typed next go nowhere.
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// Esc on an empty query: leave a sub-picker, else close.
-    fn palette_back(&mut self, cx: &mut Context<Self>) {
+    fn palette_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.palette {
-            Some(p) if p.mode != Mode::Root => p.mode = Mode::Root,
-            _ => self.palette = None,
+            Some(p) if p.mode != Mode::Root => {
+                p.mode = Mode::Root;
+                cx.notify();
+            }
+            _ => self.close_palette(window, cx),
         }
-        cx.notify();
     }
 
     fn rows(&self, mode: Mode, query: &str) -> Vec<(&'static str, Vec<(Act, RowSpec)>)> {
@@ -587,8 +592,8 @@ impl TernApp {
             })
             .on_cancel(move |window, cx| {
                 let w = w3.clone();
-                window.defer(cx, move |_, cx| {
-                    w.update(cx, |app, cx| app.palette_back(cx)).ok();
+                window.defer(cx, move |window, cx| {
+                    w.update(cx, |app, cx| app.palette_back(window, cx)).ok();
                 });
             })
             .empty(move |_, _, _| {
@@ -671,7 +676,7 @@ impl TernApp {
                 .px_4()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|app, _, _, cx| app.close_palette(cx)),
+                    cx.listener(|app, _, window, cx| app.close_palette(window, cx)),
                 )
                 .child(card)
                 .into_any_element(),
@@ -694,6 +699,7 @@ impl TernApp {
             }
             other => {
                 self.palette = None;
+                window.focus(&self.focus, cx);
                 self.exec(other, window, cx);
                 cx.notify();
             }

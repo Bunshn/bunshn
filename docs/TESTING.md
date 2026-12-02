@@ -12,6 +12,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # unit + QUIC integration tests with fake harnesses
 ```
 
+Screenshot test (Windows, needs an unlocked desktop session; it takes over the keyboard for
+~30 s): `cargo test -p tern-desktop --test screens -- --ignored`. It seeds a server with the
+fake Claude, opens chat, diff, terminal, palette, settings and Latte in the real desktop, and
+compares each with `crates/tern-desktop/tests/screens/*.png` (fails above 0.2% differing
+pixels; `target/screens/out` gets `*.actual.png` and `*.diff.png`). References depend on
+fonts and display scaling: after a deliberate UI change, or on another machine, regenerate
+them with `TERN_UPDATE_SCREENS=1` and review the new images before committing.
+
 Real-harness smokes (cost money, need logins): `cargo test -p tern-server --test integration -- --ignored real_claude real_opencode real_grok` (and `real_codex` once a Codex subscription is back).
 
 ---
@@ -129,7 +137,7 @@ milestones (M0, M1, M3, M4 server) were reviewed with their own milestones.
 - Thread nesting (DCHALK-20) awaits a decision: `docs/thread-nesting-options.md`.
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
 - Alternative (t3code stock) palette and a code-font setting are not built (they need design values, not code).
-- No automated GUI screenshot test; visual checks were done by hand with recordings in `~/Videos/Tern`.
+- The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 
 ---
 

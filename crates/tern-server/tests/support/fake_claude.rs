@@ -4,7 +4,7 @@
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
 //! `[slow]`, `[resume]` or `[crash]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
-//! messages) is appended to `fake-claude.log` in its working directory.
+//! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 
 use std::{
     fs::{self, OpenOptions},
@@ -29,7 +29,7 @@ fn log(line: &str) {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
-        .open("fake-claude.log")
+        .open(std::env::var_os("FAKE_CLAUDE_LOG").unwrap_or_else(|| "fake-claude.log".into()))
         .unwrap();
     writeln!(f, "{line}").unwrap();
 }
