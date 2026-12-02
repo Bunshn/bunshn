@@ -97,6 +97,8 @@ pub struct Settings {
     pub default_models: HashMap<String, String>,
     /// Remote environments (Local is implicit).
     pub environments: Vec<crate::env::EnvConfig>,
+    /// Terminal drawer height in px.
+    pub terminal_height: f32,
 }
 
 impl Default for Settings {
@@ -116,6 +118,8 @@ impl Default for Settings {
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
             environments: Vec::new(),
+            // Default drawer height, header included (the user can drag it).
+            terminal_height: 300.,
         }
     }
 }

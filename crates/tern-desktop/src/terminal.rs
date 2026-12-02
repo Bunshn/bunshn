@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener},
     grid::{Dimensions as _, Scroll},
+    index::{Column, Line, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
     term::{Config, Term, TermMode, cell::Flags, test::TermSize},
     vte::ansi::{Color, NamedColor, Processor, Rgb},
 };
@@ -104,6 +106,35 @@ impl TermView {
         *self.term.mode()
     }
 
+    /// The grid point under screen cell (`col`, `row`), allowing for scrollback.
+    fn point(&self, col: usize, row: usize) -> GridPoint {
+        let offset = self.term.grid().display_offset() as i32;
+        let row = row.min(self.term.screen_lines().saturating_sub(1));
+        let col = col.min(self.term.columns().saturating_sub(1));
+        GridPoint::new(Line(row as i32 - offset), Column(col))
+    }
+
+    pub fn select_start(&mut self, col: usize, row: usize) {
+        let p = self.point(col, row);
+        self.term.selection = Some(Selection::new(SelectionType::Simple, p, Side::Left));
+    }
+
+    pub fn select_to(&mut self, col: usize, row: usize) {
+        let p = self.point(col, row);
+        if let Some(s) = &mut self.term.selection {
+            s.update(p, Side::Right);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|s| !s.is_empty())
+    }
+
     /// The visible screen as lines of styled runs.
     pub fn lines(&self, pal: &TermPalette, font: &Font) -> Vec<(SharedString, Vec<TextRun>)> {
         let content = self.term.renderable_content();
@@ -111,6 +142,7 @@ impl TermView {
         let offset = content.display_offset as i32;
         let cursor = content.cursor.point;
         let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0;
+        let selection = content.selection;
         let mut out: Vec<(String, Vec<TextRun>)> = vec![(String::new(), Vec::new()); rows];
         for ix in content.display_iter {
             let row = (ix.point.line.0 + offset) as usize;
@@ -133,6 +165,9 @@ impl TermView {
             }
             if cell.flags.contains(Flags::DIM) {
                 fg = fg.opacity(0.7);
+            }
+            if selection.is_some_and(|s| s.contains(ix.point)) {
+                bg = Some(pal.selection);
             }
             if show_cursor && ix.point == cursor {
                 bg = Some(pal.cursor);
@@ -198,6 +233,7 @@ pub struct TermPalette {
     pub fg: Hsla,
     pub bg: Hsla,
     pub cursor: Hsla,
+    pub selection: Hsla,
 }
 
 fn hex(v: u32) -> Hsla {
@@ -223,6 +259,7 @@ impl TermPalette {
             fg,
             bg,
             cursor: if dark { hex(0xf5e0dc) } else { hex(0xdc8a78) },
+            selection: if dark { hex(0x585b70) } else { hex(0xacb0be) },
         }
     }
 
@@ -358,8 +395,7 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 const FONT_SIZE: f32 = 13.;
 const LINE_H: f32 = 18.;
-/// Drawer height, header included.
-pub const DRAWER_H: f32 = 300.;
+const DRAWER_MIN: f32 = 120.;
 
 impl TernApp {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -387,7 +423,7 @@ impl TernApp {
             ),
             None => (
                 ((self.chat_w - 24.) / cw).floor().max(20.) as u16,
-                ((DRAWER_H - 44.) / LINE_H).floor() as u16,
+                ((self.settings.terminal_height - 44.) / LINE_H).floor() as u16,
             ),
         }
     }
@@ -465,6 +501,17 @@ impl TernApp {
         cx.notify();
     }
 
+    /// The screen cell (column, row) under a window position, if it is over the terminal.
+    fn term_cell_at(&self, pos: Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+        let b = self.term_bounds.get()?;
+        let x = pos.x.as_f32() - b.origin.x.as_f32() - 12.;
+        let y = pos.y.as_f32() - b.origin.y.as_f32() - 4.;
+        Some((
+            (x.max(0.) / cell_width(window)) as usize,
+            (y / LINE_H) as usize,
+        ))
+    }
+
     /// Match the shell's size to the drawer, once its layout is known.
     fn sync_term_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
@@ -508,6 +555,20 @@ impl TernApp {
         }
         let ks = &ev.keystroke;
         let mode = v.mode();
+        let copy_keys = ks.modifiers.control && ks.key == "c";
+        if copy_keys && (ks.modifiers.shift || v.selected_text().is_some()) {
+            // Ctrl+Shift+C always copies; plain Ctrl+C copies only with a selection, as
+            // Windows Terminal does, and otherwise interrupts.
+            if let Some(text) = v.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            if let Some(v) = self.terms.get_mut(&id) {
+                v.clear_selection();
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let bytes = if ks.modifiers.control && ks.modifiers.shift && ks.key == "v" {
             cx.read_from_clipboard()
                 .and_then(|c| c.text())
@@ -517,9 +578,10 @@ impl TernApp {
         };
         if let Some(b) = bytes {
             cx.stop_propagation();
-            // Typing returns to the live screen.
+            // Typing returns to the live screen and drops the selection.
             if let Some(v) = self.terms.get_mut(&id) {
                 v.term.scroll_display(Scroll::Bottom);
+                v.clear_selection();
             }
             self.term_send(id, b, cx);
             cx.notify();
@@ -648,7 +710,38 @@ impl TernApp {
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| app.term_key(ev, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _, window, cx| window.focus(&app.term_focus, cx)),
+                cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&app.term_focus, cx);
+                    if let Some((c, r)) = app.term_cell_at(ev.position, window)
+                        && let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
+                    {
+                        v.select_start(c, r);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, window, cx| {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                if let Some((c, r)) = app.term_cell_at(ev.position, window)
+                    && let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
+                {
+                    v.select_to(c, r);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _: &MouseUpEvent, _, cx| {
+                    // A click without a drag leaves nothing selected.
+                    if let Some(v) = app.selected.clone().and_then(|i| app.terms.get_mut(&i))
+                        && v.selected_text().is_none()
+                    {
+                        v.clear_selection();
+                        cx.notify();
+                    }
+                }),
             )
             .on_scroll(cx.listener(|app, ev: &ScrollEvent, _, cx| {
                 let dy = ev.delta.pixel_delta(px(LINE_H)).y.as_f32();
@@ -673,16 +766,68 @@ impl TernApp {
                     None => "[shell ended · Enter starts a new one]".to_owned(),
                 }))
             });
+        let max_h = (window.viewport_size().height.as_f32() * 0.6).max(DRAWER_MIN);
+        let height = self.settings.terminal_height.clamp(DRAWER_MIN, max_h);
+        // The top edge drags the height; moves are followed window-wide while dragging.
+        let dragging = self.term_drag.is_some();
+        let app = cx.entity().downgrade();
+        let grip = div()
+            .id("term-grip")
+            .absolute()
+            .top(px(-3.))
+            .left_0()
+            .right_0()
+            .h(px(6.))
+            .cursor_row_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                    app.term_drag = Some((ev.position.y.as_f32(), height));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if !dragging {
+                        return;
+                    }
+                    let a = app.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, _, _, cx| {
+                        a.update(cx, |app, cx| {
+                            if let Some((y0, h0)) = app.term_drag {
+                                let h = (h0 + y0 - ev.position.y.as_f32()).clamp(DRAWER_MIN, max_h);
+                                app.settings.terminal_height = h;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    });
+                    let a = app.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                        a.update(cx, |app, cx| {
+                            if app.term_drag.take().is_some() {
+                                app.save_settings();
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    });
+                },
+            ));
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(DRAWER_H))
+            .h(px(height))
             .border_t_1()
             .border_color(pal.border)
             .bg(pal.background)
             .child(header)
             .child(body)
+            .child(grip)
             .into_any_element()
     }
 }
@@ -729,5 +874,20 @@ mod tests {
         // A cursor position query gets an answer to send back.
         let reply = v.feed(11, b"\x1b[6n");
         assert_eq!(reply, b"\x1b[1;12R");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_drag_selects_text() {
+        let mut v = TermView::new(20, 4);
+        v.feed(0, b"hello world\r\nsecond");
+        assert_eq!(v.selected_text(), None);
+        v.select_start(6, 0);
+        v.select_to(10, 0);
+        assert_eq!(v.selected_text().as_deref(), Some("world"));
+        // Across lines, and past the edge.
+        v.select_to(99, 1);
+        assert_eq!(v.selected_text().as_deref(), Some("world\nsecond"));
+        v.clear_selection();
+        assert_eq!(v.selected_text(), None);
     }
 }

@@ -148,6 +148,8 @@ struct TernApp {
     term_focus: FocusHandle,
     /// Where the terminal body was laid out last frame, to size the shell.
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// Dragging the drawer's top edge: (pointer y, height) at the start.
+    term_drag: Option<(f32, f32)>,
 }
 
 fn choice(
@@ -388,6 +390,7 @@ impl TernApp {
             term_open: false,
             term_focus: cx.focus_handle(),
             term_bounds: Default::default(),
+            term_drag: None,
             settings,
             data_dir,
             collapsed: HashSet::new(),
