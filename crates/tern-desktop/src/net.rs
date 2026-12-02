@@ -117,7 +117,24 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     };
     match kind {
         // Re-read each time: the local server may have been (re)started since.
-        Kind::Local => quic(load_pairing(data_dir)?).await,
+        Kind::Local => match async { quic(load_pairing(data_dir)?).await }.await {
+            Ok(o) => Ok(o),
+            Err(first) => {
+                // Nothing answers: start the bundled server, then wait for it to come up.
+                if !start_local_server(data_dir)? {
+                    return Err(first);
+                }
+                let mut last = first;
+                for _ in 0..40 {
+                    smol::Timer::after(Duration::from_millis(250)).await;
+                    match async { quic(load_pairing(data_dir)?).await }.await {
+                        Ok(o) => return Ok(o),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(last)
+            }
+        },
         Kind::Quic {
             addr,
             cert_sha256,
@@ -174,6 +191,53 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             })
         }
     }
+}
+
+/// The server this desktop started, if any. It is left running when the window closes, so
+/// agents and automations carry on; the next desktop reconnects to it.
+static LOCAL_SERVER: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// `TERN_SERVER_BIN`, or `tern-server` beside this executable.
+fn server_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TERN_SERVER_BIN") {
+        return Some(p.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.with_file_name(format!("tern-server{}", std::env::consts::EXE_SUFFIX));
+    bin.is_file().then_some(bin)
+}
+
+/// Start the bundled server unless ours is still running. False when there is none to start.
+fn start_local_server(data_dir: &Path) -> Result<bool> {
+    let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(child) = slot.as_mut()
+        && child.try_wait().ok().flatten().is_none()
+    {
+        return Ok(true);
+    }
+    let Some(bin) = server_bin() else {
+        return Ok(false);
+    };
+    std::fs::create_dir_all(data_dir).ok();
+    let log = std::fs::File::create(data_dir.join("server.log")).context("server.log")?;
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200; // Ctrl+C in a terminal leaves it alone
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", bin.display()))?;
+    *slot = Some(child);
+    Ok(true)
 }
 
 /// Last lines of `ssh`'s stderr, read until it closes or a second passes.
