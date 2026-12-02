@@ -496,7 +496,11 @@ impl Store {
             | Request::RemoveWorktree { .. }
             | Request::GenerateCommitMessage { .. }
             | Request::ListAgents { .. }
-            | Request::ListModels { .. } => Err(bad("request needs the server core")),
+            | Request::ListModels { .. }
+            | Request::OpenTerminal { .. }
+            | Request::TerminalInput { .. }
+            | Request::ResizeTerminal { .. }
+            | Request::CloseTerminal { .. } => Err(bad("request needs the server core")),
         }
     }
 

@@ -16,3 +16,4 @@ tern-client = { version = "0.1.0", path = "../tern-client", features = ["smol"] 
 tern-protocol = { version = "0.1.0", path = "../tern-protocol" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
+alacritty_terminal = { version = "0.26.0", default-features = false }

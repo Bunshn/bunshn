@@ -410,6 +410,14 @@ impl TernApp {
                         Act::Run(Cmd::ToggleDiff),
                     );
                 }
+                if view.as_ref().is_some_and(|v| !v.draft) {
+                    cmd(
+                        "Toggle terminal",
+                        "terminal",
+                        key(Cmd::ToggleTerminal),
+                        Act::Run(Cmd::ToggleTerminal),
+                    );
+                }
                 cmd(
                     "Toggle sidebar",
                     "panel-left",

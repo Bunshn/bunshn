@@ -67,14 +67,6 @@ impl TernApp {
                 )
                 .child(text)
         };
-        let soon = |id: &'static str, glyph: &str, tip: &'static str| {
-            div()
-                .id(id)
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
-                })
-                .child(Button::new(id).icon(icon(glyph)).ghost().disabled(true))
-        };
         // The rightmost header leaves room for the caption buttons.
         let rightmost = !self.settings.details_open && !self.diff.open;
         div()
@@ -169,11 +161,18 @@ impl TernApp {
             .when_some(project, |d, p| d.child(chip("folder-git-2", p)))
             .when_some(branch, |d, b| d.child(chip("git-branch", b)))
             .child(chrome::drag_region(div().flex_1().h_full()))
-            .child(soon(
-                "toggle-terminal",
-                "terminal",
-                "Terminal (coming soon)",
-            ))
+            .child(
+                Button::new("toggle-terminal")
+                    .icon(icon("terminal"))
+                    .ghost()
+                    .selected(self.term_open)
+                    .disabled(self.selected.is_none())
+                    .tooltip(format!(
+                        "Toggle terminal ({})",
+                        hint(Cmd::ToggleTerminal).unwrap_or("")
+                    ))
+                    .on_click(cx.listener(|app, _, window, cx| app.toggle_terminal(window, cx))),
+            )
             .child(self.render_git_button(cx))
             .child(
                 Button::new("toggle-diff")

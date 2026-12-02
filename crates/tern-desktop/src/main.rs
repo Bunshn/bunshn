@@ -14,6 +14,7 @@ mod remote;
 mod settings;
 mod shell;
 mod sidebar;
+mod terminal;
 mod theme;
 mod timeline;
 
@@ -31,6 +32,7 @@ use gpui_kit::component::{
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use keymap::Cmd as Key;
 use net::{Cmd, NetEvent, Reply, Status};
@@ -141,6 +143,13 @@ struct TernApp {
     shell_key: String,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
+    /// Terminals seen this session, by thread.
+    terms: HashMap<ThreadId, terminal::TermView>,
+    /// The terminal drawer is shown (for whichever thread is selected).
+    term_open: bool,
+    term_focus: FocusHandle,
+    /// Where the terminal body was laid out last frame, to size the shell.
+    term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 fn choice(
@@ -393,6 +402,10 @@ impl TernApp {
             shells: HashMap::new(),
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
+            terms: HashMap::new(),
+            term_open: false,
+            term_focus: cx.focus_handle(),
+            term_bounds: Default::default(),
             settings,
             data_dir,
             collapsed: HashSet::new(),
@@ -563,6 +576,9 @@ impl TernApp {
         self.ws = git::WsDraft::default();
         self.sync_selects(window, cx);
         self.load(cx);
+        if self.term_open {
+            self.ensure_terminal(cx);
+        }
         self.fetch_turns(window, cx);
         self.fetch_git(cx);
         cx.notify();
@@ -781,7 +797,10 @@ impl TernApp {
             thread_id,
             message_id,
             text,
-        } = ev;
+        } = ev
+        else {
+            return self.apply_terminal_event(ev, cx);
+        };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
             self.timeline.scroll_to_bottom();
@@ -819,6 +838,13 @@ impl TernApp {
                     self.fetch_git(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
+                    // Output may have been missed while away: attach again for the scrollback.
+                    if self.term_open
+                        && let Some(id) = self.selected.clone()
+                    {
+                        self.terms.remove(&id);
+                        self.ensure_terminal(cx);
+                    }
                 }
             }
             NetEvent::Snapshot(Snapshot { projects, threads }) => {
@@ -1062,6 +1088,9 @@ impl Render for TernApp {
                             .child(self.render_composer(&view, cx)),
                     ),
                 )
+                .when(self.term_open && !view.draft, |d| {
+                    d.child(self.render_terminal(window, cx))
+                })
                 .into_any_element(),
             _ => div()
                 .flex()
@@ -1221,6 +1250,7 @@ impl TernApp {
                 cx.notify();
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
+            Key::ToggleTerminal => self.toggle_terminal(window, cx),
         }
     }
 

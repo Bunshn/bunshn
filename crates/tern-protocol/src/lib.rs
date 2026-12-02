@@ -362,6 +362,27 @@ pub enum Request {
     ListModels {
         thread_id: ThreadId,
     },
+    /// Open the thread's terminal (a shell in its workspace) at this size, or attach to the
+    /// one already running. Responds `Terminal`. Output arrives as `TerminalOutput`.
+    OpenTerminal {
+        thread_id: ThreadId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Keystrokes and pastes for the thread's terminal, as bytes.
+    TerminalInput {
+        thread_id: ThreadId,
+        data: Vec<u8>,
+    },
+    ResizeTerminal {
+        thread_id: ThreadId,
+        cols: u16,
+        rows: u16,
+    },
+    /// End the thread's terminal (its shell is killed).
+    CloseTerminal {
+        thread_id: ThreadId,
+    },
 }
 
 impl Request {
@@ -389,7 +410,11 @@ impl Request {
             | Request::GenerateCommitMessage { thread_id, .. }
             | Request::ListAgents { thread_id, .. }
             | Request::SetThreadAgent { thread_id, .. }
-            | Request::ListModels { thread_id, .. } => Some(thread_id),
+            | Request::ListModels { thread_id, .. }
+            | Request::OpenTerminal { thread_id, .. }
+            | Request::TerminalInput { thread_id, .. }
+            | Request::ResizeTerminal { thread_id, .. }
+            | Request::CloseTerminal { thread_id, .. } => Some(thread_id),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
@@ -426,6 +451,14 @@ pub enum Response {
     Models {
         models: Vec<ModelInfo>,
         current: Option<String>,
+    },
+    /// The terminal is open. `scrollback` is its recent output (empty when new), ending at
+    /// byte `end` of everything it has printed; live `TerminalOutput` continues from there
+    /// (drop what lies before `end`).
+    Terminal {
+        scrollback: Vec<u8>,
+        end: u64,
+        fresh: bool,
     },
 }
 
@@ -548,6 +581,17 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         message_id: String,
         text: String,
+    },
+    /// Bytes from a thread's terminal; `offset` is where `data` starts in its whole output.
+    TerminalOutput {
+        thread_id: ThreadId,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// The thread's terminal shell ended.
+    TerminalExited {
+        thread_id: ThreadId,
+        code: Option<i32>,
     },
 }
 

@@ -12,6 +12,7 @@ mod opencode;
 mod provider;
 pub mod stdio;
 mod store;
+mod terminal;
 mod workspace;
 
 use std::{
@@ -73,6 +74,7 @@ struct Core {
     grok: AcpAdapter,
     claude_bin: std::ffi::OsString,
     pr: workspace::PrTools,
+    terminals: terminal::Terminals,
 }
 
 impl Core {
@@ -196,6 +198,47 @@ impl Core {
                 };
                 Ok(Response::Models { models, current })
             }
+            Request::OpenTerminal {
+                thread_id,
+                cols,
+                rows,
+            } => {
+                let ctx = lock(&self.store).ctx(&thread_id)?;
+                let terms = self.terminals.clone();
+                let (scrollback, end, fresh) = tokio::task::spawn_blocking(move || {
+                    terms.open(&thread_id, &ctx.cwd, cols, rows)
+                })
+                .await
+                .map_err(|e| internal_err(e.into()))?
+                .map_err(internal_err)?;
+                Ok(Response::Terminal {
+                    scrollback,
+                    end,
+                    fresh,
+                })
+            }
+            Request::TerminalInput { thread_id, data } => {
+                let terms = self.terminals.clone();
+                tokio::task::spawn_blocking(move || terms.input(&thread_id, &data))
+                    .await
+                    .map_err(|e| internal_err(e.into()))?
+                    .map_err(internal_err)?;
+                Ok(Response::Ok)
+            }
+            Request::ResizeTerminal {
+                thread_id,
+                cols,
+                rows,
+            } => {
+                self.terminals
+                    .resize(&thread_id, cols, rows)
+                    .map_err(internal_err)?;
+                Ok(Response::Ok)
+            }
+            Request::CloseTerminal { thread_id } => {
+                self.terminals.close(&thread_id);
+                Ok(Response::Ok)
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await
@@ -221,7 +264,19 @@ impl Core {
             | Request::Push { .. }
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
-            | Request::GenerateCommitMessage { .. }) => self.git_request(req).await,
+            | Request::GenerateCommitMessage { .. }) => {
+                // A terminal keeps its old directory; end it when the workspace moves.
+                let moved = match &req {
+                    Request::CreateWorktree { thread_id, .. }
+                    | Request::RemoveWorktree { thread_id, .. } => Some(thread_id.clone()),
+                    _ => None,
+                };
+                let res = self.git_request(req).await;
+                if let (Some(id), Ok(_)) = (moved, &res) {
+                    self.terminals.close(&id);
+                }
+                res
+            }
             other => {
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
@@ -289,6 +344,7 @@ impl Server {
                 store.clone(),
                 grok::spec(config.grok_bin.map(PathBuf::into_os_string)),
             ),
+            terminals: terminal::Terminals::new(store.clone()),
             store,
         });
         let ep = endpoint.clone();
@@ -324,8 +380,16 @@ impl Server {
         self.core.opencode.shutdown().await;
         self.core.codex.shutdown().await;
         self.core.grok.shutdown().await;
+        self.core.terminals.close_all();
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
+    }
+}
+
+fn internal_err(e: anyhow::Error) -> ProtoError {
+    ProtoError {
+        code: tern_protocol::ErrorCode::Internal,
+        message: format!("{e:#}"),
     }
 }
 
