@@ -131,6 +131,8 @@ struct ThreadState {
     /// A turn was accepted but its session is still starting.
     starting: bool,
     interrupt_requested: bool,
+    /// Held while a session starts, so a turn and a model list cannot start two.
+    start: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Inner {
@@ -206,118 +208,127 @@ impl AcpAdapter {
         let (this, s) = (self.clone(), session.clone());
         let proc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&s, inc))?;
         let _ = session.proc.set(proc.clone());
-
-        let init = proc
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    // No fs or terminal capabilities: the agent uses its own tools.
-                    "clientCapabilities": {},
-                    "clientInfo": {"name": "tern", "version": env!("CARGO_PKG_VERSION")},
-                }),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
-        let can_load = init["agentCapabilities"]["loadSession"]
-            .as_bool()
-            .unwrap_or(false);
-        let mcp: Vec<Value> = lock(&self.0.store)
-            .mcp_server(&ctx.thread)
-            .map(|s| s.acp())
-            .into_iter()
-            .collect();
-        let params = |extra: Option<&str>| {
-            let mut p = json!({"cwd": ctx.cwd, "mcpServers": mcp});
-            if let Some(id) = extra {
-                p["sessionId"] = json!(id);
-            }
-            p
-        };
-        let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
-            Some(id) => {
-                {
-                    let mut st = session.state();
-                    st.session_id = Some(id.to_owned());
-                    st.loading = true;
-                }
-                let res = proc.request("session/load", params(Some(id))).await;
-                session.state().loading = false;
-                match res {
-                    Ok(v) => (id.to_owned(), v),
-                    // The agent forgot the session (e.g. its store was wiped): start over.
-                    Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
-                    Err(e) => anyhow::bail!("session/load: {e}"),
-                }
-            }
-            None => self.new_session(&proc, params(None)).await?,
-        };
-        let (agents, current) = parse_agents(&opened);
-        let (models, model_now) = parse_models(&opened);
-        {
-            let mut st = session.state();
-            st.session_id = Some(session_id.clone());
-            st.agents = agents.clone();
-            st.agent = current.clone();
-            st.models = models;
-            st.model = ctx.thread.model.clone().or(model_now);
-        }
-        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
-            eprintln!("{}: failed to store session id: {e}", spec.name);
-        }
-
-        for (method, params) in (spec.after_open)(ctx) {
-            proc.notify(method, params);
-        }
-        let set = |id: &'static str, value: String| {
-            proc.request(
-                "session/set_config_option",
-                json!({"sessionId": session_id, "configId": id, "value": value}),
-            )
-        };
-        let want = pick_mode(
-            ctx.thread.agent.as_deref(),
-            (spec.mode)(ctx.thread.permission_mode),
-            ctx.thread.permission_mode,
-            &agents,
-            current.as_deref(),
-        );
-        if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m)) {
-            let ok = set("mode", mode.clone()).await.is_ok()
-                || match proc
-                    .request(
-                        "session/set_mode",
-                        json!({"sessionId": session_id, "modeId": mode}),
-                    )
-                    .await
-                {
-                    Ok(_) => true,
-                    Err(e) => {
-                        eprintln!("{}: could not set mode {mode}: {e}", spec.name);
-                        false
-                    }
-                };
-            if ok {
-                session.state().agent = Some(mode);
-            }
-        }
-        // The options as last returned: a model change can change the effort levels offered.
-        let mut options = opened;
-        if let Some(model) = &ctx.thread.model {
-            options = set("model", model.clone())
+        // A failed handshake kills the process: its reader holds the session, which holds it.
+        let opened: anyhow::Result<()> = async {
+            let init = proc
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        // No fs or terminal capabilities: the agent uses its own tools.
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "tern", "version": env!("CARGO_PKG_VERSION")},
+                    }),
+                )
                 .await
-                .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
-        }
-        if let Some(e) = ctx.thread.effort {
-            match pick_effort(&options, e) {
-                Some((id, value)) => {
-                    let req = json!({"sessionId": session_id, "configId": id, "value": value});
-                    if let Err(err) = proc.request("session/set_config_option", req).await {
-                        eprintln!("{}: could not set effort {value}: {err}", spec.name);
+                .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+            let can_load = init["agentCapabilities"]["loadSession"]
+                .as_bool()
+                .unwrap_or(false);
+            let mcp: Vec<Value> = lock(&self.0.store)
+                .mcp_server(&ctx.thread)
+                .map(|s| s.acp())
+                .into_iter()
+                .collect();
+            let params = |extra: Option<&str>| {
+                let mut p = json!({"cwd": ctx.cwd, "mcpServers": mcp});
+                if let Some(id) = extra {
+                    p["sessionId"] = json!(id);
+                }
+                p
+            };
+            let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
+                Some(id) => {
+                    {
+                        let mut st = session.state();
+                        st.session_id = Some(id.to_owned());
+                        st.loading = true;
+                    }
+                    let res = proc.request("session/load", params(Some(id))).await;
+                    session.state().loading = false;
+                    match res {
+                        Ok(v) => (id.to_owned(), v),
+                        // The agent forgot the session (e.g. its store was wiped): start over.
+                        Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
+                        Err(e) => anyhow::bail!("session/load: {e}"),
                     }
                 }
-                None => eprintln!("{}: the session offers no effort option", spec.name),
+                None => self.new_session(&proc, params(None)).await?,
+            };
+            let (agents, current) = parse_agents(&opened);
+            let (models, model_now) = parse_models(&opened);
+            {
+                let mut st = session.state();
+                st.session_id = Some(session_id.clone());
+                st.agents = agents.clone();
+                st.agent = current.clone();
+                st.models = models;
+                st.model = ctx.thread.model.clone().or(model_now);
             }
+            if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
+                eprintln!("{}: failed to store session id: {e}", spec.name);
+            }
+
+            for (method, params) in (spec.after_open)(ctx) {
+                proc.notify(method, params);
+            }
+            let set = |id: &'static str, value: String| {
+                proc.request(
+                    "session/set_config_option",
+                    json!({"sessionId": session_id, "configId": id, "value": value}),
+                )
+            };
+            let want = pick_mode(
+                ctx.thread.agent.as_deref(),
+                (spec.mode)(ctx.thread.permission_mode),
+                ctx.thread.permission_mode,
+                &agents,
+                current.as_deref(),
+            );
+            if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m))
+            {
+                let ok = set("mode", mode.clone()).await.is_ok()
+                    || match proc
+                        .request(
+                            "session/set_mode",
+                            json!({"sessionId": session_id, "modeId": mode}),
+                        )
+                        .await
+                    {
+                        Ok(_) => true,
+                        Err(e) => {
+                            eprintln!("{}: could not set mode {mode}: {e}", spec.name);
+                            false
+                        }
+                    };
+                if ok {
+                    session.state().agent = Some(mode);
+                }
+            }
+            // The options as last returned: a model change can change the effort levels offered.
+            let mut options = opened;
+            if let Some(model) = &ctx.thread.model {
+                options = set("model", model.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
+            }
+            if let Some(e) = ctx.thread.effort {
+                match pick_effort(&options, e) {
+                    Some((id, value)) => {
+                        let req = json!({"sessionId": session_id, "configId": id, "value": value});
+                        if let Err(err) = proc.request("session/set_config_option", req).await {
+                            eprintln!("{}: could not set effort {value}: {err}", spec.name);
+                        }
+                    }
+                    None => eprintln!("{}: the session offers no effort option", spec.name),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = opened {
+            proc.kill();
+            return Err(e);
         }
         Ok(session)
     }
@@ -367,6 +378,8 @@ impl AcpAdapter {
 
     /// The live session for the thread if its start-up options still match, else a new one.
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+        let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
+        let _starting = start.lock().await;
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
         if let Some(s) = existing {
             if s.model == ctx.thread.model

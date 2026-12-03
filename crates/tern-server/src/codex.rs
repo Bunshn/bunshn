@@ -147,12 +147,15 @@ impl CodexAdapter {
         let c = cell.clone();
         let rpc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&c, generation, inc))?;
         let _ = cell.set(rpc.clone());
-        rpc.request(
+        let init = rpc.request(
             "initialize",
             json!({"clientInfo": {"name": "tern", "title": "Tern", "version": env!("CARGO_PKG_VERSION")}}),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+        );
+        if let Err(e) = init.await {
+            // Its reader holds the process (through `cell`): kill it, or it runs on untracked.
+            rpc.kill();
+            anyhow::bail!("initialize: {e}");
+        }
         rpc.notify("initialized", Value::Null);
         let p = Arc::new(Proc {
             rpc,
