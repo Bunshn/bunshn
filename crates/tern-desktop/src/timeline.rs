@@ -293,7 +293,7 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .px(px(12.))
         .py(px(8.))
         .font_family(theme::mono())
-        .text_size(px(crate::theme::text::MD));
+        .text_size(px(theme::code_block_size()));
     TextViewStyle::default()
         .paragraph_gap(rems(0.6))
         .heading_font_size(|level, base| match level {
@@ -309,7 +309,7 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palett
     let inline = StyleRefinement::default()
         .bg(pal.code_bg)
         .font_family(theme::mono())
-        .text_size(px(crate::theme::text::SM));
+        .text_size(px(theme::code_block_size() - 1.));
     TextView::markdown(id, text.to_owned())
         .style(md_style(pal))
         .inline_code_style(inline)
@@ -543,6 +543,13 @@ impl TernApp {
             .px_4()
             .pt_4()
             .pb_2()
+            .font_family(if self.settings.chat_font.is_empty() {
+                theme::sans()
+            } else {
+                self.settings.chat_font.clone().into()
+            })
+            .text_size(px(self.settings.chat_font_size))
+            .line_height(relative(self.settings.chat_line_height.factor()))
             .overflow_y_scroll()
             .track_scroll(&self.timeline)
             .children(children)

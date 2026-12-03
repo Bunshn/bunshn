@@ -331,6 +331,9 @@ impl Core {
 
     async fn tick(&self) {
         let now = now_ms();
+        if let Err(e) = lock(&self.store).auto_archive(now) {
+            eprintln!("auto-archive: {}", e.message);
+        }
         let due: Vec<Automation> = lock(&self.store)
             .automations()
             .unwrap_or_default()

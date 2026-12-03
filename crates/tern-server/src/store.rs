@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS turns(
     started_at INTEGER NOT NULL, finished_at INTEGER, before_commit TEXT, after_commit TEXT,
     ok INTEGER, reverted INTEGER NOT NULL DEFAULT 0, files_changed INTEGER NOT NULL DEFAULT 0,
     additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -171,6 +172,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "agent_access", "INTEGER"),
     ("threads", "auto_continue", "INTEGER NOT NULL DEFAULT 0"),
     ("threads", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    // Unix ms the thread was settled; NULL while active.
+    ("threads", "settled_at", "INTEGER"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -201,6 +204,8 @@ const FORK_SEED_MAX: usize = 60_000;
 const FORK_MESSAGE_MAX: usize = 4_000;
 /// The child's reply quoted in a report to its parent.
 const REPORT_MAX: usize = 1_500;
+/// Days a settled thread waits before it is archived, until a client sets it.
+const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 
 /// `s` cut to at most `max` bytes at a character boundary, with an ellipsis when cut.
 fn clip(s: &str, max: usize) -> String {
@@ -351,12 +356,13 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
         auto_continue: r.get::<_, i64>(19)? != 0,
         archived: r.get::<_, i64>(20)? != 0,
+        settled_at: r.get(21)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
-     pr_number, pr_state, agent, agent_access, auto_continue, archived";
+     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -619,6 +625,8 @@ impl Store {
                 thread_id,
                 archived,
             } => self.archive_thread(&thread_id, archived),
+            Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
+            Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1144,13 +1152,13 @@ impl Store {
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, t.archived, p.path, t.session_id,
-                        t.rewind_note
+                        t.agent_access, t.auto_continue, t.archived, t.settled_at, p.path,
+                        t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(21)?;
+                    let project_path: String = r.get(22)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } => path.clone(),
@@ -1158,8 +1166,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(22)?,
-                        rewind_note: r.get(23)?,
+                        session_id: r.get(23)?,
+                        rewind_note: r.get(24)?,
                     })
                 },
             )
@@ -1199,6 +1207,12 @@ impl Store {
             .map_err(internal)?;
             tx.execute(
                 "UPDATE threads SET rewind_note = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+            // New work reopens a settled thread (`set_status` broadcasts the change).
+            tx.execute(
+                "UPDATE threads SET settled_at = NULL WHERE id = ?1",
                 [&thread_id.0],
             )
             .map_err(internal)?;
@@ -1689,15 +1703,7 @@ impl Store {
         if archived && is_default {
             return Err(bad("a project's default thread cannot be archived"));
         }
-        let ids: Vec<String> = self
-            .db
-            .prepare(
-                "WITH RECURSIVE tree(id) AS (
-                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id)
-                 SELECT id FROM tree",
-            )
-            .and_then(|mut s| s.query_map([&thread.id.0], |r| r.get(0))?.collect())
-            .map_err(internal)?;
+        let ids = self.subtree(&thread.id)?;
         if archived {
             for id in &ids {
                 if self.ctx(&ThreadId(id.clone()))?.thread.status != ThreadStatus::Idle {
@@ -1717,6 +1723,114 @@ impl Store {
             }
             Ok(Response::Ok)
         })
+    }
+
+    /// A thread and all its descendants.
+    fn subtree(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+        self.db
+            .prepare(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id)
+                 SELECT id FROM tree",
+            )
+            .and_then(|mut s| s.query_map([&id.0], |r| r.get(0))?.collect())
+            .map_err(internal)
+    }
+
+    /// Mark a thread and its subtree done (or reopen them). A new turn reopens a thread.
+    fn settle_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        settled: bool,
+    ) -> Result<Response, ProtoError> {
+        let thread = self.ctx(thread_id)?.thread;
+        let ids = self.subtree(&thread.id)?;
+        let now = settled.then(now_ms);
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                // Keep the first settle time, so re-settling a subtree does not delay archiving.
+                let changed = tx
+                    .execute(
+                        "UPDATE threads SET settled_at = ?2 WHERE id = ?1
+                         AND (settled_at IS NULL) != (?2 IS NULL)",
+                        params![id.0, now],
+                    )
+                    .map_err(internal)?;
+                if changed > 0 {
+                    append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                }
+            }
+            Ok(Response::Ok)
+        })
+    }
+
+    /// Days after which settled threads are archived; 0 turns it off.
+    fn set_auto_archive(&mut self, days: u32) -> Result<Response, ProtoError> {
+        self.db
+            .execute(
+                "INSERT INTO config(key, value) VALUES ('auto_archive_days', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [days.to_string()],
+            )
+            .map_err(internal)?;
+        Ok(Response::Ok)
+    }
+
+    fn auto_archive_days(&self) -> u32 {
+        self.db
+            .query_row(
+                "SELECT value FROM config WHERE key = 'auto_archive_days'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS)
+    }
+
+    /// Archive idle threads settled more than the configured days before `now` (Unix ms).
+    /// Default threads and the orchestrator's are never archived.
+    pub fn auto_archive(&mut self, now: i64) -> Result<usize, ProtoError> {
+        let days = self.auto_archive_days();
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = now - i64::from(days) * 86_400_000;
+        let ids: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT t.id FROM threads t
+                 WHERE t.archived = 0 AND t.settled_at IS NOT NULL AND t.settled_at <= ?1
+                   AND t.status = ?2 AND t.project_id != ?3
+                   AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.default_thread_id = t.id)",
+            )
+            .and_then(|mut s| {
+                s.query_map(
+                    params![
+                        cutoff,
+                        status_to_i(ThreadStatus::Idle),
+                        ORCHESTRATOR_PROJECT
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect()
+            })
+            .map_err(internal)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let n = ids.len();
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                tx.execute("UPDATE threads SET archived = 1 WHERE id = ?1", [&id.0])
+                    .map_err(internal)?;
+                append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+            }
+            Ok(())
+        })?;
+        Ok(n)
     }
 
     /// The last `n` messages of a thread.
@@ -1899,6 +2013,7 @@ fn insert_thread_row(
         agent_access: None,
         auto_continue: false,
         archived: false,
+        settled_at: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -2246,6 +2361,79 @@ mod tests {
         assert!(s.ctx(&c.id).unwrap().thread.archived);
         archive(&mut s, &t.id, false).unwrap();
         assert!(!s.ctx(&c.id).unwrap().thread.archived);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn settle_reopens_on_a_new_turn_and_archives_later() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "t".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let Response::Thread(c) = s
+            .handle(Request::SpawnThread {
+                parent_id: t.id.clone(),
+                title: "c".into(),
+            })
+            .unwrap()
+        else {
+            panic!("child")
+        };
+        let settle = |s: &mut Store, t: &ThreadId, settled| {
+            s.handle(Request::SettleThread {
+                thread_id: t.clone(),
+                settled,
+            })
+            .unwrap();
+        };
+        let settled = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.settled_at;
+        settle(&mut s, &t.id, true);
+        settle(&mut s, &p.default_thread_id, true);
+        let at = settled(&s, &c.id).expect("child settled too");
+        // Re-settling keeps the first time.
+        settle(&mut s, &t.id, true);
+        assert_eq!(settled(&s, &c.id), Some(at));
+        // A new turn reopens only that thread.
+        s.begin_turn(&c.id, "more").unwrap();
+        assert_eq!(settled(&s, &c.id), None);
+        assert!(settled(&s, &t.id).is_some());
+        // Too soon, then old enough; the default thread and the working child stay.
+        let day = 86_400_000;
+        assert_eq!(s.auto_archive(at + day).unwrap(), 0);
+        assert_eq!(s.auto_archive(at + 8 * day).unwrap(), 1);
+        assert!(s.ctx(&t.id).unwrap().thread.archived);
+        assert!(!s.ctx(&c.id).unwrap().thread.archived);
+        assert!(!s.ctx(&p.default_thread_id).unwrap().thread.archived);
+        // Off.
+        settle(&mut s, &t.id, false);
+        settle(&mut s, &t.id, true);
+        s.handle(Request::SetAutoArchive { days: 0 }).unwrap();
+        let t2 = settled(&s, &t.id).unwrap();
+        s.handle(Request::ArchiveThread {
+            thread_id: t.id.clone(),
+            archived: false,
+        })
+        .ok();
+        assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 0);
         std::fs::remove_dir_all(dir).ok();
     }
 }

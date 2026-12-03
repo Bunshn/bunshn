@@ -14,6 +14,46 @@ pub enum ThemeChoice {
     Latte,
 }
 
+/// Line spacing of chat messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineHeight {
+    Compact,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+impl LineHeight {
+    pub const ALL: [LineHeight; 3] = [Self::Compact, Self::Normal, Self::Relaxed];
+
+    /// Line height as a multiple of the font size.
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 1.35,
+            Self::Normal => 1.6,
+            Self::Relaxed => 1.85,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Normal",
+            Self::Relaxed => "Relaxed",
+        }
+    }
+}
+
+/// Font of Mermaid and PlantUML diagrams in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagramFont {
+    #[default]
+    Ui,
+    Code,
+}
+
 /// Colour family of the light and dark themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -251,6 +291,19 @@ pub struct Settings {
     pub chat_width: ChatWidth,
     /// The window's close button hides it to the tray (Windows) rather than quitting.
     pub close_to_tray: bool,
+    /// UI and chat font family; empty is the bundled Inter.
+    pub ui_font: String,
+    pub diagram_font: DiagramFont,
+    /// Chat font family; empty follows the UI font.
+    pub chat_font: String,
+    pub chat_font_size: f32,
+    pub chat_line_height: LineHeight,
+    /// Code blocks and tool output in chat, px.
+    pub code_block_size: f32,
+    /// Window zoom factor (Ctrl +/-), 1.0 is 100%.
+    pub zoom: f32,
+    /// Settled threads are archived after this many days; 0 is never.
+    pub auto_archive_days: u32,
 }
 
 impl Default for Settings {
@@ -282,6 +335,14 @@ impl Default for Settings {
             dictation: DictationSettings::default(),
             chat_width: ChatWidth::default(),
             close_to_tray: true,
+            ui_font: String::new(),
+            diagram_font: DiagramFont::default(),
+            chat_font: String::new(),
+            chat_font_size: 14.,
+            chat_line_height: LineHeight::default(),
+            code_block_size: 13.,
+            zoom: 1.,
+            auto_archive_days: 7,
         }
     }
 }

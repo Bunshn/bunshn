@@ -52,6 +52,7 @@ enum Act {
     SetGroup(Group),
     Git(crate::git::GitCmd),
     Archive(ThreadId, bool),
+    Settle(ThreadId, bool),
     ShowArchived,
 }
 
@@ -406,6 +407,15 @@ impl TernApp {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd("New child thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
+                    if let Some(t) = self.selected_thread().filter(|t| !t.archived) {
+                        let on = t.settled_at.is_none();
+                        cmd(
+                            if on { "Settle thread" } else { "Reopen thread" },
+                            if on { "check" } else { "circle-check" },
+                            Right::None,
+                            Act::Settle(t.id.clone(), on),
+                        );
+                    }
                     if let Some(t) = self.selected_thread().filter(|t| {
                         !(t.projectless() && t.parent_id.is_none())
                             && !self.projects.iter().any(|p| p.default_thread_id == t.id)
@@ -769,6 +779,7 @@ impl TernApp {
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),
             Act::Archive(id, on) => self.archive(id, on, cx),
+            Act::Settle(id, on) => self.settle(id, on, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,
             Act::Pick(_) => {}
         }

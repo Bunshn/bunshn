@@ -17,6 +17,9 @@ pub enum Cmd {
     ToggleDiff,
     ToggleTerminal,
     Dictate,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -32,6 +35,15 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::ToggleTerminal, "ctrl-`", "Ctrl+`"),
     (Cmd::ToggleTerminal, "ctrl-j", "Ctrl+J"),
     (Cmd::Dictate, "ctrl-shift-space", "Ctrl+Shift+Space"),
+    (Cmd::ZoomIn, "ctrl-=", "Ctrl+="),
+    (Cmd::ZoomIn, "ctrl-+", "Ctrl++"),
+    (Cmd::ZoomOut, "ctrl--", "Ctrl+-"),
+    (Cmd::ZoomReset, "ctrl-0", "Ctrl+0"),
+    // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
+    (Cmd::ZoomIn, "cmd-=", "Cmd+="),
+    (Cmd::ZoomIn, "cmd-+", "Cmd++"),
+    (Cmd::ZoomOut, "cmd--", "Cmd+-"),
+    (Cmd::ZoomReset, "cmd-0", "Cmd+0"),
 ];
 
 actions!(
@@ -45,7 +57,10 @@ actions!(
         ToggleDetails,
         ToggleDiff,
         ToggleTerminal,
-        Dictate
+        Dictate,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -69,6 +84,9 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::ToggleDiff => KeyBinding::new(keys, ToggleDiff, ctx),
         Cmd::ToggleTerminal => KeyBinding::new(keys, ToggleTerminal, ctx),
         Cmd::Dictate => KeyBinding::new(keys, Dictate, ctx),
+        Cmd::ZoomIn => KeyBinding::new(keys, ZoomIn, ctx),
+        Cmd::ZoomOut => KeyBinding::new(keys, ZoomOut, ctx),
+        Cmd::ZoomReset => KeyBinding::new(keys, ZoomReset, ctx),
     }
 }
 
@@ -90,5 +108,19 @@ pub fn handlers(root: Div, cx: &mut Context<TernApp>) -> Div {
     let root = on::<ToggleDetails>(root, Cmd::ToggleDetails, cx);
     let root = on::<ToggleDiff>(root, Cmd::ToggleDiff, cx);
     let root = on::<ToggleTerminal>(root, Cmd::ToggleTerminal, cx);
-    on::<Dictate>(root, Cmd::Dictate, cx)
+    let root = on::<Dictate>(root, Cmd::Dictate, cx);
+    let root = on::<ZoomIn>(root, Cmd::ZoomIn, cx);
+    let root = on::<ZoomOut>(root, Cmd::ZoomOut, cx);
+    on::<ZoomReset>(root, Cmd::ZoomReset, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    // gpui-kit's glob import has its own `test` attribute.
+    #[core::prelude::v1::test]
+    fn every_shortcut_parses() {
+        for (_, keys, _) in super::KEYMAP {
+            assert!(gpui_kit::Keystroke::parse(keys).is_ok(), "{keys}");
+        }
+    }
 }

@@ -18,11 +18,15 @@ use crate::composer::{DEFAULT_MODEL, PROVIDERS, models_for, provider_label};
 use crate::keymap::KEYMAP;
 use crate::providers::HARNESSES;
 use crate::settings::{
-    ChatWidth, Density, DictationMode, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice,
+    ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight, NewOpens,
+    PaletteChoice, Settings, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 use crate::{Choice, TernApp, choice, opts};
+
+/// First entry of the chat font list: follow the UI font.
+const SAME_AS_UI: &str = "Same as UI font";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -123,6 +127,8 @@ pub struct PrefSelects {
     opens_project: Entity<Choice>,
     opens_mode: Entity<Choice>,
     code_font: Entity<Choice>,
+    ui_font: Entity<Choice>,
+    chat_font: Entity<Choice>,
     /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
     models: Vec<Option<Entity<Choice>>>,
     dict_mode: Entity<Choice>,
@@ -243,6 +249,53 @@ impl PrefSelects {
         cx.subscribe_in(&code_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.settings.code_font = if v.as_ref() == theme::MONO {
+                    String::new()
+                } else {
+                    v.to_string()
+                };
+                this.apply_style(cx);
+            }
+        })
+        .detach();
+
+        let fonts = theme::ui_fonts(cx);
+        let ui_font = choice(opts(fonts.iter().map(String::as_str)), window, cx);
+        ui_font.update(cx, |s, cx| {
+            let cur = if app.ui_font.is_empty() {
+                theme::SANS
+            } else {
+                &app.ui_font
+            };
+            s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
+        });
+        cx.subscribe_in(&ui_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.settings.ui_font = if v.as_ref() == theme::SANS {
+                    String::new()
+                } else {
+                    v.to_string()
+                };
+                this.apply_style(cx);
+            }
+        })
+        .detach();
+
+        let chat_font = choice(
+            opts(std::iter::once(SAME_AS_UI).chain(fonts.iter().map(String::as_str))),
+            window,
+            cx,
+        );
+        chat_font.update(cx, |s, cx| {
+            let cur = if app.chat_font.is_empty() {
+                SAME_AS_UI
+            } else {
+                &app.chat_font
+            };
+            s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
+        });
+        cx.subscribe_in(&chat_font, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+            if let SelectEvent::Confirm(Some(v)) = ev {
+                this.settings.chat_font = if v.as_ref() == SAME_AS_UI {
                     String::new()
                 } else {
                     v.to_string()
@@ -375,6 +428,8 @@ impl PrefSelects {
             opens_project,
             opens_mode,
             code_font,
+            ui_font,
+            chat_font,
             models,
             dict_mode,
             dict_custom,
@@ -515,14 +570,9 @@ impl TernApp {
         gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
     }
 
-    /// Re-register the themes after a palette or code font change, then save.
+    /// Re-register the themes after a palette or font change, then save.
     fn apply_style(&mut self, cx: &mut Context<Self>) {
-        theme::set_style(
-            self.settings.theme,
-            self.settings.palette,
-            &self.settings.code_font,
-            cx,
-        );
+        theme::set_style(&self.settings, cx);
         self.apply_font_size(cx);
         self.save_settings();
         cx.notify();
@@ -700,6 +750,9 @@ impl TernApp {
                     crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
                     crate::keymap::Cmd::ToggleTerminal => "Toggle terminal",
                     crate::keymap::Cmd::Dictate => "Dictate into the composer",
+                    crate::keymap::Cmd::ZoomIn => "Zoom in",
+                    crate::keymap::Cmd::ZoomOut => "Zoom out",
+                    crate::keymap::Cmd::ZoomReset => "Reset zoom",
                 };
                 row(pal, name, None, kbd(pal, label))
             })
@@ -1225,6 +1278,30 @@ impl TernApp {
                 close,
             ));
         }
+        const ARCHIVE_DAYS: [(u32, &str); 4] =
+            [(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")];
+        let auto = ARCHIVE_DAYS
+            .iter()
+            .fold(RadioGroup::horizontal("auto-archive"), |g, (d, l)| {
+                g.child(Radio::new(("auto-archive", *d as usize)).label(*l))
+            })
+            .selected_index(
+                ARCHIVE_DAYS
+                    .iter()
+                    .position(|(d, _)| *d == self.settings.auto_archive_days),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.auto_archive_days = ARCHIVE_DAYS[*ix].0;
+                app.save_settings();
+                app.send_auto_archive(None);
+                cx.notify();
+            }));
+        rows.push(row(
+            pal,
+            "Archive settled threads",
+            Some("After a thread is settled (by you or an agent) and left alone"),
+            auto,
+        ));
         rows.push(row(pal, "Connection", None, mono(status)));
         rows.push(row(pal, "Data directory", None, mono(data)));
         div()
@@ -1351,22 +1428,29 @@ impl TernApp {
             .into_any_element()
     }
 
-    fn page_appearance(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let size = self.settings.ui_font_size;
-        let step = |id: &'static str, glyph: &'static str, delta: f32, cx: &mut Context<Self>| {
-            Button::new(id)
+    /// A "− 14 px +" control for one size setting, kept within `(min, max)`.
+    fn size_stepper(
+        &mut self,
+        pal: &Palette,
+        id: &'static str,
+        (min, max): (f32, f32),
+        field: fn(&mut Settings) -> &mut f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let size = *field(&mut self.settings);
+        let step = |glyph: &'static str, delta: f32, cx: &mut Context<Self>| {
+            Button::new(SharedString::from(format!("{id}-{glyph}")))
                 .icon(icon(glyph))
                 .ghost()
                 .xsmall()
-                .disabled((delta < 0. && size <= 12.) || (delta > 0. && size >= 18.))
+                .disabled((delta < 0. && size <= min) || (delta > 0. && size >= max))
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.settings.ui_font_size = (app.settings.ui_font_size + delta).clamp(12., 18.);
-                    app.apply_font_size(cx);
-                    app.save_settings();
-                    cx.notify();
+                    let v = field(&mut app.settings);
+                    *v = (*v + delta).clamp(min, max);
+                    app.apply_style(cx);
                 }))
         };
-        let stepper = div()
+        div()
             .flex()
             .items_center()
             .gap(px(4.))
@@ -1375,7 +1459,7 @@ impl TernApp {
             .rounded(px(6.))
             .border_1()
             .border_color(pal.input)
-            .child(step("fs-minus", "minus", -1., cx))
+            .child(step("minus", -1., cx))
             .child(
                 div()
                     .min_w(px(44.))
@@ -1384,7 +1468,71 @@ impl TernApp {
                     .text_size(px(crate::theme::text::MD))
                     .child(format!("{size:.0} px")),
             )
-            .child(step("fs-plus", "plus", 1., cx));
+            .child(step("plus", 1., cx))
+    }
+
+    fn page_appearance(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let zoom = self.settings.zoom;
+        let zoom_btn = |id: &'static str, glyph: &'static str, dir: i32, cx: &mut Context<Self>| {
+            Button::new(id)
+                .icon(icon(glyph))
+                .ghost()
+                .xsmall()
+                .disabled(crate::zoom::step(zoom, dir) == zoom)
+                .on_click(cx.listener(move |app, _, _, cx| app.zoom_step(dir, cx)))
+        };
+        let zoom_ctl = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(32.))
+                    .px(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(pal.input)
+                    .child(zoom_btn("zoom-out", "minus", -1, cx))
+                    .child(
+                        div()
+                            .min_w(px(44.))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(crate::theme::text::MD))
+                            .child(format!("{:.0}%", zoom * 100.)),
+                    )
+                    .child(zoom_btn("zoom-in", "plus", 1, cx)),
+            )
+            .child(
+                Button::new("zoom-reset")
+                    .label("Reset")
+                    .ghost()
+                    .small()
+                    .disabled((zoom - 1.).abs() < 0.001)
+                    .on_click(cx.listener(|app, _, _, cx| app.set_zoom(1., cx))),
+            );
+        let stepper = self.size_stepper(pal, "fs", (12., 18.), |s| &mut s.ui_font_size, cx);
+        let chat_size =
+            self.size_stepper(pal, "chat-fs", (12., 20.), |s| &mut s.chat_font_size, cx);
+        let code_size =
+            self.size_stepper(pal, "code-fs", (10., 18.), |s| &mut s.code_block_size, cx);
+        let line_height = RadioGroup::horizontal("line-height")
+            .children(
+                LineHeight::ALL.map(|l| Radio::new(SharedString::from(l.label())).label(l.label())),
+            )
+            .selected_index(
+                LineHeight::ALL
+                    .iter()
+                    .position(|l| *l == self.settings.chat_line_height),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.chat_line_height = LineHeight::ALL[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
         let motion = self.switch(
             "set-motion",
             self.settings.reduce_motion,
@@ -1426,6 +1574,20 @@ impl TernApp {
                 app.settings.chat_width = WIDTHS[*ix];
                 app.save_settings();
                 cx.notify();
+            }));
+        let diagram_font = RadioGroup::horizontal("diagram-font")
+            .child(Radio::new("df-ui").label("UI font"))
+            .child(Radio::new("df-code").label("Code font"))
+            .selected_index(Some(
+                (self.settings.diagram_font == DiagramFont::Code) as usize,
+            ))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.diagram_font = if *ix == 0 {
+                    DiagramFont::Ui
+                } else {
+                    DiagramFont::Code
+                };
+                app.apply_style(cx);
             }));
         let family = RadioGroup::horizontal("palette")
             .child(Radio::new("p-catppuccin").label("Catppuccin"))
@@ -1512,12 +1674,30 @@ impl TernApp {
                         Some("Colours of the light and dark themes"),
                         family,
                     ),
-                    row(pal, "UI font size", Some("Messages and controls"), stepper),
+                    row(
+                        pal,
+                        "Zoom",
+                        Some("The whole window (Ctrl + and Ctrl −, Ctrl 0 resets)"),
+                        zoom_ctl,
+                    ),
+                    row(
+                        pal,
+                        "UI font",
+                        Some("Sidebar, menus, panels and controls"),
+                        pick(&self.prefs.ui_font, 220.),
+                    ),
+                    row(pal, "UI font size", None, stepper),
                     row(
                         pal,
                         "Code font",
                         Some("Code, diffs and the terminal"),
                         pick(&self.prefs.code_font, 220.),
+                    ),
+                    row(
+                        pal,
+                        "Diagram font",
+                        Some("Mermaid and PlantUML diagrams in chat"),
+                        diagram_font,
                     ),
                     row(
                         pal,
@@ -1537,6 +1717,31 @@ impl TernApp {
                         "Chat width",
                         Some("Fixed 736px, wider 1040px, or the full window"),
                         chat_width,
+                    ),
+                ],
+            ))
+            .child(heading("Chat", pal))
+            .child(card(
+                pal,
+                vec![
+                    row(
+                        pal,
+                        "Chat font",
+                        Some("Messages and tool cards in a thread"),
+                        pick(&self.prefs.chat_font, 220.),
+                    ),
+                    row(pal, "Chat font size", None, chat_size),
+                    row(
+                        pal,
+                        "Line height",
+                        Some("Spacing between lines in messages"),
+                        line_height,
+                    ),
+                    row(
+                        pal,
+                        "Code block size",
+                        Some("Code blocks and inline code in messages"),
+                        code_size,
                     ),
                 ],
             ))

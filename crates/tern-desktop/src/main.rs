@@ -33,6 +33,7 @@ mod theme;
 mod timeline;
 #[cfg(windows)]
 mod tray;
+mod zoom;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -645,6 +646,40 @@ impl TernApp {
         );
     }
 
+    pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
+        self.request(
+            Request::SettleThread {
+                thread_id: id,
+                settled,
+            },
+            cx,
+            |app, reply, cx| {
+                if let Some(Err(e)) = reply {
+                    app.error = Some(e);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Tell one environment (or all) how long settled threads wait before they are archived.
+    pub(crate) fn send_auto_archive(&self, only: Option<&env::EnvId>) {
+        let days = self.settings.auto_archive_days;
+        for e in self
+            .envs
+            .iter()
+            .filter(|e| only.is_none_or(|id| &e.cfg.id == id))
+        {
+            let (reply, _rx) = async_channel::bounded(1);
+            e.cmds
+                .try_send(Cmd {
+                    req: Request::SetAutoArchive { days },
+                    reply,
+                })
+                .ok();
+        }
+    }
+
     /// Queue a request; `done` runs on the UI thread with the reply (`None` if the connection dropped).
     fn request(
         &self,
@@ -973,6 +1008,7 @@ impl TernApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.fetch_harnesses(env_id.clone(), window, cx);
+                    self.send_auto_archive(Some(&env_id));
                     if env_id == self.envs[0].cfg.id {
                         self.ensure_orchestrator(cx);
                     }
@@ -1431,6 +1467,9 @@ impl TernApp {
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
             Key::Dictate => self.toggle_dictation(window, cx),
+            Key::ZoomIn => self.zoom_step(1, cx),
+            Key::ZoomOut => self.zoom_step(-1, cx),
+            Key::ZoomReset => self.set_zoom(1., cx),
         }
     }
 
@@ -1544,9 +1583,10 @@ fn main() {
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
-    application().with_assets(assets::AllAssets).run(move |cx| {
+    application().with_assets(theme::Assets).run(move |cx| {
         init(cx);
-        theme::install(settings.theme, settings.palette, &settings.code_font, cx);
+        theme::install(&settings, cx);
+        zoom::apply(settings.zoom);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
         open_window(chrome::window_options(), cx, |window, cx| {

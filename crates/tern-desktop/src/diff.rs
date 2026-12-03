@@ -39,9 +39,21 @@ pub struct DiffPanel {
     pub collapsed: HashSet<String>,
     /// Files restored since the panel was last re-scoped.
     pub reverted: HashSet<String>,
-    pub scroll: ScrollHandle,
+    /// The flattened sections; only the rows on screen are built (`list`).
+    rows: Vec<Row>,
+    list: ListState,
     /// Bumped per fetch so a stale reply is dropped.
     generation: u64,
+}
+
+/// One row of the virtualised diff body: indices into `files`, its hunks and their lines.
+#[derive(Clone, Copy)]
+enum Row {
+    File(usize),
+    Note(&'static str),
+    Hunk(usize, usize),
+    Line(usize, usize, usize),
+    Split(usize, usize, Option<usize>, Option<usize>),
 }
 
 impl DiffPanel {
@@ -56,7 +68,8 @@ impl DiffPanel {
             selected: 0,
             collapsed: HashSet::new(),
             reverted: HashSet::new(),
-            scroll: ScrollHandle::new(),
+            rows: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(600.)),
             generation: 0,
         }
     }
@@ -64,6 +77,53 @@ impl DiffPanel {
     /// Forget everything fetched (a different thread was opened).
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Rebuild the rows after `files`, `collapsed` or the view changed, keeping the scroll place.
+    pub fn layout(&mut self, split: bool) {
+        let top = self.list.logical_scroll_top();
+        let mut rows = Vec::new();
+        for (i, f) in self.files.iter().enumerate() {
+            rows.push(Row::File(i));
+            if self.collapsed.contains(&f.path) {
+                continue;
+            }
+            if f.binary {
+                rows.push(Row::Note("Binary file"));
+            }
+            for (j, h) in f.hunks.iter().enumerate() {
+                rows.push(Row::Hunk(i, j));
+                if split {
+                    rows.extend(
+                        split_rows(&h.lines)
+                            .into_iter()
+                            .map(|(l, r)| Row::Split(i, j, l, r)),
+                    );
+                } else {
+                    rows.extend((0..h.lines.len()).map(|k| Row::Line(i, j, k)));
+                }
+            }
+            if f.truncated {
+                rows.push(Row::Note("Diff truncated"));
+            }
+        }
+        self.list.reset(rows.len());
+        self.rows = rows;
+        self.list.scroll_to(top);
+    }
+
+    /// Scroll so file `i`'s header is at the top.
+    fn scroll_to_file(&self, i: usize) {
+        if let Some(ix) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::File(f) if *f == i))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        }
     }
 }
 
@@ -295,6 +355,7 @@ impl TernApp {
         let generation = self.diff.generation;
         let Some(scope) = self.diff_scope() else {
             self.diff.files.clear();
+            self.diff.layout(self.settings.diff_split);
             self.diff.scope = None;
             self.diff.loading = false;
             self.diff.error = None;
@@ -325,6 +386,7 @@ impl TernApp {
                         app.diff.error = Some(e);
                     }
                 }
+                app.diff.layout(app.settings.diff_split);
                 cx.notify();
             },
         );
@@ -524,6 +586,7 @@ impl TernApp {
                     .tooltip("Unified view")
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.settings.diff_split = false;
+                        app.diff.layout(false);
                         app.save_settings();
                         cx.notify();
                     })),
@@ -537,6 +600,7 @@ impl TernApp {
                     .tooltip("Split view")
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.settings.diff_split = true;
+                        app.diff.layout(true);
                         app.save_settings();
                         cx.notify();
                     })),
@@ -556,6 +620,7 @@ impl TernApp {
                         } else {
                             app.diff.collapsed.extend(paths);
                         }
+                        app.diff.layout(app.settings.diff_split);
                         cx.notify();
                     })),
             );
@@ -576,7 +641,7 @@ impl TernApp {
                 .flex_1()
                 .min_h_0()
                 .child(self.render_file_list(&pal, cx))
-                .child(self.render_sections(&pal, cx))
+                .child(self.render_sections(cx))
                 .into_any_element()
         };
 
@@ -713,10 +778,12 @@ impl TernApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.diff.selected = i;
                     // Open the section if it was collapsed, then bring it into view.
-                    if let Some(f) = app.diff.files.get(i) {
-                        app.diff.collapsed.remove(&f.path);
+                    if let Some(f) = app.diff.files.get(i)
+                        && app.diff.collapsed.remove(&f.path)
+                    {
+                        app.diff.layout(app.settings.diff_split);
                     }
-                    app.diff.scroll.scroll_to_item(i);
+                    app.diff.scroll_to_file(i);
                     cx.notify();
                 }))
                 .child(
@@ -753,217 +820,116 @@ impl TernApp {
             .into_any_element()
     }
 
-    fn render_sections(&self, pal: &theme::Palette, cx: &mut Context<Self>) -> AnyElement {
-        let sections = self.diff.files.iter().enumerate().map(|(i, f)| {
-            let open = !self.diff.collapsed.contains(&f.path);
-            let path = f.path.clone();
-            let header = div()
-                .id(("diff-sec", i))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(40.))
+    fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
+        list(
+            self.diff.list.clone(),
+            cx.processor(|app: &mut Self, ix: usize, _, cx| app.render_diff_row(ix, cx)),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    fn render_diff_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(&row) = self.diff.rows.get(ix) else {
+            return div().into_any_element();
+        };
+        let hunk = |i: usize, j: usize| self.diff.files.get(i).and_then(|f| f.hunks.get(j));
+        match row {
+            Row::File(i) => match self.diff.files.get(i) {
+                Some(f) => self.render_file_header(i, f, &pal, cx),
+                None => div().into_any_element(),
+            },
+            Row::Note(text) => div()
                 .px_4()
-                .cursor_pointer()
-                .bg(pal.background)
-                .border_b_1()
-                .border_color(pal.border)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.diff.selected = i;
-                    if !app.diff.collapsed.remove(&path) {
-                        app.diff.collapsed.insert(path.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    icon(if open {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    })
-                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                    .text_color(pal.muted_fg),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::mono())
-                        .text_size(px(crate::theme::text::SM))
-                        .child(shown_path(f)),
-                )
-                .child(badge(pal, f.status))
-                .when(self.diff.reverted.contains(&f.path), |d| {
-                    d.child(reverted_tag(pal))
-                })
-                .child(div().flex_1())
-                .child(counts(pal, f.additions, f.deletions, 12.));
-            let note = |text: &str| {
-                div()
-                    .px_4()
-                    .py(px(10.))
-                    .text_size(px(crate::theme::text::SM))
-                    .text_color(pal.muted_fg)
-                    .child(text.to_owned())
-            };
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .child(header)
-                .when(open, |d| {
-                    d.when(f.binary, |d| d.child(note("Binary file")))
-                        .children(f.hunks.iter().map(|h| {
-                            if self.settings.diff_split {
-                                self.render_hunk_split(h, pal)
-                            } else {
-                                self.render_hunk(h, pal)
-                            }
-                        }))
-                        .when(f.truncated, |d| d.child(note("Diff truncated")))
-                })
-        });
-        div()
-            .id("diff-body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.diff.scroll)
-            .children(sections)
-            .into_any_element()
-    }
-
-    fn render_hunk(&self, h: &tern_protocol::Hunk, pal: &theme::Palette) -> Div {
-        let gutter = |n: Option<u32>, bg: Option<Hsla>| {
-            div()
-                .flex_none()
-                .w(px(48.))
-                .pr(px(8.))
-                .text_right()
+                .py(px(10.))
+                .text_size(px(crate::theme::text::SM))
                 .text_color(pal.muted_fg)
-                .when_some(bg, |d, bg| d.bg(bg))
-                .child(n.map(|n| n.to_string()).unwrap_or_default())
-        };
-        div()
-            .flex()
-            .flex_col()
-            .font_family(theme::mono())
-            .text_size(px(crate::theme::text::SM))
-            .child(
-                div()
+                .child(text)
+                .into_any_element(),
+            Row::Hunk(i, j) => match hunk(i, j) {
+                Some(h) => div()
                     .px_4()
                     .h(px(24.))
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
+                    .overflow_hidden()
+                    .font_family(theme::mono())
+                    .text_size(px(crate::theme::text::SM))
                     .bg(pal.code_bg)
                     .text_color(pal.muted_fg)
-                    .child(h.header.clone()),
-            )
-            .children(h.lines.iter().map(|l| {
-                let (tint, mark, mark_color) = match l.kind {
-                    DiffLineKind::Add => (Some(pal.success), "+", pal.success_fg),
-                    DiffLineKind::Del => (Some(pal.error), "\u{2212}", pal.error_fg),
-                    DiffLineKind::Context => (None, " ", pal.muted_fg),
-                };
-                let text = l.text.replace('\t', "    ");
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(20.))
-                    .items_center()
-                    .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
-                    .child(gutter(l.old_line, tint.map(|c| c.opacity(0.1))))
-                    .child(gutter(l.new_line, tint.map(|c| c.opacity(0.1))))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(20.))
-                            .text_center()
-                            .text_color(mark_color)
-                            .child(mark),
-                    )
-                    .child(div().whitespace_nowrap().child(if text.is_empty() {
-                        " ".into()
-                    } else {
-                        text
-                    }))
-            }))
+                    .child(h.header.clone())
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            Row::Line(i, j, k) => match hunk(i, j).and_then(|h| h.lines.get(k)) {
+                Some(l) => render_line(l, &pal).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Row::Split(i, j, l, r) => match hunk(i, j) {
+                Some(h) => {
+                    let get = |k: Option<usize>| k.and_then(|k| h.lines.get(k));
+                    render_split_line(get(l), get(r), &pal).into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+        }
     }
 
-    /// Old on the left, new on the right; a run of deletions faces the additions after it.
-    fn render_hunk_split(&self, h: &tern_protocol::Hunk, pal: &theme::Palette) -> Div {
-        let half = |l: Option<&tern_protocol::DiffLine>, left: bool| {
-            let (tint, n) = match l {
-                Some(l) => (
-                    match l.kind {
-                        DiffLineKind::Add => Some(pal.success),
-                        DiffLineKind::Del => Some(pal.error),
-                        DiffLineKind::Context => None,
-                    },
-                    if left { l.old_line } else { l.new_line },
-                ),
-                // Nothing on this side: a hatched-looking muted cell.
-                None => (None, None),
-            };
-            let text = l.map(|l| l.text.replace('\t', "    ")).unwrap_or_default();
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .overflow_hidden()
-                .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
-                .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(44.))
-                        .pr(px(8.))
-                        .text_right()
-                        .text_color(pal.muted_fg)
-                        .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
-                        .child(n.map(|n| n.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .pl(px(6.))
-                        .whitespace_nowrap()
-                        .child(if text.is_empty() {
-                            " ".to_owned()
-                        } else {
-                            text
-                        }),
-                )
-        };
+    fn render_file_header(
+        &self,
+        i: usize,
+        f: &FileDiff,
+        pal: &theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = !self.diff.collapsed.contains(&f.path);
+        let path = f.path.clone();
         div()
+            .id(("diff-sec", i))
             .flex()
-            .flex_col()
-            .font_family(theme::mono())
-            .text_size(px(crate::theme::text::SM))
+            .items_center()
+            .gap(px(8.))
+            .h(px(40.))
+            .px_4()
+            .cursor_pointer()
+            .bg(pal.background)
+            .border_b_1()
+            .border_color(pal.border)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.diff.selected = i;
+                if !app.diff.collapsed.remove(&path) {
+                    app.diff.collapsed.insert(path.clone());
+                }
+                app.diff.layout(app.settings.diff_split);
+                cx.notify();
+            }))
+            .child(
+                icon(if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                })
+                .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                .text_color(pal.muted_fg),
+            )
             .child(
                 div()
-                    .px_4()
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .whitespace_nowrap()
-                    .bg(pal.code_bg)
-                    .text_color(pal.muted_fg)
-                    .child(h.header.clone()),
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::mono())
+                    .text_size(px(crate::theme::text::SM))
+                    .child(shown_path(f)),
             )
-            .children(split_rows(&h.lines).into_iter().map(|(l, r)| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(20.))
-                    .child(half(l, true))
-                    .child(div().w(px(1.)).h_full().bg(pal.border))
-                    .child(half(r, false))
-            }))
+            .child(badge(pal, f.status))
+            .when(self.diff.reverted.contains(&f.path), |d| {
+                d.child(reverted_tag(pal))
+            })
+            .child(div().flex_1())
+            .child(counts(pal, f.additions, f.deletions, 12.))
+            .into_any_element()
     }
 
     // ---- timeline and details pieces --------------------------------------------------------
@@ -1066,7 +1032,6 @@ impl TernApp {
                     .py(px(10.))
                     .rounded(px(16.))
                     .bg(pal.message_surface)
-                    .text_size(px(crate::theme::text::LG))
                     .child(text.to_owned()),
             )
             .into_any_element()
@@ -1138,34 +1103,135 @@ impl TernApp {
     }
 }
 
-/// Rows for the split view: context on both sides; each run of deletions is paired line by
-/// line with the additions that follow it, the shorter side padded with blanks.
-pub fn split_rows(
-    lines: &[tern_protocol::DiffLine],
-) -> Vec<(
-    Option<&tern_protocol::DiffLine>,
-    Option<&tern_protocol::DiffLine>,
-)> {
+/// One unified-view line: both line numbers, the mark, the text.
+fn render_line(l: &tern_protocol::DiffLine, pal: &theme::Palette) -> Div {
+    let gutter = |n: Option<u32>, bg: Option<Hsla>| {
+        div()
+            .flex_none()
+            .w(px(48.))
+            .pr(px(8.))
+            .text_right()
+            .text_color(pal.muted_fg)
+            .when_some(bg, |d, bg| d.bg(bg))
+            .child(n.map(|n| n.to_string()).unwrap_or_default())
+    };
+    let (tint, mark, mark_color) = match l.kind {
+        DiffLineKind::Add => (Some(pal.success), "+", pal.success_fg),
+        DiffLineKind::Del => (Some(pal.error), "\u{2212}", pal.error_fg),
+        DiffLineKind::Context => (None, " ", pal.muted_fg),
+    };
+    let text = l.text.replace('\t', "    ");
+    div()
+        .flex()
+        .h(px(20.))
+        .items_center()
+        .overflow_hidden()
+        .font_family(theme::mono())
+        .text_size(px(crate::theme::text::SM))
+        .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
+        .child(gutter(l.old_line, tint.map(|c| c.opacity(0.1))))
+        .child(gutter(l.new_line, tint.map(|c| c.opacity(0.1))))
+        .child(
+            div()
+                .flex_none()
+                .w(px(20.))
+                .text_center()
+                .text_color(mark_color)
+                .child(mark),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .child(if text.is_empty() { " ".into() } else { text }),
+        )
+}
+
+/// One split-view row: old on the left, new on the right.
+fn render_split_line(
+    l: Option<&tern_protocol::DiffLine>,
+    r: Option<&tern_protocol::DiffLine>,
+    pal: &theme::Palette,
+) -> Div {
+    let half = |l: Option<&tern_protocol::DiffLine>, left: bool| {
+        let (tint, n) = match l {
+            Some(l) => (
+                match l.kind {
+                    DiffLineKind::Add => Some(pal.success),
+                    DiffLineKind::Del => Some(pal.error),
+                    DiffLineKind::Context => None,
+                },
+                if left { l.old_line } else { l.new_line },
+            ),
+            // Nothing on this side: a hatched-looking muted cell.
+            None => (None, None),
+        };
+        let text = l.map(|l| l.text.replace('\t', "    ")).unwrap_or_default();
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .overflow_hidden()
+            .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
+            .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(44.))
+                    .pr(px(8.))
+                    .text_right()
+                    .text_color(pal.muted_fg)
+                    .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
+                    .child(n.map(|n| n.to_string()).unwrap_or_default()),
+            )
+            .child(
+                div()
+                    .pl(px(6.))
+                    .whitespace_nowrap()
+                    .child(if text.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        text
+                    }),
+            )
+    };
+    div()
+        .flex()
+        .w_full()
+        .h(px(20.))
+        .font_family(theme::mono())
+        .text_size(px(crate::theme::text::SM))
+        .child(half(l, true))
+        .child(div().w(px(1.)).h_full().bg(pal.border))
+        .child(half(r, false))
+}
+
+/// Rows for the split view, as indices into `lines`: context on both sides; each run of
+/// deletions is paired line by line with the additions that follow it, the shorter side padded
+/// with blanks.
+pub fn split_rows(lines: &[tern_protocol::DiffLine]) -> Vec<(Option<usize>, Option<usize>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         if lines[i].kind == DiffLineKind::Context {
-            out.push((Some(&lines[i]), Some(&lines[i])));
+            out.push((Some(i), Some(i)));
             i += 1;
             continue;
         }
-        let dels: Vec<_> = lines[i..]
-            .iter()
-            .take_while(|l| l.kind == DiffLineKind::Del)
-            .collect();
-        i += dels.len();
-        let adds: Vec<_> = lines[i..]
-            .iter()
-            .take_while(|l| l.kind == DiffLineKind::Add)
-            .collect();
-        i += adds.len();
+        let dels = i;
+        while i < lines.len() && lines[i].kind == DiffLineKind::Del {
+            i += 1;
+        }
+        let (dels, adds) = (dels..i, i);
+        while i < lines.len() && lines[i].kind == DiffLineKind::Add {
+            i += 1;
+        }
+        let adds = adds..i;
         for k in 0..dels.len().max(adds.len()) {
-            out.push((dels.get(k).copied(), adds.get(k).copied()));
+            let d = (k < dels.len()).then(|| dels.start + k);
+            let a = (k < adds.len()).then(|| adds.start + k);
+            out.push((d, a));
         }
     }
     out
@@ -1193,7 +1259,12 @@ mod tests {
         ];
         let rows: Vec<(Option<&str>, Option<&str>)> = super::split_rows(&lines)
             .into_iter()
-            .map(|(a, b)| (a.map(|x| x.text.as_str()), b.map(|x| x.text.as_str())))
+            .map(|(a, b)| {
+                (
+                    a.map(|x| lines[x].text.as_str()),
+                    b.map(|x| lines[x].text.as_str()),
+                )
+            })
             .collect();
         assert_eq!(
             rows,
