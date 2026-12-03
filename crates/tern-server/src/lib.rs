@@ -686,8 +686,10 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
-                // MCP calls can wait for minutes (`wait_thread`) and language servers for seconds:
-                // answer them out of band.
+                // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
+                // and harness calls (polish, starting an agent to list its models, commands or
+                // defaults, an interrupt) up to minutes: answer them out of band, so events and
+                // other replies keep flowing.
                 if matches!(
                     req,
                     Request::Mcp { .. }
@@ -696,6 +698,13 @@ async fn serve_connection(
                         | Request::CodeOutline { .. }
                         | Request::CodeSearch { .. }
                         | Request::CodeMap { .. }
+                        | Request::PolishText { .. }
+                        | Request::ListModels { .. }
+                        | Request::ListAgents { .. }
+                        | Request::ListCommands { .. }
+                        | Request::HarnessDefault { .. }
+                        | Request::GenerateCommitMessage { .. }
+                        | Request::Interrupt { .. }
                 ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {
