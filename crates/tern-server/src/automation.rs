@@ -216,13 +216,19 @@ impl Core {
     }
 
     /// Run `a` once; `from` is the thread that fired an event trigger.
-    pub(crate) async fn run_automation(&self, mut a: Automation, from: Option<&Thread>) {
+    pub(crate) async fn run_automation(&self, a: Automation, from: Option<&Thread>) {
         let res = self.fire(&a, from).await;
         let now = now_ms();
+        // Record the run on the row as it is now: it may have been edited, disabled or deleted
+        // while this one fired, and the copy taken before must not bring that back.
+        let mut st = lock(&self.store);
+        let Ok(mut a) = st.automation(&a.id) else {
+            return;
+        };
         a.last_run = Some(now);
         a.last_error = res.err().map(|e| e.message);
         a.next_run = a.enabled.then(|| next_run(&a.trigger, now)).flatten();
-        if let Err(e) = lock(&self.store).put_automation(a) {
+        if let Err(e) = st.put_automation(a) {
             eprintln!("automation: saving its run: {}", e.message);
         }
     }
