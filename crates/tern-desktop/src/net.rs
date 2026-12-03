@@ -354,9 +354,10 @@ async fn session(
         *last_seq = Some(welcome.seq);
         send(NetEvent::Snapshot(snapshot)).await?;
     }
-    send(NetEvent::Status(Status::Connected)).await?;
     // Requests issued while disconnected are stale; drop them (closing their reply channels).
+    // Before Connected: the UI sends its start-up requests on Connected, and they must stay.
     while cmds.try_recv().is_ok() {}
+    send(NetEvent::Status(Status::Connected)).await?;
     let pending = Pending::default();
     let writer = async {
         let mut next_id = 0u64;
