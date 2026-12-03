@@ -246,7 +246,18 @@ impl ClientTx {
 
 impl ClientRx {
     pub async fn recv(&mut self) -> Result<ServerMsg> {
-        Ok(read_frame(&mut self.recv).await?)
+        loop {
+            match read_frame(&mut self.recv).await {
+                Ok(msg) => return Ok(msg),
+                // A newer server's message (an appended variant) this build cannot read. The
+                // frame was read whole, so skip it: failing would reconnect, replay the same
+                // message and fail again for ever.
+                Err(tern_protocol::FrameError::Codec(e)) => {
+                    eprintln!("skipped a server message this client cannot read: {e}");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Read whatever bytes arrive next; 0 means the stream ended.
@@ -382,4 +393,32 @@ pub async fn probe(addr: &str) -> Result<String> {
     conn.close(0u32.into(), b"probe");
     let fp = seen.seen.lock().unwrap_or_else(|e| e.into_inner()).take();
     fp.context("server sent no certificate")
+}
+
+#[cfg(test)]
+mod tests {
+    use tern_protocol::{ServerMsg, encode};
+
+    #[test]
+    fn unreadable_messages_are_skipped() {
+        // A frame whose variant index this build does not know, then a readable one.
+        let mut bytes = vec![2, 0, 0, 0, 0x7f, 0x00];
+        bytes.extend(
+            encode(&ServerMsg::Ephemeral(
+                tern_protocol::EphemeralEvent::TextDelta {
+                    thread_id: tern_protocol::ThreadId("t".into()),
+                    message_id: "m".into(),
+                    text: "hi".into(),
+                },
+            ))
+            .unwrap(),
+        );
+        let (_tx, mut rx) = super::from_stream(
+            futures_lite::io::Cursor::new(bytes),
+            futures_lite::io::sink(),
+            (),
+        );
+        let msg = futures_lite::future::block_on(rx.recv()).unwrap();
+        assert!(matches!(msg, ServerMsg::Ephemeral(_)));
+    }
 }
