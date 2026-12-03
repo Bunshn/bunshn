@@ -2,7 +2,7 @@
 //! allows any approval. `cargo run -p tern-client --example drive --features smol -- \
 //!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]
 //!   [--provider claude|opencode|codex|grok] [--mode default|edits|plan|bypass] [--wait SECS]
-//!   [--new TITLE]`
+//!   [--new TITLE] [--agent ID]`
 //! (`--hold` leaves the first approval pending; `--wait` pauses before each approval, for
 //! recordings; `--provider` switches the thread's harness, so pass it on the first run only;
 //! `--new` runs in a new thread with that title instead of the project's default thread)
@@ -28,6 +28,7 @@ fn main() -> Result<()> {
     let (mut dir, mut path, mut model, mut prompt) = (None, None, Some("haiku".to_owned()), None);
     let mut hold = false;
     let mut new_title = None;
+    let mut agent = None;
     let (mut provider, mut mode, mut wait) = (None, PermissionMode::Default, 0u64);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -60,6 +61,7 @@ fn main() -> Result<()> {
             }
             ("--wait", Some(v)) => wait = v.parse()?,
             ("--new", v) => new_title = v,
+            ("--agent", v) => agent = v,
             _ => bail!("usage: drive [--data-dir D] --path P [--model M] [--prompt T]"),
         }
     }
@@ -147,6 +149,17 @@ fn main() -> Result<()> {
             },
         )
         .await?;
+        if let Some(agent) = agent {
+            let list = Request::ListAgents {
+                thread_id: thread_id.clone(),
+            };
+            println!("{:?}", call(&mut tx, &mut rx, 12, list).await?);
+            let req = Request::SetThreadAgent {
+                thread_id: thread_id.clone(),
+                agent: Some(agent),
+            };
+            call(&mut tx, &mut rx, 13, req).await?;
+        }
         call(
             &mut tx,
             &mut rx,

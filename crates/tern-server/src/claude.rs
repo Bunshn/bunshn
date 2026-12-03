@@ -77,6 +77,7 @@ struct Session {
     thread_id: ThreadId,
     model: Option<String>,
     permission_mode: PermissionMode,
+    effort: Option<tern_protocol::Effort>,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     state: Mutex<SessionState>,
@@ -163,6 +164,12 @@ impl ClaudeAdapter {
         if let Some(model) = &ctx.thread.model {
             cmd.args(["--model", model]);
         }
+        if let Some(e) = ctx.thread.effort {
+            cmd.args([
+                "--effort",
+                crate::polish::effort_word(tern_protocol::Provider::ClaudeCode, e),
+            ]);
+        }
         // The Tern tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Read-only tools run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
@@ -218,6 +225,7 @@ impl ClaudeAdapter {
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             permission_mode: ctx.thread.permission_mode,
+            effort: ctx.thread.effort,
             stdin: tx,
             child: Mutex::new(child),
             state: Mutex::default(),
@@ -563,7 +571,8 @@ impl ProviderAdapter for ClaudeAdapter {
         let session = match existing {
             Some(s)
                 if s.model == ctx.thread.model
-                    && s.permission_mode == ctx.thread.permission_mode =>
+                    && s.permission_mode == ctx.thread.permission_mode
+                    && s.effort == ctx.thread.effort =>
             {
                 s
             }

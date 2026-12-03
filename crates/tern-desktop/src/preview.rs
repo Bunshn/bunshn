@@ -49,6 +49,7 @@ impl TernApp {
             && self.settings.details_open
             && self.settings.panel_tab == PanelTab::Preview
             && self.palette.is_none()
+            && self.viewer.is_none()
             && !window.has_active_dialog(cx)
             && !window.has_active_sheet(cx);
         self.html.set_preview_visible(shown);

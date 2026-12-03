@@ -1,0 +1,2 @@
+Harness marks from Lobe Icons (https://github.com/lobehub/lobe-icons, @lobehub/icons-static-svg 1.107.0, MIT).
+The marks are trademarks of their owners (Anthropic, OpenAI, xAI, OpenCode/SST) and are used only to identify each harness.

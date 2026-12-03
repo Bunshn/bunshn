@@ -350,7 +350,9 @@ impl TernApp {
                 .disabled(true),
             Phase::Polishing => base
                 .ghost()
-                .icon(icon("sparkles"))
+                .icon(icon(crate::providers::glyph(
+                    self.settings.dictation.provider,
+                )))
                 .label(format!("{}…", self.settings.dictation.mode.label()))
                 .tooltip(format!(
                     "Rewriting with {}",

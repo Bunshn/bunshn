@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tern_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, ModelInfo,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use tokio::process::Command;
@@ -108,6 +108,7 @@ struct Session {
     thread_id: ThreadId,
     model: Option<String>,
     permission_mode: PermissionMode,
+    effort: Option<Effort>,
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     proc: OnceLock<Arc<AcpProcess>>,
@@ -197,6 +198,7 @@ impl AcpAdapter {
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             permission_mode: ctx.thread.permission_mode,
+            effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             proc: OnceLock::new(),
             state: Mutex::default(),
@@ -299,10 +301,23 @@ impl AcpAdapter {
                 session.state().agent = Some(mode);
             }
         }
+        // The options as last returned: a model change can change the effort levels offered.
+        let mut options = opened;
         if let Some(model) = &ctx.thread.model {
-            set("model", model.clone())
+            options = set("model", model.clone())
                 .await
                 .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
+        }
+        if let Some(e) = ctx.thread.effort {
+            match pick_effort(&options, e) {
+                Some((id, value)) => {
+                    let req = json!({"sessionId": session_id, "configId": id, "value": value});
+                    if let Err(err) = proc.request("session/set_config_option", req).await {
+                        eprintln!("{}: could not set effort {value}: {err}", spec.name);
+                    }
+                }
+                None => eprintln!("{}: the session offers no effort option", spec.name),
+            }
         }
         Ok(session)
     }
@@ -356,6 +371,7 @@ impl AcpAdapter {
         if let Some(s) = existing {
             if s.model == ctx.thread.model
                 && s.permission_mode == ctx.thread.permission_mode
+                && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
             {
                 return Ok(s);
@@ -836,6 +852,7 @@ fn parse_agents(res: &Value) -> (Vec<AgentInfo>, Option<String>) {
             Some(AgentInfo {
                 name: m["name"].as_str().unwrap_or(&id).to_owned(),
                 description: m["description"].as_str().map(str::to_owned),
+                subagent: false,
                 id,
             })
         })
@@ -868,10 +885,37 @@ fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
     (models, opt["currentValue"].as_str().map(str::to_owned))
 }
 
+/// The effort option (`thought_level` category: OpenCode `effort`, Grok `reasoning_effort`) and
+/// its offered value nearest to `e`, as `(configId, value)`.
+fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
+    let opt = res["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| {
+            o["category"] == "thought_level" || o["id"] == "effort" || o["id"] == "reasoning_effort"
+        })?;
+    let offered: Vec<&str> = opt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["value"].as_str())
+        .collect();
+    let wanted: &[&str] = match e {
+        Effort::Low => &["low", "minimal", "none"],
+        Effort::Medium => &["medium", "default", "low"],
+        Effort::High => &["high", "medium"],
+        Effort::XHigh => &["xhigh", "high", "max"],
+        Effort::Max => &["max", "xhigh", "high"],
+    };
+    let value = wanted.iter().find(|w| offered.contains(w))?;
+    Some((opt["id"].as_str()?.to_owned(), (*value).to_owned()))
+}
+
 /// The mode to set: the picked agent, else the permission mode's mode when the session offers
 /// it (or offers no list at all). Leaving Plan with no pick returns to the first other agent,
 /// since a resumed session keeps the mode it last ran in.
-fn pick_mode(
+pub(crate) fn pick_mode(
     picked: Option<&str>,
     for_permission: Option<&str>,
     permission: PermissionMode,
@@ -969,12 +1013,12 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-fn input_json(input: &Value) -> String {
+pub(crate) fn input_json(input: &Value) -> String {
     truncate(&input.to_string(), INPUT_JSON_MAX)
 }
 
 /// One-line description of a tool call for cards and approval prompts.
-fn summarize(name: &str, title: &str, input: &Value) -> String {
+pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     let text = [
         "command",
         "filePath",
@@ -1122,6 +1166,21 @@ impl ProviderAdapter for AcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_choice() {
+        let grok = json!({"configOptions": [{"id": "reasoning_effort", "options": [
+            {"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}]});
+        let pick = |r: &Value, e| pick_effort(r, e).map(|(_, v)| v);
+        assert_eq!(pick(&grok, Effort::Max).as_deref(), Some("xhigh"));
+        assert_eq!(pick(&grok, Effort::Low).as_deref(), Some("low"));
+        let oc = json!({"configOptions": [{"id": "effort", "category": "thought_level",
+            "options": [{"value": "none"}, {"value": "high"}, {"value": "default"}]}]});
+        assert_eq!(pick(&oc, Effort::Medium).as_deref(), Some("default"));
+        assert_eq!(pick(&oc, Effort::Max).as_deref(), Some("high"));
+        assert_eq!(pick_effort(&oc, Effort::High).unwrap().0, "effort");
+        assert!(pick_effort(&json!({}), Effort::High).is_none());
+    }
 
     #[test]
     fn agents_and_mode_choice() {

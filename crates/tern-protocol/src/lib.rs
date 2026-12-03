@@ -65,7 +65,8 @@ pub enum Provider {
     Grok,
 }
 
-/// Reasoning effort for a one-shot harness call; each harness maps it to its nearest level.
+/// Reasoning effort for a harness call or a thread's turns; each harness maps it to its nearest
+/// level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effort {
     Low,
@@ -132,6 +133,9 @@ pub struct Thread {
     /// while active. A new turn clears it; settled threads archive after the server's
     /// auto-archive delay.
     pub settled_at: Option<i64>,
+    /// Reasoning effort for the thread's turns; `None` is the harness default. Each harness maps
+    /// it to its nearest level.
+    pub effort: Option<Effort>,
 }
 
 /// `Thread.project_id` of the global orchestrator thread and the children it starts without a
@@ -291,6 +295,8 @@ pub struct AgentInfo {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// A subagent: the thread keeps its primary agent and each prompt is handed to this one.
+    pub subagent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -676,6 +682,12 @@ pub enum Request {
     CodeMap {
         thread_id: ThreadId,
     },
+    /// Set the thread's reasoning effort (`None`: the harness default), applied from its next
+    /// turn. Responds `Ok`.
+    SetThreadEffort {
+        thread_id: ThreadId,
+        effort: Option<Effort>,
+    },
 }
 
 /// A definition found by tree-sitter (`Response::Symbols`, `CodeFile`). Lines are 0-based.
@@ -771,7 +783,8 @@ impl Request {
             | Request::LspHover { thread_id, .. }
             | Request::CodeOutline { thread_id, .. }
             | Request::CodeSearch { thread_id, .. }
-            | Request::CodeMap { thread_id } => Some(thread_id),
+            | Request::CodeMap { thread_id }
+            | Request::SetThreadEffort { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }

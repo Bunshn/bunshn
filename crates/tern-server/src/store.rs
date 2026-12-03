@@ -12,10 +12,10 @@ use std::{
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, DiffScope, EphemeralEvent, ErrorCode, Event,
-    GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
-    ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, DiffScope, Effort, EphemeralEvent, ErrorCode,
+    Event, GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Workspace,
 };
 use tokio::sync::broadcast;
 
@@ -174,6 +174,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "archived", "INTEGER NOT NULL DEFAULT 0"),
     // Unix ms the thread was settled; NULL while active.
     ("threads", "settled_at", "INTEGER"),
+    // `Effort` as 0..4; NULL is the harness default.
+    ("threads", "effort", "INTEGER"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -192,6 +194,27 @@ fn permission_from_i(i: i64) -> PermissionMode {
         3 => PermissionMode::BypassPermissions,
         _ => PermissionMode::Default,
     }
+}
+
+fn effort_to_i(e: Effort) -> i64 {
+    match e {
+        Effort::Low => 0,
+        Effort::Medium => 1,
+        Effort::High => 2,
+        Effort::XHigh => 3,
+        Effort::Max => 4,
+    }
+}
+
+fn effort_from_i(i: i64) -> Option<Effort> {
+    Some(match i {
+        0 => Effort::Low,
+        1 => Effort::Medium,
+        2 => Effort::High,
+        3 => Effort::XHigh,
+        4 => Effort::Max,
+        _ => return None,
+    })
 }
 
 /// Thread levels: a top-level thread, its children and their children.
@@ -357,12 +380,13 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         auto_continue: r.get::<_, i64>(19)? != 0,
         archived: r.get::<_, i64>(20)? != 0,
         settled_at: r.get(21)?,
+        effort: r.get::<_, Option<i64>>(22)?.and_then(effort_from_i),
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
-     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at";
+     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -611,6 +635,7 @@ impl Store {
             } => self.set_provider(thread_id, provider, model),
             Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
             Request::SetThreadAgent { thread_id, agent } => self.set_agent(thread_id, agent),
+            Request::SetThreadEffort { thread_id, effort } => self.set_effort(thread_id, effort),
             Request::SetAgentAccess { thread_id, access } => self.set_thread_flag(
                 &thread_id,
                 "UPDATE threads SET agent_access = ?2 WHERE id = ?1",
@@ -1095,6 +1120,26 @@ impl Store {
         })
     }
 
+    fn set_effort(
+        &mut self,
+        thread_id: ThreadId,
+        effort: Option<Effort>,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET effort = ?2 WHERE id = ?1",
+                    params![thread_id.0, effort.map(effort_to_i)],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
     fn rename_thread(
         &mut self,
         thread_id: ThreadId,
@@ -1157,13 +1202,13 @@ impl Store {
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, t.archived, t.settled_at, p.path,
+                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort, p.path,
                         t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(22)?;
+                    let project_path: String = r.get(23)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } => path.clone(),
@@ -1171,8 +1216,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(23)?,
-                        rewind_note: r.get(24)?,
+                        session_id: r.get(24)?,
+                        rewind_note: r.get(25)?,
                     })
                 },
             )
@@ -2019,6 +2064,7 @@ fn insert_thread_row(
         auto_continue: false,
         archived: false,
         settled_at: None,
+        effort: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,

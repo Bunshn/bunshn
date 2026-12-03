@@ -1,12 +1,14 @@
-//! OpenCode as an ACP agent: `opencode acp`.
+//! OpenCode: the HTTP adapter (`opencode_http.rs`) by default, or `opencode acp` through the
+//! generic ACP adapter.
 
 use std::ffi::OsString;
 
 use serde_json::json;
-use tern_protocol::PermissionMode;
+use tern_protocol::{ApprovalDecision, ApprovalId, PermissionMode, ProtoError, ThreadId, TurnId};
 
 use crate::{
     acp_adapter::{AcpSpec, resolve_bin},
+    provider::ProviderAdapter,
     store::ThreadCtx,
 };
 
@@ -58,4 +60,83 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
 /// plugins may remove `build`.
 fn mode(m: PermissionMode) -> Option<&'static str> {
     (m == PermissionMode::Plan).then_some("plan")
+}
+
+/// OpenCode's transport: the HTTP API (default) or `opencode acp` (`TERN_OPENCODE_TRANSPORT=acp`,
+/// and the ACP tests).
+#[derive(Clone)]
+pub enum OpenCode {
+    Http(crate::opencode_http::OpenCodeHttp),
+    Acp(crate::acp_adapter::AcpAdapter),
+}
+
+impl OpenCode {
+    pub async fn list_agents(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> anyhow::Result<(Vec<tern_protocol::AgentInfo>, Option<String>)> {
+        match self {
+            Self::Http(a) => a.list_agents(ctx).await,
+            Self::Acp(a) => a.list_agents(ctx).await,
+        }
+    }
+
+    pub async fn list_models(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> anyhow::Result<(Vec<tern_protocol::ModelInfo>, Option<String>)> {
+        match self {
+            Self::Http(a) => a.list_models(ctx).await,
+            Self::Acp(a) => a.list_models(ctx).await,
+        }
+    }
+}
+
+impl ProviderAdapter for OpenCode {
+    async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
+        match self {
+            Self::Http(a) => a.send_turn(ctx, turn_id, text).await,
+            Self::Acp(a) => a.send_turn(ctx, turn_id, text).await,
+        }
+    }
+
+    async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        match self {
+            Self::Http(a) => a.interrupt(thread_id).await,
+            Self::Acp(a) => a.interrupt(thread_id).await,
+        }
+    }
+
+    async fn answer_approval(
+        &self,
+        approval_id: &ApprovalId,
+        decision: ApprovalDecision,
+        message: Option<String>,
+    ) -> Result<(), ProtoError> {
+        match self {
+            Self::Http(a) => a.answer_approval(approval_id, decision, message).await,
+            Self::Acp(a) => a.answer_approval(approval_id, decision, message).await,
+        }
+    }
+
+    fn has_approval(&self, approval_id: &ApprovalId) -> bool {
+        match self {
+            Self::Http(a) => a.has_approval(approval_id),
+            Self::Acp(a) => a.has_approval(approval_id),
+        }
+    }
+
+    async fn end_session(&self, thread_id: &ThreadId) {
+        match self {
+            Self::Http(a) => a.end_session(thread_id).await,
+            Self::Acp(a) => a.end_session(thread_id).await,
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            Self::Http(a) => a.shutdown().await,
+            Self::Acp(a) => a.shutdown().await,
+        }
+    }
 }

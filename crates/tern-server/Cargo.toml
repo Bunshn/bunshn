@@ -41,6 +41,12 @@ name = "fake-acp"
 path = "tests/support/fake_acp.rs"
 test = false
 
+# Test double for `opencode serve` (the HTTP API).
+[[bin]]
+name = "fake-opencode"
+path = "tests/support/fake_opencode.rs"
+test = false
+
 # Test double for `codex app-server`: replays tests/fixtures/codex.
 [[bin]]
 name = "fake-codex"

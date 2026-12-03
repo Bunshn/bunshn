@@ -317,7 +317,7 @@ impl TernApp {
                         self.score(
                             query,
                             h.name,
-                            "sparkles",
+                            crate::providers::glyph(p),
                             None,
                             if cur {
                                 Right::Text("current".into())

@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
         addr,
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: std::env::var("TERN_OPENCODE_TRANSPORT").is_ok_and(|t| t == "acp"),
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,

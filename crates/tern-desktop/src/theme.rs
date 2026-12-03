@@ -525,6 +525,19 @@ impl AssetSource for Assets {
         match path {
             "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[0]))),
             "fonts/lilex/Lilex-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[3]))),
+            // Harness marks (assets/harness/NOTICE.txt), drawn as icons like any other.
+            "icons/harness-claude.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/claude.svg"
+            )))),
+            "icons/harness-codex.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/codex.svg"
+            )))),
+            "icons/harness-grok.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/grok.svg"
+            )))),
+            "icons/harness-opencode.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/opencode.svg"
+            )))),
             _ => assets::AllAssets.load(path),
         }
     }
