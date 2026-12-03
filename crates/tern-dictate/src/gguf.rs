@@ -51,8 +51,9 @@ struct Cur<'a> {
 impl Cur<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], Error> {
         let s = self
-            .b
-            .get(self.o..self.o + n)
+            .o
+            .checked_add(n)
+            .and_then(|end| self.b.get(self.o..end))
             .ok_or_else(|| Error::Format("truncated GGUF header".into()))?;
         self.o += n;
         Ok(s)
@@ -88,6 +89,11 @@ impl Cur<'_> {
             8 => Meta::Str(self.str()?),
             9 => {
                 let at = self.u32()?;
+                // Nested arrays would recurse once per level: a crafted file could overflow
+                // the stack. The model has none.
+                if at == 9 {
+                    return Err(Error::Format("nested GGUF arrays unsupported".into()));
+                }
                 let len = self.u64()? as usize;
                 let mut v = Vec::with_capacity(len.min(1 << 20));
                 for _ in 0..len {
@@ -124,11 +130,12 @@ impl Gguf {
             let t = c.u32()?;
             meta.insert(k, c.val(t)?);
         }
-        let mut raw = Vec::with_capacity(n_tensors);
+        // Counts come from the file: grow as entries are read instead of reserving them.
+        let mut raw = Vec::new();
         for _ in 0..n_tensors {
             let name = c.str()?;
             let nd = c.u32()? as usize;
-            let mut dims = Vec::with_capacity(nd);
+            let mut dims = Vec::new();
             for _ in 0..nd {
                 dims.push(c.u64()? as usize);
             }
@@ -140,9 +147,12 @@ impl Gguf {
             Some(Meta::Int(a)) if *a > 0 => *a as usize,
             _ => 32,
         };
-        let data = c.o.div_ceil(align) * align;
+        let data =
+            c.o.checked_next_multiple_of(align)
+                .ok_or_else(|| Error::Format("bad GGUF alignment".into()))?;
         let mut tensors = HashMap::new();
         for (name, dims, t, off) in raw {
+            let past_end = || Error::Format(format!("tensor {name} runs past the file end"));
             let kind = match t {
                 0 => Kind::F32,
                 1 => Kind::F16,
@@ -153,25 +163,28 @@ impl Gguf {
                     )));
                 }
             };
-            let elems: usize = dims.iter().product();
+            // Checked: sizes from a bad file must not wrap past the bounds check.
+            let elems = dims
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(past_end)?;
             let bytes = match kind {
-                Kind::F32 => elems * 4,
-                Kind::F16 => elems * 2,
-                Kind::Q8_0 => elems / 32 * 34,
+                Kind::F32 => elems.checked_mul(4),
+                Kind::F16 => elems.checked_mul(2),
+                Kind::Q8_0 => (elems / 32).checked_mul(34),
             };
-            let start = data + off;
-            if start + bytes > b.len() {
-                return Err(Error::Format(format!(
-                    "tensor {name} runs past the file end"
-                )));
-            }
+            let end = bytes
+                .and_then(|n| data.checked_add(off)?.checked_add(n))
+                .filter(|&e| e <= b.len())
+                .ok_or_else(past_end)?;
+            let start = end - bytes.unwrap_or(0);
             tensors.insert(
                 name,
                 Tensor {
                     kind,
                     dims,
                     start,
-                    end: start + bytes,
+                    end,
                 },
             );
         }
@@ -284,6 +297,34 @@ pub fn dequant_block(blk: &[u8], out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header(n_tensors: u64) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(n_tensors.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // no metadata
+        b
+    }
+
+    #[test]
+    fn bad_headers_are_errors_not_aborts() {
+        // A huge tensor count reserves nothing; the file just ends.
+        assert!(Gguf::parse(&header(1 << 40)).is_err());
+        // Dimensions whose product overflows.
+        let mut b = header(1);
+        b.extend(1u64.to_le_bytes());
+        b.push(b'w');
+        b.extend(2u32.to_le_bytes());
+        b.extend(u64::MAX.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(0u64.to_le_bytes());
+        assert!(Gguf::parse(&b).is_err());
+        // A string length that would overflow the cursor.
+        let mut b = header(1);
+        b.extend(u64::MAX.to_le_bytes());
+        assert!(Gguf::parse(&b).is_err());
+    }
 
     #[test]
     fn half_floats() {
