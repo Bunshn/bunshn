@@ -64,8 +64,13 @@ where
     if len > MAX_FRAME {
         return Err(FrameError::TooLarge(len));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload).await?;
+    // Grow with the bytes that arrive: a peer that only claims a large frame (before it
+    // authenticates, say) gets nothing reserved for it.
+    let mut payload = Vec::new();
+    (&mut *r).take(len as u64).read_to_end(&mut payload).await?;
+    if payload.len() != len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(postcard::from_bytes(&payload)?)
 }
 
@@ -188,6 +193,19 @@ mod tests {
             buf.extend_from_slice(&[0; 8]);
             let err = read_frame::<ClientMsg, _>(&mut Cursor::new(buf)).await;
             assert!(matches!(err, Err(FrameError::TooLarge(_))));
+        });
+    }
+
+    #[test]
+    fn a_short_frame_is_an_eof_not_a_reservation() {
+        block_on(async {
+            // Claims 16 MiB, sends 3 bytes.
+            let mut buf = (MAX_FRAME as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(&[1, 2, 3]);
+            let err = read_frame::<ClientMsg, _>(&mut Cursor::new(buf)).await;
+            assert!(
+                matches!(&err, Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
         });
     }
 
