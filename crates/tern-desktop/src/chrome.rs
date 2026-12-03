@@ -75,16 +75,25 @@ pub fn caption_buttons(pal: &Palette, window: &Window) -> Option<AnyElement> {
             .text_color(pal.muted_fg)
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
             .active(move |s| s.bg(hover_bg.opacity(0.8)).text_color(hover_fg))
-            .when(cfg!(target_os = "windows"), |d| d.window_control_area(area))
-            .when(!cfg!(target_os = "windows"), |d| {
-                d.on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    match area {
-                        WindowControlArea::Min => window.minimize_window(),
-                        WindowControlArea::Max => window.zoom_window(),
-                        _ => window.remove_window(),
-                    }
-                })
+            // Only Max is a caption area on Windows (for the Snap Layouts flyout). GPUI's caption
+            // hit test reads the hover state of the last frame, so a first click on a caption
+            // area can be lost; the buttons handle their own clicks instead (this also wins over
+            // the caption action, as the click stops propagation).
+            .when(
+                cfg!(target_os = "windows") && area == WindowControlArea::Max,
+                |d| d.window_control_area(area),
+            )
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                #[cfg(windows)]
+                if crate::tray::caption(area) {
+                    return;
+                }
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    _ => window.remove_window(),
+                }
             })
             .child(
                 icon(glyph).with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),

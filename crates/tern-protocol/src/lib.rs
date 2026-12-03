@@ -122,6 +122,20 @@ pub struct Thread {
     /// When a child this thread spawned finishes a turn, send the child's report to this
     /// thread's agent as its next prompt.
     pub auto_continue: bool,
+    /// Archived: done with, hidden from the sidebar unless asked for. Default and orchestrator
+    /// threads cannot be archived.
+    pub archived: bool,
+}
+
+/// `Thread.project_id` of the global orchestrator thread and the children it starts without a
+/// project. No `Project` with this id is ever listed.
+pub const ORCHESTRATOR_PROJECT: &str = "orchestrator";
+
+impl Thread {
+    /// The thread belongs to no project: the orchestrator or a child it started on its own.
+    pub fn projectless(&self) -> bool {
+        self.project_id.0 == ORCHESTRATOR_PROJECT
+    }
 }
 
 /// What a thread's agent may do to other threads through the Tern MCP tools. Every level can
@@ -605,6 +619,16 @@ pub enum Request {
     BrowseFolders {
         path: Option<String>,
     },
+    /// Archive or restore a thread (and its children). Refused for default threads, the
+    /// orchestrator, and threads that are not Idle. Broadcast as `ThreadUpdated`; responds `Ok`.
+    ArchiveThread {
+        thread_id: ThreadId,
+        archived: bool,
+    },
+    /// The global orchestrator thread, created on first ask: a thread with no project (see
+    /// `ORCHESTRATOR_PROJECT`) whose agent reaches every thread and project through the Tern MCP
+    /// tools. Responds `Thread`.
+    Orchestrator,
 }
 
 impl Request {
@@ -641,7 +665,8 @@ impl Request {
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
-            | Request::SetAutoContinue { thread_id, .. } => Some(thread_id),
+            | Request::SetAutoContinue { thread_id, .. }
+            | Request::ArchiveThread { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -653,7 +678,8 @@ impl Request {
             | Request::DeleteAutomation { .. }
             | Request::RunAutomation { .. }
             | Request::PolishText { .. }
-            | Request::BrowseFolders { .. } => None,
+            | Request::BrowseFolders { .. }
+            | Request::Orchestrator => None,
         }
     }
 }

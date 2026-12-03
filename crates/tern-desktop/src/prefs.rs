@@ -1204,17 +1204,32 @@ impl TernApp {
         );
         let data = crate::palette::short_path(&self.data_dir.to_string_lossy());
         let keys = self.shortcut_rows(pal);
+        let mut rows = vec![
+            row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
+            row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
+        ];
+        if cfg!(windows) {
+            let close = RadioGroup::horizontal("close-action")
+                .child(Radio::new("close-tray").label("Hide to tray"))
+                .child(Radio::new("close-quit").label("Quit Tern"))
+                .selected_index(Some(usize::from(!self.settings.close_to_tray)))
+                .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                    app.settings.close_to_tray = *ix == 0;
+                    app.save_settings();
+                    cx.notify();
+                }));
+            rows.push(row(
+                pal,
+                "Close button",
+                Some("Hiding keeps the server and its agents running; Quit stops them"),
+                close,
+            ));
+        }
+        rows.push(row(pal, "Connection", None, mono(status)));
+        rows.push(row(pal, "Data directory", None, mono(data)));
         div()
             .child(heading("Workspace", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
-                    row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
-                    row(pal, "Connection", None, mono(status)),
-                    row(pal, "Data directory", None, mono(data)),
-                ],
-            ))
+            .child(card(pal, rows))
             .child(heading("Shortcuts", pal))
             .child(card(pal, keys))
             .into_any_element()
@@ -1430,14 +1445,19 @@ impl TernApp {
             "set-global",
             self.settings.global_thread,
             cx,
-            |a, v, _, _| a.settings.global_thread = v,
+            |a, v, _, cx| {
+                a.settings.global_thread = v;
+                a.ensure_orchestrator(cx);
+            },
         );
         let has_projects = !self.projects.is_empty();
         let mut sidebar_rows = vec![
             row(
                 pal,
                 "Global orchestrator thread",
-                Some("Pin a single thread across all projects at the top of the sidebar"),
+                Some(
+                    "Pin one thread with no project at the top of the sidebar; its agent manages threads in every project through the Tern tools",
+                ),
                 orchestrator,
             ),
             row(

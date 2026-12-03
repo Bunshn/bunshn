@@ -249,6 +249,8 @@ pub struct Settings {
     pub panel_max: bool,
     pub dictation: DictationSettings,
     pub chat_width: ChatWidth,
+    /// The window's close button hides it to the tray (Windows) rather than quitting.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -279,6 +281,7 @@ impl Default for Settings {
             panel_max: false,
             dictation: DictationSettings::default(),
             chat_width: ChatWidth::default(),
+            close_to_tray: true,
         }
     }
 }

@@ -130,6 +130,8 @@ struct TernApp {
     group_sel: Entity<Choice>,
     search: Entity<InputState>,
     searching: bool,
+    /// The sidebar also lists archived threads.
+    show_archived: bool,
     timeline: ScrollHandle,
     view: View,
     page: prefs::Page,
@@ -435,6 +437,7 @@ impl TernApp {
             group_sel,
             search,
             searching: false,
+            show_archived: false,
             envs,
             project_env: HashMap::new(),
             net_tx,
@@ -582,6 +585,64 @@ impl TernApp {
             }
         })
         .detach();
+    }
+
+    /// With the global orchestrator on, make sure the Local server has it (it arrives as a
+    /// `ThreadCreated` when new; the reply also adds it in case the event raced the snapshot).
+    pub(crate) fn ensure_orchestrator(&self, cx: &mut Context<Self>) {
+        if !self.settings.global_thread || !self.envs[0].connected() {
+            return;
+        }
+        let (reply, rx) = async_channel::bounded(1);
+        if self.envs[0]
+            .cmds
+            .try_send(Cmd {
+                req: Request::Orchestrator,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Response::Thread(t))) = rx.recv().await {
+                this.update(cx, |app, cx| {
+                    upsert(&mut app.threads, t, |t| &t.id);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The orchestrator thread, when it is shown.
+    pub(crate) fn orchestrator(&self) -> Option<&Thread> {
+        self.settings
+            .global_thread
+            .then(|| {
+                self.threads
+                    .iter()
+                    .find(|t| t.projectless() && t.parent_id.is_none())
+            })
+            .flatten()
+    }
+
+    /// Archive or restore a thread and its children.
+    pub(crate) fn archive(&mut self, id: ThreadId, archived: bool, cx: &mut Context<Self>) {
+        self.request(
+            Request::ArchiveThread {
+                thread_id: id,
+                archived,
+            },
+            cx,
+            |app, reply, cx| {
+                if let Some(Err(e)) = reply {
+                    app.error = Some(e);
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// Queue a request; `done` runs on the UI thread with the reply (`None` if the connection dropped).
@@ -912,6 +973,9 @@ impl TernApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.fetch_harnesses(env_id.clone(), window, cx);
+                    if env_id == self.envs[0].cfg.id {
+                        self.ensure_orchestrator(cx);
+                    }
                 }
                 // The host select lists environments with their connection dots.
                 self.sync_selects(window, cx);
@@ -1328,6 +1392,8 @@ impl TernApp {
     }
 
     fn save_settings(&self) {
+        #[cfg(windows)]
+        tray::set_close_to_tray(self.settings.close_to_tray);
         self.settings.save(&self.data_dir);
     }
 
@@ -1437,8 +1503,8 @@ fn data_dir() -> PathBuf {
     tern_client::default_data_dir().expect("no platform data dir; pass --data-dir")
 }
 
-/// Close hides the window to the tray; the tray's Quit ends the app, and with it the server
-/// this desktop started.
+/// Close hides the window to the tray (or quits, per Settings > General > Close button); the
+/// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(window: &mut Window, cx: &mut App) {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -1450,8 +1516,13 @@ fn install_tray(window: &mut Window, cx: &mut App) {
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
-    window.on_window_should_close(cx, move |_, _| {
-        tray::hide(hwnd);
+    window.on_window_should_close(cx, move |_, cx| {
+        if tray::close_to_tray() {
+            tray::hide(hwnd);
+        } else {
+            tray::remove();
+            cx.quit();
+        }
         false
     });
     cx.spawn(async move |cx| {
@@ -1471,6 +1542,8 @@ fn main() {
     }
     let dir = data_dir();
     let settings = Settings::load(&dir);
+    #[cfg(windows)]
+    tray::set_close_to_tray(settings.close_to_tray);
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
         theme::install(settings.theme, settings.palette, &settings.code_font, cx);
