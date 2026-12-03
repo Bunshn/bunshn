@@ -1,6 +1,6 @@
 [package]
 name = "tern-dictate"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 description = "Local speech to text: NVIDIA Parakeet TDT (q8_0 GGUF) in plain Rust, plus microphone capture"
 
