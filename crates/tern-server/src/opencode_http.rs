@@ -113,6 +113,8 @@ struct ThreadState {
     session: Option<Arc<Session>>,
     starting: bool,
     interrupt_requested: bool,
+    /// Held while a session starts, so a turn and a model list cannot start two.
+    start: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Inner {
@@ -335,6 +337,17 @@ impl OpenCodeHttp {
 
     /// Start `opencode serve`, subscribe to its events, and open or resume the session.
     async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+        let session = self.spawn_server(ctx).await?;
+        // A failed start ends the server: its own tasks would keep it running untracked.
+        if let Err(e) = self.open_session(&session, ctx).await {
+            session.kill();
+            return Err(e);
+        }
+        Ok(session)
+    }
+
+    /// Start `opencode serve` and wait until it listens.
+    async fn spawn_server(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
@@ -431,7 +444,11 @@ impl OpenCodeHttp {
                 anyhow::bail!("opencode serve did not start: {tail}");
             }
         }
+        Ok(session)
+    }
 
+    /// Subscribe to events and open or resume the thread's session in a started server.
+    async fn open_session(&self, session: &Arc<Session>, ctx: &ThreadCtx) -> anyhow::Result<()> {
         // Subscribe before the session exists so no event is missed.
         let (sub_tx, sub_rx) = oneshot::channel();
         let (this, s) = (self.clone(), session.clone());
@@ -451,7 +468,7 @@ impl OpenCodeHttp {
             .await
             .map_err(|_| anyhow::anyhow!("could not subscribe to opencode events"))?;
 
-        let agents = self.fetch_agents(&session).await;
+        let agents = self.fetch_agents(session).await;
         let (models, limits) = match session.call("GET", "/api/model", None).await {
             Ok(v) => parse_models(&v),
             Err(e) => {
@@ -591,7 +608,7 @@ impl OpenCodeHttp {
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
             eprintln!("{NAME}: failed to store session id: {e}");
         }
-        Ok(session)
+        Ok(())
     }
 
     /// The server's agents. Plugins load in the background after the server listens, and
@@ -651,6 +668,8 @@ impl OpenCodeHttp {
 
     /// The live session if its start-up options still match, else a new one.
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+        let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
+        let _starting = start.lock().await;
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
                 && s.permission_mode == ctx.thread.permission_mode
