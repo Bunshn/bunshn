@@ -232,7 +232,7 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             group: Group::default(),
             global_thread: false,
-            details_open: true,
+            details_open: false,
             sidebar_open: true,
             ui_font_size: 14.,
             reduce_motion: false,

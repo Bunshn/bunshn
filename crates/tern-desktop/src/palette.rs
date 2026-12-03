@@ -730,12 +730,7 @@ impl TernApp {
             Act::Rename => self.start_rename(window, cx),
             Act::NewChild => self.new_child_draft(window, cx),
             Act::Fork => self.fork_draft(None, None, window, cx),
-            Act::AddProject => {
-                self.view = crate::View::Chat;
-                self.settings.sidebar_open = true;
-                self.adding = true;
-                self.add_input.update(cx, |i, cx| i.focus(window, cx));
-            }
+            Act::AddProject => self.open_add_project(window, cx),
             Act::SetModel(m) => self.set_options(Some(m), None, cx),
             Act::SetAgent(name) => self.pick_agent(&name, cx),
             Act::SetHarness(p) => self.set_harness(p, window, cx),

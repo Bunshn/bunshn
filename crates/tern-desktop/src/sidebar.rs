@@ -14,8 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tern_protocol::{
-    PrInfo, Project, Provider, Request, Response, Thread, ThreadId, ThreadOrigin, ThreadStatus,
-    Workspace,
+    PrInfo, Project, Provider, Thread, ThreadId, ThreadOrigin, ThreadStatus, Workspace,
 };
 
 use crate::TernApp;
@@ -567,35 +566,10 @@ impl TernApp {
             .p_2()
             .border_t_1()
             .border_color(pal.border);
-        if self.adding {
-            footer = footer.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .pb_1()
-                    .child(div().flex_1().child(Input::new(&self.add_input).small()))
-                    .child(
-                        Button::new("add-project-ok")
-                            .label("Add")
-                            .primary()
-                            .small()
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.add_project(window, cx)),
-                            ),
-                    ),
-            );
-        }
         footer = footer
             .child(
-                menu_row(&pal, "add-project", "plus", "Add project", None).on_click(cx.listener(
-                    |app, _, window, cx| {
-                        app.adding = !app.adding;
-                        if app.adding {
-                            app.add_input.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                        cx.notify();
-                    },
-                )),
+                menu_row(&pal, "add-project", "plus", "Add project", None)
+                    .on_click(cx.listener(|app, _, window, cx| app.open_add_project(window, cx))),
             )
             .child(
                 menu_row(
@@ -984,30 +958,6 @@ impl TernApp {
                 .when(two_lines, |d| d.child(line2)),
         )
         .into_any_element()
-    }
-
-    pub(crate) fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.add_input.read(cx).value().trim().to_owned();
-        if path.is_empty() {
-            return;
-        }
-        let req = Request::AddProject { path };
-        self.request_in(req, window, cx, |app, reply, window, cx| {
-            match reply {
-                Some(Ok(Response::Project(p))) => {
-                    let thread = p.default_thread_id.clone();
-                    crate::upsert(&mut app.projects, p, |p| &p.id);
-                    app.adding = false;
-                    app.add_input
-                        .update(cx, |i, cx| i.set_value("", window, cx));
-                    // Open the new project's default thread, ready for a first prompt.
-                    app.select(thread, window, cx);
-                }
-                Some(Err(e)) => app.error = Some(e),
-                _ => {}
-            }
-            cx.notify();
-        });
     }
 }
 

@@ -121,10 +121,7 @@ impl TernApp {
             .map(|p| p.name.clone());
         match first {
             Some(p) => self.set_project(&p, cx),
-            None => {
-                self.adding = true;
-                self.settings.sidebar_open = true;
-            }
+            None => self.open_add_project(window, cx),
         }
         self.sync_selects(window, cx);
         cx.notify();
@@ -332,10 +329,7 @@ impl TernApp {
                                         if let Some(e) = app.envs.iter().find(|e| e.connected()) {
                                             app.add_env = e.cfg.id.clone();
                                         }
-                                        app.adding = true;
-                                        app.settings.sidebar_open = true;
-                                        app.add_input.update(cx, |i, cx| i.focus(window, cx));
-                                        cx.notify();
+                                        app.open_add_project(window, cx);
                                     })),
                             ),
                     )

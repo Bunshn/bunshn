@@ -18,6 +18,7 @@ mod layout;
 mod net;
 mod palette;
 mod panel;
+mod picker;
 mod prefs;
 mod providers;
 mod remote;
@@ -118,8 +119,6 @@ struct TernApp {
     draft: Option<Draft>,
     last_provider: Provider,
     last_model: Option<String>,
-    add_input: Entity<InputState>,
-    adding: bool,
     settings: Settings,
     data_dir: PathBuf,
     collapsed: HashSet<ThreadId>,
@@ -289,17 +288,6 @@ impl TernApp {
             }
         })
         .detach();
-        let add_input = cx.new(|cx| InputState::new(window, cx).placeholder("Path on the server"));
-        cx.subscribe_in(
-            &add_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.add_project(window, cx);
-                }
-            },
-        )
-        .detach();
         let group_sel = choice(opts(Group::ALL.map(Group::label)), window, cx);
         group_sel.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(settings.group.label()), window, cx)
@@ -459,8 +447,6 @@ impl TernApp {
             draft: None,
             last_provider: Provider::ClaudeCode,
             last_model: None,
-            add_input,
-            adding: false,
             timeline: ScrollHandle::new(),
         }
     }
@@ -526,7 +512,9 @@ impl TernApp {
     fn route(&self, req: &Request) -> &env::Env {
         let project = match req {
             Request::CreateThread { project_id, .. } => Some(project_id.clone()),
-            Request::AddProject { .. } => return self.env(&self.add_env).unwrap_or(&self.envs[0]),
+            Request::AddProject { .. } | Request::BrowseFolders { .. } => {
+                return self.env(&self.add_env).unwrap_or(&self.envs[0]);
+            }
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
