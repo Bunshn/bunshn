@@ -16,6 +16,7 @@ mod grok;
 mod harness;
 mod http;
 mod identity;
+mod job;
 mod lsp;
 pub mod mcp;
 mod opencode;

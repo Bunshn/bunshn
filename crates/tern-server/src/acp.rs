@@ -65,6 +65,7 @@ pub struct AcpProcess {
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     child: Mutex<Child>,
+    tree: crate::job::Tree,
     stderr_tail: Arc<Mutex<String>>,
 }
 
@@ -164,6 +165,7 @@ impl AcpProcess {
             pending,
             next_id: 1.into(),
             closed,
+            tree: crate::job::contain(&child),
             child: Mutex::new(child),
             stderr_tail,
         }))
@@ -203,6 +205,7 @@ impl AcpProcess {
     }
 
     pub fn kill(&self) {
+        self.tree.kill();
         let _ = lock(&self.child).start_kill();
     }
 

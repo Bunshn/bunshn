@@ -80,6 +80,7 @@ struct Session {
     effort: Option<tern_protocol::Effort>,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
+    tree: crate::job::Tree,
     state: Mutex<SessionState>,
 }
 
@@ -89,6 +90,7 @@ impl Session {
     }
 
     fn kill(&self) {
+        self.tree.kill();
         let _ = self
             .child
             .lock()
@@ -227,6 +229,7 @@ impl ClaudeAdapter {
             permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
             stdin: tx,
+            tree: crate::job::contain(&child),
             child: Mutex::new(child),
             state: Mutex::default(),
         });
