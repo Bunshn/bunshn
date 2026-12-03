@@ -41,6 +41,8 @@ pub struct Store {
     mcp: Option<crate::mcp::Launch>,
     /// MCP token -> the thread whose agent holds it. Tokens live as long as the server.
     mcp_tokens: std::collections::HashMap<String, ThreadId>,
+    /// Threads whose checkout is being rewound or removed: no turn starts in it meanwhile.
+    held: std::collections::HashSet<ThreadId>,
 }
 
 /// What a provider adapter needs to run a turn.
@@ -440,6 +442,7 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             mcp: None,
             mcp_tokens: Default::default(),
+            held: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -1250,6 +1253,16 @@ impl Store {
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
         }
+        let me = &ctx.thread;
+        let in_held_checkout = self.held.iter().any(|id| {
+            self.ctx(id).is_ok_and(|h| {
+                h.thread.id == me.id
+                    || (h.thread.project_id == me.project_id && h.thread.workspace == me.workspace)
+            })
+        });
+        if in_held_checkout {
+            return Err(bad("the checkout is being rewound or removed"));
+        }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
             let user = Event::MessageAppended {
@@ -1537,6 +1550,21 @@ impl Store {
             .filter_map(|t| Some((t.1.clone()?, t.2.clone())))
             .collect();
         Ok((self.target(thread_id)?, commit, live))
+    }
+
+    /// Keep turns out of an idle thread's checkout until [`Self::release`].
+    pub fn hold(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        if self.ctx(thread_id)?.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if !self.held.insert(thread_id.clone()) {
+            return Err(bad("the checkout is already being changed"));
+        }
+        Ok(())
+    }
+
+    pub fn release(&mut self, thread_id: &ThreadId) {
+        self.held.remove(thread_id);
     }
 
     /// After the work tree was restored: mark the turn and all later ones reverted, leave a note
@@ -2341,6 +2369,43 @@ fn append(
 mod tests {
     use super::*;
     use tern_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    #[test]
+    fn no_turn_starts_in_a_held_checkout() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let Response::Thread(other) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "Other".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        s.hold(&t).unwrap();
+        assert!(s.hold(&t).is_err());
+        // Same checkout (the project's main one): neither thread may start a turn.
+        assert!(s.begin_turn(&t, "x").is_err());
+        assert!(s.begin_turn(&other.id, "x").is_err());
+        s.release(&t);
+        assert!(s.begin_turn(&other.id, "x").is_ok());
+        // A busy thread cannot be held.
+        assert!(s.hold(&other.id).is_err());
+    }
 
     #[test]
     fn timeline_carries_plan_and_call_times() {

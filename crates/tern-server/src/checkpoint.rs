@@ -675,11 +675,18 @@ pub fn rewind(
     thread_id: &ThreadId,
     turn_id: &TurnId,
 ) -> Result<Response, ProtoError> {
-    let (target, commit, turns) = lock(store).rewind_target(thread_id, turn_id)?;
-    cp.rewind(&target, thread_id, &commit, &turns)
-        .map_err(proto)?;
-    lock(store).finish_rewind(thread_id, turn_id)?;
-    Ok(Response::Ok)
+    let (target, commit, turns) = {
+        let mut s = lock(store);
+        let found = s.rewind_target(thread_id, turn_id)?;
+        s.hold(thread_id)?;
+        found
+    };
+    let res = cp
+        .rewind(&target, thread_id, &commit, &turns)
+        .map_err(proto)
+        .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
+    lock(store).release(thread_id);
+    res.map(|()| Response::Ok)
 }
 
 /// Persist provider events for a thread. A `TurnCompleted` among them is held back until the
