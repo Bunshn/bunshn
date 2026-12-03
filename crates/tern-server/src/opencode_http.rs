@@ -1134,20 +1134,22 @@ impl ProviderAdapter for OpenCodeHttp {
             st.interrupting = true;
         }
         let sid = s.sid();
-        if let Err(e) = s
-            .call("POST", &format!("/api/session/{sid}/interrupt"), None)
-            .await
-        {
-            eprintln!("{NAME}: interrupt: {e:#}");
-        }
+        // The kill timer starts first: a wedged server may never answer the interrupt.
+        let killer = s.clone();
         tokio::spawn(async move {
             tokio::time::sleep(CANCEL_GRACE).await;
-            let st = s.state();
+            let st = killer.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
-                s.kill();
+                killer.kill();
             }
         });
+        let path = format!("/api/session/{sid}/interrupt");
+        match tokio::time::timeout(CANCEL_GRACE, s.call("POST", &path, None)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("{NAME}: interrupt: {e:#}"),
+            Err(_) => eprintln!("{NAME}: interrupt: no answer"),
+        }
         Ok(())
     }
 
