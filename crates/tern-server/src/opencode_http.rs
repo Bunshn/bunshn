@@ -426,11 +426,12 @@ impl OpenCodeHttp {
                 }
             }
         });
+        let tree = crate::job::contain(&child);
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
             tokio::select! {
                 _ = child.wait() => {}
-                _ = kill_rx => { let _ = child.kill().await; }
+                _ = kill_rx => { tree.kill(); let _ = child.kill().await; }
             }
             // Let the last of stderr arrive: it explains a crash.
             let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
