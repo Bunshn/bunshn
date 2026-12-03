@@ -368,10 +368,16 @@ impl Settings {
     }
 
     pub fn load(dir: &std::path::Path) -> Self {
-        let mut s: Self = std::fs::read(Self::path(dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let path = Self::path(dir);
+        let mut s: Self = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                // Keep it (it may hold remote pairing tokens) rather than overwrite it on save.
+                eprintln!("desktop.json unreadable ({e}); kept as desktop.json.bad");
+                let _ = std::fs::rename(&path, dir.join("desktop.json.bad"));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
         // Preview needs a page from this session; the selected tab is always in the strip.
         s.panel_tabs.retain(|&t| t != PanelTab::Preview);
         s.panel_tabs.dedup();
@@ -387,14 +393,19 @@ impl Settings {
     pub fn save(&self, dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(dir);
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let path = Self::path(dir);
-            let _ = std::fs::write(&path, b);
+            // Write a temporary file and rename it over: a crash mid-write never leaves a
+            // truncated desktop.json behind.
+            let tmp = dir.join("desktop.json.tmp");
+            if std::fs::write(&tmp, b).is_err() {
+                return;
+            }
             // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
             }
+            let _ = std::fs::rename(&tmp, Self::path(dir));
         }
     }
 }
@@ -417,5 +428,24 @@ mod tests {
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn saves_atomically_and_keeps_an_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("tern-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Settings::default();
+        s.disabled_harnesses.push("grok".into());
+        s.save(&dir);
+        assert!(!dir.join("desktop.json.tmp").exists());
+        assert_eq!(Settings::load(&dir).disabled_harnesses, s.disabled_harnesses);
+        // A truncated file is moved aside, not silently replaced by defaults on the next save.
+        std::fs::write(dir.join("desktop.json"), "{\"theme\":").unwrap();
+        assert_eq!(Settings::load(&dir).disabled_harnesses, Vec::<String>::new());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
+            "{\"theme\":"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
