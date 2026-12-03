@@ -104,6 +104,24 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Appearance: Latte / Mocha / System, font size, reduce motion, density.
 - [ ] Sidebar grouping in the sidebar and in Settings stay in step.
 - [ ] Advanced: versions per environment, Open data folder, **Reset desktop settings** keeps paired environments.
+- [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
+- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows Latte/Mocha.
+
+### 8. Threads: settle, archive, children
+
+- [ ] Hover tick settles a finished thread (chip **Settled**); a new prompt reopens it.
+- [ ] Archive a thread (hover button or palette); the header toggle shows archived threads muted; restore works.
+- [ ] Palette **New child thread** and **Fork from here** on a user message: the child appears nested and reports back when done.
+
+### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
+
+- [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) the toolbar says "Checking…" then a count; squiggles and the problems strip appear for an error; hover shows the type. Without it: "No language server" with the reason on hover.
+- [ ] Click a problem row: the cursor jumps to it.
+- [ ] **Outline** (list icon in the Files toolbar): the file's definitions, nested; a click jumps to the line.
+- [ ] **Code** tab ("+" › Code): files ranked with importance bars; expand one, click a definition → Files opens at that line with its folders expanded.
+- [ ] Type in **Find a symbol**: results by name with path:line; clear it to return to the map.
+- [ ] After an agent turn that edits code, the map refreshes.
+- [ ] Ask an agent "use code_map, then lsp_diagnostics on a file you change": both tools run without an approval.
 
 ---
 
@@ -121,6 +139,7 @@ milestones (M0, M1, M3, M4 server) were reviewed with their own milestones.
 | Terminal (M6) | `tern-server/src/terminal.rs`, `tern-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
 | Harness detection | `tern-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
 | Desktop UX | `chrome.rs`, `shell.rs`, `sidebar.rs`, `composer.rs`, `diff.rs`, `prefs.rs`, `timeline.rs` | Frameless window, settings pages (all built), split diff, sidebar naming, plan card kept in place in history (`Timeline.plan_after_message_id`), no idle redraws. |
+| Since (0.1.3–0.1.8) | `tern-server/src/{mcp,automation,lsp,code,polish}.rs`, `tern-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` in `vendor/`). |
 
 ### Where the risk is (look here hardest)
 
@@ -131,12 +150,15 @@ milestones (M0, M1, M3, M4 server) were reviewed with their own milestones.
 5. **Codex adapter**: never run against the real service in this period (no subscription); the sandbox issue in `docs/providers/codex.md` is open.
 6. **Append-only protocol**: new variants and fields (`HarnessInfo`, terminal requests, `Usage.context_*`, `Thread.agent`) were appended; confirm none were inserted mid-enum.
 7. **Concurrency in the desktop**: per-environment network loops end when their command channel closes (environment removed); confirm no task leaks and no events from a removed environment are applied.
+8. **Language servers run workspace code** (`lsp.rs`): rust-analyzer runs build scripts and proc macros, and gopls runs `go list`, as soon as a file is viewed or an agent calls an `lsp_*` tool. That is normal for an editor, but viewing a file from an untrusted repo now has that effect too.
+9. **Workspace escapes** (`files.rs` `resolve`, used by Files, LSP and the code index): `..`, absolute paths, `.git` and symlinks out of the workspace must be refused for every request that takes a path.
+10. **HTML previews** (`html.rs`, `preview.rs`): CSP, scripts off in snapshots, navigation refused; the live preview turns inline scripts on but keeps the network off.
 
 ### Known gaps (not bugs)
 
 - Thread nesting (DCHALK-20) awaits a decision: `docs/thread-nesting-options.md`.
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Alternative (t3code stock) palette and a code-font setting are not built (they need design values, not code).
+- Language servers are found on `PATH` only; none is installed by Tern. Mic capture is Windows-only; zoom works on Windows only.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 
 ---
