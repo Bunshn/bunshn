@@ -367,8 +367,10 @@ impl Core {
                     .ok_or_else(|| {
                         internal_err(anyhow::anyhow!("no executable for {provider:?}"))
                     })?;
+                let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || {
                     polish::run(
+                        &data,
                         &bin,
                         provider,
                         model.as_deref(),
