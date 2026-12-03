@@ -446,6 +446,7 @@ impl TernApp {
         &self,
         range: Range<usize>,
         root: &str,
+        working: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
@@ -507,7 +508,7 @@ impl TernApp {
                 d.children(
                     tools
                         .iter()
-                        .map(|(ix, t)| self.render_tool(*ix, t, root, &pal, cx)),
+                        .map(|(ix, t)| self.render_tool(*ix, t, root, working, &pal, cx)),
                 )
             })
             .into_any_element()
@@ -518,6 +519,7 @@ impl TernApp {
         ix: usize,
         t: &ToolItem,
         root: &str,
+        working: bool,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -530,7 +532,8 @@ impl TernApp {
         let code = failed
             .then(|| t.output.as_deref().and_then(exit_code))
             .flatten();
-        let lead = if t.ok.is_none() {
+        // No result and no turn running (interrupted, server restarted): stopped, not spinning.
+        let lead = if t.ok.is_none() && working {
             spinner(pal, 13.)
         } else {
             glyph(
@@ -1033,7 +1036,12 @@ impl TernApp {
             .into_any_element()
     }
 
-    pub(crate) fn render_plan(&self, plan: &[PlanEntry], cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_plan(
+        &self,
+        plan: &[PlanEntry],
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let done = plan
             .iter()
@@ -1049,7 +1057,9 @@ impl TernApp {
                 PlanStatus::Completed => {
                     glyph("circle-check", 16., pal.success_fg).into_any_element()
                 }
-                PlanStatus::InProgress => spinner(&pal, 16.),
+                // A plan left in progress by an interrupted turn must not spin (a redraw a frame).
+                PlanStatus::InProgress if working => spinner(&pal, 16.),
+                PlanStatus::InProgress => glyph("circle-dot", 16., pal.muted_fg).into_any_element(),
                 PlanStatus::Pending => glyph("circle", 16., pal.input).into_any_element(),
             };
             div()

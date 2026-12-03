@@ -381,7 +381,7 @@ impl TernApp {
                 && self.tl.plan_at == Some(ix)
             {
                 plan_done = true;
-                children.push(self.render_plan(p, cx));
+                children.push(self.render_plan(p, working, cx));
             }
             if matches!(items[ix], Item::Tool(_)) {
                 let start = ix;
@@ -390,7 +390,7 @@ impl TernApp {
                 {
                     ix += 1;
                 }
-                children.push(self.render_work_group(start..ix, &root, cx));
+                children.push(self.render_work_group(start..ix, &root, working, cx));
                 continue;
             }
             if matches!(
@@ -478,7 +478,7 @@ impl TernApp {
         if let Some(p) = plan
             && !plan_done
         {
-            children.push(self.render_plan(p, cx));
+            children.push(self.render_plan(p, working, cx));
         }
         if let Some(t) = cur.filter(|t| t.finished_at.is_some() && t.files_changed > 0) {
             children.push(self.render_changed_row(t, cx));
