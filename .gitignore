@@ -1,8 +1,6 @@
 /target
-/target-m2
-/target-ui
-/target-demo
-/target-rel
+/target-*
+/.serena
 
 # Logs the fake harnesses write into their working directory
 fake-*.log
