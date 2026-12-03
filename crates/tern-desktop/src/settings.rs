@@ -438,10 +438,16 @@ mod tests {
         s.disabled_harnesses.push("grok".into());
         s.save(&dir);
         assert!(!dir.join("desktop.json.tmp").exists());
-        assert_eq!(Settings::load(&dir).disabled_harnesses, s.disabled_harnesses);
+        assert_eq!(
+            Settings::load(&dir).disabled_harnesses,
+            s.disabled_harnesses
+        );
         // A truncated file is moved aside, not silently replaced by defaults on the next save.
         std::fs::write(dir.join("desktop.json"), "{\"theme\":").unwrap();
-        assert_eq!(Settings::load(&dir).disabled_harnesses, Vec::<String>::new());
+        assert_eq!(
+            Settings::load(&dir).disabled_harnesses,
+            Vec::<String>::new()
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
             "{\"theme\":"
