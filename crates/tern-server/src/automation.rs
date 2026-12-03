@@ -485,11 +485,20 @@ pub async fn run(core: Arc<Core>) {
     let mut stop = core.auto.stop.subscribe();
     let mut tick = tokio::time::interval(TICK);
     let mut stalls = Stalls::default();
+    // Handlers can wait on a prompt's before-snapshot; run them beside the loop, so it keeps
+    // reading events (a lagging receiver drops turn ends). One tick at a time.
+    let ticking = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         tokio::select! {
             _ = stop.changed() => return,
             _ = tick.tick() => {
-                core.tick().await;
+                if !ticking.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let (core, ticking) = (core.clone(), ticking.clone());
+                    tokio::spawn(async move {
+                        core.tick().await;
+                        ticking.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
                 for id in stalls.due(tokio::time::Instant::now()) {
                     core.warn_stalled(&id);
                 }
@@ -504,9 +513,14 @@ pub async fn run(core: Arc<Core>) {
             ev = rx.recv() => match ev {
                 Ok((_, e)) => {
                     stalls.on_event(&e, tokio::time::Instant::now());
+                    let core = core.clone();
                     match e {
-                        Event::TurnCompleted { thread_id, ok, .. } => core.turn_ended(&thread_id, ok).await,
-                        Event::ApprovalRequested { thread_id, .. } => core.needs_approval(&thread_id).await,
+                        Event::TurnCompleted { thread_id, ok, .. } => {
+                            tokio::spawn(async move { core.turn_ended(&thread_id, ok).await });
+                        }
+                        Event::ApprovalRequested { thread_id, .. } => {
+                            tokio::spawn(async move { core.needs_approval(&thread_id).await });
+                        }
                         _ => {}
                     }
                 }
