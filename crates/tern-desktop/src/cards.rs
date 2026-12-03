@@ -13,15 +13,12 @@ use tern_protocol::{ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request
 
 use crate::TernApp;
 use crate::sidebar::icon;
+use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::{ApprovalItem, Item, ToolItem, now_ms};
 
 fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
-}
-
-fn spinner(pal: &Palette, size: f32) -> AnyElement {
-    crate::sidebar::spinner(pal, size)
 }
 
 fn mono(text: impl Into<SharedString>, size: f32) -> Div {

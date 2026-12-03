@@ -143,11 +143,7 @@ pub(crate) struct OverviewState {
     strip_at: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+pub(crate) use crate::timeline::now_ms;
 
 /// The colour of a harness throughout the Overview (Catppuccin peach, teal, blue, mauve).
 fn tone(pal: &Palette, p: Provider) -> Hsla {

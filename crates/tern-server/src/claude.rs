@@ -4,7 +4,6 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
 };
@@ -32,25 +31,12 @@ const SUMMARY_MAX: usize = 160;
 /// Where to find `claude`: `TERN_CLAUDE_BIN`, else the first match on `PATH` (trying the
 /// Windows launcher extensions), else plain `claude`.
 pub fn resolve_bin() -> OsString {
-    if let Some(bin) = std::env::var_os("TERN_CLAUDE_BIN").filter(|b| !b.is_empty()) {
-        return bin;
-    }
     let names: &[&str] = if cfg!(windows) {
         &["claude.exe", "claude.cmd", "claude.bat"]
     } else {
         &["claude"]
     };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for name in names {
-                let candidate: PathBuf = dir.join(name);
-                if candidate.is_file() {
-                    return candidate.into_os_string();
-                }
-            }
-        }
-    }
-    "claude".into()
+    crate::acp_adapter::resolve_bin("TERN_CLAUDE_BIN", names)
 }
 
 struct Pending {

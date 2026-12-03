@@ -17,7 +17,7 @@ use tern_protocol::{
     PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::oneshot,
 };
@@ -370,24 +370,9 @@ impl OpenCodeHttp {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = cmd.spawn()?;
         let stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
         let tail = Arc::new(Mutex::new(String::new()));
-        let t = tail.clone();
-        let stderr_done = tokio::spawn(async move {
-            let mut chunk = [0u8; 1024];
-            while let Ok(n) = stderr.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let mut buf = lock_map(&t);
-                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                let cut = buf.len().saturating_sub(2048);
-                let cut = (cut..=buf.len())
-                    .find(|&i| buf.is_char_boundary(i))
-                    .unwrap_or(0);
-                buf.drain(..cut);
-            }
-        });
+        let stderr_done = crate::acp::keep_stderr_tail(stderr, tail.clone());
 
         let (kill_tx, kill_rx) = oneshot::channel();
         let session = Arc::new(Session {

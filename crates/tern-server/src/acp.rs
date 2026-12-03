@@ -73,6 +73,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Keep the last 2 KB a child writes to stderr in `tail` (it explains a crash); the task ends
+/// when stderr closes.
+pub fn keep_stderr_tail(
+    mut stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let mut buf = lock(&tail);
+            buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            let keep = buf.len().saturating_sub(2048);
+            let keep = (keep..=buf.len())
+                .find(|&i| buf.is_char_boundary(i))
+                .unwrap_or(0);
+            buf.drain(..keep);
+        }
+    })
+}
+
 impl AcpProcess {
     /// Spawn `cmd` (stdio is configured here) and start the reader. `handler` runs on the
     /// reader task, so it must not block.
@@ -105,7 +128,7 @@ impl AcpProcess {
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
 
         let (out, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -126,22 +149,7 @@ impl AcpProcess {
         });
 
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let tail = stderr_tail.clone();
-        tokio::spawn(async move {
-            let mut chunk = [0u8; 1024];
-            while let Ok(n) = stderr.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let mut buf = lock(&tail);
-                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                let keep = buf.len().saturating_sub(2048);
-                let keep = (keep..=buf.len())
-                    .find(|&i| buf.is_char_boundary(i))
-                    .unwrap_or(0);
-                buf.drain(..keep);
-            }
-        });
+        keep_stderr_tail(stderr, stderr_tail.clone());
 
         let pending: Pending = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
