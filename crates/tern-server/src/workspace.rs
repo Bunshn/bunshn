@@ -286,6 +286,14 @@ fn check_removable(
     if ctx.thread.status != ThreadStatus::Idle {
         return Err(bad("a turn is in progress"));
     }
+    // Children inherit the parent's worktree: removing it for one would delete the others' work.
+    let shared = lock(store)
+        .threads()?
+        .iter()
+        .any(|t| t.id != *thread_id && t.workspace == ctx.thread.workspace);
+    if shared {
+        return Err(bad("another thread works in this worktree"));
+    }
     if !force && Path::new(&ctx.cwd).exists() {
         let status = git::status(Path::new(&ctx.cwd), true).map_err(git_err)?;
         if !status.dirty_files.is_empty() {
