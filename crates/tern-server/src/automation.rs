@@ -99,6 +99,29 @@ impl Auto {
         self.auto_turns.lock().expect("auto").remove(thread);
     }
 
+    /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
+    fn charge(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        let mut turns = self.auto_turns.lock().expect("auto");
+        let n = turns.entry(thread.clone()).or_default();
+        if *n >= MAX_AUTO_TURNS {
+            return Err(err(format!(
+                "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
+                 wrote to it; it takes no more until they do"
+            )));
+        }
+        *n += 1;
+        Ok(())
+    }
+
+    /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
+    /// chain of new threads (each one's turn end making the next) still stops.
+    fn carry(&self, from: &ThreadId, to: &ThreadId) {
+        let mut turns = self.auto_turns.lock().expect("auto");
+        if let Some(&n) = turns.get(from) {
+            turns.insert(to.clone(), n);
+        }
+    }
+
     fn pop(&self, thread: &ThreadId) -> Option<String> {
         let mut q = self.queues.lock().expect("queues");
         let next = q.get_mut(thread)?.pop_front();
@@ -149,17 +172,7 @@ impl Core {
         thread: &ThreadId,
         text: String,
     ) -> Result<bool, ProtoError> {
-        {
-            let mut turns = self.auto.auto_turns.lock().expect("auto");
-            let n = turns.entry(thread.clone()).or_default();
-            if *n >= MAX_AUTO_TURNS {
-                return Err(err(format!(
-                    "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
-                     wrote to it; it takes no more until they do"
-                )));
-            }
-            *n += 1;
-        }
+        self.auto.charge(thread)?;
         let idle = lock(&self.store).ctx(thread)?.thread.status == ThreadStatus::Idle;
         if idle && !self.auto.has_queued(thread) {
             match self.send_prompt(thread.clone(), text.clone()).await {
@@ -236,6 +249,11 @@ impl Core {
                     .id
             }
         };
+        if let (Some(t), AutomationTarget::NewChild(_) | AutomationTarget::NewThread) =
+            (from, &a.target)
+        {
+            self.auto.carry(&t.id, &target);
+        }
         self.deliver(&target, prompt).await.map(|_| ())
     }
 
@@ -494,6 +512,23 @@ pub async fn run(core: Arc<Core>) {
 mod tests {
     use super::*;
     use chrono::Timelike as _;
+
+    #[test]
+    fn a_chain_of_new_threads_spends_one_budget() {
+        let auto = Auto::default();
+        let mut from = ThreadId("start".into());
+        let mut sent = 0;
+        for i in 0..100 {
+            let next = ThreadId(format!("child-{i}"));
+            auto.carry(&from, &next);
+            if auto.charge(&next).is_err() {
+                break;
+            }
+            sent += 1;
+            from = next;
+        }
+        assert_eq!(sent, MAX_AUTO_TURNS);
+    }
 
     #[test]
     fn every_adds_minutes() {
