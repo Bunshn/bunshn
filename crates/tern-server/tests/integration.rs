@@ -2851,6 +2851,38 @@ async fn worktree_removal_is_refused_while_working() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn worktree_shared_with_a_child_is_not_removed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Parent").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: t.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    for id in [&child.id, &t] {
+        let err = rig
+            .try_call(Request::RemoveWorktree {
+                thread_id: id.clone(),
+                delete_branch: true,
+                force: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("another thread"), "{err:?}");
+    }
+    assert!(wt.exists());
+    server.shutdown().await;
+}
+
 // ---- Remote: `tern-server --stdio` (what `ssh host tern-server --stdio` runs) and probe ----
 
 /// Run `tern-server --stdio` against `data` and drive one project add through it. The pipes
