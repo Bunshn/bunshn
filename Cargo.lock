@@ -3272,8 +3272,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0613af77cece0b3ed9086a77a4f799010ff9f0ce2be32766e5eea738a7c1858"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_windows 0.35.2",
@@ -7498,6 +7496,7 @@ dependencies = [
  "embed-resource",
  "futures-lite",
  "gpui-kit",
+ "gpui-pre-windows",
  "image",
  "mermaid-rs-renderer",
  "plantuml-core",

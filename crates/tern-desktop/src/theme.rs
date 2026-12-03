@@ -9,7 +9,7 @@ use std::{
     rc::Rc,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
 };
 
@@ -17,7 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, theme::ThemeConfig
 use gpui_kit::*;
 use serde_json::{Value, json};
 
-use crate::settings::{PaletteChoice, ThemeChoice};
+use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
 
 pub const SANS: &str = "Inter";
 /// The bundled code font, used when no other is chosen.
@@ -209,6 +209,17 @@ const NEUTRAL_DARK: Roles = [
 static FAMILY: AtomicU8 = AtomicU8::new(0);
 /// The chosen code font; `None` is the bundled [`MONO`].
 static CODE_FONT: Mutex<Option<SharedString>> = Mutex::new(None);
+/// The chosen UI font; `None` is the bundled [`SANS`].
+static UI_FONT: Mutex<Option<SharedString>> = Mutex::new(None);
+/// Diagrams use the code font rather than the UI font.
+static DIAGRAM_CODE: AtomicBool = AtomicBool::new(false);
+/// Chat code block size in px, as `f32` bits (13).
+static CODE_BLOCK_SIZE: AtomicU32 = AtomicU32::new(0x4150_0000);
+
+/// Size of code blocks and inline code in chat.
+pub fn code_block_size() -> f32 {
+    f32::from_bits(CODE_BLOCK_SIZE.load(Ordering::Relaxed))
+}
 
 fn family() -> PaletteChoice {
     match FAMILY.load(Ordering::Relaxed) {
@@ -223,6 +234,24 @@ fn roles(dark: bool) -> &'static Roles {
         (PaletteChoice::Catppuccin, true) => &MOCHA,
         (PaletteChoice::Neutral, false) => &NEUTRAL_LIGHT,
         (PaletteChoice::Neutral, true) => &NEUTRAL_DARK,
+    }
+}
+
+/// The UI font: controls, chat and (by default) diagrams.
+pub fn sans() -> SharedString {
+    UI_FONT
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .unwrap_or_else(|| SANS.into())
+}
+
+/// The font Mermaid and PlantUML diagrams are drawn in.
+pub fn diagram_font() -> SharedString {
+    if DIAGRAM_CODE.load(Ordering::Relaxed) {
+        mono()
+    } else {
+        sans()
     }
 }
 
@@ -393,7 +422,7 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "name": name,
         "mode": if dark { "dark" } else { "light" },
         "font.size": size::SM,
-        "font.family": SANS,
+        "font.family": sans().to_string(),
         "mono_font.family": mono().to_string(),
         "mono_font.size": 13.,
         "radius": 6,
@@ -402,6 +431,25 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "colors": colors,
     }))
     .expect("valid theme config")
+}
+
+/// gpui-kit's assets, plus the bundled Inter and JetBrains Mono under the two paths GPUI's SVG
+/// renderer loads its fonts from. That renderer has its own font database (system fonts and
+/// those two files), so without this diagrams fall back to Arial or Segoe UI.
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[0]))),
+            "fonts/lilex/Lilex-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[3]))),
+            _ => assets::AllAssets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        assets::AllAssets.list(path)
+    }
 }
 
 const FONTS: [&[u8]; 6] = [
@@ -414,24 +462,31 @@ const FONTS: [&[u8]; 6] = [
 ];
 
 /// Register the bundled fonts and the light and dark themes of `family`, then apply `choice`.
-/// An empty `code_font` is the bundled one. Call after `init`.
-pub fn install(choice: ThemeChoice, family: PaletteChoice, code_font: &str, cx: &mut App) {
+/// Empty font names are the bundled ones. Call after `init`.
+pub fn install(s: &Settings, cx: &mut App) {
     if let Err(e) = cx
         .text_system()
         .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
     {
         eprintln!("font registration failed: {e:#}");
     }
-    set_style(choice, family, code_font, cx);
+    set_style(s, cx);
 }
 
-/// Switch palette family and code font, keeping `choice`.
-pub fn set_style(choice: ThemeChoice, family: PaletteChoice, code_font: &str, cx: &mut App) {
-    FAMILY.store(family as u8, Ordering::Relaxed);
+/// Apply the theme, palette family and fonts of `s`.
+pub fn set_style(s: &Settings, cx: &mut App) {
+    FAMILY.store(s.palette as u8, Ordering::Relaxed);
+    let named = |n: &str| (!n.is_empty()).then(|| SharedString::from(n.to_owned()));
     if let Ok(mut f) = CODE_FONT.lock() {
-        *f = (!code_font.is_empty()).then(|| SharedString::from(code_font.to_owned()));
+        *f = named(&s.code_font);
     }
-    let names = match family {
+    if let Ok(mut f) = UI_FONT.lock() {
+        *f = named(&s.ui_font);
+    }
+    DIAGRAM_CODE.store(s.diagram_font == DiagramFont::Code, Ordering::Relaxed);
+    CODE_BLOCK_SIZE.store(s.code_block_size.to_bits(), Ordering::Relaxed);
+    let choice = s.theme;
+    let names = match s.palette {
         PaletteChoice::Catppuccin => ("Catppuccin Latte", "Catppuccin Mocha"),
         PaletteChoice::Neutral => ("Neutral Light", "Neutral Dark"),
     };
@@ -445,6 +500,15 @@ pub fn set_style(choice: ThemeChoice, family: PaletteChoice, code_font: &str, cx
         t.dark_theme = dark;
     }
     apply(choice, cx);
+}
+
+/// Font families installed on this machine, plus the bundled UI font, sorted.
+pub fn ui_fonts(cx: &App) -> Vec<String> {
+    let mut v = cx.text_system().all_font_names();
+    v.push(SANS.to_owned());
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Monospace families installed on this machine, plus the bundled one, sorted.

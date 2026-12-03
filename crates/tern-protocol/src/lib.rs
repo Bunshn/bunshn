@@ -125,6 +125,10 @@ pub struct Thread {
     /// Archived: done with, hidden from the sidebar unless asked for. Default and orchestrator
     /// threads cannot be archived.
     pub archived: bool,
+    /// When the thread was settled (marked done, before archival), Unix milliseconds; `None`
+    /// while active. A new turn clears it; settled threads archive after the server's
+    /// auto-archive delay.
+    pub settled_at: Option<i64>,
 }
 
 /// `Thread.project_id` of the global orchestrator thread and the children it starts without a
@@ -629,6 +633,17 @@ pub enum Request {
     /// `ORCHESTRATOR_PROJECT`) whose agent reaches every thread and project through the Tern MCP
     /// tools. Responds `Thread`.
     Orchestrator,
+    /// Settle (mark done) or reopen a thread and its children. Broadcast as `ThreadUpdated`;
+    /// responds `Ok`.
+    SettleThread {
+        thread_id: ThreadId,
+        settled: bool,
+    },
+    /// Archive threads settled at least `days` days ago (0 turns it off). Clients send their
+    /// preference on connect and when it changes. Responds `Ok`.
+    SetAutoArchive {
+        days: u32,
+    },
 }
 
 impl Request {
@@ -666,7 +681,8 @@ impl Request {
             | Request::ReadFile { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
-            | Request::ArchiveThread { thread_id, .. } => Some(thread_id),
+            | Request::ArchiveThread { thread_id, .. }
+            | Request::SettleThread { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -679,7 +695,8 @@ impl Request {
             | Request::RunAutomation { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
-            | Request::Orchestrator => None,
+            | Request::Orchestrator
+            | Request::SetAutoArchive { .. } => None,
         }
     }
 }

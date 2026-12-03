@@ -343,6 +343,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             }, "required": ["thread_id"]},
         }),
         json!({
+            "name": "settle_thread",
+            "description": "Mark a thread (and its children) as settled: the work is done and it needs nothing more. Omit thread_id to settle your own thread. settled=false reopens it. A new message also reopens it; settled threads are archived after a few days.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": id, "settled": {"type": "boolean", "description": "Default true."},
+            }},
+        }),
+        json!({
             "name": "send_message",
             "description": "Send a prompt to a thread. If it is busy the prompt is queued and sent when its turn ends.",
             "inputSchema": {"type": "object", "properties": {
@@ -487,6 +494,7 @@ fn thread_json(t: &Thread, me: &ThreadId) -> Value {
         "parent_id": t.parent_id.as_ref().map(|p| &p.0),
         "project_id": (!t.projectless()).then_some(&t.project_id.0),
         "archived": t.archived,
+        "settled": t.settled_at.is_some(),
         "you": &t.id == me,
     })
 }
@@ -603,6 +611,20 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "archived": archived}))
+        }
+        "settle_thread" => {
+            let t = match args["thread_id"].as_str() {
+                None => caller.clone(),
+                Some(id) => scope.reach(id)?.id.clone(),
+            };
+            let settled = args["settled"].as_bool().unwrap_or(true);
+            Box::pin(core.handle(Request::SettleThread {
+                thread_id: t.clone(),
+                settled,
+            }))
+            .await
+            .map_err(|e| e.message)?;
+            Ok(json!({"thread_id": t.0, "settled": settled}))
         }
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();

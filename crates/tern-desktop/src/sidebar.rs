@@ -28,16 +28,21 @@ pub enum Filter {
     All,
     Working,
     NeedsYou,
+    /// Turn finished, not settled.
+    Idle,
+    /// Marked done (by the user or an agent).
     Settled,
 }
 
 impl Filter {
-    fn matches(self, s: ThreadStatus) -> bool {
+    fn matches(self, t: &Thread) -> bool {
+        let s = t.status;
         match self {
             Filter::All => true,
             Filter::Working => s == ThreadStatus::Working,
             Filter::NeedsYou => s == ThreadStatus::NeedsYou,
-            Filter::Settled => s == ThreadStatus::Idle,
+            Filter::Idle => s == ThreadStatus::Idle && t.settled_at.is_none(),
+            Filter::Settled => t.settled_at.is_some(),
         }
     }
 }
@@ -80,6 +85,7 @@ struct ThreadRow {
     branch: Option<String>,
     worktree: bool,
     pr: Option<PrInfo>,
+    settled: bool,
     archived: bool,
     /// The global orchestrator.
     orchestrator: bool,
@@ -273,6 +279,7 @@ impl Emit<'_> {
             branch: t.branch.clone(),
             worktree: matches!(t.workspace, Workspace::Worktree { .. }),
             pr: t.pr.clone(),
+            settled: t.settled_at.is_some(),
             archived: t.archived,
             orchestrator: t.projectless() && t.parent_id.is_none(),
         })));
@@ -320,8 +327,7 @@ impl TernApp {
         let query = self.search_text(cx);
         let filter = self.filter;
         let base = move |t: &Thread| {
-            filter.matches(t.status)
-                && (query.is_empty() || t.title.to_lowercase().contains(&query))
+            filter.matches(t) && (query.is_empty() || t.title.to_lowercase().contains(&query))
         };
         let mut out = Vec::new();
         let mk = |pass: &dyn Fn(&Thread) -> bool,
@@ -504,18 +510,23 @@ impl TernApp {
         let counts = |f: Filter| {
             self.threads
                 .iter()
-                .filter(|t| !t.archived && f.matches(t.status))
+                .filter(|t| !t.archived && f.matches(t))
                 .count()
         };
+        // Too narrow for the labels on one line: a chip with an icon shows only it and its count.
+        let compact = self.sidebar_width(cx) < 320.;
         let chip = |id: &'static str, label: &'static str, f: Filter, lead: Option<AnyElement>| {
             let active = self.filter == f;
+            let short = compact && lead.is_some();
             div()
                 .id(id)
+                .when(short, |d| d.tooltip(crate::panel::tip(label.to_owned())))
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .flex_none()
+                .gap(px(4.))
                 .h(px(22.))
-                .px(px(3.))
+                .px(px(8.))
                 .rounded_full()
                 .cursor_pointer()
                 .text_size(px(crate::theme::text::XS))
@@ -527,7 +538,7 @@ impl TernApp {
                 .text_color(if active { pal.foreground } else { pal.muted_fg })
                 .when(active, |d| d.bg(pal.accent))
                 .when_some(lead, |d, l| d.child(l))
-                .child(label)
+                .when(!short, |d| d.child(label))
                 .child(div().text_color(pal.muted_fg).child(counts(f).to_string()))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.filter = if app.filter == f { Filter::All } else { f };
@@ -548,6 +559,14 @@ impl TernApp {
             .size(px(6.))
             .rounded_full()
             .bg(pal.warning_fg)
+            .into_any_element();
+        let idle = icon("circle")
+            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+            .text_color(pal.muted_fg)
+            .into_any_element();
+        let settled = icon("circle-check")
+            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+            .text_color(pal.muted_fg)
             .into_any_element();
         let new_thread = Button::new("new-thread")
             .icon(icon("square-pen"))
@@ -571,26 +590,32 @@ impl TernApp {
                 }
                 cx.notify();
             }));
+        // A narrow sidebar drops the name, then the monogram, before the buttons would overlap.
+        let side_w = self.sidebar_width(cx) - crate::chrome::reserved_left();
         // Same height as the thread header, so the top row reads as one title bar.
         let header = div()
             .flex()
             .items_center()
             .gap_2()
             .flex_none()
+            .overflow_hidden()
             .h(px(crate::theme::layout::TOPBAR))
             .px_3()
             .pl(px(12. + crate::chrome::reserved_left()))
-            .child(monogram("T", 20., pal.primary))
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::LG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Tern"),
-            )
+            .when(side_w >= 200., |d| d.child(monogram("T", 20., pal.primary)))
+            .when(side_w >= 242., |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Tern"),
+                )
+            })
             .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(2.))
                     .child(new_thread)
@@ -644,11 +669,13 @@ impl TernApp {
             .child(
                 div()
                     .flex()
-                    .gap(px(1.))
+                    .flex_wrap()
+                    .gap(px(4.))
                     .child(chip("f-all", "All", Filter::All, None))
                     .child(chip("f-work", "Working", Filter::Working, Some(spin)))
                     .child(chip("f-ask", "Needs you", Filter::NeedsYou, Some(ask)))
-                    .child(chip("f-set", "Settled", Filter::Settled, None)),
+                    .child(chip("f-idle", "Idle", Filter::Idle, Some(idle)))
+                    .child(chip("f-set", "Settled", Filter::Settled, Some(settled))),
             );
         div()
             .flex()
@@ -774,36 +801,55 @@ impl TernApp {
         let cid = t.id.clone();
         let rail = pal.border;
         let hover = pal.accent.opacity(0.5);
-        // Archive (or restore) on hover; default threads and the orchestrator stay.
-        let archive =
-            (!t.is_default && !t.orchestrator && (t.archived || t.status == ThreadStatus::Idle))
-                .then(|| {
-                    let aid = t.id.clone();
-                    let restore = t.archived;
-                    div()
-                        .absolute()
-                        .right(px(10.))
-                        .top(px(pad - 1.))
-                        .invisible()
-                        .group_hover("thread-row", |s| s.visible())
-                        .rounded(px(4.))
-                        .bg(if selected { pal.accent } else { pal.sidebar })
-                        .child(
-                            Button::new(("archive", ix))
-                                .icon(icon(if restore {
-                                    "archive-restore"
-                                } else {
-                                    "archive"
-                                }))
-                                .ghost()
-                                .xsmall()
-                                .tooltip(if restore { "Restore" } else { "Archive" })
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    cx.stop_propagation();
-                                    app.archive(aid.clone(), !restore, cx);
-                                })),
-                        )
-                });
+        // Settle (or reopen) and archive (or restore) on hover; default threads and the
+        // orchestrator are never archived.
+        let can_archive =
+            !t.is_default && !t.orchestrator && (t.archived || t.status == ThreadStatus::Idle);
+        let settle = (!t.archived).then(|| {
+            let sid = t.id.clone();
+            let settled = t.settled;
+            Button::new(("settle", ix))
+                .icon(icon(if settled { "circle-check" } else { "check" }))
+                .ghost()
+                .xsmall()
+                .selected(settled)
+                .tooltip(if settled { "Reopen" } else { "Settle" })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.settle(sid.clone(), !settled, cx);
+                }))
+        });
+        let archive = can_archive.then(|| {
+            let aid = t.id.clone();
+            let restore = t.archived;
+            Button::new(("archive", ix))
+                .icon(icon(if restore {
+                    "archive-restore"
+                } else {
+                    "archive"
+                }))
+                .ghost()
+                .xsmall()
+                .tooltip(if restore { "Restore" } else { "Archive" })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.archive(aid.clone(), !restore, cx);
+                }))
+        });
+        let actions = (settle.is_some() || archive.is_some()).then(|| {
+            div()
+                .absolute()
+                .right(px(10.))
+                .top(px(pad - 1.))
+                .flex()
+                .gap(px(2.))
+                .invisible()
+                .group_hover("thread-row", |s| s.visible())
+                .rounded(px(4.))
+                .bg(if selected { pal.accent } else { pal.sidebar })
+                .children(settle)
+                .children(archive)
+        });
         let mut wrap = div()
             .id(("thread", ix))
             .group("thread-row")
@@ -1057,7 +1103,7 @@ impl TernApp {
                 .child(line1)
                 .when(two_lines, |d| d.child(line2)),
         )
-        .children(archive)
+        .children(actions)
         .into_any_element()
     }
 }

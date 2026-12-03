@@ -181,12 +181,15 @@ struct Colours {
     primary: String,
     /// Series colours (pie slices, git branches).
     series: [String; 6],
+    /// Font family (Settings > Appearance > Diagram font).
+    font: String,
 }
 
 impl Colours {
     fn of(pal: &Palette, dark: bool) -> Self {
         Colours {
             dark,
+            font: theme::diagram_font().to_string(),
             bg: hex(pal.code_bg),
             fg: hex(pal.foreground),
             muted_fg: hex(pal.muted_fg),
@@ -218,7 +221,7 @@ impl Colours {
             mermaid_rs_renderer::Theme::modern()
         };
         let s = |v: &String| v.clone();
-        t.font_family = "Inter, 'Segoe UI', system-ui, sans-serif".into();
+        t.font_family = format!("{}, sans-serif", self.font);
         t.font_size = theme::text::LG;
         t.background = s(&self.bg);
         t.primary_color = s(&self.node);
@@ -271,13 +274,15 @@ impl Colours {
             ..
         } = self;
         format!(
-            "<style>\nroot {{\n BackgroundColor transparent\n FontColor {fg}\n LineColor {muted_fg}\n FontName sans-serif\n}}\n\
+            "<style>\nroot {{\n BackgroundColor transparent\n FontColor {fg}\n LineColor {muted_fg}\n FontName {sans}\n FontSize {size}\n}}\n\
              element {{\n BackgroundColor {node}\n LineColor {border}\n}}\n\
              note {{\n BackgroundColor {soft}\n LineColor {border}\n}}\n\
              arrow {{\n LineColor {muted_fg}\n}}\n\
              title {{\n FontColor {fg}\n}}\n\
              activity {{\n diamond {{\n  BackgroundColor {soft}\n }}\n}}\n\
-             circle {{\n BackgroundColor {primary}\n}}\n</style>\n"
+             circle {{\n BackgroundColor {primary}\n}}\n</style>\n",
+            sans = self.font,
+            size = theme::text::LG,
         )
     }
 }
@@ -582,6 +587,7 @@ mod tests {
         let c = |s: &str| s.to_owned();
         Colours {
             dark: true,
+            font: c("Inter"),
             bg: c("#181825"),
             fg: c("#cdd6f4"),
             muted_fg: c("#a6adc8"),
