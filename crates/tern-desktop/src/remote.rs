@@ -35,7 +35,10 @@ impl TernApp {
             .map(|(p, _)| p.clone())
             .collect();
         self.projects.retain(|p| !old.contains(&p.id));
-        self.threads.retain(|t| !old.contains(&t.project_id));
+        // Projectless threads (the orchestrator's) live on the Local server.
+        let local = self.envs[0].cfg.id == env_id;
+        self.threads
+            .retain(|t| !old.contains(&t.project_id) && !(local && t.projectless()));
         self.project_env.retain(|_, e| e != env_id);
         for p in &projects {
             self.project_env.insert(p.id.clone(), env_id.to_owned());

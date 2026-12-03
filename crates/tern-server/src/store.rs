@@ -13,9 +13,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, DiffScope, EphemeralEvent, ErrorCode, Event,
-    GitStatus, Message, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider,
-    Request, Response, Role, Snapshot, Thread, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Usage, Workspace,
+    GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
+    ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Workspace,
 };
 use tokio::sync::broadcast;
 
@@ -170,6 +170,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // `AgentAccess` as 0..3; NULL is the default for the thread's kind.
     ("threads", "agent_access", "INTEGER"),
     ("threads", "auto_continue", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "archived", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -349,12 +350,13 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         agent: r.get(17)?,
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
         auto_continue: r.get::<_, i64>(19)? != 0,
+        archived: r.get::<_, i64>(20)? != 0,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
-     pr_number, pr_state, agent, agent_access, auto_continue";
+     pr_number, pr_state, agent, agent_access, auto_continue, archived";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -462,9 +464,10 @@ impl Store {
         let projects = self
             .db
             .prepare(
-                "SELECT id, path, name, default_thread_id FROM projects ORDER BY created_at, id",
+                "SELECT id, path, name, default_thread_id FROM projects WHERE id != ?1
+                 ORDER BY created_at, id",
             )?
-            .query_map([], project_row)?
+            .query_map([ORCHESTRATOR_PROJECT], project_row)?
             .collect::<rusqlite::Result<_>>()?;
         let threads = self
             .db
@@ -572,7 +575,7 @@ impl Store {
                 permission_mode,
             } => self.create_thread(project_id, title, provider, model, permission_mode),
             Request::SpawnThread { parent_id, title } => {
-                self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None)
+                self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None, None)
             }
             Request::ForkThread {
                 thread_id,
@@ -586,7 +589,7 @@ impl Store {
                 } else {
                     title
                 };
-                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed)
+                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed, None)
             }
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
             Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
@@ -612,6 +615,11 @@ impl Store {
                 "UPDATE threads SET auto_continue = ?2 WHERE id = ?1",
                 Some(i64::from(on)),
             ),
+            Request::ArchiveThread {
+                thread_id,
+                archived,
+            } => self.archive_thread(&thread_id, archived),
+            Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
                 .thread_exists(&thread_id)
@@ -733,8 +741,21 @@ impl Store {
         origin: ThreadOrigin,
         title: String,
         note: Option<String>,
+        project: Option<ProjectId>,
     ) -> Result<Response, ProtoError> {
         let parent = self.ctx(parent_id)?.thread;
+        // A child in another project works in that project's main checkout.
+        let project = project.unwrap_or_else(|| parent.project_id.clone());
+        let same_project = project == parent.project_id;
+        if !same_project {
+            self.db
+                .query_row("SELECT 1 FROM projects WHERE id = ?1", [&project.0], |_| {
+                    Ok(())
+                })
+                .optional()
+                .map_err(internal)?
+                .ok_or_else(|| not_found("project"))?;
+        }
         if self.depth(parent_id)? + 1 >= MAX_DEPTH {
             return Err(bad("threads nest at most 3 levels deep"));
         }
@@ -757,18 +778,25 @@ impl Store {
         self.mutate(|tx, events| {
             let child = insert_thread_row(
                 tx,
-                parent.project_id.clone(),
+                project,
                 title,
                 parent.provider,
                 parent.model.clone(),
                 parent.permission_mode,
             )?;
-            tx.execute(
+            let sql = if same_project {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
                     (workspace_path, workspace_branch, branch, agent) =
                     (SELECT workspace_path, workspace_branch, branch, agent
                      FROM threads WHERE id = ?2)
-                 WHERE id = ?1",
+                 WHERE id = ?1"
+            } else {
+                "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
+                    agent = (SELECT agent FROM threads WHERE id = ?2)
+                 WHERE id = ?1"
+            };
+            tx.execute(
+                sql,
                 params![child.id.0, parent_id.0, origin_to_i(origin), note],
             )
             .map_err(internal)?;
@@ -1116,12 +1144,13 @@ impl Store {
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, p.path, t.session_id, t.rewind_note
+                        t.agent_access, t.auto_continue, t.archived, p.path, t.session_id,
+                        t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(20)?;
+                    let project_path: String = r.get(21)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } => path.clone(),
@@ -1129,8 +1158,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(21)?,
-                        rewind_note: r.get(22)?,
+                        session_id: r.get(22)?,
+                        rewind_note: r.get(23)?,
                     })
                 },
             )
@@ -1587,7 +1616,106 @@ impl Store {
                 .ok()
                 .flatten()
                 .is_some();
-            AgentAccess::default_for(is_default)
+            if is_default && thread.projectless() {
+                // The orchestrator manages every project.
+                AgentAccess::All
+            } else {
+                AgentAccess::default_for(is_default)
+            }
+        })
+    }
+
+    /// The orchestrator thread, created (with its hidden project, working in
+    /// `<data>/orchestrator`) on first ask.
+    pub fn orchestrator(&mut self) -> Result<Thread, ProtoError> {
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT default_thread_id FROM projects WHERE id = ?1",
+                [ORCHESTRATOR_PROJECT],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .flatten();
+        if let Some(id) = existing {
+            return Ok(self.ctx(&ThreadId(id))?.thread);
+        }
+        let dir = self.data_dir.join("orchestrator");
+        std::fs::create_dir_all(&dir).map_err(internal)?;
+        let path = dir.to_string_lossy().into_owned();
+        self.mutate(|tx, events| {
+            // Not announced: the project is never listed.
+            tx.execute(
+                "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![ORCHESTRATOR_PROJECT, path, "Orchestrator", now_ms()],
+            )
+            .map_err(internal)?;
+            let thread = insert_thread(
+                tx,
+                events,
+                ProjectId(ORCHESTRATOR_PROJECT.to_owned()),
+                "Orchestrator".to_owned(),
+                Provider::ClaudeCode,
+                None,
+                PermissionMode::Default,
+            )?;
+            tx.execute(
+                "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                params![ORCHESTRATOR_PROJECT, thread.id.0],
+            )
+            .map_err(internal)?;
+            Ok(thread)
+        })
+    }
+
+    /// Archive or restore a thread and everything below it.
+    fn archive_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        archived: bool,
+    ) -> Result<Response, ProtoError> {
+        let thread = self.ctx(thread_id)?.thread;
+        let is_default = self
+            .db
+            .query_row(
+                "SELECT 1 FROM projects WHERE default_thread_id = ?1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(internal)?
+            .is_some();
+        if archived && is_default {
+            return Err(bad("a project's default thread cannot be archived"));
+        }
+        let ids: Vec<String> = self
+            .db
+            .prepare(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id)
+                 SELECT id FROM tree",
+            )
+            .and_then(|mut s| s.query_map([&thread.id.0], |r| r.get(0))?.collect())
+            .map_err(internal)?;
+        if archived {
+            for id in &ids {
+                if self.ctx(&ThreadId(id.clone()))?.thread.status != ThreadStatus::Idle {
+                    return Err(bad("stop the thread (and its children) before archiving"));
+                }
+            }
+        }
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                tx.execute(
+                    "UPDATE threads SET archived = ?2 WHERE id = ?1",
+                    params![id.0, i64::from(archived)],
+                )
+                .map_err(internal)?;
+                append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+            }
+            Ok(Response::Ok)
         })
     }
 
@@ -1616,16 +1744,18 @@ impl Store {
             .flatten()
     }
 
-    /// A new child of `parent_id` started by its agent, with optional overrides.
+    /// A new child of `parent_id` started by its agent, with optional overrides (`project`:
+    /// another project to work in).
     pub fn agent_child(
         &mut self,
         parent_id: &ThreadId,
         title: String,
         provider: Option<Provider>,
         model: Option<String>,
+        project: Option<ProjectId>,
     ) -> Result<Thread, ProtoError> {
         let Response::Thread(child) =
-            self.child_thread(parent_id, ThreadOrigin::Agent, title, None)?
+            self.child_thread(parent_id, ThreadOrigin::Agent, title, None, project)?
         else {
             return Err(internal("child_thread returned no thread"));
         };
@@ -1768,6 +1898,7 @@ fn insert_thread_row(
         agent: None,
         agent_access: None,
         auto_continue: false,
+        archived: false,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -2032,6 +2163,89 @@ mod tests {
             title: "x".into(),
         });
         assert!(missing.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn orchestrator_is_projectless_and_reaches_everything() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.join("work").to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(o) = s.handle(Request::Orchestrator).unwrap() else {
+            panic!("thread")
+        };
+        assert!(o.projectless());
+        assert_eq!(s.access(&o), AgentAccess::All);
+        assert!(dir.join("orchestrator").is_dir());
+        let Response::Thread(again) = s.handle(Request::Orchestrator).unwrap() else {
+            panic!("thread")
+        };
+        assert_eq!(again.id, o.id);
+        // Never listed as a project.
+        assert_eq!(s.projects().unwrap(), vec![p.clone()]);
+        // A child in a real project works there, not in the orchestrator's folder.
+        let child = s
+            .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()))
+            .unwrap();
+        assert_eq!(child.project_id, p.id);
+        assert_eq!(s.ctx(&child.id).unwrap().cwd, p.path);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn archive_hides_a_tree_but_not_default_threads() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let archive = |s: &mut Store, t: &ThreadId, archived| {
+            s.handle(Request::ArchiveThread {
+                thread_id: t.clone(),
+                archived,
+            })
+        };
+        assert!(archive(&mut s, &p.default_thread_id, true).is_err());
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "t".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let Response::Thread(c) = s
+            .handle(Request::SpawnThread {
+                parent_id: t.id.clone(),
+                title: "c".into(),
+            })
+            .unwrap()
+        else {
+            panic!("child")
+        };
+        archive(&mut s, &t.id, true).unwrap();
+        assert!(s.ctx(&t.id).unwrap().thread.archived);
+        assert!(s.ctx(&c.id).unwrap().thread.archived);
+        archive(&mut s, &t.id, false).unwrap();
+        assert!(!s.ctx(&c.id).unwrap().thread.archived);
         std::fs::remove_dir_all(dir).ok();
     }
 }

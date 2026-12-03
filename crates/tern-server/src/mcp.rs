@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use tern_protocol::{
-    AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProtoError, Provider, Request,
-    Response, Role, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
+    AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProjectId, ProtoError, Provider,
+    Request, Response, Role, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -27,8 +27,9 @@ use crate::{Core, store::lock};
 /// The name harnesses list the tools under (`mcp__tern__spawn_thread` in Claude Code).
 pub const NAME: &str = "tern";
 /// Tools that only read; Claude Code runs these without asking.
-pub const READ_TOOLS: [&str; 4] = [
+pub const READ_TOOLS: [&str; 5] = [
     "list_threads",
+    "list_projects",
     "read_thread",
     "wait_thread",
     "list_automations",
@@ -284,7 +285,7 @@ const INSTRUCTIONS: &str = "Tern threads are conversations with coding agents. T
 you start child threads, give them work, wait for their results and read them, and set up \
 automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
 wait_thread to block until it finishes. What you may reach is limited by your thread's access \
-level.";
+level. With All access (the orchestrator) list_projects shows every project, and spawn_thread \nwith a project starts the child in that project.";
 
 // ---- tools -----------------------------------------------------------------------------------
 
@@ -325,7 +326,21 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "title": {"type": "string"},
                 "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
+                "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder. Default: your workspace."},
             }, "required": ["prompt"]},
+        }),
+        json!({
+            "name": "list_projects",
+            "description": "List the projects (id, name, folder). Needs All access.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "archive_thread",
+            "description": "Archive a finished thread (and its children) to hide it from the sidebar, or restore it with archived=false. The thread must be idle.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": id, "archived": {"type": "boolean", "description": "Default true."},
+            }, "required": ["thread_id"]},
         }),
         json!({
             "name": "send_message",
@@ -470,6 +485,8 @@ fn thread_json(t: &Thread, me: &ThreadId) -> Value {
         "harness": harness_str(t.provider),
         "model": t.model,
         "parent_id": t.parent_id.as_ref().map(|p| &p.0),
+        "project_id": (!t.projectless()).then_some(&t.project_id.0),
+        "archived": t.archived,
         "you": &t.id == me,
     })
 }
@@ -550,13 +567,42 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 Some(o) => return Err(format!("unknown harness {o}")),
             };
             let model = args["model"].as_str().map(str::to_owned);
+            let project = match args["project"].as_str().filter(|s| !s.trim().is_empty()) {
+                None => None,
+                Some(_) if scope.access != AgentAccess::All => {
+                    return Err("spawning in another project needs All access".into());
+                }
+                Some(p) => Some(find_project(core, p)?),
+            };
             let child = lock(&core.store)
-                .agent_child(caller, title, provider, model)
+                .agent_child(caller, title, provider, model, project)
                 .map_err(|e| e.message)?;
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
             Ok(json!({"thread_id": child.id.0, "title": child.title, "status": "working"}))
+        }
+        "list_projects" => {
+            if scope.access != AgentAccess::All {
+                return Err("listing projects needs All access".into());
+            }
+            let projects = lock(&core.store).projects().map_err(|e| e.message)?;
+            let list: Vec<Value> = projects
+                .iter()
+                .map(|p| json!({"id": p.id.0, "name": p.name, "path": p.path}))
+                .collect();
+            Ok(json!({"projects": list}))
+        }
+        "archive_thread" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            let archived = args["archived"].as_bool().unwrap_or(true);
+            Box::pin(core.handle(Request::ArchiveThread {
+                thread_id: t.clone(),
+                archived,
+            }))
+            .await
+            .map_err(|e| e.message)?;
+            Ok(json!({"thread_id": t.0, "archived": archived}))
         }
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
@@ -619,6 +665,17 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// A project by id or (case-insensitive) name.
+fn find_project(core: &Core, key: &str) -> Result<ProjectId, String> {
+    let projects = lock(&core.store).projects().map_err(|e| e.message)?;
+    projects
+        .iter()
+        .find(|p| p.id.0 == key)
+        .or_else(|| projects.iter().find(|p| p.name.eq_ignore_ascii_case(key)))
+        .map(|p| p.id.clone())
+        .ok_or_else(|| format!("no project {key}; see list_projects"))
 }
 
 /// Block until `thread` is idle with nothing queued, or needs approval, or `limit` passes.

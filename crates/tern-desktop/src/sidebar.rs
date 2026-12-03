@@ -80,6 +80,9 @@ struct ThreadRow {
     branch: Option<String>,
     worktree: bool,
     pr: Option<PrInfo>,
+    archived: bool,
+    /// The global orchestrator.
+    orchestrator: bool,
 }
 
 enum Row {
@@ -132,6 +135,8 @@ pub fn rel_time(ms: i64) -> String {
 /// The thread forest: children by parent.
 struct Forest<'a> {
     threads: &'a [Thread],
+    /// Pinned above the grouping (the orchestrator), so never a root of it.
+    pinned: Option<&'a ThreadId>,
 }
 
 impl<'a> Forest<'a> {
@@ -167,8 +172,26 @@ impl<'a> Forest<'a> {
             .unwrap_or(ThreadStatus::Idle)
     }
 
+    /// The pinned thread above `t`, if `t` sits in the pinned tree.
+    fn under_pin(&self, t: &Thread) -> Option<&'a Thread> {
+        let pin = self.pinned?;
+        let mut cur = t.parent_id.as_ref();
+        for _ in 0..16 {
+            let p = self.threads.iter().find(|x| Some(&x.id) == cur)?;
+            if &p.id == pin {
+                return Some(p);
+            }
+            cur = p.parent_id.as_ref();
+        }
+        None
+    }
+
     fn roots(&self) -> Vec<&'a Thread> {
-        let mut r: Vec<_> = self.threads.iter().filter(|t| self.is_root(t)).collect();
+        let mut r: Vec<_> = self
+            .threads
+            .iter()
+            .filter(|t| self.is_root(t) && Some(&t.id) != self.pinned)
+            .collect();
         r.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         r
     }
@@ -232,7 +255,7 @@ impl Emit<'_> {
             } else {
                 0
             },
-            muted: (self.muted)(t),
+            muted: (self.muted)(t) || t.archived,
             chip: if depth == 0 { self.chip } else { Chip::None },
             project: self
                 .projects
@@ -250,6 +273,8 @@ impl Emit<'_> {
             branch: t.branch.clone(),
             worktree: matches!(t.workspace, Workspace::Worktree { .. }),
             pr: t.pr.clone(),
+            archived: t.archived,
+            orchestrator: t.projectless() && t.parent_id.is_none(),
         })));
         if collapsed {
             return;
@@ -273,8 +298,19 @@ impl TernApp {
     /// Build the flat list of sidebar rows for the current grouping, filter and search.
     fn sidebar_rows(&self, cx: &App) -> Vec<Row> {
         let pal = palette(cx);
+        let orch = self.orchestrator().map(|t| t.id.clone());
+        // Archived threads only on request; the orchestrator only while it is switched on
+        // (otherwise the threads it started stand on their own).
+        let visible: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|t| self.show_archived || !t.archived)
+            .filter(|t| orch.is_some() || !(t.projectless() && t.parent_id.is_none()))
+            .cloned()
+            .collect();
         let forest = Forest {
-            threads: &self.threads,
+            threads: &visible,
+            pinned: orch.as_ref(),
         };
         let defaults: HashSet<ThreadId> = self
             .projects
@@ -317,11 +353,20 @@ impl TernApp {
             r
         };
         let project_count = |p: &Project| {
-            self.threads
+            visible
                 .iter()
-                .filter(|t| t.project_id == p.id && base(t))
+                .filter(|t| t.project_id == p.id && base(t) && forest.under_pin(t).is_none())
                 .count()
         };
+        // The orchestrator and the threads it started, above every grouping.
+        if let Some(o) = orch
+            .as_ref()
+            .and_then(|id| visible.iter().find(|t| &t.id == id))
+        {
+            let pass = |t: &Thread| t.id == o.id || base(t);
+            mk(&pass, &|_| false, Chip::None, 8., vec![o], &mut out);
+            out.push(Row::Gap);
+        }
         match self.settings.group {
             Group::Inbox => {
                 let act = |t: &Thread| t.status != ThreadStatus::Idle;
@@ -456,7 +501,12 @@ impl TernApp {
                 Row::Gap => div().h(px(6.)).into_any_element(),
             });
         }
-        let counts = |f: Filter| self.threads.iter().filter(|t| f.matches(t.status)).count();
+        let counts = |f: Filter| {
+            self.threads
+                .iter()
+                .filter(|t| !t.archived && f.matches(t.status))
+                .count()
+        };
         let chip = |id: &'static str, label: &'static str, f: Filter, lead: Option<AnyElement>| {
             let active = self.filter == f;
             div()
@@ -538,8 +588,48 @@ impl TernApp {
                     .child("Tern"),
             )
             .child(crate::chrome::drag_region(div().flex_1().h_full()))
-            .child(new_thread)
-            .child(search);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(new_thread)
+                    .child(search)
+                    .child(
+                        Button::new("show-archived")
+                            .icon(icon("archive"))
+                            .ghost()
+                            .selected(self.show_archived)
+                            .tooltip(if self.show_archived {
+                                "Hide archived threads"
+                            } else {
+                                "Show archived threads"
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.show_archived = !app.show_archived;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("add-project")
+                            .icon(icon("folder-plus"))
+                            .ghost()
+                            .tooltip("Add project")
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.open_add_project(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .icon(icon("settings"))
+                            .ghost()
+                            .tooltip(format!("Settings ({})", hint(Cmd::Settings).unwrap_or("")))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let page = app.page;
+                                app.open_settings(page, cx)
+                            })),
+                    ),
+            );
         let controls = div()
             .flex()
             .flex_col()
@@ -560,30 +650,6 @@ impl TernApp {
                     .child(chip("f-ask", "Needs you", Filter::NeedsYou, Some(ask)))
                     .child(chip("f-set", "Settled", Filter::Settled, None)),
             );
-        let mut footer = div()
-            .flex()
-            .flex_col()
-            .p_2()
-            .border_t_1()
-            .border_color(pal.border);
-        footer = footer
-            .child(
-                menu_row(&pal, "add-project", "plus", "Add project", None)
-                    .on_click(cx.listener(|app, _, window, cx| app.open_add_project(window, cx))),
-            )
-            .child(
-                menu_row(
-                    &pal,
-                    "settings",
-                    "settings",
-                    "Settings",
-                    hint(Cmd::Settings),
-                )
-                .on_click(cx.listener(|app, _, _, cx| {
-                    let page = app.page;
-                    app.open_settings(page, cx)
-                })),
-            );
         div()
             .flex()
             .flex_col()
@@ -600,7 +666,6 @@ impl TernApp {
                     .overflow_y_scroll()
                     .child(list),
             )
-            .child(footer)
             .into_any_element()
     }
 
@@ -709,8 +774,39 @@ impl TernApp {
         let cid = t.id.clone();
         let rail = pal.border;
         let hover = pal.accent.opacity(0.5);
+        // Archive (or restore) on hover; default threads and the orchestrator stay.
+        let archive =
+            (!t.is_default && !t.orchestrator && (t.archived || t.status == ThreadStatus::Idle))
+                .then(|| {
+                    let aid = t.id.clone();
+                    let restore = t.archived;
+                    div()
+                        .absolute()
+                        .right(px(10.))
+                        .top(px(pad - 1.))
+                        .invisible()
+                        .group_hover("thread-row", |s| s.visible())
+                        .rounded(px(4.))
+                        .bg(if selected { pal.accent } else { pal.sidebar })
+                        .child(
+                            Button::new(("archive", ix))
+                                .icon(icon(if restore {
+                                    "archive-restore"
+                                } else {
+                                    "archive"
+                                }))
+                                .ghost()
+                                .xsmall()
+                                .tooltip(if restore { "Restore" } else { "Archive" })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    cx.stop_propagation();
+                                    app.archive(aid.clone(), !restore, cx);
+                                })),
+                        )
+                });
         let mut wrap = div()
             .id(("thread", ix))
+            .group("thread-row")
             .relative()
             .w_full()
             .h(px(row_h + 1.))
@@ -742,6 +838,10 @@ impl TernApp {
                 .bg(pal.warning_fg)
                 .into_any_element(),
             // Idle: how a child started, or a root's harness.
+            ThreadStatus::Idle if t.orchestrator => icon("network")
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(pal.primary)
+                .into_any_element(),
             ThreadStatus::Idle => icon(match (t.origin, child) {
                 (Some(ThreadOrigin::Fork), true) => "git-fork",
                 (Some(ThreadOrigin::Spawn), true) => "split",
@@ -957,6 +1057,7 @@ impl TernApp {
                 .child(line1)
                 .when(two_lines, |d| d.child(line2)),
         )
+        .children(archive)
         .into_any_element()
     }
 }
@@ -1110,47 +1211,4 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
                 .child(count.to_string()),
         )
         .into_any_element()
-}
-
-/// A footer menu row: icon, label, optional key hint.
-fn menu_row(
-    pal: &Palette,
-    id: &'static str,
-    glyph: &str,
-    text: &'static str,
-    hint: Option<&'static str>,
-) -> Stateful<Div> {
-    let hover = pal.accent.opacity(0.5);
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .h(px(28.))
-        .px_2()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .child(
-            icon(glyph)
-                .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                .text_color(pal.muted_fg),
-        )
-        .child(text)
-        .child(div().flex_1())
-        .when_some(hint, |d, h| {
-            d.child(
-                div()
-                    .px(px(5.))
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(pal.input)
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child(h),
-            )
-        })
 }

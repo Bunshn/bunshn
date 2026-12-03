@@ -2,7 +2,7 @@
 //! running; the icon reopens the window, and its menu's Quit ends the app (and the server
 //! the desktop started). A second launch shows the running instance instead.
 
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use async_channel::Sender;
 use windows_sys::Win32::{
@@ -15,11 +15,12 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
-            IMAGE_ICON, IsIconic, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-            RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE,
-            SW_SHOW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-            TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+            IMAGE_ICON, IsIconic, IsZoomed, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+            RegisterClassW, RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+            SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+            ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+            WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW, WS_OVERLAPPED,
         },
     },
 };
@@ -68,6 +69,39 @@ pub fn start(main: HWND, events: Sender<TrayEvent>) {
             unsafe { run() }
         })
         .ok();
+}
+
+/// What the window's close button does: hide to the tray (true) or quit.
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+
+pub fn set_close_to_tray(on: bool) {
+    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
+}
+
+pub fn close_to_tray() -> bool {
+    CLOSE_TO_TRAY.load(Ordering::SeqCst)
+}
+
+/// A caption button press, posted to the app window so it runs like the system's own
+/// (close goes through the window's should-close handler). False when there is no window yet.
+pub fn caption(area: gpui_kit::WindowControlArea) -> bool {
+    use gpui_kit::WindowControlArea as A;
+    let main = MAIN.load(Ordering::SeqCst);
+    if main.is_null() {
+        return false;
+    }
+    // SAFETY: `main` is the app window; posting never re-enters GPUI mid-update.
+    unsafe {
+        match area {
+            A::Min => PostMessageW(main, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0),
+            A::Max if IsZoomed(main) != 0 => {
+                PostMessageW(main, WM_SYSCOMMAND, SC_RESTORE as usize, 0)
+            }
+            A::Max => PostMessageW(main, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0),
+            _ => PostMessageW(main, WM_CLOSE, 0, 0),
+        };
+    }
+    true
 }
 
 /// Hide the app window (to the tray).
