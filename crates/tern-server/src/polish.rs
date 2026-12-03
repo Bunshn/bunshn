@@ -133,6 +133,7 @@ pub fn clean(s: &str) -> String {
 }
 
 pub fn run(
+    dir: &std::path::Path,
     bin: &OsString,
     p: Provider,
     model: Option<&str>,
@@ -143,8 +144,9 @@ pub fn run(
     if text.trim().is_empty() {
         return Ok(Response::Text(String::new()));
     }
-    // An empty directory, so the harness has no project to read.
-    let dir = std::env::temp_dir().join(format!("tern-polish-{}", std::process::id()));
+    // A directory with no project for the harness to read. In the data dir, not the shared
+    // temp dir, where another user could plant harness config (hooks, plugins) first.
+    let dir = dir.join("polish");
     std::fs::create_dir_all(&dir).map_err(|e| bad(e.to_string()))?;
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
