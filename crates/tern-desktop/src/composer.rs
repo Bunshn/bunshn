@@ -588,30 +588,31 @@ impl TernApp {
                         .child(div().min_w_0().truncate().child(b)),
                 )
             });
+        let card = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(14.))
+            .pt(px(10.))
+            .pb(px(10.))
+            .rounded(px(16.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.border)
+            .children(self.render_complete(cx))
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .bordered(false)
+                    .disabled(!live),
+            )
+            .child(footer);
         div()
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(14.))
-                    .pt(px(10.))
-                    .pb(px(10.))
-                    .rounded(px(16.))
-                    .bg(pal.card)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(
-                        Textarea::new(&self.input)
-                            .appearance(false)
-                            .bordered(false)
-                            .disabled(!live),
-                    )
-                    .child(footer),
-            )
+            .child(self.complete_keys(card, cx))
             .child(ws_row)
             .into_any_element()
     }

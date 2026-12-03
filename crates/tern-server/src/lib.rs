@@ -7,6 +7,7 @@ mod checkpoint;
 mod claude;
 mod code;
 mod codex;
+mod commands;
 mod defaults;
 mod files;
 mod folders;
@@ -102,6 +103,7 @@ struct Core {
     lsp: Arc<lsp::Lsps>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
+    commands: Arc<commands::Commands>,
 }
 
 impl Core {
@@ -302,6 +304,42 @@ impl Core {
                 .map_err(internal_err)?;
                 self.defaults.store(provider, m.clone());
                 Ok(reply(m))
+            }
+            Request::ListCommands {
+                project_id,
+                provider,
+            } => {
+                let dir = lock(&self.store)
+                    .projects()?
+                    .into_iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.path)
+                    .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+                let bin = self
+                    .bins
+                    .iter()
+                    .find(|(p, _)| *p == provider)
+                    .map(|(_, b)| b.clone())
+                    .ok_or_else(|| {
+                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
+                    })?;
+                // Answer from cache at once; an old list is refreshed in the background.
+                if let Some((c, stale)) = self.commands.cached(provider, &dir) {
+                    if stale {
+                        let (cache, codex) = (self.commands.clone(), self.codex.clone());
+                        tokio::spawn(async move {
+                            if let Ok(c) = commands::probe(provider, &bin, &dir, &codex).await {
+                                cache.store(provider, &dir, c);
+                            }
+                        });
+                    }
+                    return Ok(Response::Commands(c));
+                }
+                let c = commands::probe(provider, &bin, &dir, &self.codex)
+                    .await
+                    .map_err(internal_err)?;
+                self.commands.store(provider, &dir, c.clone());
+                Ok(Response::Commands(c))
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
@@ -509,6 +547,7 @@ impl Server {
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
+            commands: Default::default(),
             store,
         });
         let mcp_bin = match config.mcp_bin {

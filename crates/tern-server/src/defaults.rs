@@ -41,7 +41,7 @@ impl Defaults {
     }
 }
 
-fn command(bin: &OsString) -> Command {
+pub(crate) fn command(bin: &OsString) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -157,6 +157,29 @@ fn parse_grok(out: &str) -> Option<String> {
 /// OpenCode: a private `opencode serve` answers `/api/model/default`, then exits. No effort:
 /// without a variant the provider decides.
 pub async fn opencode(bin: &OsString) -> anyhow::Result<Default> {
+    with_opencode(bin, async |ep| {
+        // Null until its providers have loaded (a few seconds); OpenCode's own clients poll
+        // it the same way.
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let v = ep.request("GET", "/api/model/default", None, &[]).await?;
+            if let Some(m) = parse_opencode(&v) {
+                return Ok((Some(m), None));
+            }
+            if Instant::now() > until {
+                return Ok((None, None));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+}
+
+/// Run `f` against a private `opencode serve` once it listens, then stop it.
+pub(crate) async fn with_opencode<T>(
+    bin: &OsString,
+    f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
@@ -177,19 +200,7 @@ pub async fn opencode(bin: &OsString) -> anyhow::Result<Default> {
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         while let Some(l) = lines.next_line().await? {
             if l.contains("listening") {
-                // Null until its providers have loaded (a few seconds); OpenCode's own
-                // clients poll it the same way.
-                let until = Instant::now() + Duration::from_secs(15);
-                loop {
-                    let v = ep.request("GET", "/api/model/default", None, &[]).await?;
-                    if let Some(m) = parse_opencode(&v) {
-                        return Ok((Some(m), None));
-                    }
-                    if Instant::now() > until {
-                        return Ok((None, None));
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
+                return f(&ep).await;
             }
         }
         anyhow::bail!("opencode serve exited before listening")
@@ -242,7 +253,7 @@ pub fn parse_codex(config: &Value, list: &Value) -> Default {
     (Some(model), effort)
 }
 
-fn key(p: Provider) -> &'static str {
+pub(crate) fn key(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "claude",
         Provider::OpenCode => "opencode",

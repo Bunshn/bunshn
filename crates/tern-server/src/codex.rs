@@ -174,6 +174,20 @@ impl CodexAdapter {
         Ok(parse_model_list(&res))
     }
 
+    /// Enabled skills for `cwd` with their `SKILL.md` paths (`skills/list`).
+    pub async fn list_skills(
+        &self,
+        cwd: &str,
+    ) -> anyhow::Result<Vec<(tern_protocol::CommandInfo, String)>> {
+        let proc = self.ensure_proc().await?;
+        let res = proc
+            .rpc
+            .request("skills/list", json!({"cwds": [cwd]}))
+            .await
+            .map_err(|e| anyhow::anyhow!("skills/list: {e}"))?;
+        Ok(crate::commands::parse_codex(&res))
+    }
+
     /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.
     pub async fn default_model(&self) -> anyhow::Result<crate::defaults::Default> {
         let proc = self.ensure_proc().await?;
@@ -275,9 +289,20 @@ impl CodexAdapter {
         }
 
         let (approval, _, sandbox) = policy(ctx.thread.permission_mode);
+        let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+        // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
+        let named = crate::commands::mentions(&text, '$');
+        if !named.is_empty() {
+            let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
+            for (_, _, name) in named {
+                if let Some((c, path)) = skills.iter().find(|(c, _)| c.name == name) {
+                    input.push(json!({"type": "skill", "name": c.name, "path": path}));
+                }
+            }
+        }
         let mut p = json!({
             "threadId": codex_thread,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
+            "input": input,
             "cwd": ctx.cwd,
             "approvalPolicy": approval,
             "approvalsReviewer": "user",
