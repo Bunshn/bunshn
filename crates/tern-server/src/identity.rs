@@ -35,13 +35,22 @@ pub fn load_or_create(dir: &Path) -> Result<Identity> {
     })
 }
 
+/// Write an owner-only file: created 0600 on Unix, so it is never readable by others, even
+/// briefly.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs::write(path, bytes)?;
+    use std::io::Write as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        opts.mode(0o600);
+        // `mode` applies only on creation: an older file keeps its bits otherwise.
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
     }
+    opts.open(path)?.write_all(bytes)?;
     Ok(())
 }
 

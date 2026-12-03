@@ -503,6 +503,12 @@ impl Server {
     /// Bind, create the identity and database if needed, write `pairing.json` and start accepting.
     pub async fn start(config: Config) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
+        // Owner-only: it holds every conversation, the token and the MCP tokens.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         let dir_lock = std::fs::File::create(config.data_dir.join(tern_protocol::SERVER_LOCK))?;
         if let Err(e) = dir_lock.try_lock() {
             anyhow::bail!(
