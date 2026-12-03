@@ -654,7 +654,10 @@ mod tests {
         assert!(frag.starts_with("<!doctype html><html><head><meta charset"));
         assert!(frag.ends_with("<body><p>hi</p></body></html>"));
         // Markup before the page's own head must not push the CSP into the body.
-        for src in ["<img src=x><head></head>", "<!--<head>--><html><head></head></html>"] {
+        for src in [
+            "<img src=x><head></head>",
+            "<!--<head>--><html><head></head></html>",
+        ] {
             let doc = document(src, &base(), false);
             assert!(doc.starts_with("<!doctype html><html><head><meta charset"));
             assert!(doc.find("Content-Security-Policy").unwrap() < doc.find("<body>").unwrap());

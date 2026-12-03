@@ -950,8 +950,13 @@ mod tests {
         let files = cp.diff(&t, &a, &b).unwrap();
         assert_eq!(files.len(), 1, "{files:#?}");
         assert_eq!(files[0].path, "a.txt");
-        cp.rewind(&t, &ThreadId("th".into()), &a, &[(a.clone(), Some(b.clone()))])
-            .unwrap();
+        cp.rewind(
+            &t,
+            &ThreadId("th".into()),
+            &a,
+            &[(a.clone(), Some(b.clone()))],
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("a.txt")).unwrap(),
             "tracked
