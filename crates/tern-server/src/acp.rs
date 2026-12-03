@@ -1,5 +1,5 @@
 //! Generic JSON-RPC 2.0 client over a child process's stdio, as used by the Agent Client
-//! Protocol (newline-delimited JSON). It knows nothing about ACP methods: it correlates
+//! Protocol (newline-delimited JSON) and language servers (`Content-Length` framing). It knows nothing about ACP methods: it correlates
 //! requests with responses and hands everything the agent sends (notifications and requests)
 //! to a synchronous handler, in order, before any later response is delivered.
 
@@ -76,7 +76,23 @@ impl AcpProcess {
     /// Spawn `cmd` (stdio is configured here) and start the reader. `handler` runs on the
     /// reader task, so it must not block.
     pub fn spawn(
+        cmd: Command,
+        handler: impl Fn(Incoming) + Send + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::spawn_framed(cmd, false, handler)
+    }
+
+    /// [`Self::spawn`] with LSP framing: each message is `Content-Length: N\r\n\r\n` + body.
+    pub fn spawn_lsp(
+        cmd: Command,
+        handler: impl Fn(Incoming) + Send + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::spawn_framed(cmd, true, handler)
+    }
+
+    fn spawn_framed(
         mut cmd: Command,
+        lsp: bool,
         handler: impl Fn(Incoming) + Send + 'static,
     ) -> std::io::Result<Arc<Self>> {
         cmd.stdin(Stdio::piped())
@@ -93,8 +109,14 @@ impl AcpProcess {
         let (out, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err()
-                    || stdin.write_all(b"\n").await.is_err()
+                let (head, tail) = if lsp {
+                    (format!("Content-Length: {}\r\n\r\n", line.len()), "")
+                } else {
+                    (String::new(), "\n")
+                };
+                if stdin.write_all(head.as_bytes()).await.is_err()
+                    || stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(tail.as_bytes()).await.is_err()
                     || stdin.flush().await.is_err()
                 {
                     break;
@@ -124,10 +146,10 @@ impl AcpProcess {
         let closed = Arc::new(AtomicBool::new(false));
         let (p, c) = (pending.clone(), closed.clone());
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            while let Some(line) = read_message(&mut reader, lsp).await {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    eprintln!("acp: unparseable line: {line:.120}");
+                    eprintln!("json-rpc: unparseable message: {line:.120}");
                     continue;
                 };
                 dispatch(v, &p, &handler);
@@ -188,6 +210,36 @@ impl AcpProcess {
     pub fn stderr_tail(&self) -> String {
         lock(&self.stderr_tail).clone()
     }
+}
+
+/// The next message: a non-empty line, or with `lsp` a `Content-Length` framed body. `None` at
+/// the end of the stream.
+async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool) -> Option<String> {
+    let mut line = String::new();
+    let mut len = None;
+    loop {
+        line.clear();
+        if r.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        let l = line.trim_end_matches(['\r', '\n']);
+        if !lsp {
+            if !l.is_empty() {
+                return Some(l.to_owned());
+            }
+        } else if l.is_empty() {
+            if len.is_some() {
+                break;
+            }
+        } else if let Some((k, v)) = l.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse::<usize>().ok();
+        }
+    }
+    let mut body = vec![0; len?];
+    r.read_exact(&mut body).await.ok()?;
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn dispatch(v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {

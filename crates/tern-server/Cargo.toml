@@ -37,6 +37,12 @@ path = "tests/support/fake_codex.rs"
 test = false
 
 # Stand-in for `ssh` (`TERN_SSH_BIN`): runs the remote command locally.
+# Test double for a language server (rust-analyzer and friends). Used through `Config::lsp_bin`.
+[[bin]]
+name = "fake-lsp"
+path = "tests/support/fake_lsp.rs"
+test = false
+
 [[bin]]
 name = "fake-ssh"
 path = "tests/support/fake_ssh.rs"

@@ -12,6 +12,7 @@ mod git;
 mod grok;
 mod harness;
 mod identity;
+mod lsp;
 pub mod mcp;
 mod opencode;
 mod polish;
@@ -66,6 +67,8 @@ pub struct Config {
     /// The executable harnesses start as the Tern MCP server (`<bin> mcp`); defaults to this
     /// executable.
     pub mcp_bin: Option<PathBuf>,
+    /// One executable for every language server (tests); otherwise `TERN_LSP_<LANG>`, then `PATH`.
+    pub lsp_bin: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -87,6 +90,7 @@ struct Core {
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
+    lsp: Arc<lsp::Lsps>,
 }
 
 impl Core {
@@ -152,6 +156,28 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
+            Request::LspDiagnostics { thread_id, path } => {
+                let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
+                let d = self
+                    .lsp
+                    .diagnostics(&root, &path, Duration::from_secs(15))
+                    .await
+                    .map_err(lsp::bad)?;
+                Ok(Response::Diagnostics {
+                    diagnostics: d.list,
+                    pending: d.pending,
+                })
+            }
+            Request::LspHover {
+                thread_id,
+                path,
+                line,
+                column,
+            } => {
+                let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
+                let text = self.lsp.hover(&root, &path, line, column).await;
+                text.map(Response::Text).map_err(lsp::bad)
+            }
             Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
             Request::RunAutomation { id } => {
                 let a = lock(&self.store).automation(&id)?;
@@ -414,6 +440,7 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
+            lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             store,
         });
         let mcp_bin = match config.mcp_bin {
@@ -424,6 +451,7 @@ impl Server {
             lock(&core.store).set_mcp_launch(mcp::Launch { bin });
         }
         tokio::spawn(automation::run(core.clone()));
+        tokio::spawn(core.lsp.clone().reap());
         let ep = endpoint.clone();
         let accept_core = core.clone();
         tokio::spawn(async move {
@@ -459,6 +487,7 @@ impl Server {
         self.core.codex.shutdown().await;
         self.core.grok.shutdown().await;
         self.core.terminals.close_all();
+        self.core.lsp.close_all().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
     }
@@ -549,8 +578,12 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
-                // MCP calls can wait for minutes (`wait_thread`): answer them out of band.
-                if matches!(req, Request::Mcp { .. }) {
+                // MCP calls can wait for minutes (`wait_thread`) and language servers for seconds:
+                // answer them out of band.
+                if matches!(
+                    req,
+                    Request::Mcp { .. } | Request::LspDiagnostics { .. } | Request::LspHover { .. }
+                ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {
                         let _ = done.send((id, core.handle(req).await)).await;

@@ -644,6 +644,44 @@ pub enum Request {
     SetAutoArchive {
         days: u32,
     },
+    /// Language-server diagnostics for a workspace-relative file, which the server opens and
+    /// re-reads from disk (starting the language server on first use). Responds `Diagnostics`.
+    LspDiagnostics {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// Hover text (markdown) at a 0-based `line` and `column` (in chars) of a workspace-relative
+    /// file. Responds `Text` (empty when there is none).
+    LspHover {
+        thread_id: ThreadId,
+        path: String,
+        line: u32,
+        column: u32,
+    },
+}
+
+/// How serious a language-server diagnostic is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+/// A language-server diagnostic (`Response::Diagnostics`). Lines and columns are 0-based;
+/// columns count chars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnostic {
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+    pub severity: Severity,
+    pub message: String,
+    /// The tool that reported it (`rustc`, `clippy`, `ts`).
+    pub source: Option<String>,
+    pub code: Option<String>,
 }
 
 impl Request {
@@ -682,7 +720,9 @@ impl Request {
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
             | Request::ArchiveThread { thread_id, .. }
-            | Request::SettleThread { thread_id, .. } => Some(thread_id),
+            | Request::SettleThread { thread_id, .. }
+            | Request::LspDiagnostics { thread_id, .. }
+            | Request::LspHover { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -746,6 +786,12 @@ pub enum Response {
     Automation(Automation),
     Text(String),
     Folders(FolderList),
+    /// `pending` is true when the language server was still working when the wait ran out, so
+    /// more may follow on the next ask.
+    Diagnostics {
+        diagnostics: Vec<LspDiagnostic>,
+        pending: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

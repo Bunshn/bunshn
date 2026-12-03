@@ -12,7 +12,7 @@ use tern_protocol::{DirEntry, FileText};
 pub const READ_MAX: u64 = 1 << 20;
 
 /// `rel` inside `root` ("" is the root itself), with links resolved and still inside `root`.
-fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     let root = dunce_canon(root).context("workspace is missing")?;
     if rel.trim_matches(['/', '\\']).is_empty() {
         return Ok(root);

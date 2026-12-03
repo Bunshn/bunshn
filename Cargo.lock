@@ -7538,6 +7538,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre-windows",
  "image",
+ "lsp-types",
  "mermaid-rs-renderer",
  "plantuml-core",
  "raw-window-handle",

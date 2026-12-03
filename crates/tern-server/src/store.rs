@@ -659,6 +659,8 @@ impl Store {
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
+            | Request::LspDiagnostics { .. }
+            | Request::LspHover { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. } => Err(bad("request needs the server core")),
         }

@@ -1,17 +1,95 @@
 //! Files tab: the thread's workspace as a lazy tree (one `ListDir` per opened folder), with
 //! uncommitted files marked from git status, and a read-only viewer (gpui-kit `Editor`) that
-//! takes the wide dock while a file is open.
+//! takes the wide dock while a file is open. Supported languages get the server's language
+//! diagnostics (squiggles plus a problems strip) and hover.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::component::{
     Sizable as _, Size,
     button::{Button, ButtonVariants as _},
-    input::{Editor, EditorState},
+    highlighter::{Diagnostic, DiagnosticSeverity},
+    input::{Editor, EditorState, HoverProvider, Position, Rope},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{DirEntry, DirtyStatus, Request, Response, ThreadId};
+use tern_protocol::{DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId};
+
+/// Hover text from the thread's server (`Request::LspHover`).
+struct ServerHover {
+    cmds: async_channel::Sender<crate::net::Cmd>,
+    thread: ThreadId,
+    path: String,
+    /// The file's diagnostics: gpui-kit shows its own popover over these, and a hover popover
+    /// on top of it would overlap, so hover stays quiet inside them.
+    diags: Rc<std::cell::RefCell<Vec<LspDiagnostic>>>,
+}
+
+impl HoverProvider for ServerHover {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+        let s = text.to_string();
+        let mut at = offset.min(s.len());
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        let before = &s[..at];
+        let line = before.matches('\n').count() as u32;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32;
+        let on_diag = self.diags.borrow().iter().any(|d| {
+            (d.line, d.column) <= (line, column) && (line, column) <= (d.end_line, d.end_column)
+        });
+        if on_diag {
+            return Task::ready(Ok(None));
+        }
+        let (reply, rx) = async_channel::bounded(1);
+        let req = Request::LspHover {
+            thread_id: self.thread.clone(),
+            path: self.path.clone(),
+            line,
+            column,
+        };
+        let sent = self.cmds.try_send(crate::net::Cmd { req, reply }).is_ok();
+        cx.background_spawn(async move {
+            if !sent {
+                return Ok(None);
+            }
+            Ok(match rx.recv().await {
+                Ok(Ok(Response::Text(t))) if !t.is_empty() => Some(lsp_types::Hover {
+                    contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                        kind: lsp_types::MarkupKind::Markdown,
+                        value: t,
+                    }),
+                    range: None,
+                }),
+                _ => None,
+            })
+        })
+    }
+}
+
+fn to_editor(d: &LspDiagnostic) -> Diagnostic {
+    let severity = match d.severity {
+        Severity::Error => DiagnosticSeverity::Error,
+        Severity::Warning => DiagnosticSeverity::Warning,
+        Severity::Info => DiagnosticSeverity::Info,
+        Severity::Hint => DiagnosticSeverity::Hint,
+    };
+    let mut out = Diagnostic::new(
+        Position::new(d.line, d.column)..Position::new(d.end_line, d.end_column),
+        d.message.clone(),
+    )
+    .with_severity(severity);
+    out.source = d.source.clone().map(Into::into);
+    out.code = d.code.clone().map(Into::into);
+    out
+}
 
 use crate::TernApp;
 use crate::settings::PanelTab;
@@ -37,6 +115,13 @@ pub(crate) struct Viewing {
     editor: Option<Entity<EditorState>>,
     binary: bool,
     error: Option<String>,
+    /// Language-server diagnostics; `checking` until they arrive.
+    diags: Vec<LspDiagnostic>,
+    checking: bool,
+    /// Why there are none (no language server installed, or it failed).
+    lsp_note: Option<String>,
+    /// `diags`, shared with the hover provider.
+    hover_diags: Rc<std::cell::RefCell<Vec<LspDiagnostic>>>,
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -153,6 +238,10 @@ impl TernApp {
             editor,
             binary: false,
             error: None,
+            diags: Vec::new(),
+            checking: false,
+            lsp_note: None,
+            hover_diags: Rc::default(),
         });
         cx.notify();
         self.request_in(
@@ -163,6 +252,15 @@ impl TernApp {
             window,
             cx,
             move |app, reply, window, cx| {
+                let cmds = app
+                    .route(&Request::LspHover {
+                        thread_id: id.clone(),
+                        path: path.clone(),
+                        line: 0,
+                        column: 0,
+                    })
+                    .cmds
+                    .clone();
                 let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
                     return;
                 };
@@ -189,6 +287,19 @@ impl TernApp {
                                     }));
                                 }
                             }
+                            if let Some(e) = &v.editor {
+                                let hover = Rc::new(ServerHover {
+                                    cmds,
+                                    thread: id.clone(),
+                                    path: path.clone(),
+                                    diags: v.hover_diags.clone(),
+                                });
+                                e.update(cx, |s, cx| {
+                                    s.lsp_mut().hover_provider = Some(hover);
+                                    s.refresh(cx);
+                                });
+                            }
+                            app.check_file(id, path, window, cx);
                         }
                     }
                     Some(Err(e)) => v.error = Some(e),
@@ -197,6 +308,52 @@ impl TernApp {
                 cx.notify();
             },
         );
+    }
+
+    /// Ask the server's language server about the viewed file.
+    fn check_file(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(v) = self.files.view.as_mut() {
+            v.checking = true;
+        }
+        let req = Request::LspDiagnostics {
+            thread_id: id,
+            path: path.clone(),
+        };
+        self.request_in(req, window, cx, move |app, reply, _, cx| {
+            let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
+                return;
+            };
+            v.checking = false;
+            match reply {
+                Some(Ok(Response::Diagnostics { diagnostics, .. })) => {
+                    v.lsp_note = None;
+                    if let Some(e) = &v.editor {
+                        e.update(cx, |s, cx| {
+                            if let Some(set) = s.diagnostics_mut() {
+                                set.clear();
+                                for d in &diagnostics {
+                                    set.push(to_editor(d));
+                                }
+                            }
+                            s.refresh(cx);
+                        });
+                    }
+                    v.hover_diags.borrow_mut().clone_from(&diagnostics);
+                    v.diags = diagnostics;
+                }
+                // Not a language Tern knows: nothing to say.
+                Some(Err(e)) if e.starts_with("no language server for") => {}
+                Some(Err(e)) => v.lsp_note = Some(e),
+                _ => {}
+            }
+            cx.notify();
+        });
     }
 
     /// Uncommitted status of `path` (a file), or of something under it (a folder).
@@ -370,6 +527,7 @@ impl TernApp {
                             .child(size_label(v.size)),
                     )
                 })
+                .child(problems_summary(&pal, v))
             })
             .child(div().flex_1())
             .child(
@@ -424,6 +582,123 @@ impl TernApp {
                 )
             })
             .child(body)
+            .when(!v.diags.is_empty(), |d| {
+                d.child(problems_list(pal, &v.diags))
+            })
             .into_any_element()
     }
+}
+
+fn severity_color(pal: &Palette, s: Severity) -> Hsla {
+    match s {
+        Severity::Error => pal.error_fg,
+        Severity::Warning => pal.warning_fg,
+        Severity::Info | Severity::Hint => pal.info_fg,
+    }
+}
+
+/// "2 errors · 1 warning", "No problems", "Checking…" or why there is no language server.
+fn problems_summary(pal: &Palette, v: &Viewing) -> AnyElement {
+    let label = |text: String, color: Hsla| {
+        div()
+            .flex_none()
+            .text_size(px(crate::theme::text::SM))
+            .text_color(color)
+            .child(text)
+            .into_any_element()
+    };
+    if v.checking {
+        return label("Checking…".into(), pal.muted_fg);
+    }
+    if let Some(note) = &v.lsp_note {
+        return div()
+            .id("lsp-note")
+            .min_w_0()
+            .truncate()
+            .text_size(px(crate::theme::text::SM))
+            .text_color(pal.muted_fg)
+            .child("No language server")
+            .tooltip({
+                let note = note.clone();
+                move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(note.clone()).build(window, cx)
+                }
+            })
+            .into_any_element();
+    }
+    let count = |s: Severity| v.diags.iter().filter(|d| d.severity == s).count();
+    let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
+    let others = v.diags.len() - errors - warnings;
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    let mut parts = Vec::new();
+    if errors > 0 {
+        parts.push(plural(errors, "error"));
+    }
+    if warnings > 0 {
+        parts.push(plural(warnings, "warning"));
+    }
+    if others > 0 {
+        parts.push(plural(others, "note"));
+    }
+    match (parts.is_empty(), v.editor.is_some() && v.diags.is_empty()) {
+        (true, true) if !v.binary => label("No problems".into(), pal.success_fg),
+        (true, _) => div().into_any_element(),
+        (false, _) => {
+            let color = if errors > 0 {
+                pal.error_fg
+            } else {
+                pal.warning_fg
+            };
+            label(parts.join(" · "), color)
+        }
+    }
+}
+
+/// The file's diagnostics under the editor, most severe first.
+fn problems_list(pal: &Palette, diags: &[LspDiagnostic]) -> AnyElement {
+    let mut sorted: Vec<&LspDiagnostic> = diags.iter().collect();
+    sorted.sort_by_key(|d| (d.severity as u8, d.line, d.column));
+    div()
+        .id("problems")
+        .flex_none()
+        .max_h(px(140.))
+        .overflow_y_scroll()
+        .border_t_1()
+        .border_color(pal.border)
+        .py_1()
+        .children(sorted.into_iter().map(|d| {
+            div()
+                .flex()
+                .gap_2()
+                .px_3()
+                .py(px(2.))
+                .text_size(px(crate::theme::text::SM))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .font_family(crate::theme::mono())
+                        .text_color(pal.muted_fg)
+                        .child(format!("{}:{}", d.line + 1, d.column + 1)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .mt(px(5.))
+                        .rounded_full()
+                        .bg(severity_color(pal, d.severity)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(pal.foreground)
+                        .child(match &d.source {
+                            Some(s) => format!("{}  ({s})", d.message),
+                            None => d.message.clone(),
+                        }),
+                )
+        }))
+        .into_any_element()
 }

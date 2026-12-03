@@ -27,6 +27,11 @@ Agents control other threads through an MCP server Tern gives every harness.
 | `interrupt_thread` | Stops the thread's current turn |
 | `wait_thread` | Returns when the thread is idle with nothing queued, or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
+| `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
+| `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
+| `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
+
+Language servers (`lsp.rs`): one per (workspace, language), started on first use, shut down after 10 min idle, at most 4 at once. rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd from `PATH`; `TERN_LSP_<LANG>` overrides one (`TERN_LSP_RUST`), `Config.lsp_bin` all (tests use `fake-lsp`). The MCP instructions tell agents to check changed files with `lsp_diagnostics`. Real smoke: `-- --ignored real_gopls`.
 
 Approvals follow the thread's permission mode. Claude runs the read-only tools without asking.
 
