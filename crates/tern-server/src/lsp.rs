@@ -586,10 +586,16 @@ impl Client {
 
 // ---- the set of servers ------------------------------------------------------------------
 
+/// A server per (normalised workspace root, language key).
+type Key = (String, &'static str);
+
 pub struct Lsps {
     /// One executable for every language (tests); otherwise `TERN_LSP_<KEY>`, then `PATH`.
     bin: Option<OsString>,
-    clients: tokio::sync::Mutex<HashMap<(String, &'static str), Arc<Client>>>,
+    clients: tokio::sync::Mutex<HashMap<Key, Arc<Client>>>,
+    /// One gate per server key, held while it starts (up to a minute), so a slow start blocks
+    /// only callers of that server, not every language server call.
+    gates: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct Diagnostics {
@@ -602,6 +608,7 @@ impl Lsps {
         Arc::new(Self {
             bin,
             clients: tokio::sync::Mutex::default(),
+            gates: Mutex::default(),
         })
     }
 
@@ -642,11 +649,24 @@ impl Lsps {
             )
         })?;
         let key = (norm(&root), lang.key);
-        let mut clients = self.clients.lock().await;
-        if let Some(c) = clients.get(&key).filter(|c| !c.proc.is_closed()) {
+        let gate = lock(&self.gates).entry(key.clone()).or_default().clone();
+        let _starting = gate.lock().await;
+        if let Some(c) = self
+            .clients
+            .lock()
+            .await
+            .get(&key)
+            .filter(|c| !c.proc.is_closed())
+        {
             *lock(&c.last_used) = Instant::now();
             return Ok((c.clone(), abs));
         }
+        let bin = self.bin.clone().unwrap_or_else(|| {
+            let var = format!("TERN_LSP_{}", lang.key.to_ascii_uppercase());
+            crate::acp_adapter::resolve_bin(&var, lang.names)
+        });
+        let c = Client::start(bin, lang, &root).await?;
+        let mut clients = self.clients.lock().await;
         if clients.len() >= MAX_SERVERS
             && let Some(k) = clients
                 .iter()
@@ -656,11 +676,6 @@ impl Lsps {
         {
             c.shutdown();
         }
-        let bin = self.bin.clone().unwrap_or_else(|| {
-            let var = format!("TERN_LSP_{}", lang.key.to_ascii_uppercase());
-            crate::acp_adapter::resolve_bin(&var, lang.names)
-        });
-        let c = Client::start(bin, lang, &root).await?;
         clients.insert(key, c.clone());
         Ok((c, abs))
     }
