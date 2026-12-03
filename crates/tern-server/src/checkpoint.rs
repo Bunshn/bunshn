@@ -721,7 +721,7 @@ fn finish_turn(
     store: &Arc<Mutex<Store>>,
     thread_id: &ThreadId,
     status: Option<ThreadStatus>,
-    mut tail: Vec<Event>,
+    tail: Vec<Event>,
 ) {
     let Some(Event::TurnCompleted {
         turn_id, ok, usage, ..
@@ -762,26 +762,17 @@ fn finish_turn(
         }
     }
     let mut s = lock(store);
-    match s.finish_turn(
+    if let Err(e) = s.finish_turn(
         thread_id,
         &turn_id,
         ok,
         after.as_deref(),
         stats,
         usage.as_ref(),
+        status,
+        tail,
     ) {
-        Ok(Some(turn)) => tail.insert(
-            1,
-            Event::TurnCheckpointed {
-                thread_id: thread_id.clone(),
-                turn,
-            },
-        ),
-        Ok(None) => {}
-        Err(e) => eprintln!("checkpoint: recording turn: {}", e.message),
-    }
-    if let Err(e) = s.emit(thread_id, status, tail) {
-        eprintln!("checkpoint: failed to record events: {}", e.message);
+        eprintln!("checkpoint: recording turn: {}", e.message);
     }
     s.report_to_parent(thread_id, ok);
     drop(s);
