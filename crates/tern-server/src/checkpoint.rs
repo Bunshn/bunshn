@@ -657,7 +657,11 @@ pub fn revert_file(
 ) -> Result<Response, ProtoError> {
     let r = range(store, thread_id, scope)?;
     let clean = clean_path(path).map_err(|e| bad(e.to_string()))?;
-    cp.revert_file(&r.target, &r.from, &clean).map_err(proto)?;
+    // Not under a running agent, which could be editing the same file.
+    lock(store).hold(thread_id)?;
+    let reverted = cp.revert_file(&r.target, &r.from, &clean).map_err(proto);
+    lock(store).release(thread_id);
+    reverted?;
     lock(store).emit(
         thread_id,
         None,
