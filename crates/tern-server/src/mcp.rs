@@ -27,12 +27,17 @@ use crate::{Core, store::lock};
 /// The name harnesses list the tools under (`mcp__tern__spawn_thread` in Claude Code).
 pub const NAME: &str = "tern";
 /// Tools that only read; Claude Code runs these without asking.
-pub const READ_TOOLS: [&str; 5] = [
+pub const READ_TOOLS: [&str; 10] = [
     "list_threads",
     "list_projects",
     "read_thread",
     "wait_thread",
     "list_automations",
+    "lsp_diagnostics",
+    "lsp_hover",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_symbols",
 ];
 
 /// The Tern tool behind a harness's tool name: `mcp__tern__x` (Claude), `tern_x` (OpenCode),
@@ -285,7 +290,10 @@ const INSTRUCTIONS: &str = "Tern threads are conversations with coding agents. T
 you start child threads, give them work, wait for their results and read them, and set up \
 automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
 wait_thread to block until it finishes. What you may reach is limited by your thread's access \
-level. With All access (the orchestrator) list_projects shows every project, and spawn_thread \nwith a project starts the child in that project.";
+level. With All access (the orchestrator) list_projects shows every project, and spawn_thread \nwith a project starts the child in that project. The lsp_* tools ask the project's language \
+server about your own working directory: after editing code, call lsp_diagnostics on each file \
+you changed and fix what it reports; use lsp_hover, lsp_definition, lsp_references and \
+lsp_symbols to understand code instead of guessing.";
 
 // ---- tools -----------------------------------------------------------------------------------
 
@@ -398,12 +406,163 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
         }),
     ];
+    out.extend(lsp_tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
         }
     });
     out
+}
+
+/// Language-server tools: they read the caller's own workspace, whatever its access level.
+fn lsp_tools() -> Vec<Value> {
+    let path =
+        json!({"type": "string", "description": "File path relative to your working directory."});
+    let line = json!({"type": "integer", "description": "1-based line."});
+    let column = json!({"type": "integer", "description": "1-based column (characters)."});
+    let at = json!({"type": "object", "properties": {"path": path, "line": line, "column": column}, "required": ["path", "line", "column"]});
+    let ro = json!({"readOnlyHint": true});
+    vec![
+        json!({
+            "name": "lsp_diagnostics",
+            "description": "Errors and warnings from the project's language server (rust-analyzer incl. cargo check, typescript-language-server, pyright, gopls or clangd) for a file, read fresh from disk. Call it after editing a file to catch mistakes before building or finishing. Without a path: every problem already reported in files checked so far.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": path,
+                "wait_seconds": {"type": "integer", "description": "How long to wait for the server to finish checking (default 30, max 120)."},
+            }},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "lsp_hover",
+            "description": "Type, signature and docs of the symbol at a position, from the language server.",
+            "inputSchema": at,
+            "annotations": ro,
+        }),
+        json!({
+            "name": "lsp_definition",
+            "description": "Where the symbol at a position is defined (path:line:column and the line's text).",
+            "inputSchema": at,
+            "annotations": ro,
+        }),
+        json!({
+            "name": "lsp_references",
+            "description": "Every reference to the symbol at a position, across the project.",
+            "inputSchema": at,
+            "annotations": ro,
+        }),
+        json!({
+            "name": "lsp_symbols",
+            "description": "With path: the outline of a file (functions, types, fields; nested). With query: matching symbols across the project (a path then picks the language).",
+            "inputSchema": {"type": "object", "properties": {"path": path, "query": {"type": "string"}}},
+            "annotations": ro,
+        }),
+    ]
+}
+
+fn severity_str(s: tern_protocol::Severity) -> &'static str {
+    match s {
+        tern_protocol::Severity::Error => "error",
+        tern_protocol::Severity::Warning => "warning",
+        tern_protocol::Severity::Info => "info",
+        tern_protocol::Severity::Hint => "hint",
+    }
+}
+
+fn diag_json(path: &str, d: &tern_protocol::LspDiagnostic) -> Value {
+    json!({
+        "at": format!("{path}:{}:{}", d.line + 1, d.column + 1),
+        "severity": severity_str(d.severity),
+        "message": d.message,
+        "source": d.source,
+        "code": d.code,
+    })
+}
+
+fn loc_json(l: &crate::lsp::Location) -> Value {
+    json!({"at": format!("{}:{}:{}", l.path, l.line + 1, l.column + 1), "text": l.text})
+}
+
+/// 1-based `line` and `column` from the arguments, as 0-based.
+fn arg_pos(args: &Value) -> Result<(u32, u32), String> {
+    let get = |k: &str| {
+        args[k]
+            .as_u64()
+            .filter(|v| *v >= 1)
+            .map(|v| v as u32 - 1)
+            .ok_or_else(|| format!("missing {k} (1-based)"))
+    };
+    Ok((get("line")?, get("column")?))
+}
+
+async fn call_lsp(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
+    let root = PathBuf::from(lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd);
+    let lsp = &core.lsp;
+    let path = args["path"].as_str().filter(|p| !p.trim().is_empty());
+    match name {
+        "lsp_diagnostics" => {
+            let Some(path) = path else {
+                let all = lsp.all_diagnostics(&root).await;
+                let list: Vec<Value> = all
+                    .iter()
+                    .flat_map(|(p, ds)| ds.iter().map(move |d| diag_json(p, d)))
+                    .take(300)
+                    .collect();
+                return Ok(
+                    json!({"diagnostics": list, "note": "only files checked so far; pass a path to check one"}),
+                );
+            };
+            let wait = args["wait_seconds"].as_u64().unwrap_or(30).min(120);
+            let d = lsp
+                .diagnostics(&root, path, Duration::from_secs(wait))
+                .await?;
+            let list: Vec<Value> = d.list.iter().map(|x| diag_json(path, x)).collect();
+            Ok(json!({
+                "path": path,
+                "diagnostics": list,
+                "still_checking": d.pending,
+            }))
+        }
+        "lsp_hover" => {
+            let (l, c) = arg_pos(args)?;
+            let text = lsp.hover(&root, arg_str(args, "path")?, l, c).await?;
+            Ok(json!({"hover": text}))
+        }
+        "lsp_definition" | "lsp_references" => {
+            let (l, c) = arg_pos(args)?;
+            let p = arg_str(args, "path")?;
+            let locs = if name == "lsp_definition" {
+                lsp.definition(&root, p, l, c).await?
+            } else {
+                lsp.references(&root, p, l, c).await?
+            };
+            let list: Vec<Value> = locs.iter().take(200).map(loc_json).collect();
+            Ok(json!({"count": locs.len(), "locations": list}))
+        }
+        "lsp_symbols" => {
+            let query = args["query"].as_str().filter(|q| !q.trim().is_empty());
+            let syms = match (query, path) {
+                (Some(q), p) => lsp.workspace_symbols(&root, p, q).await?,
+                (None, Some(p)) => lsp.document_symbols(&root, p).await?,
+                (None, None) => return Err("pass a path or a query".into()),
+            };
+            let list: Vec<Value> = syms
+                .iter()
+                .take(300)
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "kind": s.kind,
+                        "at": format!("{}:{}", s.path, s.line + 1),
+                        "depth": s.depth,
+                        "detail": s.detail,
+                    })
+                })
+                .collect();
+            Ok(json!({"count": syms.len(), "symbols": list}))
+        }
+        other => Err(format!("unknown tool {other}")),
+    }
 }
 
 type ToolResult = Result<Value, String>;
@@ -527,6 +686,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     let scope = Scope::load(core, caller)?;
     if scope.access == AgentAccess::Off {
         return Err("Tern tools are off for this thread".into());
+    }
+    if name.starts_with("lsp_") {
+        return call_lsp(core, caller, name, args).await;
     }
     match name {
         "list_threads" => {

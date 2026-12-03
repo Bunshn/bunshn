@@ -25,6 +25,7 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     })
     .await
     .unwrap()
@@ -1254,6 +1255,7 @@ async fn opencode_failures_complete_the_turn() {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     })
     .await
     .unwrap();
@@ -1536,6 +1538,7 @@ async fn codex_interrupt_failures_and_resume() {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     })
     .await
     .unwrap();
@@ -1730,6 +1733,7 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     };
     let server = Server::start(real(&data)).await.unwrap();
     let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
@@ -1799,6 +1803,7 @@ async fn real_opencode_smoke() {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     };
     let server = Server::start(real(&data)).await.unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
@@ -2288,6 +2293,7 @@ async fn start_offline(data: &Path) -> Server {
         gh_bin: Some(data.join("no-such-gh")),
         github_api: Some(String::new()),
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     })
     .await
     .unwrap()
@@ -3533,6 +3539,7 @@ async fn real_agent_tools(provider: Provider, model: &str) {
         gh_bin: None,
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
     })
     .await
     .unwrap();
@@ -3607,5 +3614,199 @@ async fn real_agent_tools(provider: Provider, model: &str) {
         reply.as_deref().is_some_and(|t| t.contains("banana")),
         "{reply:?}"
     );
+    server.shutdown().await;
+}
+
+// ---- Language servers (`lsp.rs`, MCP `lsp_*`, `Request::LspDiagnostics`/`LspHover`) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_tools_answer_from_the_workspace_language_server() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let main = dir.join("src").join("main.rs");
+    std::fs::write(&main, "fn helper() {}\nfn main() {\n    helper();\n}\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+    let tools = mcp.rpc("tools/list", json!({})).await.to_string();
+    for t in [
+        "lsp_diagnostics",
+        "lsp_hover",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_symbols",
+    ] {
+        assert!(tools.contains(t), "{t} missing");
+    }
+
+    let d = mcp
+        .tool("lsp_diagnostics", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(d["diagnostics"], json!([]), "{d}");
+    assert_eq!(d["still_checking"], false);
+
+    // The agent edits the file on disk; the next ask re-reads it. The emoji is two UTF-16 units.
+    std::fs::write(
+        &main,
+        "fn helper() {}\nfn main() {\n    let s = \"😀\"; ERROR\n    helper();\n}\n",
+    )
+    .unwrap();
+    let d = mcp
+        .tool("lsp_diagnostics", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    let first = &d["diagnostics"][0];
+    assert_eq!(first["at"], "src/main.rs:3:18", "{d}");
+    assert_eq!(first["severity"], "error");
+    assert_eq!(first["source"], "fake");
+    assert_eq!(first["code"], "7");
+    let all = mcp.tool("lsp_diagnostics", json!({})).await.unwrap();
+    assert_eq!(all["diagnostics"].as_array().unwrap().len(), 1, "{all}");
+
+    let at = json!({"path": "src/main.rs", "line": 4, "column": 6});
+    let h = mcp.tool("lsp_hover", at.clone()).await.unwrap();
+    assert_eq!(h["hover"], "hover helper");
+    let def = mcp.tool("lsp_definition", at.clone()).await.unwrap();
+    assert_eq!(def["locations"][0]["at"], "src/main.rs:1:4", "{def}");
+    assert_eq!(def["locations"][0]["text"], "fn helper() {}");
+    let refs = mcp.tool("lsp_references", at).await.unwrap();
+    assert_eq!(refs["count"], 2, "{refs}");
+    let outline = mcp
+        .tool("lsp_symbols", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    let names: Vec<_> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["helper", "main"]);
+    assert_eq!(outline["symbols"][0]["kind"], "function");
+    let found = mcp
+        .tool("lsp_symbols", json!({"query": "help"}))
+        .await
+        .unwrap();
+    assert_eq!(found["symbols"][0]["at"], "src/main.rs:1", "{found}");
+
+    std::fs::write(dir.join("notes.txt"), "x").unwrap();
+    let err = mcp
+        .tool("lsp_diagnostics", json!({"path": "notes.txt"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no language server"), "{err}");
+    let err = mcp
+        .tool(
+            "lsp_hover",
+            json!({"path": "../x.rs", "line": 1, "column": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.is_empty());
+
+    // The desktop's requests: 0-based positions.
+    match rig
+        .call(Request::LspDiagnostics {
+            thread_id: rig.thread.clone(),
+            path: "src/main.rs".into(),
+        })
+        .await
+    {
+        Response::Diagnostics {
+            diagnostics,
+            pending,
+        } => {
+            assert!(!pending);
+            assert_eq!(
+                (
+                    diagnostics[0].line,
+                    diagnostics[0].column,
+                    diagnostics[0].end_column
+                ),
+                (2, 17, 22)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let hover = rig
+        .call(Request::LspHover {
+            thread_id: rig.thread.clone(),
+            path: "src/main.rs".into(),
+            line: 3,
+            column: 5,
+        })
+        .await;
+    assert_eq!(hover, Response::Text("hover helper".into()));
+    server.shutdown().await;
+}
+
+/// Real language server: `gopls` on `PATH` (or `TERN_LSP_GO`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs gopls"]
+async fn real_gopls() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        dir.join("main.go"),
+        "package main\n\nfunc add(a, b int) int { return a + b }\n\nfunc main() {\n\tvar s string = add(1, 2)\n\t_ = s\n}\n",
+    )
+    .unwrap();
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
+        opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: None,
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+    let d = mcp
+        .tool(
+            "lsp_diagnostics",
+            json!({"path": "main.go", "wait_seconds": 60}),
+        )
+        .await
+        .unwrap();
+    eprintln!("{d:#}");
+    assert!(
+        d["diagnostics"][0]["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("main.go:6:"),
+        "{d}"
+    );
+    let h = mcp
+        .tool(
+            "lsp_hover",
+            json!({"path": "main.go", "line": 6, "column": 17}),
+        )
+        .await
+        .unwrap();
+    eprintln!("{h:#}");
+    assert!(h["hover"].as_str().unwrap().contains("func add"), "{h}");
+    let def = mcp
+        .tool(
+            "lsp_definition",
+            json!({"path": "main.go", "line": 6, "column": 17}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(def["locations"][0]["at"], "main.go:3:6", "{def}");
     server.shutdown().await;
 }

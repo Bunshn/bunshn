@@ -51,6 +51,7 @@ async fn main() -> Result<()> {
         gh_bin: None,
         github_api: None,
         mcp_bin: None,
+        lsp_bin: None,
     };
     if stdio {
         return tern_server::stdio::run(config).await;

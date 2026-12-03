@@ -13,6 +13,8 @@ futures-lite = "2.6.1"
 # syntect: highlighting for chat code blocks and the Files viewer (~200 languages, regex-based;
 # far lighter than the tree-sitter set).
 gpui-kit = { version = "0.12.0", features = ["syntect"] }
+# The editor's hover provider speaks lsp-types (already built for gpui-kit).
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 smol = "2.0.2"
 tern-client = { version = "0.1.0", path = "../tern-client", features = ["smol"] }
 tern-protocol = { version = "0.1.0", path = "../tern-protocol" }
