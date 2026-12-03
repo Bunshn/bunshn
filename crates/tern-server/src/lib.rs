@@ -461,6 +461,7 @@ impl Core {
                 res
             }
             other => {
+                let archiving = matches!(other, Request::ArchiveThread { archived: true, .. });
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
@@ -475,8 +476,22 @@ impl Core {
                     }
                     _ => {}
                 }
+                if archiving && res.is_ok() {
+                    self.end_archived_sessions().await;
+                }
                 res
             }
+        }
+    }
+
+    /// Stop the agent processes of archived threads: each one holds hundreds of MB.
+    async fn end_archived_sessions(&self) {
+        let threads = lock(&self.store).threads().unwrap_or_default();
+        for t in threads.iter().filter(|t| t.archived) {
+            self.claude.end_session(&t.id).await;
+            self.opencode.end_session(&t.id).await;
+            self.codex.end_session(&t.id).await;
+            self.grok.end_session(&t.id).await;
         }
     }
 }
