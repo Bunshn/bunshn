@@ -211,6 +211,31 @@ pub struct DirEntry {
     pub size: u64,
 }
 
+/// A folder listing for the project picker (`Response::Folders`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderList {
+    /// Absolute path of the listed folder.
+    pub path: String,
+    pub parent: Option<String>,
+    /// Subfolders by name, hidden and system ones left out.
+    pub folders: Vec<FolderEntry>,
+    /// Home, Desktop, Documents, Downloads and the drives (or `/`), where they exist.
+    pub places: Vec<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub name: String,
+    /// Holds a `.git`: probably a project.
+    pub git: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub name: String,
+    pub path: String,
+}
+
 /// A file read for viewing (`Response::File`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileText {
@@ -575,6 +600,11 @@ pub enum Request {
         instruction: String,
         text: String,
     },
+    /// Folders on the server's machine, for picking a project folder. `None` starts in the home
+    /// folder. Responds `Folders`.
+    BrowseFolders {
+        path: Option<String>,
+    },
 }
 
 impl Request {
@@ -622,7 +652,8 @@ impl Request {
             | Request::SaveAutomation(_)
             | Request::DeleteAutomation { .. }
             | Request::RunAutomation { .. }
-            | Request::PolishText { .. } => None,
+            | Request::PolishText { .. }
+            | Request::BrowseFolders { .. } => None,
         }
     }
 }
@@ -671,6 +702,7 @@ pub enum Response {
     Mcp(String),
     Automation(Automation),
     Text(String),
+    Folders(FolderList),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

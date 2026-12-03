@@ -123,7 +123,7 @@ pub enum GitCmd {
 }
 
 /// Send `req` from a dialog view; `done` runs on that view with the reply.
-fn ask<V: 'static>(
+pub(crate) fn ask<V: 'static>(
     app: &WeakEntity<TernApp>,
     req: Request,
     window: &mut Window,

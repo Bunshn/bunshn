@@ -7,6 +7,7 @@ mod checkpoint;
 mod claude;
 mod codex;
 mod files;
+mod folders;
 mod git;
 mod grok;
 mod harness;
@@ -224,6 +225,16 @@ impl Core {
                 Ok(Response::Models { models, current })
             }
             Request::ListHarnesses => Ok(Response::Harnesses(harness::list(&self.bins).await)),
+            Request::BrowseFolders { path } => {
+                tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
+                    .await
+                    .map_err(|e| internal_err(e.into()))?
+                    .map(Response::Folders)
+                    .map_err(|e| ProtoError {
+                        code: tern_protocol::ErrorCode::BadRequest,
+                        message: format!("{e:#}"),
+                    })
+            }
             Request::PolishText {
                 provider,
                 model,
