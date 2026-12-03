@@ -289,6 +289,23 @@ pub struct ModelInfo {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandKind {
+    Command,
+    Skill,
+    Agent,
+}
+
+/// Something the composer can complete (see `Request::ListCommands`). `text` is what goes into
+/// the prompt, sigil included (`/review`, `$pdf`, `@agent-explore`); the server reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: CommandKind,
+    pub text: String,
+}
+
 /// An agent a harness offers for a thread (see `Request::ListAgents`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
@@ -693,6 +710,12 @@ pub enum Request {
     HarnessDefault {
         provider: Provider,
     },
+    /// The slash commands, skills and agents `provider` offers in the project, for the
+    /// composer's `/`, `$` and `@` completions. Responds `Commands`.
+    ListCommands {
+        project_id: ProjectId,
+        provider: Provider,
+    },
 }
 
 /// A definition found by tree-sitter (`Response::Symbols`, `CodeFile`). Lines are 0-based.
@@ -804,7 +827,8 @@ impl Request {
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
-            | Request::HarnessDefault { .. } => None,
+            | Request::HarnessDefault { .. }
+            | Request::ListCommands { .. } => None,
         }
     }
 }
@@ -867,6 +891,7 @@ pub enum Response {
         model: Option<ModelInfo>,
         effort: Option<String>,
     },
+    Commands(Vec<CommandInfo>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

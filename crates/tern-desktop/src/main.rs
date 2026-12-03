@@ -7,6 +7,7 @@ mod cards;
 mod children;
 mod chrome;
 mod codemap;
+mod complete;
 mod composer;
 mod context;
 mod diagram;
@@ -121,6 +122,12 @@ struct TernApp {
     /// Models per thread from `ListModels`.
     models: HashMap<ThreadId, composer::Models>,
     models_loading: Option<ThreadId>,
+    /// Composer completions per project and harness (`ListCommands`).
+    cmds: HashMap<(ProjectId, &'static str), Vec<tern_protocol::CommandInfo>>,
+    cmds_loading: HashSet<(ProjectId, &'static str)>,
+    /// The `/`, `$` or `@` word being completed in the composer.
+    complete: Option<complete::Complete>,
+    complete_scroll: ScrollHandle,
     draft: Option<Draft>,
     last_provider: Provider,
     last_model: Option<String>,
@@ -228,10 +235,13 @@ impl TernApp {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Ask anything, @ to mention files, / for commands")
+                .placeholder("Ask anything, / for commands, @ for agents, $ for skills")
                 .submit_on_enter(true)
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::Change = ev {
+                this.complete_typed(cx);
+            }
             if let InputEvent::PressEnter { shift: false, .. } = ev {
                 // Enter allows the pending approval when there is nothing typed.
                 let pending = this.tl.pending_approval().map(|a| a.id.clone());
@@ -435,6 +445,10 @@ impl TernApp {
             agents_loading: None,
             models: HashMap::new(),
             models_loading: None,
+            cmds: HashMap::new(),
+            cmds_loading: HashSet::new(),
+            complete: None,
+            complete_scroll: ScrollHandle::new(),
             mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
@@ -737,6 +751,8 @@ impl TernApp {
         });
         self.sync_models(window, cx);
         self.sync_agents(window, cx);
+        // Warm the composer completions before the first `/`, `@` or `$`.
+        self.fetch_commands(false, cx);
         let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));

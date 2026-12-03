@@ -188,8 +188,80 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
     c
 }
 
+/// Where and what to post for a prompt: `/name rest` naming a known command runs it, and
+/// `@subagent` and `$skill` mentions go along as attachments, as the TUI sends them.
+async fn prompt_body(s: &Session, sid: &str, text: String) -> (String, Value) {
+    let list = async |path: &str, key: &str| -> Vec<String> {
+        let v = s.call("GET", path, None).await.unwrap_or_default();
+        v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x[key].as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut path = format!("/api/session/{sid}/prompt");
+    let mut body = json!({});
+    let mut text = text;
+    if let Some(rest) = text.strip_prefix('/') {
+        let name = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if !name.is_empty() && list("/api/command", "name").await.contains(&name) {
+            path = format!("/api/session/{sid}/command");
+            body["name"] = json!(name);
+            text = rest[name.len()..].trim_start().to_owned();
+        }
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let attach = |sigil: char, known: &[String], key: &str| -> Vec<Value> {
+        crate::commands::mentions(&text, sigil)
+            .into_iter()
+            .filter(|(_, _, n)| known.contains(n))
+            .map(|(start, end, n)| {
+                let t: String = chars[start..end].iter().collect();
+                json!({key: n, "mention": {"start": start, "end": end, "text": t}})
+            })
+            .collect()
+    };
+    let subs: Vec<String> = s
+        .state()
+        .agents
+        .iter()
+        .filter(|a| a.subagent)
+        .map(|a| a.id.clone())
+        .collect();
+    let agents = attach('@', &subs, "name");
+    if !agents.is_empty() {
+        body["agents"] = json!(agents);
+    }
+    if text.contains('$') {
+        let skills = attach('$', &list("/api/skill", "id").await, "id");
+        if !skills.is_empty() {
+            body["skills"] = json!(skills);
+        }
+    }
+    body["text"] = json!(text);
+    (path, body)
+}
+
+/// `GET /api/plugin` lists every plugin and none is still loading.
+pub(crate) fn plugins_settled(v: &Value) -> bool {
+    v["data"].as_array().is_some_and(|l| {
+        !l.is_empty()
+            && l.iter().all(|p| {
+                !matches!(
+                    p["state"]["status"].as_str(),
+                    Some("loading" | "pending" | "installing" | "starting")
+                )
+            })
+    })
+}
+
 /// `GET /api/agent` items: visible primary agents first, then subagents.
-fn parse_agents(v: &Value) -> Vec<AgentInfo> {
+pub(crate) fn parse_agents(v: &Value) -> Vec<AgentInfo> {
     let mut list: Vec<AgentInfo> = v["data"]
         .as_array()
         .into_iter()
@@ -526,20 +598,9 @@ impl OpenCodeHttp {
     /// plugin agents can replace the built-in ones (`build`), so this waits until the plugin
     /// list is filled and none is still loading.
     async fn fetch_agents(&self, s: &Session) -> Vec<AgentInfo> {
-        let settled = |v: &Value| {
-            v["data"].as_array().is_some_and(|l| {
-                !l.is_empty()
-                    && l.iter().all(|p| {
-                        !matches!(
-                            p["state"]["status"].as_str(),
-                            Some("loading" | "pending" | "installing" | "starting")
-                        )
-                    })
-            })
-        };
         for _ in 0..100 {
             match s.call("GET", "/api/plugin", None).await {
-                Ok(v) if settled(&v) => break,
+                Ok(v) if plugins_settled(&v) => break,
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!("{NAME}: listing plugins: {e:#}");
@@ -641,19 +702,12 @@ impl OpenCodeHttp {
         };
         // A picked subagent gets each prompt through an agent mention, as `@name` does in the
         // TUI; the primary agent hands the work to it.
-        let mut body = json!({"text": text});
-        if let Some(sub) = subagent {
-            let mention = format!("@{sub}");
-            let end = mention.chars().count();
-            body = json!({
-                "text": format!("{mention} {text}"),
-                "agents": [{"name": sub, "mention": {"start": 0, "end": end, "text": mention}}],
-            });
-        }
-        if let Err(e) = s
-            .call("POST", &format!("/api/session/{sid}/prompt"), Some(&body))
-            .await
-        {
+        let text = match subagent {
+            Some(sub) => format!("@{sub} {text}"),
+            None => text,
+        };
+        let (path, body) = prompt_body(&s, &sid, text).await;
+        if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
             self.fail_turn(&thread_id, turn_id, format!("{e:#}"));
         }

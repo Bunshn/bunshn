@@ -682,6 +682,7 @@ impl Store {
             | Request::CloseTerminal { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
+            | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
