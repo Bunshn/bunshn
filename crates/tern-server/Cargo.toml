@@ -1,6 +1,6 @@
 [package]
 name = "tern-server"
-version = "0.1.11"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
@@ -11,8 +11,8 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0.154"
-tern-client = { version = "0.1.0", path = "../tern-client", features = ["tokio"] }
-tern-protocol = { version = "0.1.0", path = "../tern-protocol" }
+tern-client = { path = "../tern-client", features = ["tokio"] }
+tern-protocol = { path = "../tern-protocol" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
 portable-pty = "0.9.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -29,6 +29,7 @@ cargo run -p tern-desktop    # reads pairing.json from the same data dir
 cargo test --workspace       # includes the QUIC integration test in tern-server
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
+pwsh scripts/release.ps1 minor   # semver release: bump, build, zip, commit, tag (docs/RELEASING.md)
 ```
 
 ## Rules
