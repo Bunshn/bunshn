@@ -632,6 +632,11 @@ fn internal_err(e: anyhow::Error) -> ProtoError {
     }
 }
 
+/// Compare secrets in time that does not depend on where they first differ.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
 async fn serve_connection(
     incoming: quinn::Incoming,
     core: Arc<Core>,
@@ -652,7 +657,7 @@ async fn serve_connection(
             return Ok(());
         }
     };
-    if client_token != *token {
+    if !same_secret(&client_token, &token) {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     }
