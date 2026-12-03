@@ -2,7 +2,6 @@
 //! (Inbox, Projects, Environment, None). Layout numbers follow `docs/design/main-window.js`.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _, Size,
@@ -121,11 +120,7 @@ fn rank(s: ThreadStatus) -> u8 {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+use crate::timeline::now_ms;
 
 pub fn rel_time(ms: i64) -> String {
     let s = ((now_ms() - ms) / 1000).max(0);

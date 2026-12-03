@@ -29,11 +29,7 @@ struct TurnCalls {
     calls: Vec<Call>,
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+use crate::timeline::now_ms;
 
 fn turns_of(items: &[Item]) -> Vec<TurnCalls> {
     let now = now_ms();
