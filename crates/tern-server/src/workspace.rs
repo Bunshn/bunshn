@@ -197,17 +197,22 @@ impl Core {
                 force,
             } => {
                 let id = thread_id.clone();
-                self.blocking_ok(move |store| check_removable(store, &id, force))
-                    .await?;
+                self.blocking_ok(move |store| {
+                    check_removable(store, &id, force)?;
+                    lock(store).hold(&id)
+                })
+                .await?;
                 // The agent may hold the directory open (and Windows will not delete it).
                 self.claude.end_session(&thread_id).await;
                 self.opencode.end_session(&thread_id).await;
                 self.codex.end_session(&thread_id).await;
                 self.grok.end_session(&thread_id).await;
-                self.blocking_ok(move |store| {
-                    remove_worktree(store, &thread_id, delete_branch, force)
-                })
-                .await
+                let id = thread_id.clone();
+                let res = self
+                    .blocking_ok(move |store| remove_worktree(store, &id, delete_branch, force))
+                    .await;
+                lock(&self.store).release(&thread_id);
+                res
             }
             Request::GenerateCommitMessage { thread_id } => {
                 let claude = self.claude_bin.clone();
