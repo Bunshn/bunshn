@@ -614,10 +614,17 @@ impl TernApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    // A title strip to drag the window by (the caption buttons sit on its right).
-                    .child(crate::chrome::drag_region(
-                        div().flex_none().w_full().h(px(36.)),
-                    ))
+                    // A title strip to drag the window by. It stops short of the caption
+                    // buttons: on Windows a drag area under them turns their clicks into
+                    // title-bar clicks (#2).
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h(px(36.))
+                            .child(crate::chrome::drag_region(div().flex_1().h_full()))
+                            .child(div().flex_none().w(px(crate::chrome::reserved_right()))),
+                    )
                     .child(
                         div()
                             .id("settings-scroll")

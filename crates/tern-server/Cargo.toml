@@ -29,6 +29,11 @@ tree-sitter-c = "0.24.1"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-java = "0.23.5"
 
+# Windows: re-read PATH from the registry at start (main.rs `win_path`). Already in the tree via
+# the desktop, so no extra build or memory cost.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
+
 # Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.
 [[bin]]
 name = "fake-claude"

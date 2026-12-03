@@ -13,8 +13,16 @@ usage: tern-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
   --owned    exit when stdin closes (the desktop that started it has quit)
   pair       print what a desktop on another machine needs to pair with this server";
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    win_path::refresh();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut data_dir =
         tern_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
     let mut addr: SocketAddr = tern_protocol::DEFAULT_ADDR.parse()?;
@@ -103,4 +111,115 @@ fn print_pairing(data_dir: &std::path::Path) -> Result<()> {
     println!("The desktop shows the certificate it sees; check it matches before pairing.");
     println!("To accept other machines, run the server with --addr 0.0.0.0:{port}.");
     Ok(())
+}
+
+/// A terminal keeps the `PATH` it was opened with, so harnesses installed since then are not
+/// found when Tern starts from it (#1). Before anything runs, add the entries Windows has now
+/// (machine, then user) that this process lacks; harness lookups and children see them.
+#[cfg(windows)]
+mod win_path {
+    use std::ffi::{OsStr, OsString};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    /// A registry `Path` value, `%VARS%` expanded (`RRF_RT_REG_SZ` takes expanded values).
+    fn read(root: HKEY, key: &str) -> Option<String> {
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (w(key), w("Path"));
+        let mut len = 0u32;
+        // SAFETY: null-terminated UTF-16 names; the buffer is `len` bytes as RegGetValueW asks.
+        unsafe {
+            let first = RegGetValueW(
+                root,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                null_mut(),
+                &mut len,
+            );
+            if first != 0 {
+                return None;
+            }
+            // Expansion can need more than the first estimate.
+            let mut buf = vec![0u16; len as usize + 2048];
+            len = (buf.len() * 2) as u32;
+            let r = RegGetValueW(
+                root,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            );
+            if r != 0 {
+                return None;
+            }
+            // The returned length can overshoot after expansion: the value ends at its NUL.
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    /// `current` plus the entries of `fresh` it lacks (case-insensitive), or `None` if none.
+    pub fn merge(current: &OsStr, fresh: &[String]) -> Option<OsString> {
+        let mut dirs: Vec<_> = std::env::split_paths(current).collect();
+        let before = dirs.len();
+        for d in fresh.iter().flat_map(|f| std::env::split_paths(f)) {
+            let same = |x: &std::path::PathBuf| x.as_os_str().eq_ignore_ascii_case(d.as_os_str());
+            if !d.as_os_str().is_empty() && !dirs.iter().any(same) {
+                dirs.push(d);
+            }
+        }
+        (dirs.len() > before)
+            .then(|| std::env::join_paths(dirs).ok())
+            .flatten()
+    }
+
+    pub fn refresh() {
+        let fresh: Vec<String> = [
+            read(
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+            read(HKEY_CURRENT_USER, "Environment"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(path) = merge(&current, &fresh) {
+            // SAFETY: called first thing in `main`, before any other thread exists.
+            unsafe { std::env::set_var("PATH", path) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn adds_only_missing_entries() {
+            let cur = std::ffi::OsString::from(r"C:\a;C:\B");
+            let fresh = [r"c:\b;C:\new".to_owned(), r"C:\a;;".to_owned()];
+            let merged = super::merge(&cur, &fresh).unwrap();
+            assert_eq!(merged, r"C:\a;C:\B;C:\new");
+            assert!(super::merge(&cur, &[r"C:\A".to_owned()]).is_none());
+            // The real registry reads succeed, expanded and without stray NULs.
+            let machine = super::read(
+                windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            )
+            .unwrap();
+            assert!(!machine.contains('\0') && !machine.contains('%'));
+            assert!(
+                super::read(
+                    windows_sys::Win32::System::Registry::HKEY_CURRENT_USER,
+                    "Environment"
+                )
+                .is_some_and(|p| !p.contains('%'))
+            );
+        }
+    }
 }
