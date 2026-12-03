@@ -22,10 +22,13 @@ Append-only protocol additions are not breaking.
 ## Steps
 
 1. `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on a clean main.
-2. `scripts/release.ps1 minor` (or `patch`/`major`; add `-Push` to push main and the tag).
-   It bumps the version, builds release `tern-server` and `tern-desktop`, zips both to
-   `target/dist/tern-X.Y.Z-windows-x64.zip`, commits `Release X.Y.Z` and tags `vX.Y.Z`.
-3. Publish to the `tern` project in the release registry with the zip and notes
+2. `cargo release minor` (or `patch`/`major`) shows what it would do; add `--execute` to do it.
+   [cargo-release](https://github.com/crate-ci/cargo-release) (`cargo install cargo-release`,
+   config in `release.toml`) bumps the workspace version, commits `Release X.Y.Z`, tags
+   `vX.Y.Z` and pushes main and the tag (`--no-push` to keep them local).
+3. `cargo build --release -p tern-server -p tern-desktop`, then archive both binaries as
+   `tern-X.Y.Z-<os>-<arch>` (`.zip` on Windows, `.tar.gz` elsewhere).
+4. Publish to the `tern` project in the release registry with the archive and notes
    (sections: New, Changed, Fixed, Known limitations; say the commit it was built from).
 
 Notes cover changes since the last tag: `git log --oneline vPREV..vX.Y.Z`.
