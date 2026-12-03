@@ -661,6 +661,9 @@ impl Store {
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
             | Request::LspHover { .. }
+            | Request::CodeOutline { .. }
+            | Request::CodeSearch { .. }
+            | Request::CodeMap { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. } => Err(bad("request needs the server core")),
         }

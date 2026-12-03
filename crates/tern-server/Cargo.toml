@@ -17,6 +17,17 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 portable-pty = "0.9.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
+# Code map and outlines (code.rs): tree-sitter with tag queries for a handful of grammars
+# (server only; the desktop highlights with syntect). Versions match gpui-kit's optional set.
+tree-sitter = "0.26.13"
+tree-sitter-rust = "0.24.0"
+tree-sitter-python = "0.23.6"
+tree-sitter-go = "0.23.4"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-c = "0.24.1"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-java = "0.23.5"
 
 # Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.
 [[bin]]

@@ -75,6 +75,7 @@ pub enum PanelTab {
     Files,
     Automations,
     Preview,
+    Code,
 }
 
 /// How the sidebar groups threads.

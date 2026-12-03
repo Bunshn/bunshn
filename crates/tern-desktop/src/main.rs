@@ -6,6 +6,7 @@ mod automations;
 mod cards;
 mod children;
 mod chrome;
+mod codemap;
 mod composer;
 mod context;
 mod diagram;
@@ -151,6 +152,7 @@ struct TernApp {
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
     files: files::FilesState,
+    code: codemap::CodeState,
     turn_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
@@ -408,6 +410,7 @@ impl TernApp {
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
             files: Default::default(),
+            code: codemap::CodeState::new(window, cx),
             turn_sel,
             latest: None,
             git: HashMap::new(),
@@ -732,6 +735,7 @@ impl TernApp {
         self.fetch_turns(window, cx);
         self.fetch_git(cx);
         self.files_sync(cx);
+        self.code_sync(cx);
         cx.notify();
     }
 
@@ -1021,6 +1025,7 @@ impl TernApp {
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
                     self.files_sync(cx);
+                    self.code_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
                     // Output may have been missed while away: attach again for the scrollback.
@@ -1097,6 +1102,9 @@ impl TernApp {
                     // A turn, revert or rewind changed files on disk.
                     if self.files.thread.as_ref() == Some(thread_id) {
                         self.files_refresh(window, cx);
+                    }
+                    if self.code.thread.as_ref() == Some(thread_id) {
+                        self.code_refresh(cx);
                     }
                 }
             }

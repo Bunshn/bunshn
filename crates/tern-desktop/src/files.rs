@@ -7,14 +7,16 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    Sizable as _, Size,
+    Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{Editor, EditorState, HoverProvider, Position, Rope},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tern_protocol::{DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId};
+use tern_protocol::{
+    CodeSymbol, DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId,
+};
 
 /// Hover text from the thread's server (`Request::LspHover`).
 struct ServerHover {
@@ -105,6 +107,8 @@ pub(crate) struct FilesState {
     open: HashSet<String>,
     error: Option<String>,
     pub(crate) view: Option<Viewing>,
+    /// The tree column shows the viewed file's outline instead of the folders.
+    outline: bool,
 }
 
 pub(crate) struct Viewing {
@@ -122,6 +126,11 @@ pub(crate) struct Viewing {
     lsp_note: Option<String>,
     /// `diags`, shared with the hover provider.
     hover_diags: Rc<std::cell::RefCell<Vec<LspDiagnostic>>>,
+    /// The file's definitions (tree-sitter), for the outline; `None` until they arrive.
+    symbols: Option<Result<Vec<CodeSymbol>, String>>,
+    /// Line and column to put the cursor on once the text is in.
+    goto: Option<(u32, u32)>,
+    loaded: bool,
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -242,6 +251,9 @@ impl TernApp {
             checking: false,
             lsp_note: None,
             hover_diags: Rc::default(),
+            symbols: None,
+            goto: None,
+            loaded: false,
         });
         cx.notify();
         self.request_in(
@@ -299,6 +311,13 @@ impl TernApp {
                                     s.refresh(cx);
                                 });
                             }
+                            v.loaded = true;
+                            if let (Some(e), Some((l, c))) = (&v.editor, v.goto.take()) {
+                                e.update(cx, |s, cx| {
+                                    s.set_cursor_position(Position::new(l, c), window, cx)
+                                });
+                            }
+                            app.outline_fetch(id.clone(), path.clone(), cx);
                             app.check_file(id, path, window, cx);
                         }
                     }
@@ -356,6 +375,71 @@ impl TernApp {
         });
     }
 
+    /// The viewed file's definitions, for the outline.
+    fn outline_fetch(&mut self, id: ThreadId, path: String, cx: &mut Context<Self>) {
+        let req = Request::CodeOutline {
+            thread_id: id,
+            path: path.clone(),
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
+                return;
+            };
+            v.symbols = match reply {
+                Some(Ok(Response::Symbols(s))) => Some(Ok(s)),
+                Some(Err(e)) => Some(Err(e)),
+                _ => None,
+            };
+            cx.notify();
+        });
+    }
+
+    /// Open `path` in the Files tab with the cursor at `line`, `column` (0-based), showing its
+    /// folders in the tree.
+    pub(crate) fn open_file_at(
+        &mut self,
+        path: String,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_panel_tab(PanelTab::Files, window, cx);
+        let mut dir = String::new();
+        for part in path
+            .split('/')
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+            .skip(1)
+            .rev()
+        {
+            dir = join(&dir, part);
+            self.files.open.insert(dir.clone());
+            if !self.files.dirs.contains_key(&dir) {
+                self.files_fetch(dir.clone(), cx);
+            }
+        }
+        match &self.files.view {
+            Some(v) if v.path == path && v.loaded => self.files_goto(line, column, window, cx),
+            _ => {
+                self.open_file(path, window, cx);
+                if let Some(v) = self.files.view.as_mut() {
+                    v.goto = Some((line, column));
+                }
+            }
+        }
+    }
+
+    /// Put the viewed file's cursor at `line`, `column` (scrolling to it).
+    fn files_goto(&mut self, line: u32, column: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = self.files.view.as_ref().and_then(|v| v.editor.clone()) {
+            e.update(cx, |s, cx| {
+                s.set_cursor_position(Position::new(line, column), window, cx)
+            });
+        }
+    }
+
     /// Uncommitted status of `path` (a file), or of something under it (a folder).
     fn dirty(&self, path: &str, dir: bool) -> Option<DirtyStatus> {
         let git = self.git.get(self.files.thread.as_ref()?)?;
@@ -390,7 +474,10 @@ impl TernApp {
                 .into_any_element();
         };
         let mut rows = Vec::new();
-        self.file_rows(&pal, "", root, 0, &mut rows, cx);
+        match self.files.view.as_ref().filter(|_| self.files.outline) {
+            Some(v) => self.outline_rows(&pal, v, &mut rows, cx),
+            None => self.file_rows(&pal, "", root, 0, &mut rows, cx),
+        }
         let tree = div()
             .id("files-tree")
             .flex_none()
@@ -417,7 +504,12 @@ impl TernApp {
                     .min_w_0()
                     .h_full()
                     .child(self.render_files_actions(cx))
-                    .child(div().flex_1().min_h_0().child(self.render_file_view(&pal))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_file_view(&pal, cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -503,6 +595,73 @@ impl TernApp {
         }
     }
 
+    /// The viewed file's definitions, nested as in the source; a click moves the cursor there.
+    fn outline_rows(
+        &self,
+        pal: &Palette,
+        v: &Viewing,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let note = |s: &str| {
+            div()
+                .px_2()
+                .py_1()
+                .text_color(pal.muted_fg)
+                .child(s.to_owned())
+                .into_any_element()
+        };
+        let syms = match &v.symbols {
+            None => return out.push(note("Reading…")),
+            Some(Err(_)) => return out.push(note("No outline for this file type.")),
+            Some(Ok(s)) if s.is_empty() => return out.push(note("No definitions.")),
+            Some(Ok(s)) => s,
+        };
+        for (i, s) in syms.iter().enumerate() {
+            let (tag, color) = crate::codemap::kind_tag(pal, &s.kind, &s.signature);
+            let line = s.line;
+            out.push(
+                div()
+                    .id(("outline", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(24.))
+                    .pl(px(8. + 14. * s.depth as f32))
+                    .pr_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|st| st.bg(pal.accent.opacity(0.5)))
+                    .tooltip(crate::panel::tip(format!(
+                        "{}  (line {})",
+                        s.signature,
+                        line + 1
+                    )))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(42.))
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::text::XS))
+                            .text_color(color)
+                            .child(tag),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(crate::theme::mono())
+                            .text_size(px(crate::theme::text::SM))
+                            .child(s.name.clone()),
+                    )
+                    .on_click(
+                        cx.listener(move |app, _, window, cx| app.files_goto(line, 0, window, cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
     /// The viewer's toolbar: the viewed file's path and size, and Reload.
     fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
@@ -531,6 +690,22 @@ impl TernApp {
             })
             .child(div().flex_1())
             .child(
+                Button::new("files-outline")
+                    .icon(icon("list-tree"))
+                    .ghost()
+                    .small()
+                    .selected(self.files.outline)
+                    .tooltip(if self.files.outline {
+                        "Show folders"
+                    } else {
+                        "Show outline"
+                    })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.files.outline = !app.files.outline;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("files-reload")
                     .icon(icon("refresh-cw"))
                     .ghost()
@@ -542,7 +717,7 @@ impl TernApp {
     }
 
     /// The viewed file in a read-only editor, or a hint.
-    fn render_file_view(&self, pal: &Palette) -> AnyElement {
+    fn render_file_view(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: String| {
             div()
                 .p_4()
@@ -583,7 +758,7 @@ impl TernApp {
             })
             .child(body)
             .when(!v.diags.is_empty(), |d| {
-                d.child(problems_list(pal, &v.diags))
+                d.child(problems_list(pal, &v.diags, cx))
             })
             .into_any_element()
     }
@@ -654,8 +829,8 @@ fn problems_summary(pal: &Palette, v: &Viewing) -> AnyElement {
     }
 }
 
-/// The file's diagnostics under the editor, most severe first.
-fn problems_list(pal: &Palette, diags: &[LspDiagnostic]) -> AnyElement {
+/// The file's diagnostics under the editor, most severe first; a click moves the cursor there.
+fn problems_list(pal: &Palette, diags: &[LspDiagnostic], cx: &mut Context<TernApp>) -> AnyElement {
     let mut sorted: Vec<&LspDiagnostic> = diags.iter().collect();
     sorted.sort_by_key(|d| (d.severity as u8, d.line, d.column));
     div()
@@ -666,8 +841,15 @@ fn problems_list(pal: &Palette, diags: &[LspDiagnostic]) -> AnyElement {
         .border_t_1()
         .border_color(pal.border)
         .py_1()
-        .children(sorted.into_iter().map(|d| {
+        .children(sorted.into_iter().enumerate().map(|(i, d)| {
+            let (line, column) = (d.line, d.column);
             div()
+                .id(("problem", i))
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                .on_click(
+                    cx.listener(move |app, _, window, cx| app.files_goto(line, column, window, cx)),
+                )
                 .flex()
                 .gap_2()
                 .px_3()
