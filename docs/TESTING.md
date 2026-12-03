@@ -184,6 +184,32 @@ not worth it now. The
 desktop's ~100 MB is mostly GPUI (GPU buffers, glyph atlases, fonts); the timeline, sidebar
 and terminal state are small by comparison.
 
+### 2026-12-03: after syntax highlighting, language servers and the code index
+
+Same machine and method, one server, a clone of this repo (111 indexed files) as the project.
+
+| State | tern-desktop WS / private | tern-desktop CPU | tern-server WS / private | tern-server CPU |
+|---|---|---|---|---|
+| Server alone | – | – | 12.7 / 3.6 MB | 0% |
+| Idle, Context tab | 104 / 86 MB | 1.8% | 15.1 / 4.0 MB | 0% |
+| Code tab (map built) | 107 / 89 MB | 1.7% | 28.3 / 16.0 MB | 0% |
+| Files: 36 KB file highlighted + outline | 128 / 108 MB | 2.0% | 27.9 / 15.0 MB | 0.2% |
+| Scrolling that file (wheel 20/s) | 129 / 110 MB | 12% | 27.9 / 15.0 MB | 0% |
+
+- Idle CPU is not a regression: the 12-02 build (99e2089), measured the same day, idled at
+  1.8–3.4% too. The 0.6% above came from a quieter machine.
+- Desktop +20 MB private once a file is highlighted (syntect's syntax set, loaded on first use
+  and shared with chat code blocks).
+- Server: the index holds ~3 MB for this repo (59k references, 3.3k definitions); the rest of
+  the +11 MB is heap left committed after parsing, which grows with parse threads (1 thread
+  +8 MB, 16 threads +17.5 MB), so parsing uses 4 (`code.rs` `PARSE_THREADS`; cold parse 0.6 s).
+- Every code request used to re-run `git ls-files -co`, 0.45 s here because of 5,000 untracked
+  files; the listing is now reused for 10 s (`LIST_TTL`), so a search keystroke costs 13 ms.
+  Queries compile per language on first use (all nine took 200 ms).
+- Language servers run as their own processes (not counted); at most 4, closed after 10 min idle.
+- Binary sizes: `tern-desktop.exe` 63 MB (was 38), `tern-server.exe` 21 MB (was 7.7; the
+  tree-sitter grammars). Only touched pages are resident.
+
 To repeat: start release builds, then `scratchpad/measure.ps1`-style sampling
 (`Get-Process tern-server, tern-desktop` → `WorkingSet64`, `PrivateMemorySize64`,
 `TotalProcessorTime` deltas).

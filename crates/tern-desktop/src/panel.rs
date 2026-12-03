@@ -1,4 +1,4 @@
-//! The right panel: one dock of tool tabs (Context, Activity, Diff, Files), each its own
+//! The right panel: one dock of tool tabs (Context, Activity, Diff, Files, Code), each its own
 //! component with its own toolbar. The user sizes the dock; maximise fills the window up to
 //! the sidebar.
 
@@ -55,11 +55,12 @@ pub(crate) fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + '
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 6] = [
+    pub(crate) const ALL: [PanelTab; 7] = [
         PanelTab::Context,
         PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
+        PanelTab::Code,
         PanelTab::Automations,
         PanelTab::Preview,
     ];
@@ -72,6 +73,7 @@ impl PanelTab {
             PanelTab::Files => "Files",
             PanelTab::Automations => "Automations",
             PanelTab::Preview => "Preview",
+            PanelTab::Code => "Code",
         }
     }
 
@@ -83,6 +85,7 @@ impl PanelTab {
             PanelTab::Files => "folder-tree",
             PanelTab::Automations => "zap",
             PanelTab::Preview => "globe",
+            PanelTab::Code => "braces",
         }
     }
 }
@@ -197,6 +200,7 @@ impl TernApp {
                 self.refresh_diff(cx);
             }
             PanelTab::Files => self.files_sync(cx),
+            PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity | PanelTab::Automations | PanelTab::Preview => {}
         }
@@ -328,6 +332,7 @@ impl TernApp {
                 // Diff and Files lay out and scroll their own parts.
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(cx),
+                PanelTab::Code => self.render_code(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
                 PanelTab::Context | PanelTab::Activity | PanelTab::Preview => div()
                     .id("panel-body")

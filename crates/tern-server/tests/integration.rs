@@ -3810,3 +3810,78 @@ async fn real_gopls() {
     assert_eq!(def["locations"][0]["at"], "main.go:3:6", "{def}");
     server.shutdown().await;
 }
+
+// ---- Code index (`code.rs`, MCP `code_*`, `Request::CodeOutline`/`CodeSearch`/`CodeMap`) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_tools_map_outline_and_search_the_workspace() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/store.rs"),
+        "pub struct Store { n: u32 }\nimpl Store {\n    pub fn open() -> Store { Store { n: 0 } }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() {\n    let s = Store::open();\n    run(s);\n}\nfn run(s: Store) {}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("tool.py"), "def helper():\n    pass\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+
+    let map = mcp.tool("code_map", json!({})).await.unwrap();
+    let text = map["map"].as_str().unwrap();
+    // store.rs is used by main.rs, so it ranks first.
+    assert!(text.starts_with("src/store.rs:\n"), "{text}");
+    assert!(text.contains("    pub fn open() -> Store  [3]"), "{text}");
+    let outline = mcp
+        .tool("code_outline", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(outline["symbols"][0]["name"], "main", "{outline}");
+    assert_eq!(outline["symbols"][1]["at"], "src/main.rs:5");
+    let found = mcp
+        .tool("code_symbols", json!({"query": "help"}))
+        .await
+        .unwrap();
+    assert_eq!(found["symbols"][0]["at"], "tool.py:1", "{found}");
+    let refs = mcp
+        .tool("code_references", json!({"name": "run"}))
+        .await
+        .unwrap();
+    assert_eq!(refs["references"][0]["at"], "src/main.rs:3", "{refs}");
+
+    match rig
+        .call(Request::CodeSearch {
+            thread_id: rig.thread.clone(),
+            query: "open".into(),
+        })
+        .await
+    {
+        Response::Symbols(s) => {
+            assert_eq!((s[0].name.as_str(), s[0].line, s[0].depth), ("open", 2, 1))
+        }
+        other => panic!("{other:?}"),
+    }
+    match rig
+        .call(Request::CodeMap {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    {
+        Response::CodeMap(files) => {
+            assert_eq!(files[0].path, "src/store.rs");
+            assert_eq!(files[0].rank, 1.0);
+            assert_eq!(files.len(), 3);
+        }
+        other => panic!("{other:?}"),
+    }
+    server.shutdown().await;
+}

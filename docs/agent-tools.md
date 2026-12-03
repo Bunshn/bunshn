@@ -33,6 +33,12 @@ Agents control other threads through an MCP server Tern gives every harness.
 
 Language servers (`lsp.rs`): one per (workspace, language), started on first use, shut down after 10 min idle, at most 4 at once. rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd from `PATH`; `TERN_LSP_<LANG>` overrides one (`TERN_LSP_RUST`), `Config.lsp_bin` all (tests use `fake-lsp`). The MCP instructions tell agents to check changed files with `lsp_diagnostics`. Real smoke: `-- --ignored real_gopls`.
 
+| `code_map` | Files ranked by how much of the project uses what they define (PageRank over tree-sitter references), with their signatures; `focus` names or paths boost the ranking, `max_chars` caps the text |
+| `code_outline` | A file's definitions, nested, with lines |
+| `code_symbols`, `code_references` | Definitions matching a name across the workspace; where a name is used |
+
+Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScript, TypeScript/TSX, C, C++ and Java, over `git ls-files` (or a walk skipping `target`, `node_modules` and the like). Per workspace, cached by mtime and size, parsed in parallel; no language server needed. The desktop uses the same index: the **Code** tab (map with importance bars and expandable definitions, symbol search; a click opens the Files tab at the line) and the Files viewer's **Outline** toggle. Problem rows in the viewer jump to their line too.
+
 Approvals follow the thread's permission mode. Claude runs the read-only tools without asking.
 
 ## Guardrails

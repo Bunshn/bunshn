@@ -27,7 +27,7 @@ use crate::{Core, store::lock};
 /// The name harnesses list the tools under (`mcp__tern__spawn_thread` in Claude Code).
 pub const NAME: &str = "tern";
 /// Tools that only read; Claude Code runs these without asking.
-pub const READ_TOOLS: [&str; 10] = [
+pub const READ_TOOLS: [&str; 14] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -38,6 +38,10 @@ pub const READ_TOOLS: [&str; 10] = [
     "lsp_definition",
     "lsp_references",
     "lsp_symbols",
+    "code_map",
+    "code_outline",
+    "code_symbols",
+    "code_references",
 ];
 
 /// The Tern tool behind a harness's tool name: `mcp__tern__x` (Claude), `tern_x` (OpenCode),
@@ -293,7 +297,8 @@ wait_thread to block until it finishes. What you may reach is limited by your th
 level. With All access (the orchestrator) list_projects shows every project, and spawn_thread \nwith a project starts the child in that project. The lsp_* tools ask the project's language \
 server about your own working directory: after editing code, call lsp_diagnostics on each file \
 you changed and fix what it reports; use lsp_hover, lsp_definition, lsp_references and \
-lsp_symbols to understand code instead of guessing.";
+lsp_symbols to understand code instead of guessing. For an overview of an unfamiliar project \
+start with code_map; code_symbols and code_outline find definitions without a language server.";
 
 // ---- tools -----------------------------------------------------------------------------------
 
@@ -407,6 +412,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
     ];
     out.extend(lsp_tools());
+    out.extend(code_tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -565,6 +571,100 @@ async fn call_lsp(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
     }
 }
 
+/// Tree-sitter tools: syntax-only, instant, no language server needed.
+fn code_tools() -> Vec<Value> {
+    let ro = json!({"readOnlyHint": true});
+    vec![
+        json!({
+            "name": "code_map",
+            "description": "A map of the codebase: source files ranked by how much other code depends on them, each with the signatures of its definitions and their line numbers. Start here to orient yourself in an unfamiliar project; pass focus to rank around the files you are working on.",
+            "inputSchema": {"type": "object", "properties": {
+                "focus": {"type": "array", "items": {"type": "string"}, "description": "Files to rank around (relative paths)."},
+                "path": {"type": "string", "description": "Only files under this directory."},
+                "max_chars": {"type": "integer", "description": "Size of the answer (default 8000, max 40000)."},
+            }},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "code_outline",
+            "description": "The definitions in one file (functions, types, methods; nested), with signatures and 1-based lines.",
+            "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "code_symbols",
+            "description": "Find definitions by name across the project (exact, prefix, substring, then fuzzy). Faster than grep for 'where is X defined'.",
+            "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "code_references",
+            "description": "Lines that use a name (calls, type uses) across the project. By name only: same-named symbols mix; use lsp_references for exact results.",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            "annotations": ro,
+        }),
+    ]
+}
+
+fn sym_json(s: &tern_protocol::CodeSymbol) -> Value {
+    json!({
+        "name": s.name,
+        "kind": s.kind,
+        "at": format!("{}:{}", s.path, s.line + 1),
+        "signature": s.signature,
+        "depth": s.depth,
+        "uses": s.refs,
+    })
+}
+
+async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
+    let root = PathBuf::from(lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd);
+    let code = core.code.clone();
+    let (name, args) = (name.to_owned(), args.clone());
+    tokio::task::spawn_blocking(move || match name.as_str() {
+        "code_map" => {
+            let focus: Vec<String> = args["focus"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(|s| s.replace('\\', "/")))
+                .collect();
+            let mut files = code.map(&root, &focus);
+            if let Some(dir) = args["path"].as_str().filter(|p| !p.trim().is_empty()) {
+                let dir = format!("{}/", dir.replace('\\', "/").trim_end_matches('/'));
+                files.retain(|f| f.path.starts_with(&dir));
+            }
+            let max = args["max_chars"]
+                .as_u64()
+                .unwrap_or(8000)
+                .clamp(500, 40_000) as usize;
+            Ok(json!({"files": files.len(), "map": crate::code::map_text(&files, max)}))
+        }
+        "code_outline" => {
+            let path = arg_str(&args, "path")?;
+            let syms = code.outline(&root, path)?;
+            Ok(json!({"path": path, "symbols": syms.iter().map(sym_json).collect::<Vec<_>>()}))
+        }
+        "code_symbols" => {
+            let q = arg_str(&args, "query")?;
+            let syms = code.search(&root, q, 50);
+            Ok(json!({"symbols": syms.iter().map(sym_json).collect::<Vec<_>>()}))
+        }
+        "code_references" => {
+            let n = arg_str(&args, "name")?;
+            let refs = code.references(&root, n, 300);
+            let list: Vec<Value> = refs
+                .iter()
+                .map(|(p, l, t)| json!({"at": format!("{p}:{}", l + 1), "text": t}))
+                .collect();
+            Ok(json!({"count": list.len(), "references": list}))
+        }
+        other => Err(format!("unknown tool {other}")),
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 type ToolResult = Result<Value, String>;
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -689,6 +789,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name.starts_with("lsp_") {
         return call_lsp(core, caller, name, args).await;
+    }
+    if name.starts_with("code_") {
+        return call_code(core, caller, name, args).await;
     }
     match name {
         "list_threads" => {

@@ -658,6 +658,49 @@ pub enum Request {
         line: u32,
         column: u32,
     },
+    /// The definitions in a workspace-relative file (tree-sitter). Responds `Symbols`.
+    CodeOutline {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// Definitions across the workspace whose name matches `query`. Responds `Symbols`.
+    CodeSearch {
+        thread_id: ThreadId,
+        query: String,
+    },
+    /// Every source file ranked by how much the rest of the code depends on it, with its
+    /// top-level definitions. Responds `CodeMap`.
+    CodeMap {
+        thread_id: ThreadId,
+    },
+}
+
+/// A definition found by tree-sitter (`Response::Symbols`, `CodeFile`). Lines are 0-based.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeSymbol {
+    pub name: String,
+    /// `function`, `method`, `class`, `interface`, `module`, `macro`, `constant`, `type`.
+    pub kind: String,
+    pub path: String,
+    pub line: u32,
+    pub end_line: u32,
+    /// Nesting: 0 at the top level, 1 inside a class or impl.
+    pub depth: u32,
+    /// The definition's first line, trimmed.
+    pub signature: String,
+    /// How many places in the workspace use this name.
+    pub refs: u32,
+}
+
+/// One file of the code map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeFile {
+    pub path: String,
+    /// Importance relative to the top file (1.0).
+    pub rank: f32,
+    pub defs: u32,
+    /// Top-level definitions and their direct members.
+    pub symbols: Vec<CodeSymbol>,
 }
 
 /// How serious a language-server diagnostic is.
@@ -722,7 +765,10 @@ impl Request {
             | Request::ArchiveThread { thread_id, .. }
             | Request::SettleThread { thread_id, .. }
             | Request::LspDiagnostics { thread_id, .. }
-            | Request::LspHover { thread_id, .. } => Some(thread_id),
+            | Request::LspHover { thread_id, .. }
+            | Request::CodeOutline { thread_id, .. }
+            | Request::CodeSearch { thread_id, .. }
+            | Request::CodeMap { thread_id } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -792,6 +838,8 @@ pub enum Response {
         diagnostics: Vec<LspDiagnostic>,
         pending: bool,
     },
+    Symbols(Vec<CodeSymbol>),
+    CodeMap(Vec<CodeFile>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

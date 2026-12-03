@@ -5,6 +5,7 @@ mod acp_adapter;
 mod automation;
 mod checkpoint;
 mod claude;
+mod code;
 mod codex;
 mod files;
 mod folders;
@@ -91,6 +92,7 @@ struct Core {
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
     lsp: Arc<lsp::Lsps>,
+    code: Arc<code::CodeIndex>,
 }
 
 impl Core {
@@ -177,6 +179,25 @@ impl Core {
                 let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
                 let text = self.lsp.hover(&root, &path, line, column).await;
                 text.map(Response::Text).map_err(lsp::bad)
+            }
+            req @ (Request::CodeOutline { .. }
+            | Request::CodeSearch { .. }
+            | Request::CodeMap { .. }) => {
+                let id = req.thread_id().cloned().expect("thread request");
+                let root = PathBuf::from(lock(&self.store).ctx(&id)?.cwd);
+                let code = self.code.clone();
+                tokio::task::spawn_blocking(move || match req {
+                    Request::CodeOutline { path, .. } => {
+                        code.outline(&root, &path).map(Response::Symbols)
+                    }
+                    Request::CodeSearch { query, .. } => {
+                        Ok(Response::Symbols(code.search(&root, &query, 100)))
+                    }
+                    _ => Ok(Response::CodeMap(code.map(&root, &[]))),
+                })
+                .await
+                .map_err(|e| lsp::bad(e.to_string()))?
+                .map_err(lsp::bad)
             }
             Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
             Request::RunAutomation { id } => {
@@ -441,6 +462,7 @@ impl Server {
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
+            code: code::CodeIndex::new(),
             store,
         });
         let mcp_bin = match config.mcp_bin {
@@ -582,7 +604,12 @@ async fn serve_connection(
                 // answer them out of band.
                 if matches!(
                     req,
-                    Request::Mcp { .. } | Request::LspDiagnostics { .. } | Request::LspHover { .. }
+                    Request::Mcp { .. }
+                        | Request::LspDiagnostics { .. }
+                        | Request::LspHover { .. }
+                        | Request::CodeOutline { .. }
+                        | Request::CodeSearch { .. }
+                        | Request::CodeMap { .. }
                 ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {
