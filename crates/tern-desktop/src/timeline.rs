@@ -294,15 +294,18 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .py(px(8.))
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size()));
-    TextViewStyle::default()
-        .paragraph_gap(rems(0.6))
-        .heading_font_size(|level, base| match level {
-            1 => base * 1.45,
-            2 => base * 1.25,
-            3 => base * 1.1,
-            _ => base,
-        })
-        .code_block(code)
+    TextViewStyle {
+        highlight_theme: theme::highlight_theme(),
+        ..Default::default()
+    }
+    .paragraph_gap(rems(0.6))
+    .heading_font_size(|level, base| match level {
+        1 => base * 1.45,
+        2 => base * 1.25,
+        3 => base * 1.1,
+        _ => base,
+    })
+    .code_block(code)
 }
 
 pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
