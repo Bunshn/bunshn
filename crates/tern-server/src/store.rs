@@ -1345,7 +1345,10 @@ impl Store {
             .flatten()
     }
 
-    /// Settle a turn: its outcome, after snapshot and change summary. `None` if there is no row.
+    /// Settle a turn: its outcome, after snapshot and change summary, then record `tail` (the
+    /// `TurnCompleted` and what follows, with `TurnCheckpointed` put after it) and `status`. One
+    /// transaction, so the thread never stays Working with its turn already settled.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_turn(
         &mut self,
         thread_id: &ThreadId,
@@ -1354,10 +1357,11 @@ impl Store {
         after: Option<&str>,
         (files, adds, dels): (u32, u32, u32),
         usage: Option<&Usage>,
-    ) -> Result<Option<TurnInfo>, ProtoError> {
-        let changed = self
-            .db
-            .execute(
+        status: Option<ThreadStatus>,
+        mut tail: Vec<Event>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
                                   additions = ?6, deletions = ?7, usage = ?8
                  WHERE turn_id = ?1",
@@ -1373,20 +1377,39 @@ impl Store {
                 ],
             )
             .map_err(internal)?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        // An approval still open when the turn ends was dropped with it.
-        self.db
-            .execute(
-                "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
-                params![thread_id.0, now_ms()],
-            )
-            .map_err(internal)?;
-        Ok(self
-            .turns(thread_id)?
-            .into_iter()
-            .find(|t| t.turn_id == *turn_id))
+            if changed > 0 {
+                // An approval still open when the turn ends was dropped with it.
+                tx.execute(
+                    "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
+                    params![thread_id.0, now_ms()],
+                )
+                .map_err(internal)?;
+                let turn = tx
+                    .query_row(
+                        "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit,
+                                reverted, files_changed, additions, deletions, usage
+                         FROM turns WHERE turn_id = ?1",
+                        [&turn_id.0],
+                        |r| turn_row(r, thread_id.clone()),
+                    )
+                    .map_err(internal)?;
+                let at = tail.len().min(1);
+                tail.insert(
+                    at,
+                    Event::TurnCheckpointed {
+                        thread_id: thread_id.clone(),
+                        turn,
+                    },
+                );
+            }
+            for ev in tail {
+                record(tx, events, ev)?;
+            }
+            match status {
+                Some(s) => set_status(tx, events, thread_id, s),
+                None => Ok(()),
+            }
+        })
     }
 
     fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
@@ -2522,7 +2545,7 @@ mod tests {
         assert!(v[0].waits[0].ended_at.is_some());
         assert!(v[0].waits[1].ended_at.is_none());
         // Ending the turn closes the approval it dropped.
-        s.finish_turn(&t, &turn, true, None, (0, 0, 0), None)
+        s.finish_turn(&t, &turn, true, None, (0, 0, 0), None, None, Vec::new())
             .unwrap();
         let v = overview(&mut s, 0);
         assert!(v[0].waits.iter().all(|w| w.ended_at.is_some()));
