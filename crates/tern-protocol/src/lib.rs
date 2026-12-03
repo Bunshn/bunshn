@@ -688,6 +688,11 @@ pub enum Request {
         thread_id: ThreadId,
         effort: Option<Effort>,
     },
+    /// The model a harness runs when none is picked, as the harness resolves it on this machine.
+    /// Responds `DefaultModel` (`None` when the harness cannot say).
+    HarnessDefault {
+        provider: Provider,
+    },
 }
 
 /// A definition found by tree-sitter (`Response::Symbols`, `CodeFile`). Lines are 0-based.
@@ -798,7 +803,8 @@ impl Request {
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
-            | Request::SetAutoArchive { .. } => None,
+            | Request::SetAutoArchive { .. }
+            | Request::HarnessDefault { .. } => None,
         }
     }
 }
@@ -856,6 +862,11 @@ pub enum Response {
     },
     Symbols(Vec<CodeSymbol>),
     CodeMap(Vec<CodeFile>),
+    /// `effort` is the harness's own word ("medium", "ultra"), `None` when it has none.
+    DefaultModel {
+        model: Option<ModelInfo>,
+        effort: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

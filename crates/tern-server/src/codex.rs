@@ -174,6 +174,22 @@ impl CodexAdapter {
         Ok(parse_model_list(&res))
     }
 
+    /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.
+    pub async fn default_model(&self) -> anyhow::Result<crate::defaults::Default> {
+        let proc = self.ensure_proc().await?;
+        let config = proc
+            .rpc
+            .request("config/read", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("config/read: {e}"))?;
+        let list = proc
+            .rpc
+            .request("model/list", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
+        Ok(crate::defaults::parse_codex(&config, &list))
+    }
+
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
         let (approval, sandbox, _) = policy(ctx.thread.permission_mode);

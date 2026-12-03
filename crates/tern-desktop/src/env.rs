@@ -72,6 +72,39 @@ pub struct Env {
     pub cmds: Sender<Cmd>,
     /// Harnesses installed on that machine, once asked (`ListHarnesses` after connecting).
     pub harnesses: Option<Vec<tern_protocol::HarnessInfo>>,
+    /// What each harness runs when no model or effort is picked (`HarnessDefault`), once asked;
+    /// `None`s while the answer is pending or the harness could not say.
+    pub defaults: Vec<(
+        tern_protocol::Provider,
+        Option<tern_protocol::ModelInfo>,
+        Option<String>,
+    )>,
+}
+
+impl Env {
+    /// "Default (Opus 5.5 · Medium)", or plain "Default" while unknown.
+    pub fn default_label(&self, p: tern_protocol::Provider) -> String {
+        let (model, effort) = match self.defaults.iter().find(|(x, ..)| *x == p) {
+            Some((_, m, _)) => (m.as_ref().map(|m| m.name.clone()), self.default_effort(p)),
+            None => (None, None),
+        };
+        let parts: Vec<String> = model.into_iter().chain(effort).collect();
+        match parts.is_empty() {
+            true => "Default".to_owned(),
+            false => format!("Default ({})", parts.join(" · ")),
+        }
+    }
+
+    /// The harness's default effort as the picker names levels ("Extra high"), else its word.
+    pub fn default_effort(&self, p: tern_protocol::Provider) -> Option<String> {
+        let (_, _, e) = self.defaults.iter().find(|(x, ..)| *x == p)?;
+        let w = e.as_deref()?;
+        let mut c = w.chars();
+        Some(match w {
+            "xhigh" => "Extra high".to_owned(),
+            _ => c.next()?.to_uppercase().chain(c).collect(),
+        })
+    }
 }
 
 impl Env {

@@ -7,6 +7,7 @@ mod checkpoint;
 mod claude;
 mod code;
 mod codex;
+mod defaults;
 mod files;
 mod folders;
 mod git;
@@ -100,6 +101,7 @@ struct Core {
     auto: automation::Auto,
     lsp: Arc<lsp::Lsps>,
     code: Arc<code::CodeIndex>,
+    defaults: defaults::Defaults,
 }
 
 impl Core {
@@ -278,6 +280,29 @@ impl Core {
                 Ok(Response::Models { models, current })
             }
             Request::ListHarnesses => Ok(Response::Harnesses(harness::list(&self.bins).await)),
+            Request::HarnessDefault { provider } => {
+                let reply = |(model, effort)| Response::DefaultModel { model, effort };
+                if let Some(d) = self.defaults.cached(provider) {
+                    return Ok(reply(d));
+                }
+                let bin = self
+                    .bins
+                    .iter()
+                    .find(|(p, _)| *p == provider)
+                    .map(|(_, b)| b.clone())
+                    .ok_or_else(|| {
+                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
+                    })?;
+                let m = match provider {
+                    Provider::ClaudeCode => defaults::claude(&bin).await,
+                    Provider::OpenCode => defaults::opencode(&bin).await,
+                    Provider::Codex => self.codex.default_model().await,
+                    Provider::Grok => defaults::grok(&bin).await,
+                }
+                .map_err(internal_err)?;
+                self.defaults.store(provider, m.clone());
+                Ok(reply(m))
+            }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
                     .await
@@ -483,6 +508,7 @@ impl Server {
             auto: automation::Auto::default(),
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             code: code::CodeIndex::new(),
+            defaults: defaults::Defaults::default(),
             store,
         });
         let mcp_bin = match config.mcp_bin {
