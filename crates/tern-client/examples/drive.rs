@@ -1,9 +1,11 @@
 //! Dev tool: end-to-end driver. Adds a project, sends a prompt, prints streamed events and
 //! allows any approval. `cargo run -p tern-client --example drive --features smol -- \
 //!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]
-//!   [--provider claude|opencode|codex|grok] [--mode default|edits|plan|bypass] [--wait SECS]`
+//!   [--provider claude|opencode|codex|grok] [--mode default|edits|plan|bypass] [--wait SECS]
+//!   [--new TITLE]`
 //! (`--hold` leaves the first approval pending; `--wait` pauses before each approval, for
-//! recordings; `--provider` switches the thread's harness, so pass it on the first run only)
+//! recordings; `--provider` switches the thread's harness, so pass it on the first run only;
+//! `--new` runs in a new thread with that title instead of the project's default thread)
 
 use anyhow::{Result, bail};
 use tern_client::{ClientRx, ClientTx, connect, default_data_dir, load_pairing};
@@ -25,6 +27,7 @@ async fn call(tx: &mut ClientTx, rx: &mut ClientRx, id: u64, req: Request) -> Re
 fn main() -> Result<()> {
     let (mut dir, mut path, mut model, mut prompt) = (None, None, Some("haiku".to_owned()), None);
     let mut hold = false;
+    let mut new_title = None;
     let (mut provider, mut mode, mut wait) = (None, PermissionMode::Default, 0u64);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -56,6 +59,7 @@ fn main() -> Result<()> {
                 }
             }
             ("--wait", Some(v)) => wait = v.parse()?,
+            ("--new", v) => new_title = v,
             _ => bail!("usage: drive [--data-dir D] --path P [--model M] [--prompt T]"),
         }
     }
@@ -95,7 +99,30 @@ fn main() -> Result<()> {
                 p
             }
         };
-        let thread_id = p.default_thread_id;
+        let thread_id = match new_title {
+            Some(title) => {
+                let Response::Thread(t) = call(
+                    &mut tx,
+                    &mut rx,
+                    10,
+                    Request::CreateThread {
+                        project_id: p.id.clone(),
+                        title,
+                        provider: provider.unwrap_or(Provider::ClaudeCode),
+                        model: model.clone(),
+                        permission_mode: mode,
+                    },
+                )
+                .await?
+                else {
+                    bail!("unexpected response")
+                };
+                // Created with its harness already; switching would add a "Switched to" note.
+                provider = None;
+                t.id
+            }
+            None => p.default_thread_id,
+        };
         if let Some(provider) = provider {
             call(
                 &mut tx,
