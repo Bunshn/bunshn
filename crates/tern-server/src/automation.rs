@@ -355,6 +355,9 @@ impl Core {
 
     async fn tick(&self) {
         let now = now_ms();
+        if let Err(e) = lock(&self.store).prune_events() {
+            eprintln!("pruning events: {}", e.message);
+        }
         let archived = lock(&self.store).auto_archive(now);
         match archived {
             Ok(0) => {}

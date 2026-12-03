@@ -27,6 +27,11 @@ pub type SeqEvent = (u64, Event);
 /// (turn_id, before commit, after commit, reverted)
 type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
 
+/// A client further behind than this gets a snapshot instead of a replay.
+const MAX_REPLAY: u64 = 5_000;
+/// Events kept for replays (each can hold a whole tool input, such as a file write).
+const KEEP_EVENTS: u64 = 20_000;
+
 pub fn lock(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -550,6 +555,18 @@ impl Store {
     }
 
     /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
+    /// Forget all but the newest [`KEEP_EVENTS`] events: the log only serves replays to
+    /// reconnecting clients, and older ones get a snapshot. The newest row stays, so a `seq` is
+    /// never reused.
+    pub fn prune_events(&self) -> Result<usize, ProtoError> {
+        self.db
+            .execute(
+                "DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?1",
+                [KEEP_EVENTS as i64],
+            )
+            .map_err(internal)
+    }
+
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
@@ -557,8 +574,10 @@ impl Store {
         let first: Option<i64> = self
             .db
             .query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))?;
-        // The log is replayable if `n` is at most the head and every event after it is still stored.
-        let replayable = |n: u64| n <= head && first.is_none_or(|f| n + 1 >= f as u64);
+        // The log is replayable if `n` is at most the head, every event after it is still stored,
+        // and there are not so many that a snapshot is cheaper.
+        let replayable =
+            |n: u64| n <= head && head - n <= MAX_REPLAY && first.is_none_or(|f| n + 1 >= f as u64);
         // An undecodable log (written by an older protocol) falls back to a snapshot.
         let replay = last_seq
             .filter(|&n| replayable(n))
@@ -2392,6 +2411,25 @@ fn append(
 mod tests {
     use super::*;
     use tern_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    #[test]
+    fn old_events_are_pruned_and_far_behind_clients_get_a_snapshot() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let tx = s.db.transaction().unwrap();
+        for _ in 0..KEEP_EVENTS + 10 {
+            tx.execute("INSERT INTO events(payload) VALUES (x'00')", [])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let head = s.head().unwrap();
+        assert_eq!(s.prune_events().unwrap(), 10);
+        assert_eq!(s.head().unwrap(), head, "the newest event stays");
+        let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
+        assert!(a.snapshot.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn no_turn_starts_in_a_held_checkout() {
