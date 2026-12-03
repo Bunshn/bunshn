@@ -76,6 +76,8 @@ pub struct Server {
     endpoint: Endpoint,
     pairing: Pairing,
     core: Arc<Core>,
+    /// Held while the server runs (`SERVER_LOCK`).
+    _lock: std::fs::File,
 }
 
 /// Shared state behind every connection: the store and the provider adapters.
@@ -416,6 +418,13 @@ impl Server {
     /// Bind, create the identity and database if needed, write `pairing.json` and start accepting.
     pub async fn start(config: Config) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
+        let dir_lock = std::fs::File::create(config.data_dir.join(tern_protocol::SERVER_LOCK))?;
+        if let Err(e) = dir_lock.try_lock() {
+            anyhow::bail!(
+                "another tern-server is using {} ({e})",
+                config.data_dir.display()
+            );
+        }
         let id = identity::load_or_create(&config.data_dir)?;
         let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("tern.db"))?));
 
@@ -490,6 +499,7 @@ impl Server {
             endpoint,
             pairing,
             core,
+            _lock: dir_lock,
         })
     }
 

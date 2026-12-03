@@ -50,6 +50,8 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Reply>>>>;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// How long a handshake with the local server may take before it counts as not running.
+const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
 
 /// Runs until the UI drops its receiver or closes `cmds` (the environment was removed).
 pub async fn run(
@@ -100,6 +102,22 @@ struct Open {
     stderr: Option<smol::process::ChildStderr>,
 }
 
+/// Whether a server holds the data dir's `SERVER_LOCK`. Only a lock that is free for the
+/// taking counts as "not running"; anything unexpected is treated as running.
+fn server_running(data_dir: &Path) -> bool {
+    let path = data_dir.join(tern_protocol::SERVER_LOCK);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+    else {
+        return true;
+    };
+    // Dropping the file releases the lock at once.
+    !matches!(file.try_lock(), Ok(()))
+}
+
 /// The `ssh` executable: `TERN_SSH_BIN` or `ssh` on `PATH`.
 fn ssh_bin() -> std::ffi::OsString {
     std::env::var_os("TERN_SSH_BIN").unwrap_or_else(|| "ssh".into())
@@ -115,19 +133,46 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             stderr: None,
         })
     };
+    // Re-read each time: the local server may have been (re)started since. A live server on
+    // loopback answers in milliseconds; a `pairing.json` left by a server that has quit would
+    // otherwise hold the handshake until QUIC's 8 s idle timeout.
+    // `check` looks at the server lock first; not while our own server is starting, since
+    // holding the lock for that instant could make it fail.
+    let local = |check: bool| async move {
+        let p = load_pairing(data_dir)?;
+        if check && !server_running(data_dir) {
+            return Err(anyhow!("no local server is running"));
+        }
+        smol::future::or(quic(p), async {
+            smol::Timer::after(LOCAL_HANDSHAKE).await;
+            Err(anyhow!("no local server answered"))
+        })
+        .await
+    };
     match kind {
-        // Re-read each time: the local server may have been (re)started since.
-        Kind::Local => match async { quic(load_pairing(data_dir)?).await }.await {
+        Kind::Local => match local(true).await {
             Ok(o) => Ok(o),
             Err(first) => {
                 // Nothing answers: start the bundled server, then wait for it to come up.
+                let started = std::time::SystemTime::now();
                 if !start_local_server(data_dir)? {
                     return Err(first);
                 }
+                // The server rewrites `pairing.json` once it listens; dialling the old one
+                // before that would only wait out the handshake timeout. (A server we started
+                // earlier may still be coming up and not rewrite it, hence the 2 s limit.)
+                let fresh = || {
+                    std::fs::metadata(data_dir.join("pairing.json"))
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t >= started)
+                };
                 let mut last = first;
-                for _ in 0..40 {
-                    smol::Timer::after(Duration::from_millis(250)).await;
-                    match async { quic(load_pairing(data_dir)?).await }.await {
+                for _ in 0..200 {
+                    smol::Timer::after(Duration::from_millis(50)).await;
+                    if !fresh() && started.elapsed().unwrap_or_default() < Duration::from_secs(2) {
+                        continue;
+                    }
+                    match local(false).await {
                         Ok(o) => return Ok(o),
                         Err(e) => last = e,
                     }

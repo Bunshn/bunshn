@@ -16,6 +16,9 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
 pub const ALPN: &[u8] = b"tern/1";
+/// A running server holds an exclusive lock on this file in its data dir, so one data dir has at
+/// most one server and a client can tell at once whether one is running.
+pub const SERVER_LOCK: &str = "server.lock";
 
 /// Application close codes used when the server rejects a connection.
 pub mod close {

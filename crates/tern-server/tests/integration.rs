@@ -3885,3 +3885,32 @@ async fn code_tools_map_outline_and_search_the_workspace() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn one_server_per_data_dir() {
+    let dir = temp_dir("lock");
+    let first = start(&dir).await;
+    let second = Server::start(Config {
+        data_dir: dir.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: None,
+        lsp_bin: None,
+    })
+    .await;
+    let err = second
+        .err()
+        .expect("a second server on the same data dir is refused");
+    assert!(
+        format!("{err:#}").contains("another tern-server"),
+        "{err:#}"
+    );
+    first.shutdown().await;
+    // The lock goes with the server.
+    start(&dir).await.shutdown().await;
+}
