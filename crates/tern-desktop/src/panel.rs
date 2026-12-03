@@ -113,19 +113,20 @@ impl TernApp {
             .into_any_element()
     }
 
-    /// "+": the thread's tools that are not tabs (terminal, git) and the diff.
+    /// "+": the tool tabs to open (checked when in the strip), the terminal and git.
     pub(crate) fn render_tools_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
         let off = self.selected.is_none();
         let git_off = off || !self.connected();
         let term = self.term_open;
-        let diff = self.diff_open();
+        let open_tabs = self.settings.panel_tabs.clone();
+        let panel_open = self.settings.details_open;
         Button::new("tools-menu")
             .icon(icon("plus"))
             .ghost()
             .disabled(off)
-            .tooltip("Tools")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
+            .tooltip("Open a tool")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 let on = |f: fn(&mut TernApp, &mut Window, &mut Context<TernApp>)| {
                     let app = app.clone();
                     move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -133,8 +134,27 @@ impl TernApp {
                     }
                 };
                 let git = app.clone();
+                let mut menu = menu.min_w(px(220.)).label("Tabs");
+                for t in PanelTab::ALL {
+                    if t == PanelTab::Preview {
+                        continue;
+                    }
+                    let label = match (t, hint(Cmd::ToggleDiff)) {
+                        (PanelTab::Diff, Some(k)) => format!("Diff  {k}"),
+                        _ => t.label().to_owned(),
+                    };
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .icon(icon(t.glyph()))
+                            .checked(panel_open && open_tabs.contains(&t))
+                            .on_click(move |_, window, cx| {
+                                app.update(cx, |a, cx| a.set_panel_tab(t, window, cx));
+                            }),
+                    );
+                }
                 let menu = menu
-                    .min_w(px(220.))
+                    .separator()
                     .item(
                         PopupMenuItem::new(format!(
                             "Terminal  {}",
@@ -143,15 +163,6 @@ impl TernApp {
                         .icon(icon("terminal"))
                         .checked(term)
                         .on_click(on(|a, w, cx| a.toggle_terminal(w, cx))),
-                    )
-                    .item(
-                        PopupMenuItem::new(format!(
-                            "Diff  {}",
-                            hint(Cmd::ToggleDiff).unwrap_or("")
-                        ))
-                        .icon(icon("diff"))
-                        .checked(diff)
-                        .on_click(on(|a, w, cx| a.run(Cmd::ToggleDiff, w, cx))),
                     )
                     .separator();
                 if git_off {
@@ -177,6 +188,9 @@ impl TernApp {
     ) {
         self.settings.panel_tab = tab;
         self.settings.details_open = true;
+        if !self.settings.panel_tabs.contains(&tab) {
+            self.settings.panel_tabs.push(tab);
+        }
         match tab {
             PanelTab::Diff => {
                 self.sync_turn_sel(window, cx);
@@ -185,6 +199,36 @@ impl TernApp {
             PanelTab::Files => self.files_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity | PanelTab::Automations | PanelTab::Preview => {}
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Remove `tab` from the strip; the panel hides when it was the last one.
+    pub(crate) fn close_panel_tab(
+        &mut self,
+        tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tab == PanelTab::Preview && self.preview.is_some() {
+            self.html.close_preview();
+            self.preview = None;
+        }
+        let tabs = &mut self.settings.panel_tabs;
+        let Some(i) = tabs.iter().position(|&t| t == tab) else {
+            cx.notify();
+            return;
+        };
+        tabs.remove(i);
+        if self.settings.panel_tab == tab {
+            match tabs.get(i.saturating_sub(1)).or(tabs.first()).copied() {
+                Some(next) => return self.set_panel_tab(next, window, cx),
+                None => {
+                    self.settings.details_open = false;
+                    self.settings.panel_max = false;
+                }
+            }
         }
         self.save_settings();
         cx.notify();
@@ -201,19 +245,46 @@ impl TernApp {
         // The Preview tab exists only while a page is open in it.
         let tab = match self.settings.panel_tab {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
+            t if !self.settings.panel_tabs.contains(&t) => self
+                .settings
+                .panel_tabs
+                .first()
+                .copied()
+                .unwrap_or_default(),
             t => t,
         };
         let max = self.settings.panel_max;
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
-        let shown = PanelTab::ALL
-            .into_iter()
+        let shown = self
+            .settings
+            .panel_tabs
+            .iter()
+            .copied()
             .filter(|&t| t != PanelTab::Preview || self.preview.is_some());
+        let has_tabs = shown.clone().next().is_some();
         let tabs = div().flex().h_full().children(shown.map(|t| {
             let on = t == tab;
+            let group = SharedString::from(format!("panel-tab-{}", t.label()));
+            let close = div()
+                .id(SharedString::from(format!("close-tab-{}", t.label())))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_color(pal.muted_fg)
+                .hover(|s| s.bg(pal.border).text_color(pal.foreground))
+                .tooltip(tip(format!("Close {}", t.label())))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.close_panel_tab(t, window, cx)
+                }))
+                .child(
+                    icon("x")
+                        .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM))),
+                );
             div()
-                .id(SharedString::from(format!("panel-tab-{}", t.label())))
+                .id(group)
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -233,6 +304,12 @@ impl TernApp {
                 // A narrow panel shows icons only, so the strip clears the caption buttons.
                 .when(!compact, |d| d.child(t.label()))
                 .when(compact, |d| d.tooltip(tip(t.label().to_owned())))
+                // Only the selected tab carries a close button; middle-click closes any tab.
+                .when(on, |d| d.child(close))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |app, _, window, cx| app.close_panel_tab(t, window, cx)),
+                )
                 .on_click(cx.listener(move |app, _, window, cx| app.set_panel_tab(t, window, cx)))
         }));
         let body: AnyElement = match thread {
@@ -289,7 +366,6 @@ impl TernApp {
                             .overflow_hidden()
                             .child(tabs),
                     )
-                    .child(div().pl_1().child(self.render_tools_menu(cx)))
                     .child(chrome::drag_region(div().flex_1().h_full()))
                     .child(
                         div()
@@ -297,22 +373,27 @@ impl TernApp {
                             .items_center()
                             .gap_1()
                             .h_full()
-                            .child(
-                                Button::new("max-panel")
-                                    .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
-                                    .ghost()
-                                    .selected(max)
-                                    .tooltip(if max {
-                                        "Restore panel"
-                                    } else {
-                                        "Maximise panel"
-                                    })
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.settings.panel_max = !app.settings.panel_max;
-                                        app.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
+                            .when(has_tabs, |d| {
+                                d.child(
+                                    Button::new("max-panel")
+                                        .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
+                                        .ghost()
+                                        .selected(max)
+                                        .tooltip(if max {
+                                            "Restore panel"
+                                        } else {
+                                            "Maximise panel"
+                                        })
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.settings.panel_max = !app.settings.panel_max;
+                                            app.save_settings();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            // "+" sits beside the toggle, where the chat header puts it while
+                            // the panel is hidden; picking a tab opens the panel.
+                            .child(self.render_tools_menu(cx))
                             .child(self.render_panel_toggle(cx)),
                     ),
             )

@@ -1354,6 +1354,10 @@ impl TernApp {
             }
             Key::ToggleDetails => {
                 self.settings.details_open = !self.settings.details_open;
+                if self.settings.panel_tabs.is_empty() {
+                    self.settings.panel_tabs.push(settings::PanelTab::Context);
+                    self.settings.panel_tab = settings::PanelTab::Context;
+                }
                 self.save_settings();
                 self.refresh_latest(cx);
                 cx.notify();

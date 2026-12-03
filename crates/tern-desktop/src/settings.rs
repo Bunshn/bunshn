@@ -241,6 +241,8 @@ pub struct Settings {
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
     pub panel_tab: PanelTab,
+    /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
+    pub panel_tabs: Vec<PanelTab>,
     /// Tool panel width in px (the user drags it).
     pub panel_width: f32,
     /// Tool panel fills the window up to the sidebar.
@@ -272,6 +274,7 @@ impl Default for Settings {
             palette: PaletteChoice::default(),
             code_font: String::new(),
             panel_tab: PanelTab::default(),
+            panel_tabs: vec![PanelTab::Context],
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
@@ -294,10 +297,20 @@ impl Settings {
     }
 
     pub fn load(dir: &std::path::Path) -> Self {
-        std::fs::read(Self::path(dir))
+        let mut s: Self = std::fs::read(Self::path(dir))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Preview needs a page from this session; the selected tab is always in the strip.
+        s.panel_tabs.retain(|&t| t != PanelTab::Preview);
+        s.panel_tabs.dedup();
+        if s.panel_tab == PanelTab::Preview {
+            s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
+        }
+        if !s.panel_tabs.contains(&s.panel_tab) {
+            s.panel_tabs.push(s.panel_tab);
+        }
+        s
     }
 
     pub fn save(&self, dir: &std::path::Path) {
