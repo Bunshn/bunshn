@@ -49,7 +49,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, ThemeMode,
     input::{InputEvent, InputState, TextareaState},
-    resizable::{ResizableState, h_resizable, resizable_panel},
+    resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel},
     searchable_list::SearchableVec,
     select::{SelectEvent, SelectState},
 };
@@ -1339,7 +1339,15 @@ impl Render for TernApp {
                 let state = self
                     .shells
                     .entry(key.clone())
-                    .or_insert_with(|| cx.new(|_| ResizableState::default()))
+                    .or_insert_with(|| {
+                        let s = cx.new(|_| ResizableState::default());
+                        // Save the dragged width once, when the drag ends.
+                        cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
+                            this.save_settings()
+                        })
+                        .detach();
+                        s
+                    })
                     .clone();
                 self.shell_key = key.clone();
                 let mut group = h_resizable(SharedString::from(key)).with_state(&state);
@@ -1448,8 +1456,8 @@ impl TernApp {
             return;
         };
         if (PANEL_MIN..dock_max - 1.).contains(&w) && (w - self.settings.panel_width).abs() > 0.5 {
+            // Saved when the drag ends (`ResizablePanelEvent`), not on every frame of it.
             self.settings.panel_width = w;
-            self.save_settings();
         }
     }
 
