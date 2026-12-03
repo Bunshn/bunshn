@@ -3365,6 +3365,51 @@ fn mcp_token(data: &Path, thread: &ThreadId) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_stay_inside_their_access_scope() {
+    let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let sibling = rig.new_thread("Sibling").await;
+    let Response::Project(other) = rig
+        .call(Request::AddProject {
+            path: elsewhere.to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project")
+    };
+    let foreign = other.default_thread_id;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    mcp.rpc("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}))
+        .await;
+    let set = |access| Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(access),
+    };
+    use tern_protocol::AgentAccess::{All, Project, Tree};
+    let id = |t: &ThreadId| serde_json::json!({"thread_id": t.0});
+    let msg = |t: &ThreadId| serde_json::json!({"thread_id": t.0, "text": "hi [text]"});
+
+    // Tree: a sibling is outside it, for every tool that names a thread.
+    assert_eq!(rig.call(set(Tree)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&sibling)).await.is_err());
+    assert!(mcp.tool("send_message", msg(&sibling)).await.is_err());
+    assert!(mcp.tool("interrupt_thread", id(&sibling)).await.is_err());
+    // Project: the sibling is in, another project's thread is not.
+    assert_eq!(rig.call(set(Project)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&sibling)).await.is_ok());
+    assert!(mcp.tool("read_thread", id(&foreign)).await.is_err());
+    assert!(mcp.tool("send_message", msg(&foreign)).await.is_err());
+    // All reaches it.
+    assert_eq!(rig.call(set(All)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&foreign)).await.is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agent_tools_spawn_wait_message_and_automate() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;

@@ -118,6 +118,28 @@ mod tests {
     }
 
     #[test]
+    fn links_out_of_the_workspace_are_refused() {
+        let (d, outside) = (tmp(), tmp());
+        let link = d.join("out");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        assert!(made, "could not make a link");
+        assert!(resolve(&d, "out/README.md").is_err());
+        assert!(read_file(&d, "out/README.md").is_err());
+        assert!(list_dir(&d, "out").is_err());
+        assert!(resolve(&d, "src/main.rs").is_ok());
+    }
+
+    #[test]
     fn lists_dirs_first_without_git() {
         let d = tmp();
         let names: Vec<_> = list_dir(&d, "")
