@@ -39,12 +39,7 @@ impl TernApp {
     }
 
     pub(crate) fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.html.close_preview();
-        self.preview = None;
-        if self.settings.panel_tab == PanelTab::Preview {
-            self.set_panel_tab(PanelTab::Context, window, cx);
-        }
-        cx.notify();
+        self.close_panel_tab(PanelTab::Preview, window, cx);
     }
 
     /// Shows the webview only while its tab is what the user sees.
