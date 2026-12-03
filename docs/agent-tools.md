@@ -52,6 +52,8 @@ Approvals follow the thread's permission mode. Claude runs the read-only tools w
 | `Project` | Any thread in its project (the default for the project's default thread) |
 | `All` | Any thread |
 
+Access levels guard against an agent's mistakes, not against a hostile one. The agent runs as the same user as Tern, so an agent that can read files outside its workspace (bypass mode, or Codex's sandbox, which still reads anywhere) can read `pairing.json` from the data dir and connect with the full token, bypassing every level. Treat `Tree` and `Project` as a security boundary only when the harness confines the agent's file reads to its workspace.
+
 Further limits:
 
 - No thread may message, interrupt or wait on itself.
