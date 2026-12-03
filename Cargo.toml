@@ -2,6 +2,10 @@
 resolver = "3"
 members = ["crates/*"]
 
+# One version for every crate and the release (docs/RELEASING.md).
+[workspace.package]
+version = "0.1.11"
+
 # Speech inference is unusably slow unoptimised.
 [profile.dev.package.tern-dictate]
 opt-level = 3

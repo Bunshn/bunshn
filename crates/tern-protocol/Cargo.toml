@@ -1,6 +1,6 @@
 [package]
 name = "tern-protocol"
-version = "0.1.11"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
