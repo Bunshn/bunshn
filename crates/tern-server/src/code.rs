@@ -25,6 +25,8 @@ const MAX_SIZE: u64 = 512 * 1024;
 const SIGNATURE_MAX: usize = 160;
 /// How long a file listing is reused: listing runs git, which walks untracked folders.
 const LIST_TTL: Duration = Duration::from_secs(10);
+/// A workspace's symbols are dropped after this long unused (removed worktrees, old threads).
+const IDLE: Duration = Duration::from_secs(10 * 60);
 const PARSE_THREADS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -338,7 +340,9 @@ fn list_files(root: &Path) -> Vec<String> {
 }
 
 pub struct CodeIndex {
-    spaces: Mutex<HashMap<PathBuf, Arc<Mutex<Workspace>>>>,
+    /// Each workspace with when it was last used.
+    #[allow(clippy::type_complexity)]
+    spaces: Mutex<HashMap<PathBuf, (Instant, Arc<Mutex<Workspace>>)>>,
 }
 
 /// A refreshed snapshot of one workspace.
@@ -353,10 +357,16 @@ impl CodeIndex {
 
     /// Re-list `root`, re-parse what changed, and return every file's symbols. Blocking.
     fn refresh(&self, root: &Path) -> Snapshot {
-        let ws = lock(&self.spaces)
-            .entry(root.to_path_buf())
-            .or_default()
-            .clone();
+        let ws = {
+            let mut spaces = lock(&self.spaces);
+            let now = Instant::now();
+            spaces.retain(|p, (used, _)| p == root || now - *used < IDLE);
+            let (used, ws) = spaces
+                .entry(root.to_path_buf())
+                .or_insert_with(|| (now, Arc::default()));
+            *used = now;
+            ws.clone()
+        };
         let mut ws = lock(&ws);
         let files = match &ws.listed {
             Some((at, files)) if at.elapsed() < LIST_TTL => files.clone(),
