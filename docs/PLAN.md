@@ -24,7 +24,7 @@ Environment (one tern-server + its machine)
 | Sidebar     | Thread timeline                    | Right panel (tab) |
 |  Env ▾      |  user / agent messages (markdown)  |  Diff (turn/all)  |
 |  Working ●  |  tool-call cards (collapsible)     |  Files            |
-|  Needs you ! |  approval cards [Allow][Deny]     |  Thread details   |
+|  Needs you ! |  approval cards [Allow][Deny]     |  Code, Context    |
 |  Settled    |  plan / todo card                  |                   |
 |  Projects   +------------------------------------+-------------------+
 |   └ threads | Composer: textarea · model · effort · permission ·     |
@@ -35,7 +35,7 @@ Environment (one tern-server + its machine)
 Ctrl/Cmd+K command palette · status bar: env, connection, usage
 ```
 
-gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. **Gap: terminal** (needs `alacritty_terminal` + custom render). Syntax highlighting is opt-in (`tree-sitter` feature).
+gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. **Gap: terminal** (needs `alacritty_terminal` + custom render). Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
 
 ## 3. Core flows (v1)
 
@@ -82,8 +82,9 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 | M4 | Workspaces & git | worktrees, commit/push/PR |
 | M5 | Remote | multi-env, QUIC pairing (pinned cert + token), SSH stdio mode, reconnect/replay, command palette |
 | M6 | Terminal | per-thread terminal drawer |
+| M7 | Code intelligence (done) | syntax highlighting and themes; language servers (diagnostics, hover) for the Files viewer and agents; tree-sitter code map, symbol search and outline (`docs/agent-tools.md`) |
 
-Deferred (post-parity): browser/device preview, mobile, voice, scheduled tasks, issues/PR watching, usage panel. (The agent-facing `delegate_task` tool moved into scope for thread nesting, §9.)
+Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Built since: voice (dictation), scheduled tasks (automations), usage (Context tab cost). (The agent-facing `delegate_task` tool moved into scope for thread nesting, §9.)
 
 ### M3 checkpoints (server half done)
 
