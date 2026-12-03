@@ -187,6 +187,7 @@ impl TernApp {
         let id = t.agent.as_ref().or(a.current.as_ref());
         Some(
             match id.and_then(|id| a.list.iter().find(|x| &x.id == id)) {
+                Some(x) if x.subagent => format!("@{}", x.name),
                 Some(x) => x.name.clone(),
                 None => id.cloned().unwrap_or_else(|| "Agent".to_owned()),
             },
@@ -237,23 +238,7 @@ impl TernApp {
                     }
                 },
             );
-            return;
         }
-        let names = self
-            .thread_agents()
-            .map(|a| a.list.iter().map(|x| Opt::new(&x.name)).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let label = self.agent_label();
-        self.agent_sel.update(cx, |s, cx| {
-            s.set_items(
-                gpui_kit::component::select::SearchableVec::new(names),
-                window,
-                cx,
-            );
-            if let Some(l) = label {
-                s.set_selected_value(&SharedString::from(l), window, cx);
-            }
-        });
     }
 
     /// Model choices as `(label, model id)`: the harness's own list for a live thread when it
@@ -292,18 +277,6 @@ impl TernApp {
             .find(|(_, id)| *id == view.model)
             .map(|(l, _)| l)
             .unwrap_or_else(|| model_label(&view.model).to_owned())
-    }
-
-    /// Pick a model by its label in a select or menu.
-    pub(crate) fn pick_model_label(&mut self, label: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.cview() else { return };
-        if let Some((_, id)) = self
-            .model_choices(&view)
-            .into_iter()
-            .find(|(l, _)| l == label)
-        {
-            self.set_options(Some(id), None, cx);
-        }
     }
 
     /// Ask the server for the selected thread's models once per thread and harness.
@@ -455,16 +428,11 @@ impl TernApp {
                         .child(select.small().appearance(false).menu_width(px(menu))),
                 )
         };
-        let model_now = self.model_display(view);
+        // Harness, model, effort and agent share one picker button.
+        let pick_w = (fit(&self.pick_label(view)) + 8.).min(360.);
         // Icon-only menus when the labelled selects would not fit in the composer card.
         let host_name = self.current_env().cfg.name.clone();
-        let needed = fit(&host_name)
-            + fit(project)
-            + fit(provider_label(view.provider))
-            + fit(&model_now).min(260.)
-            + self.agent_label().map_or(0., |l| fit(&l))
-            + fit(mode_label(view.mode))
-            + 72.;
+        let needed = fit(&host_name) + fit(project) + pick_w + fit(mode_label(view.mode)) + 72.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let ws_label = if self.ws.new_worktree {
@@ -482,24 +450,6 @@ impl TernApp {
             _ => None,
         };
         let pick_project: Rc<PickFn> = Rc::new(|a, l, _, cx| a.set_project(l, cx));
-        let pick_harness: Rc<PickFn> = Rc::new(|a, l, window, cx| {
-            if let Some((_, p)) = PROVIDERS.iter().find(|(n, _)| *n == l) {
-                a.set_harness(*p, window, cx);
-            }
-        });
-        let pick_model: Rc<PickFn> = Rc::new(|a, l, _, cx| a.pick_model_label(l, cx));
-        let pick_agent: Rc<PickFn> = Rc::new(|a, l, _, cx| a.pick_agent(l, cx));
-        let agent_items: Vec<(String, bool)> = {
-            let label = self.agent_label();
-            self.thread_agents()
-                .map(|a| {
-                    a.list
-                        .iter()
-                        .map(|x| (x.name.clone(), label.as_deref() == Some(x.name.as_str())))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         let pick_mode: Rc<PickFn> = Rc::new(|a, l, _, cx| {
             if let Some((_, m)) = MODES.iter().find(|(n, _)| *n == l) {
                 a.set_options(None, Some(*m), cx);
@@ -521,26 +471,6 @@ impl TernApp {
                 .map(|p| (p.name.clone(), p.id == view.project_id))
                 .collect();
             let pick_host: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_host(l, window, cx));
-            let env = self.env_of_project(&view.project_id);
-            let missing_harnesses: Vec<String> = self
-                .enabled_providers(Some(view.provider))
-                .iter()
-                .filter(|(_, p)| *p != view.provider && env.has(*p) == Some(false))
-                .map(|(l, _)| (*l).to_owned())
-                .collect();
-            let harness_items: Vec<(String, bool)> = self
-                .enabled_providers(Some(view.provider))
-                .iter()
-                .map(|(l, p)| ((*l).to_owned(), *p == view.provider))
-                .collect();
-            let model_items: Vec<(String, bool)> = self
-                .model_choices(view)
-                .into_iter()
-                .map(|(l, _)| {
-                    let on = l == model_now;
-                    (l, on)
-                })
-                .collect();
             let mode_items: Vec<(String, bool)> = MODES
                 .iter()
                 .map(|(l, m)| ((*l).to_owned(), *m == view.mode))
@@ -557,7 +487,6 @@ impl TernApp {
                     host_items,
                     !view.draft,
                     pick_host,
-                    Vec::new(),
                     cx,
                 ))
                 .child(self.compact_menu(
@@ -567,41 +496,9 @@ impl TernApp {
                     project_items,
                     !live || !view.draft,
                     pick_project,
-                    Vec::new(),
                     cx,
                 ))
-                .child(self.compact_menu(
-                    "c-harness",
-                    crate::providers::glyph(view.provider),
-                    format!("Harness: {}", provider_label(view.provider)),
-                    harness_items,
-                    !live || working,
-                    pick_harness,
-                    missing_harnesses.clone(),
-                    cx,
-                ))
-                .child(self.compact_menu(
-                    "c-model",
-                    "cpu",
-                    format!("Model: {model_now}"),
-                    model_items,
-                    !live,
-                    pick_model,
-                    Vec::new(),
-                    cx,
-                ))
-                .when_some(self.agent_label(), |d, label| {
-                    d.child(self.compact_menu(
-                        "c-agent",
-                        "bot",
-                        format!("Agent: {label}"),
-                        agent_items,
-                        !live || working,
-                        pick_agent,
-                        Vec::new(),
-                        cx,
-                    ))
-                })
+                .child(self.render_model_pick(view, true, 40., cx))
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",
@@ -609,7 +506,6 @@ impl TernApp {
                     mode_items,
                     !live,
                     pick_mode,
-                    Vec::new(),
                     cx,
                 ))
                 .child(div().flex_1())
@@ -633,26 +529,7 @@ impl TernApp {
                     220.,
                     Select::new(&self.project_sel).disabled(!live || !view.draft),
                 ))
-                .child(ghost(
-                    crate::providers::glyph(view.provider),
-                    fit(provider_label(view.provider)),
-                    200.,
-                    Select::new(&self.harness_sel).disabled(!live || working),
-                ))
-                .child(ghost(
-                    "cpu",
-                    fit(&model_now).min(260.),
-                    280.,
-                    Select::new(&self.model_sel).disabled(!live),
-                ))
-                .when_some(self.agent_label(), |d, label| {
-                    d.child(ghost(
-                        "bot",
-                        fit(&label),
-                        240.,
-                        Select::new(&self.agent_sel).disabled(!live || working),
-                    ))
-                })
+                .child(self.render_model_pick(view, false, pick_w, cx))
                 .child(ghost(
                     "shield-check",
                     fit(mode_label(view.mode)),
@@ -741,8 +618,6 @@ impl TernApp {
         items: Vec<(String, bool)>,
         disabled: bool,
         pick: Rc<PickFn>,
-        // Items listed but not pickable (e.g. harnesses the environment lacks).
-        unavailable: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let app = cx.entity();
@@ -757,15 +632,11 @@ impl TernApp {
                 let menu = menu.scrollable(true).max_h(px(420.));
                 items.iter().fold(menu, |m, (label, on)| {
                     let (app, pick, name) = (app.clone(), pick.clone(), label.clone());
-                    let off = unavailable.contains(label);
-                    m.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(*on)
-                            .disabled(off)
-                            .on_click(move |_, window, cx| {
-                                app.update(cx, |a, cx| pick(a, &name, window, cx));
-                            }),
-                    )
+                    m.item(PopupMenuItem::new(label.clone()).checked(*on).on_click(
+                        move |_, window, cx| {
+                            app.update(cx, |a, cx| pick(a, &name, window, cx));
+                        },
+                    ))
                 })
             })
             .into_any_element()
@@ -949,6 +820,7 @@ impl TernApp {
             provider,
             model,
             mode: PermissionMode::Default,
+            effort: None,
             child: None,
         });
         self.ws = crate::git::WsDraft::default();

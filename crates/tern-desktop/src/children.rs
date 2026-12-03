@@ -77,6 +77,7 @@ impl TernApp {
             provider: parent.provider,
             model: parent.model,
             mode: parent.permission_mode,
+            effort: parent.effort,
             child: Some(child),
         });
         self.ws = crate::git::WsDraft::default();

@@ -478,6 +478,7 @@ impl TernApp {
             Some(v) => self.outline_rows(&pal, v, &mut rows, cx),
             None => self.file_rows(&pal, "", root, 0, &mut rows, cx),
         }
+        let right = self.settings.files_tree_right;
         let tree = div()
             .id("files-tree")
             .flex_none()
@@ -486,32 +487,38 @@ impl TernApp {
             .max_w(px(280.))
             .h_full()
             .overflow_y_scroll()
-            .border_r_1()
+            .map(|d| {
+                if right {
+                    d.border_l_1()
+                } else {
+                    d.border_r_1()
+                }
+            })
             .border_color(pal.border)
             .py_2()
             .px_1()
             .text_size(px(crate::theme::text::MD))
             .children(rows);
-        div()
+        let viewer = div()
             .flex()
-            .size_full()
-            .child(tree)
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_files_actions(cx))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_files_actions(cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.render_file_view(&pal, cx)),
-                    ),
-            )
-            .into_any_element()
+                    .min_h_0()
+                    .child(self.render_file_view(&pal, cx)),
+            );
+        let row = div().flex().size_full();
+        if right {
+            row.child(viewer).child(tree)
+        } else {
+            row.child(tree).child(viewer)
+        }
+        .into_any_element()
     }
 
     fn file_rows(
@@ -702,6 +709,26 @@ impl TernApp {
                     })
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.files.outline = !app.files.outline;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("files-side")
+                    .icon(icon(if self.settings.files_tree_right {
+                        "panel-left"
+                    } else {
+                        "panel-right"
+                    }))
+                    .ghost()
+                    .small()
+                    .tooltip(if self.settings.files_tree_right {
+                        "Move the tree to the left"
+                    } else {
+                        "Move the tree to the right"
+                    })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.settings.files_tree_right = !app.settings.files_tree_right;
+                        app.save_settings();
                         cx.notify();
                     })),
             )

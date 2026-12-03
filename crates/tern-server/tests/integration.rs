@@ -20,6 +20,7 @@ async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin,
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: None,
@@ -1250,6 +1251,7 @@ async fn opencode_failures_complete_the_turn() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: Some(dir.join("no-such-grok")),
         gh_bin: None,
@@ -1533,6 +1535,7 @@ async fn codex_interrupt_failures_and_resume() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: None,
         gh_bin: None,
@@ -1728,6 +1731,7 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,
@@ -1798,6 +1802,7 @@ async fn real_opencode_smoke() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,
@@ -2288,6 +2293,7 @@ async fn start_offline(data: &Path) -> Server {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: Some(data.join("no-such-gh")),
@@ -3534,6 +3540,7 @@ async fn real_agent_tools(provider: Provider, model: &str) {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,
@@ -3762,6 +3769,7 @@ async fn real_gopls() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,
@@ -3895,6 +3903,7 @@ async fn one_server_per_data_dir() {
         addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: None,
         opencode_bin: None,
+        opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
         gh_bin: None,
@@ -3913,4 +3922,204 @@ async fn one_server_per_data_dir() {
     first.shutdown().await;
     // The lock goes with the server.
     start(&dir).await.shutdown().await;
+}
+
+// ---- OpenCode through its HTTP API, against the fake server (tests/support/fake_opencode.rs) ----
+
+async fn start_http(data: &Path) -> Server {
+    Server::start(Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_tern-server").into()),
+        lsp_bin: None,
+    })
+    .await
+    .unwrap()
+}
+
+fn http_log(rig: &Rig) -> String {
+    std::fs::read_to_string(rig.dir.join("fake-opencode.log")).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_turns_and_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Plain turn: one delta (the duplicate event is dropped), message, usage with context.
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.deltas.len(), 1, "{:?}", rig.deltas);
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (19248, 3));
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(19251), Some(1048576))
+    );
+    let log = http_log(&rig);
+    assert!(
+        log.contains("args: serve --hostname 127.0.0.1 --port"),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#""edit":"ask""#) && log.contains(r#""mcp":{"tern""#),
+        "{log}"
+    );
+    assert!(log.contains(r#""providerID":"opencode-go""#), "{log}");
+
+    // An edit permission: diff preview input, allowed once.
+    rig.prompt("[write]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "edit");
+    assert!(input_json.contains(r#""diff""#), "{input_json}");
+    assert_eq!(call_id.as_deref(), Some("call_1"));
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(http_log(&rig).contains(r#"reply ses_fake1 per_1 "once""#));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: true, .. }))
+    );
+
+    // Rejected: the run ends interrupted, reported as a completed turn.
+    rig.prompt("[write]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // A subagent session's permission is surfaced and answered on that session.
+    rig.prompt("[child]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(http_log(&rig).contains(r#"reply ses_child per_1 "always""#));
+
+    // A failed step fails the turn with its message.
+    rig.prompt("[fail]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("model exploded".into())));
+    assert_eq!(http_log(&rig).matches("args: serve").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_agents_subagents_and_interrupt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    let ids: Vec<(&str, bool)> = agents.iter().map(|a| (a.id.as_str(), a.subagent)).collect();
+    assert_eq!(
+        ids,
+        [("orchestrator", false), ("plan", false), ("explorer", true)]
+    );
+    assert_eq!(current.as_deref(), Some("orchestrator"));
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    assert_eq!(models[0].id, "opencode-go/glm-5.3-flash");
+    assert_eq!(current.as_deref(), Some("opencode-go/glm-5.3-flash"));
+
+    // A subagent pick keeps the primary agent and mentions the subagent in each prompt.
+    rig.call(Request::SetThreadAgent {
+        thread_id: rig.thread.clone(),
+        agent: Some("explorer".into()),
+    })
+    .await;
+    rig.prompt("look around").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = http_log(&rig);
+    assert!(log.contains(r#""text":"@explorer look around""#), "{log}");
+    assert!(log.contains(r#""agents":[{"mention""#) || log.contains(r#""name":"explorer""#));
+
+    // Effort maps to the model's nearest variant; a primary pick is sent on create.
+    rig.call(Request::SetThreadEffort {
+        thread_id: rig.thread.clone(),
+        effort: Some(tern_protocol::Effort::Max),
+    })
+    .await;
+    rig.call(Request::SetThreadAgent {
+        thread_id: rig.thread.clone(),
+        agent: Some("plan".into()),
+    })
+    .await;
+    rig.prompt("plan it").await;
+    rig.wait_idle_after_turn().await;
+    let log = http_log(&rig);
+    assert!(log.contains(r#""variant":"high""#), "{log}");
+    assert!(
+        log.contains("resume ses_fake1") && log.contains("agent ses_fake1"),
+        "{log}"
+    );
+
+    // Interrupt ends the run.
+    rig.prompt("[hang]").await;
+    while !http_log(&rig).contains("[hang]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(http_log(&rig).contains("interrupt ses_fake1"));
+
+    // A crash fails the turn with stderr; the next turn starts a new server.
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, err) = completed(&done);
+    assert!(!ok && err.unwrap().contains("boom"));
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    server.shutdown().await;
 }

@@ -307,6 +307,8 @@ pub struct Settings {
     pub zoom: f32,
     /// Settled threads are archived after this many days; 0 is never.
     pub auto_archive_days: u32,
+    /// The Files tab's tree sits right of the file viewer.
+    pub files_tree_right: bool,
 }
 
 impl Default for Settings {
@@ -347,6 +349,7 @@ impl Default for Settings {
             code_block_size: 13.,
             zoom: 1.,
             auto_archive_days: 7,
+            files_tree_right: true,
         }
     }
 }

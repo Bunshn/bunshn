@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
 };
@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::TernApp;
+use crate::sidebar::icon;
 use crate::theme::{self, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -497,6 +498,10 @@ impl TernApp {
                 State::Pending
             }
         };
+        let ready = match &state {
+            State::Ready { image, w, h } => Some((image.clone(), *w, *h)),
+            _ => None,
+        };
         let header = div()
             .flex()
             .items_center()
@@ -506,6 +511,19 @@ impl TernApp {
             .text_size(px(theme::text::XS))
             .text_color(pal.muted_fg)
             .child(div().flex_1().child(kind.label()))
+            .when_some(ready.clone(), |d, (image, w, h)| {
+                let src = src.to_owned();
+                d.child(
+                    Button::new(ElementId::Name(format!("max-{id}").into()))
+                        .icon(icon("maximize-2"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Maximise")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.open_viewer(kind, src.clone(), image.clone(), w, h, cx);
+                        })),
+                )
+            })
             .when(kind == Kind::Html && cfg!(windows), |d| {
                 let src = src.to_owned();
                 d.child(
@@ -534,15 +552,26 @@ impl TernApp {
                 .into_any_element(),
             State::Ready { image, w, h } => {
                 let fit = (avail / w).min(1.);
+                let src = src.to_owned();
+                let full = image.clone();
                 div()
                     .flex()
                     .justify_center()
                     .px(px(12.))
                     .pb(px(12.))
                     .child(
-                        img(ImageSource::Render(image))
-                            .w(px(w * fit))
-                            .h(px(h * fit)),
+                        // Click to maximise.
+                        div()
+                            .id(ElementId::Name(format!("img-{id}").into()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.open_viewer(kind, src.clone(), full.clone(), w, h, cx);
+                            }))
+                            .child(
+                                img(ImageSource::Render(image))
+                                    .w(px(w * fit))
+                                    .h(px(h * fit)),
+                            ),
                     )
                     .into_any_element()
             }
@@ -579,9 +608,296 @@ impl TernApp {
     }
 }
 
+/// A diagram shown over the whole window, to zoom and pan (the card's Maximise).
+pub struct Viewer {
+    kind: Kind,
+    src: String,
+    image: Arc<RenderImage>,
+    w: f32,
+    h: f32,
+    /// A sharper rendering of an SVG for zooming in; dropped from the GPU when the viewer closes.
+    hi: Option<Arc<RenderImage>>,
+    /// `None` fits the window.
+    zoom: Option<f32>,
+    scroll: ScrollHandle,
+    /// Pan in progress: where the drag started and the scroll offset then.
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+}
+
+/// Zoom steps of the viewer's buttons and Ctrl+wheel.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 8.;
+/// Biggest bitmap of the viewer's sharp rendering (bytes, RGBA).
+const MAX_HI_BITMAP: f32 = 48. * 1024. * 1024.;
+
+/// The scale to rasterise an SVG of `vb` at for the viewer, if sharper than the card's (1).
+fn hi_scale(vb: (f32, f32)) -> Option<f32> {
+    let s = (MAX_HI_BITMAP / (vb.0 * vb.1 * 4. * SMOOTH_SVG_SCALE_FACTOR.powi(2)))
+        .sqrt()
+        .min(4.);
+    (s >= 1.5).then_some(s)
+}
+
+impl TernApp {
+    pub(crate) fn open_viewer(
+        &mut self,
+        kind: Kind,
+        src: String,
+        image: Arc<RenderImage>,
+        w: f32,
+        h: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewer = Some(Viewer {
+            kind,
+            src: src.clone(),
+            image,
+            w,
+            h,
+            hi: None,
+            zoom: None,
+            scroll: ScrollHandle::new(),
+            drag: None,
+        });
+        cx.notify();
+        if kind == Kind::Html {
+            return;
+        }
+        let colours = Colours::of(&theme::palette(cx), cx.theme().is_dark());
+        let svgs = cx.svg_renderer();
+        cx.spawn(async move |this, cx| {
+            let want = src.clone();
+            let hi = cx
+                .background_executor()
+                .spawn(async move {
+                    let svg = svg(kind, &src, &colours).ok()?;
+                    let scale = hi_scale(view_box(&svg)?)?;
+                    svgs.render_single_frame(svg.as_bytes(), scale).ok()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match (&mut app.viewer, hi) {
+                (Some(v), Some(hi)) if v.src == want => {
+                    v.hi = Some(hi);
+                    cx.notify();
+                }
+                // Closed or replaced meanwhile: free it at once.
+                (_, Some(hi)) => cx.drop_image(hi, None),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hi) = self.viewer.take().and_then(|v| v.hi) {
+            cx.drop_image(hi, Some(window));
+        }
+        cx.notify();
+    }
+
+    /// The zoom that fits the diagram in the viewer's body.
+    fn viewer_fit(&self, window: &Window) -> f32 {
+        let Some(v) = &self.viewer else { return 1. };
+        let size = window.viewport_size();
+        // Window margins, toolbar and body padding.
+        let aw = (size.width.as_f32() - 48. - 32.).max(100.);
+        let ah = (size.height.as_f32() - 48. - 44. - 32.).max(100.);
+        (aw / v.w).min(ah / v.h).clamp(ZOOM_MIN, ZOOM_MAX)
+    }
+
+    fn viewer_zoom(&mut self, factor: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let fit = self.viewer_fit(window);
+        if let Some(v) = &mut self.viewer {
+            v.zoom = factor.map(|f| (v.zoom.unwrap_or(fit) * f).clamp(ZOOM_MIN, ZOOM_MAX));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_viewer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let v = self.viewer.as_ref()?;
+        let pal = theme::palette(cx);
+        let zoom = v.zoom.unwrap_or_else(|| self.viewer_fit(window));
+        let image = v.hi.clone().unwrap_or_else(|| v.image.clone());
+        let tool = |id: &'static str, glyph: &'static str, tip: &'static str| {
+            Button::new(id)
+                .icon(icon(glyph))
+                .ghost()
+                .small()
+                .tooltip(tip)
+        };
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(44.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(pal.border)
+            .text_size(px(theme::text::SM))
+            .text_color(pal.muted_fg)
+            .child(div().flex_1().child(v.kind.label()))
+            .child(
+                tool("viewer-out", "zoom-out", "Zoom out (Ctrl+wheel)").on_click(cx.listener(
+                    |app, _, window, cx| app.viewer_zoom(Some(1. / ZOOM_STEP), window, cx),
+                )),
+            )
+            .child(
+                Button::new("viewer-fit")
+                    .label(format!("{:.0}%", zoom * 100.))
+                    .ghost()
+                    .small()
+                    .selected(v.zoom.is_none())
+                    .tooltip("Fit to window")
+                    .on_click(cx.listener(|app, _, window, cx| app.viewer_zoom(None, window, cx))),
+            )
+            .child(
+                tool("viewer-in", "zoom-in", "Zoom in (Ctrl+wheel)").on_click(
+                    cx.listener(|app, _, window, cx| app.viewer_zoom(Some(ZOOM_STEP), window, cx)),
+                ),
+            )
+            .child(
+                Button::new("viewer-1x")
+                    .label("1:1")
+                    .ghost()
+                    .small()
+                    .tooltip("Actual size")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        if let Some(v) = &mut app.viewer {
+                            v.zoom = Some(1.);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Clipboard::new("viewer-copy")
+                    .value(v.src.clone())
+                    .tooltip("Copy source"),
+            )
+            .child(
+                tool("viewer-close", "x", "Close (Esc)")
+                    .on_click(cx.listener(|app, _, window, cx| app.close_viewer(window, cx))),
+            );
+        let body = div()
+            .id("viewer-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .track_scroll(&v.scroll)
+            .bg(pal.code_bg)
+            .when(v.drag.is_some(), |d| d.cursor_grabbing())
+            .when(v.drag.is_none(), |d| d.cursor_grab())
+            .on_scroll(cx.listener(|app, ev: &ScrollEvent, window, cx| {
+                if !ev.modifiers.control {
+                    return;
+                }
+                let dy = ev.delta.pixel_delta(px(20.)).y.as_f32();
+                if dy != 0. {
+                    let f = if dy > 0. { ZOOM_STEP } else { 1. / ZOOM_STEP };
+                    app.viewer_zoom(Some(f), window, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, ev: &MouseDownEvent, _, cx| {
+                    if let Some(v) = &mut app.viewer {
+                        v.drag = Some((ev.position, v.scroll.offset()));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _, cx| {
+                let Some(v) = &mut app.viewer else { return };
+                let Some((start, off)) = v.drag else { return };
+                if !ev.dragging() {
+                    v.drag = None;
+                    cx.notify();
+                    return;
+                }
+                let max = v.scroll.max_offset();
+                let to = off + (ev.position - start);
+                v.scroll.set_offset(point(
+                    to.x.clamp(-max.x, px(0.)),
+                    to.y.clamp(-max.y, px(0.)),
+                ));
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _: &MouseUpEvent, _, cx| {
+                    if let Some(v) = &mut app.viewer {
+                        v.drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                // At least the body's size, so a small diagram sits in the middle.
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w_full()
+                    .min_h_full()
+                    .p(px(16.))
+                    .child(
+                        img(ImageSource::Render(image))
+                            .flex_none()
+                            .w(px(v.w * zoom))
+                            .h(px(v.h * zoom)),
+                    ),
+            );
+        Some(
+            div()
+                .id("viewer-scrim")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .p(px(24.))
+                .bg(hsla(
+                    0.,
+                    0.,
+                    0.,
+                    if cx.theme().is_dark() { 0.6 } else { 0.35 },
+                ))
+                .on_click(cx.listener(|app, _, window, cx| app.close_viewer(window, cx)))
+                .child(
+                    div()
+                        .id("viewer-card")
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.background)
+                        .overflow_hidden()
+                        // Clicks inside stay inside (the scrim closes).
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(toolbar)
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Colours, Kind, Segment, is_svg, split, svg, view_box};
+    use super::{Colours, Kind, Segment, hi_scale, is_svg, split, svg, view_box};
+
+    #[test]
+    fn viewer_hi_scale() {
+        // Small diagrams get up to 4x; huge ones are already as sharp as the cap allows.
+        assert_eq!(hi_scale((400., 300.)), Some(4.));
+        assert!(hi_scale((800., 600.)).is_some_and(|s| s > 1.5 && s < 4.));
+        assert_eq!(hi_scale((6000., 6000.)), None);
+    }
 
     fn test_colours() -> Colours {
         let c = |s: &str| s.to_owned();

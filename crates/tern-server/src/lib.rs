@@ -12,10 +12,12 @@ mod folders;
 mod git;
 mod grok;
 mod harness;
+mod http;
 mod identity;
 mod lsp;
 pub mod mcp;
 mod opencode;
+mod opencode_http;
 mod polish;
 mod provider;
 pub mod stdio;
@@ -56,6 +58,9 @@ pub struct Config {
     pub claude_bin: Option<PathBuf>,
     /// The `opencode` executable; defaults to `TERN_OPENCODE_BIN`, then a lookup on `PATH`.
     pub opencode_bin: Option<PathBuf>,
+    /// Speak to OpenCode through `opencode acp` instead of its HTTP API
+    /// (`TERN_OPENCODE_TRANSPORT=acp`).
+    pub opencode_acp: bool,
     /// The `codex` executable; defaults to `TERN_CODEX_BIN`, then a lookup on `PATH`.
     pub codex_bin: Option<PathBuf>,
     /// The `grok` executable; defaults to `TERN_GROK_BIN`, then a lookup on `PATH`.
@@ -84,7 +89,7 @@ pub struct Server {
 struct Core {
     store: Arc<Mutex<Store>>,
     claude: ClaudeAdapter,
-    opencode: AcpAdapter,
+    opencode: opencode::OpenCode,
     codex: CodexAdapter,
     grok: AcpAdapter,
     claude_bin: std::ffi::OsString,
@@ -243,17 +248,16 @@ impl Core {
             }
             Request::ListAgents { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let adapter = match ctx.thread.provider {
-                    Provider::OpenCode => Some(&self.opencode),
-                    Provider::Grok => Some(&self.grok),
-                    Provider::ClaudeCode | Provider::Codex => None,
+                let internal = |e: anyhow::Error| ProtoError {
+                    code: tern_protocol::ErrorCode::Internal,
+                    message: format!("{e:#}"),
                 };
-                let (agents, current) = match adapter {
-                    Some(a) => a.list_agents(&ctx).await.map_err(|e| ProtoError {
-                        code: tern_protocol::ErrorCode::Internal,
-                        message: format!("{e:#}"),
-                    })?,
-                    None => (Vec::new(), None),
+                let (agents, current) = match ctx.thread.provider {
+                    Provider::OpenCode => {
+                        self.opencode.list_agents(&ctx).await.map_err(internal)?
+                    }
+                    Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal)?,
+                    Provider::ClaudeCode | Provider::Codex => (Vec::new(), None),
                 };
                 Ok(Response::Agents { agents, current })
             }
@@ -464,7 +468,14 @@ impl Server {
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
             claude_bin,
-            opencode: AcpAdapter::new(store.clone(), opencode_spec),
+            opencode: if config.opencode_acp {
+                opencode::OpenCode::Acp(AcpAdapter::new(store.clone(), opencode_spec))
+            } else {
+                opencode::OpenCode::Http(opencode_http::OpenCodeHttp::new(
+                    store.clone(),
+                    opencode_spec.bin,
+                ))
+            },
             codex: CodexAdapter::new(store.clone(), codex_bin),
             grok: AcpAdapter::new(store.clone(), grok_spec),
             bins,

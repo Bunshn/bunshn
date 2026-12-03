@@ -27,7 +27,7 @@ pub fn prompt(instruction: &str, text: &str) -> String {
 }
 
 /// Each harness's name for an effort level (clamped to the levels it has).
-fn effort_word(p: Provider, e: Effort) -> &'static str {
+pub fn effort_word(p: Provider, e: Effort) -> &'static str {
     match (p, e) {
         (_, Effort::Low) => "low",
         (_, Effort::Medium) => "medium",

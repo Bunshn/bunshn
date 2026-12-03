@@ -35,10 +35,10 @@ pub static HARNESSES: [Harness; 4] = [
 /// The icon that stands for a harness everywhere (sidebar, composer, details, settings).
 pub fn glyph(p: Provider) -> &'static str {
     match p {
-        Provider::ClaudeCode => "sparkles",
-        Provider::OpenCode => "code",
-        Provider::Codex => "terminal",
-        Provider::Grok => "zap",
+        Provider::ClaudeCode => "harness-claude",
+        Provider::OpenCode => "harness-opencode",
+        Provider::Codex => "harness-codex",
+        Provider::Grok => "harness-grok",
     }
 }
 

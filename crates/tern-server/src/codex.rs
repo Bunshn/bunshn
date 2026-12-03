@@ -270,6 +270,12 @@ impl CodexAdapter {
         if let Some(m) = &ctx.thread.model {
             p["model"] = json!(m);
         }
+        if let Some(e) = ctx.thread.effort {
+            p["effort"] = json!(crate::polish::effort_word(
+                tern_protocol::Provider::Codex,
+                e
+            ));
+        }
         match proc.rpc.request("turn/start", p).await {
             Ok(res) => {
                 let id = res["turn"]["id"].as_str().map(str::to_owned);

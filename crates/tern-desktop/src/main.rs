@@ -18,6 +18,7 @@ mod git;
 mod html;
 mod keymap;
 mod layout;
+mod modelpick;
 mod net;
 mod palette;
 mod panel;
@@ -83,6 +84,7 @@ struct Draft {
     provider: Provider,
     model: Option<String>,
     mode: PermissionMode,
+    effort: Option<tern_protocol::Effort>,
     /// Set when the draft becomes a child of another thread.
     child: Option<children::ChildOf>,
 }
@@ -110,11 +112,9 @@ struct TernApp {
     input: Entity<TextareaState>,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
-    harness_sel: Entity<Choice>,
-    model_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
-    /// The harness agent (OpenCode agents, ACP session modes) of the selected thread.
-    agent_sel: Entity<Choice>,
+    /// The harness, model, effort and agent picker.
+    pick: modelpick::PickState,
     /// Agents per thread from `ListAgents`, with the harness they were listed for.
     agents: HashMap<ThreadId, composer::Agents>,
     agents_loading: Option<ThreadId>,
@@ -174,6 +174,8 @@ struct TernApp {
     chat_w: f32,
     /// Mermaid and PlantUML diagrams rendered for the timeline.
     diagrams: diagram::Cache,
+    /// A diagram maximised over the window.
+    viewer: Option<diagram::Viewer>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
     /// The HTML source open in the Preview tab.
@@ -254,20 +256,7 @@ impl TernApp {
         )
         .detach();
         let project_sel = choice(opts([]), window, cx);
-        let harness_sel = choice(opts(composer::PROVIDERS.map(|(l, _)| l)), window, cx);
-        let model_sel = choice(
-            opts(composer::models_for(Provider::ClaudeCode).iter().copied()),
-            window,
-            cx,
-        );
         let mode_sel = choice(opts(composer::MODES.map(|(l, _)| l)), window, cx);
-        let agent_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(&agent_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev {
-                this.pick_agent(v.as_ref(), cx);
-            }
-        })
-        .detach();
         cx.subscribe_in(
             &project_sel,
             window,
@@ -277,24 +266,6 @@ impl TernApp {
                 }
             },
         )
-        .detach();
-        cx.subscribe_in(
-            &harness_sel,
-            window,
-            |this, _, ev: &SelectEvent<_>, window, cx| {
-                if let SelectEvent::Confirm(Some(v)) = ev
-                    && let Some((_, p)) = composer::PROVIDERS.iter().find(|(l, _)| *l == v.as_ref())
-                {
-                    this.set_harness(*p, window, cx);
-                }
-            },
-        )
-        .detach();
-        cx.subscribe_in(&model_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev {
-                this.pick_model_label(v.as_ref(), cx);
-            }
-        })
         .detach();
         cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev
@@ -422,6 +393,7 @@ impl TernApp {
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
             diagrams: Default::default(),
+            viewer: None,
             html: Default::default(),
             preview: None,
             preview_rect: Default::default(),
@@ -458,9 +430,7 @@ impl TernApp {
             input,
             host_sel,
             project_sel,
-            harness_sel,
-            model_sel,
-            agent_sel,
+            pick: modelpick::PickState::new(window, cx),
             agents: HashMap::new(),
             agents_loading: None,
             models: HashMap::new(),
@@ -764,28 +734,6 @@ impl TernApp {
             }
         });
         self.sync_models(window, cx);
-        let choices = self.model_choices(&v);
-        let models = opts(choices.iter().map(|(l, _)| l.as_str()));
-        let model = SharedString::from(self.model_display(&v));
-        self.model_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(models), window, cx);
-            s.set_selected_value(&model, window, cx);
-        });
-        let harness = SharedString::from(composer::provider_label(v.provider));
-        // Harnesses the thread's environment lacks are listed but can't be picked.
-        let env = self.env_of_project(&v.project_id);
-        let offered: Vec<composer::Opt> = self
-            .enabled_providers(Some(v.provider))
-            .iter()
-            .map(|(l, p)| composer::Opt {
-                disabled: *p != v.provider && env.has(*p) == Some(false),
-                ..composer::Opt::new(*l)
-            })
-            .collect();
-        self.harness_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(offered), window, cx);
-            s.set_selected_value(&harness, window, cx)
-        });
         self.sync_agents(window, cx);
         let mode = SharedString::from(composer::mode_label(v.mode));
         self.mode_sel
@@ -888,23 +836,23 @@ impl TernApp {
                 },
             };
             let wanted = (d.provider, d.model.clone(), d.mode);
+            let effort = d.effort;
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
             self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
                 Some(Ok(Response::Thread(t))) => {
                     let id = t.id.clone();
                     // A child starts with its parent's settings; apply the draft's if changed.
-                    let change = children::settings_change(&t, wanted);
+                    let mut changes: Vec<Request> =
+                        children::settings_change(&t, wanted).into_iter().collect();
+                    if t.effort != effort {
+                        changes.push(Request::SetThreadEffort {
+                            thread_id: id.clone(),
+                            effort,
+                        });
+                    }
                     upsert(&mut app.threads, t, |t| &t.id);
                     app.select(id.clone(), window, cx);
-                    match change {
-                        Some(req) => {
-                            app.request_in(req, window, cx, move |app, reply, window, cx| {
-                                app.on_reply(reply, cx);
-                                app.start_turn(id, wt, text, window, cx);
-                            })
-                        }
-                        None => app.start_turn(id, wt, text, window, cx),
-                    }
+                    app.apply_then_turn(changes, id, wt, text, window, cx);
                 }
                 other => app.on_reply(other, cx),
             });
@@ -926,6 +874,26 @@ impl TernApp {
             self.error = Some(e);
             cx.notify();
         }
+    }
+
+    /// Send `changes` one after another (a new thread's settings), then start the turn.
+    fn apply_then_turn(
+        &mut self,
+        mut changes: Vec<Request>,
+        thread_id: ThreadId,
+        worktree: Option<Option<String>>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if changes.is_empty() {
+            return self.start_turn(thread_id, worktree, text, window, cx);
+        }
+        let req = changes.remove(0);
+        self.request_in(req, window, cx, move |app, reply, window, cx| {
+            app.on_reply(reply, cx);
+            app.apply_then_turn(changes, thread_id, worktree, text, window, cx);
+        });
     }
 
     /// Send the prompt, first moving the thread to a new worktree when asked to. If that fails,
@@ -1360,6 +1328,7 @@ impl Render for TernApp {
             }
         };
         let palette = self.render_palette(window, cx);
+        let viewer = self.render_viewer(window, cx);
         if self.focus_rename {
             // The title field exists now; focus it (focusing before it is rendered gets undone).
             self.focus_rename = false;
@@ -1382,7 +1351,9 @@ impl Render for TernApp {
                 if ev.keystroke.key != "escape" {
                     return;
                 }
-                if app.renaming {
+                if app.viewer.is_some() {
+                    app.close_viewer(window, cx);
+                } else if app.renaming {
                     app.renaming = false;
                     cx.notify();
                 } else if app.searching {
@@ -1401,7 +1372,8 @@ impl Render for TernApp {
             .child(div().flex_1().min_h_0().child(content))
             .child(status_bar)
             .children(chrome::caption_buttons(&pal, window))
-            .children(palette);
+            .children(palette)
+            .children(viewer);
         keymap::handlers(root, cx)
     }
 }
