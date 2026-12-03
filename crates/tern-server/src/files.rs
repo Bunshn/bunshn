@@ -19,8 +19,16 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     }
     let clean = crate::checkpoint::clean_path(rel)?;
     let full = dunce_canon(&root.join(clean)).with_context(|| format!("no such path: {rel}"))?;
-    if !full.starts_with(&root) {
+    let Ok(inside) = full.strip_prefix(&root) else {
         bail!("path is outside the workspace: {rel}");
+    };
+    // Checked again on the resolved path: Windows maps `.git.`, `.git ` and `GIT~1` to `.git`.
+    if inside
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        bail!("invalid path: {rel}");
     }
     Ok(full)
 }
@@ -137,6 +145,15 @@ mod tests {
         assert!(read_file(&d, "out/README.md").is_err());
         assert!(list_dir(&d, "out").is_err());
         assert!(resolve(&d, "src/main.rs").is_ok());
+    }
+
+    #[test]
+    fn git_aliases_are_refused() {
+        let d = tmp();
+        std::fs::write(d.join(".git/config"), "[core]\n").unwrap();
+        for p in [".git/config", ".git./config", "GIT~1/config", ".git"] {
+            assert!(read_file(&d, p).is_err(), "{p}");
+        }
     }
 
     #[test]
