@@ -66,33 +66,10 @@ pub fn document(src: &str, base: &Base, scripts: bool) -> String {
          a{{color:{link}}}table{{border-collapse:collapse}}td,th{{border:1px solid {border};padding:4px 8px}}\
          ::-webkit-scrollbar{{display:none}}</style>"
     );
-    let lower = src.to_ascii_lowercase();
-    // A full document: the head goes first thing inside `<head>` (or `<html>`), so the CSP
-    // applies before anything loads and the doctype keeps its mode.
-    for tag in ["<head", "<html"] {
-        if let Some(i) = find_tag(&lower, tag)
-            && let Some(end) = lower[i..].find('>')
-        {
-            let at = i + end + 1;
-            let (a, b) = src.split_at(at);
-            return if tag == "<head" {
-                format!("{a}{head}{b}")
-            } else {
-                format!("{a}<head>{head}</head>{b}")
-            };
-        }
-    }
+    // Always our own head first: a CSP `<meta>` only counts inside `<head>`, and markup before
+    // a page's own `<head>` would push an injected one into the body. The parser ignores the
+    // page's repeated `<html>`/`<head>` tags; its styles still apply.
     format!("<!doctype html><html><head>{head}</head><body>{src}</body></html>")
-}
-
-/// The first `<tag` that is the whole tag name (so `<head` does not match `<header`).
-fn find_tag(lower: &str, tag: &str) -> Option<usize> {
-    lower.match_indices(tag).map(|(i, _)| i).find(|&i| {
-        lower[i + tag.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c == '/' || c.is_ascii_whitespace())
-    })
 }
 
 impl Base {
@@ -672,24 +649,15 @@ mod tests {
     }
 
     #[test]
-    fn wraps_fragments_and_injects_into_documents() {
+    fn always_wraps_so_the_csp_is_in_our_head() {
         let frag = document("<p>hi</p>", &base(), false);
         assert!(frag.starts_with("<!doctype html><html><head><meta charset"));
         assert!(frag.ends_with("<body><p>hi</p></body></html>"));
-
-        let full = document(
-            "<!DOCTYPE html><html lang=en><HEAD><title>t</title></HEAD><body>x</body></html>",
-            &base(),
-            false,
-        );
-        let csp = full.find("Content-Security-Policy").unwrap();
-        assert!(full.starts_with("<!DOCTYPE html><html lang=en><HEAD><meta"));
-        assert!(csp < full.find("<title>").unwrap());
-
-        let no_head = document("<html><body>x</body></html>", &base(), false);
-        assert!(no_head.starts_with("<html><head><meta"));
-
-        let header = document("<header>x</header>", &base(), false);
-        assert!(header.starts_with("<!doctype html>"));
+        // Markup before the page's own head must not push the CSP into the body.
+        for src in ["<img src=x><head></head>", "<!--<head>--><html><head></head></html>"] {
+            let doc = document(src, &base(), false);
+            assert!(doc.starts_with("<!doctype html><html><head><meta charset"));
+            assert!(doc.find("Content-Security-Policy").unwrap() < doc.find("<body>").unwrap());
+        }
     }
 }
