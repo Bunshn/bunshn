@@ -727,6 +727,22 @@ impl Scope {
         }
     }
 
+    /// The caller may see and delete `a`: with Tree access only automations its own tree made.
+    fn manages(&self, a: &Automation) -> bool {
+        let mine = || {
+            a.created_by
+                .as_ref()
+                .and_then(|c| self.threads.iter().find(|t| &t.id == c))
+                .is_some_and(|t| self.below(t, &self.me.id))
+        };
+        match self.access {
+            AgentAccess::Off => false,
+            AgentAccess::Tree => mine(),
+            AgentAccess::Project => a.project_id == self.me.project_id,
+            AgentAccess::All => true,
+        }
+    }
+
     /// The caller may prompt, interrupt or wait on `id` (never itself).
     fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
@@ -923,7 +939,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let all = lock(&core.store).automations().map_err(|e| e.message)?;
             let list: Vec<Value> = all
                 .iter()
-                .filter(|a| scope.access == AgentAccess::All || a.project_id == scope.me.project_id)
+                .filter(|a| scope.manages(a))
                 .map(|a| automation_json(a, &scope.me.id))
                 .collect();
             Ok(json!({"automations": list}))
@@ -931,18 +947,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "delete_automation" => {
             let id = arg_str(args, "id")?;
             let a = lock(&core.store).automation(id).map_err(|e| e.message)?;
-            let mine = a
-                .created_by
-                .as_ref()
-                .and_then(|c| scope.threads.iter().find(|t| &t.id == c))
-                .is_some_and(|t| scope.below(t, &scope.me.id));
-            let allowed = match scope.access {
-                AgentAccess::Off => false,
-                AgentAccess::Tree => mine,
-                AgentAccess::Project => a.project_id == scope.me.project_id,
-                AgentAccess::All => true,
-            };
-            if !allowed {
+            if !scope.manages(&a) {
                 return Err("that automation is outside your access".into());
             }
             lock(&core.store)
