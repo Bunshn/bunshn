@@ -305,7 +305,7 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .code_block(code)
 }
 
-fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
+pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
     let inline = StyleRefinement::default()
         .bg(pal.code_bg)
         .font_family(theme::mono())
@@ -434,11 +434,7 @@ impl TernApp {
                             .child(icon("list-tree").with_size(px(13.)))
                             .child(head.to_owned()),
                     )
-                    .child(markdown(
-                        ElementId::Name(format!("note{ix}").into()),
-                        body,
-                        &pal,
-                    ))
+                    .child(self.rich_text(format!("note{ix}"), body, &pal, cx))
                     .into_any_element(),
                 Item::Msg {
                     role: Role::System,
@@ -458,11 +454,7 @@ impl TernApp {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(markdown(
-                            ElementId::Name(format!("msg{ix}").into()),
-                            text,
-                            &pal,
-                        ))
+                        .child(self.rich_text(format!("msg{ix}"), text, &pal, cx))
                         .when(self.settings.show_timestamps, |d| {
                             d.child(hover_time(*at, group, &pal))
                         })

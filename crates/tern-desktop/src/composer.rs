@@ -465,7 +465,7 @@ impl TernApp {
             + self.agent_label().map_or(0., |l| fit(&l))
             + fit(mode_label(view.mode))
             + 72.;
-        let card = self.chat_w.min(crate::theme::layout::CHAT_MAX) - 24.;
+        let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let ws_label = if self.ws.new_worktree {
             crate::git::NEW_WORKTREE
