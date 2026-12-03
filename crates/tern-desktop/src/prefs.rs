@@ -127,6 +127,7 @@ pub struct PrefSelects {
     opens_project: Entity<Choice>,
     opens_mode: Entity<Choice>,
     code_font: Entity<Choice>,
+    syntax_theme: Entity<Choice>,
     ui_font: Entity<Choice>,
     chat_font: Entity<Choice>,
     /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
@@ -256,6 +257,33 @@ impl PrefSelects {
                 this.apply_style(cx);
             }
         })
+        .detach();
+
+        let names = std::iter::once(theme::SYNTAX_MATCH)
+            .chain(theme::SYNTAX_THEMES.iter().map(|(n, ..)| *n));
+        let syntax_theme = choice(opts(names), window, cx);
+        syntax_theme.update(cx, |s, cx| {
+            let cur = if app.syntax_theme.is_empty() {
+                theme::SYNTAX_MATCH
+            } else {
+                &app.syntax_theme
+            };
+            s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
+        });
+        cx.subscribe_in(
+            &syntax_theme,
+            window,
+            |this, _, ev: &SelectEvent<_>, _, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.settings.syntax_theme = if v.as_ref() == theme::SYNTAX_MATCH {
+                        String::new()
+                    } else {
+                        v.to_string()
+                    };
+                    this.apply_style(cx);
+                }
+            },
+        )
         .detach();
 
         let fonts = theme::ui_fonts(cx);
@@ -428,6 +456,7 @@ impl PrefSelects {
             opens_project,
             opens_mode,
             code_font,
+            syntax_theme,
             ui_font,
             chat_font,
             models,
@@ -1692,6 +1721,12 @@ impl TernApp {
                         "Code font",
                         Some("Code, diffs and the terminal"),
                         pick(&self.prefs.code_font, 220.),
+                    ),
+                    row(
+                        pal,
+                        "Syntax theme",
+                        Some("Code blocks in chat and the Files viewer; follows light or dark"),
+                        pick(&self.prefs.syntax_theme, 220.),
                     ),
                     row(
                         pal,

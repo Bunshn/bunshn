@@ -280,6 +280,8 @@ pub struct Settings {
     pub palette: PaletteChoice,
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
+    /// Syntax theme name from `theme::SYNTAX_THEMES`; empty matches the palette.
+    pub syntax_theme: String,
     pub panel_tab: PanelTab,
     /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
     pub panel_tabs: Vec<PanelTab>,
@@ -328,6 +330,7 @@ impl Default for Settings {
             diff_split: false,
             palette: PaletteChoice::default(),
             code_font: String::new(),
+            syntax_theme: String::new(),
             panel_tab: PanelTab::default(),
             panel_tabs: vec![PanelTab::Context],
             panel_width: 440.,

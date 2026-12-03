@@ -8,12 +8,14 @@ use std::{
     borrow::Cow,
     rc::Rc,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
 };
 
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, theme::ThemeConfig};
+use gpui_kit::component::{
+    ActiveTheme as _, Theme, ThemeMode, highlighter::HighlightTheme, theme::ThemeConfig,
+};
 use gpui_kit::*;
 use serde_json::{Value, json};
 
@@ -322,6 +324,85 @@ fn hex(roles: &Roles, name: &str) -> String {
     format!("#{v:06X}")
 }
 
+/// Syntax colours in `highlight` order: keyword, string, comment, function, type, number,
+/// operator, property, punctuation, escape, title, constructor, variant, variable.
+type Syntax = [u32; 14];
+
+/// Syntax themes for Settings > Appearance, as `(name, dark, light)`; each follows the light/dark
+/// mode. "Match palette" (an empty setting) picks Catppuccin or GitHub by palette family.
+#[rustfmt::skip]
+pub const SYNTAX_THEMES: [(&str, Syntax, Syntax); 6] = [
+    ("Catppuccin",
+     [0xCBA6F7, 0xA6E3A1, 0x9399B2, 0x89B4FA, 0xF9E2AF, 0xFAB387, 0x89DCEB, 0xB4BEFE, 0x9399B2, 0xF5C2E7, 0xF38BA8, 0x74C7EC, 0x94E2D5, 0xCDD6F4],
+     [0x8839EF, 0x40A02B, 0x7C7F93, 0x1E66F5, 0xDF8E1D, 0xFE640B, 0x04A5E5, 0x7287FD, 0x7C7F93, 0xEA76CB, 0xD20F39, 0x209FB5, 0x179299, 0x4C4F69]),
+    ("GitHub",
+     [0xFF7B72, 0xA5D6FF, 0x8B949E, 0xD2A8FF, 0xFFA657, 0x79C0FF, 0xFF7B72, 0x79C0FF, 0x8B949E, 0x79C0FF, 0x79C0FF, 0xFFA657, 0x79C0FF, 0xE6EDF3],
+     [0xCF222E, 0x0A3069, 0x6E7781, 0x8250DF, 0x953800, 0x0550AE, 0xCF222E, 0x0550AE, 0x57606A, 0x0550AE, 0x0550AE, 0x953800, 0x0550AE, 0x24292F]),
+    ("One",
+     [0xC678DD, 0x98C379, 0x7F848E, 0x61AFEF, 0xE5C07B, 0xD19A66, 0x56B6C2, 0xE06C75, 0xABB2BF, 0x56B6C2, 0xE06C75, 0xE5C07B, 0x56B6C2, 0xABB2BF],
+     [0xA626A4, 0x50A14F, 0xA0A1A7, 0x4078F2, 0xC18401, 0x986801, 0x0184BC, 0xE45649, 0x383A42, 0x0184BC, 0xE45649, 0xC18401, 0x0184BC, 0x383A42]),
+    ("Gruvbox",
+     [0xFB4934, 0xB8BB26, 0x928374, 0x8EC07C, 0xFABD2F, 0xD3869B, 0xFE8019, 0x83A598, 0xA89984, 0xFE8019, 0xFB4934, 0xFABD2F, 0x8EC07C, 0xEBDBB2],
+     [0x9D0006, 0x79740E, 0x928374, 0x427B58, 0xB57614, 0x8F3F71, 0xAF3A03, 0x076678, 0x7C6F64, 0xAF3A03, 0x9D0006, 0xB57614, 0x427B58, 0x3C3836]),
+    ("Solarized",
+     [0x859900, 0x2AA198, 0x657B83, 0x268BD2, 0xB58900, 0xD33682, 0x859900, 0x268BD2, 0x93A1A1, 0xCB4B16, 0xCB4B16, 0xB58900, 0x6C71C4, 0x93A1A1],
+     [0x859900, 0x2AA198, 0x93A1A1, 0x268BD2, 0xB58900, 0xD33682, 0x859900, 0x268BD2, 0x657B83, 0xCB4B16, 0xCB4B16, 0xB58900, 0x6C71C4, 0x586E75]),
+    ("Tokyo Night",
+     [0xBB9AF7, 0x9ECE6A, 0x565F89, 0x7AA2F7, 0x2AC3DE, 0xFF9E64, 0x89DDFF, 0x73DACA, 0x9AA5CE, 0x89DDFF, 0xF7768E, 0x2AC3DE, 0x73DACA, 0xC0CAF5],
+     [0x7847BD, 0x587539, 0x848CB5, 0x2E7DE9, 0x007197, 0xB15C00, 0x006A83, 0x387068, 0x6172B0, 0x006A83, 0xF52A65, 0x007197, 0x387068, 0x3760BF]),
+];
+
+/// Label of the empty syntax-theme setting.
+pub const SYNTAX_MATCH: &str = "Match palette";
+
+/// The chosen syntax theme; empty matches the palette family.
+static SYNTAX: Mutex<String> = Mutex::new(String::new());
+
+/// Syntax colours for code blocks and the Files viewer. Names are gpui-kit highlight names.
+fn highlight(dark: bool) -> Value {
+    let chosen = SYNTAX.lock().map(|s| s.clone()).unwrap_or_default();
+    let name = match (chosen.as_str(), family()) {
+        ("", PaletteChoice::Catppuccin) => "Catppuccin",
+        ("", PaletteChoice::Neutral) => "GitHub",
+        (n, _) => n,
+    };
+    let (_, d, l) = SYNTAX_THEMES
+        .iter()
+        .find(|(n, ..)| *n == name)
+        .unwrap_or(&SYNTAX_THEMES[0]);
+    let [
+        kw,
+        string,
+        comment,
+        func,
+        ty,
+        num,
+        op,
+        prop,
+        punct,
+        escape,
+        title,
+        ctor,
+        variant,
+        var,
+    ] = if dark { *d } else { *l };
+    let c = |v: u32| json!({ "color": format!("#{v:06X}") });
+    json!({ "syntax": {
+        "keyword": c(kw), "preproc": c(kw), "tag": c(kw),
+        "string": c(string), "string.special": c(string), "text.literal": c(string),
+        "comment": { "color": format!("#{comment:06X}"), "font_style": "italic" },
+        "comment.doc": { "color": format!("#{comment:06X}"), "font_style": "italic" },
+        "function": c(func), "link_uri": c(func),
+        "type": c(ty), "attribute": c(ty), "enum": c(ty),
+        "number": c(num), "boolean": c(num), "constant": c(num),
+        "operator": c(op), "property": c(prop), "label": c(prop),
+        "punctuation": c(punct), "punctuation.bracket": c(punct), "punctuation.delimiter": c(punct),
+        "string.escape": c(escape), "string.regex": c(escape), "punctuation.special": c(escape),
+        "title": c(title), "constructor": c(ctor), "variant": c(variant),
+        "variable": c(var), "variable.special": c(title),
+    }})
+}
+
 /// gpui-kit theme config for one palette. Where the design has no role for a gpui-kit slot, the
 /// nearest one is used. `warning` takes the design's `warning-fg` (peach), the colour of "needs you".
 fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
@@ -429,6 +510,7 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "radius.lg": 8,
         "shadow": false,
         "colors": colors,
+        "highlight": highlight(dark),
     }))
     .expect("valid theme config")
 }
@@ -476,6 +558,9 @@ pub fn install(s: &Settings, cx: &mut App) {
 /// Apply the theme, palette family and fonts of `s`.
 pub fn set_style(s: &Settings, cx: &mut App) {
     FAMILY.store(s.palette as u8, Ordering::Relaxed);
+    if let Ok(mut t) = SYNTAX.lock() {
+        t.clone_from(&s.syntax_theme);
+    }
     let named = |n: &str| (!n.is_empty()).then(|| SharedString::from(n.to_owned()));
     if let Ok(mut f) = CODE_FONT.lock() {
         *f = named(&s.code_font);
@@ -546,4 +631,19 @@ pub fn apply(choice: ThemeChoice, cx: &mut App) {
         ThemeChoice::System => cx.window_appearance().into(),
     };
     Theme::change(mode, None, cx);
+    if let Ok(mut h) = HIGHLIGHT.lock() {
+        *h = Some(cx.theme().highlight_theme.clone());
+    }
+}
+
+static HIGHLIGHT: Mutex<Option<Arc<HighlightTheme>>> = Mutex::new(None);
+
+/// The active theme's syntax colours, for markdown code blocks (gpui-kit's `TextView`
+/// defaults to its own light set).
+pub fn highlight_theme() -> Arc<HighlightTheme> {
+    HIGHLIGHT
+        .lock()
+        .ok()
+        .and_then(|h| h.clone())
+        .unwrap_or_else(HighlightTheme::default_dark)
 }

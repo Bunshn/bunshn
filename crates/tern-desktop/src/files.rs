@@ -47,31 +47,13 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// Editor language from the extension (plain text when unknown).
-fn language(path: &str) -> &'static str {
-    match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "rs" => "rust",
-        "py" => "python",
-        "js" | "mjs" | "cjs" => "javascript",
-        "ts" => "typescript",
-        "tsx" => "tsx",
-        "json" => "json",
-        "toml" => "toml",
-        "md" => "markdown",
-        "go" => "go",
-        "c" | "h" => "c",
-        "cpp" | "cc" | "hpp" => "cpp",
-        "sh" | "bash" => "bash",
-        "html" => "html",
-        "css" => "css",
-        "yml" | "yaml" => "yaml",
-        _ => "plaintext",
+/// Editor language: the extension, or the file name when there is none (`Makefile`,
+/// `Dockerfile`); syntect resolves either as a token, unknown ones stay plain text.
+fn language(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => name.to_string(),
     }
 }
 
@@ -190,10 +172,13 @@ impl TernApp {
                         v.truncated = f.truncated;
                         v.binary = f.text.is_none();
                         if let Some(text) = f.text {
+                            let lang = language(&path);
                             match &v.editor {
-                                Some(e) => e.update(cx, |s, cx| s.set_value(text, window, cx)),
+                                Some(e) => e.update(cx, |s, cx| {
+                                    s.set_highlighter(lang, cx);
+                                    s.set_value(text, window, cx)
+                                }),
                                 None => {
-                                    let lang = language(&path);
                                     v.editor = Some(cx.new(|cx| {
                                         EditorState::new(window, cx)
                                             .language(lang)
