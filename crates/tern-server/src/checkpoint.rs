@@ -77,6 +77,10 @@ struct Repo {
 
 impl Repo {
     fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
+        run(self.cmd(args), stdin)
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
         cmd.args([
             "-c",
@@ -99,7 +103,7 @@ impl Repo {
         .env("GIT_INDEX_FILE", &self.index)
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(IDENT);
-        run(cmd, stdin)
+        cmd
     }
 
     /// Run git and require success; returns trimmed stdout.
@@ -283,6 +287,32 @@ impl Checkpoints {
             }
         }
         Ok(repo)
+    }
+
+    /// At most once a day per project: copy the objects borrowed from the user's repository into
+    /// the shadow one (after a rebase and the user's own gc, old checkpoints would lose blobs) and
+    /// pack loose objects and the per-turn refs. Slow on a big repository; run after a turn.
+    pub fn maintain(&self, target: &Target) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(repo) = self.repo(target) else { return };
+        let mark = repo.git_dir.join("tern-maintained");
+        let recent = std::fs::metadata(&mark)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DAY));
+        if recent {
+            return;
+        }
+        // Without `-l`, `repack` copies objects from the alternates in too.
+        for args in [&["repack", "-a", "-d", "-q"][..], &["pack-refs", "--all"]] {
+            match run_with(repo.cmd(args), None, Duration::from_secs(600)) {
+                Ok(out) if out.ok => {}
+                Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
+                Err(e) => return eprintln!("checkpoint: git {}: {e:#}", args[0]),
+            }
+        }
+        let _ = std::fs::write(&mark, b"");
     }
 
     /// Record the work tree as a commit under `refs/tern/<thread>/<turn>/<which>`.
@@ -777,6 +807,9 @@ fn finish_turn(
     s.report_to_parent(thread_id, ok);
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
+    if let (Some(cp), Some(target)) = (&cp, &target) {
+        cp.maintain(target);
+    }
 }
 
 #[cfg(test)]
@@ -893,6 +926,36 @@ mod tests {
                 }
             })
             .sum()
+    }
+
+    #[test]
+    fn maintenance_keeps_checkpoints_readable_without_the_users_objects() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        git(&proj, &["init", "-q"]);
+        write(&proj, "a.txt", "tracked\n");
+        git(&proj, &["add", "."]);
+        git(&proj, &["commit", "-qm", "init"]);
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        let a = snap(&cp, &t, "a");
+        cp.maintain(&t);
+        assert!(data.join("checkpoints/p.git/tern-maintained").exists());
+        // The user's objects go (as after a rebase and gc): the checkpoint still reads.
+        std::fs::remove_dir_all(proj.join(".git")).unwrap();
+        let shadow = data.join("checkpoints/p.git");
+        let out = Command::new("git")
+            .args(["cat-file", "-p", &format!("{a}:a.txt")])
+            .env("GIT_DIR", &shadow)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "tracked\n");
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
