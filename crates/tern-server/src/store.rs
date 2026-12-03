@@ -14,8 +14,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tern_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, DiffScope, Effort, EphemeralEvent, ErrorCode,
     Event, GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Workspace,
+    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Wait,
+    Workspace,
 };
 use tokio::sync::broadcast;
 
@@ -142,6 +143,11 @@ CREATE TABLE IF NOT EXISTS turns(
     ok INTEGER, reverted INTEGER NOT NULL DEFAULT 0, files_changed INTEGER NOT NULL DEFAULT 0,
     additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waits(
+    approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+    ended_at INTEGER);
+CREATE INDEX IF NOT EXISTS waits_ended ON waits(ended_at);
+CREATE INDEX IF NOT EXISTS turns_finished ON turns(finished_at);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -455,6 +461,11 @@ impl Store {
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
             tx.execute(
+                "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
+                [now_ms()],
+            )
+            .map_err(internal)?;
+            tx.execute(
                 "UPDATE turns SET finished_at = ?1, ok = 0 WHERE finished_at IS NULL",
                 [now_ms()],
             )
@@ -658,6 +669,7 @@ impl Store {
                 .thread_exists(&thread_id)
                 .and_then(|()| self.turns(&thread_id))
                 .map(Response::Turns),
+            Request::Overview { since } => self.overview(since).map(Response::Overview),
             Request::SendPrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
@@ -1351,6 +1363,13 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
+        // An approval still open when the turn ends was dropped with it.
+        self.db
+            .execute(
+                "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
+                params![thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
         Ok(self
             .turns(thread_id)?
             .into_iter()
@@ -1365,27 +1384,70 @@ impl Store {
                  FROM turns WHERE thread_id = ?1 ORDER BY rowid",
             )
             .map_err(internal)?
-            .query_map([&thread_id.0], |r| {
-                Ok(TurnInfo {
-                    turn_id: TurnId(r.get(0)?),
-                    thread_id: thread_id.clone(),
-                    started_at: r.get(1)?,
-                    finished_at: r.get(2)?,
-                    ok: r.get(3)?,
-                    has_checkpoint: r.get::<_, Option<String>>(4)?.is_some()
-                        && r.get::<_, Option<String>>(5)?.is_some(),
-                    reverted: r.get(6)?,
-                    files_changed: r.get(7)?,
-                    additions: r.get(8)?,
-                    deletions: r.get(9)?,
-                    usage: r
-                        .get::<_, Option<String>>(10)?
-                        .and_then(|j| serde_json::from_str(&j).ok()),
-                })
-            })
+            .query_map([&thread_id.0], |r| turn_row(r, thread_id.clone()))
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)
+    }
+
+    /// Turns and approval waits overlapping `since..now`, grouped by thread (threads with
+    /// neither are left out). One query per table.
+    fn overview(&self, since: i64) -> Result<Vec<ThreadActivity>, ProtoError> {
+        let mut out: Vec<ThreadActivity> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = Default::default();
+        let mut slot = |id: String| {
+            *at.entry(id.clone()).or_insert_with(|| {
+                out.push(ThreadActivity {
+                    thread_id: ThreadId(id),
+                    turns: Vec::new(),
+                    waits: Vec::new(),
+                });
+                out.len() - 1
+            })
+        };
+        let turns: Vec<TurnInfo> = self
+            .db
+            .prepare(
+                "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
+                        files_changed, additions, deletions, usage, thread_id
+                 FROM turns WHERE finished_at IS NULL OR finished_at >= ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([since], |r| turn_row(r, ThreadId(r.get(11)?)))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let mut placed: Vec<(usize, TurnInfo)> = Vec::with_capacity(turns.len());
+        for t in turns {
+            placed.push((slot(t.thread_id.0.clone()), t));
+        }
+        let waits: Vec<(String, Wait)> = self
+            .db
+            .prepare(
+                "SELECT thread_id, started_at, ended_at FROM waits
+                 WHERE ended_at IS NULL OR ended_at >= ?1 ORDER BY started_at, rowid",
+            )
+            .map_err(internal)?
+            .query_map([since], |r| {
+                Ok((
+                    r.get(0)?,
+                    Wait {
+                        started_at: r.get(1)?,
+                        ended_at: r.get(2)?,
+                    },
+                ))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let waits: Vec<(usize, Wait)> = waits.into_iter().map(|(id, w)| (slot(id), w)).collect();
+        for (i, t) in placed {
+            out[i].turns.push(t);
+        }
+        for (i, w) in waits {
+            out[i].waits.push(w);
+        }
+        Ok(out)
     }
 
     fn target(&self, thread_id: &ThreadId) -> Result<Target, ProtoError> {
@@ -2127,6 +2189,27 @@ fn set_status(
     touch(tx, events, id)
 }
 
+/// A `turns` row selected as `turn_id, started_at, finished_at, ok, before_commit,
+/// after_commit, reverted, files_changed, additions, deletions, usage`.
+fn turn_row(r: &rusqlite::Row<'_>, thread_id: ThreadId) -> rusqlite::Result<TurnInfo> {
+    Ok(TurnInfo {
+        turn_id: TurnId(r.get(0)?),
+        thread_id,
+        started_at: r.get(1)?,
+        finished_at: r.get(2)?,
+        ok: r.get(3)?,
+        has_checkpoint: r.get::<_, Option<String>>(4)?.is_some()
+            && r.get::<_, Option<String>>(5)?.is_some(),
+        reverted: r.get(6)?,
+        files_changed: r.get(7)?,
+        additions: r.get(8)?,
+        deletions: r.get(9)?,
+        usage: r
+            .get::<_, Option<String>>(10)?
+            .and_then(|j| serde_json::from_str(&j).ok()),
+    })
+}
+
 /// Update the tables that mirror `event`, then append it to the log.
 fn record(
     tx: &Transaction<'_>,
@@ -2190,6 +2273,11 @@ fn record(
                 params![approval_id.0, thread_id.0, call_id, tool_name, input_summary, input_json],
             )
             .map_err(internal)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO waits(approval_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
+                params![approval_id.0, thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
         }
         Event::PlanUpdated { thread_id, entries } => {
             tx.execute(
@@ -2206,6 +2294,11 @@ fn record(
             tx.execute(
                 "DELETE FROM approvals WHERE approval_id = ?1",
                 [&approval_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE waits SET ended_at = ?2 WHERE approval_id = ?1 AND ended_at IS NULL",
+                params![approval_id.0, now_ms()],
             )
             .map_err(internal)?;
         }
@@ -2229,7 +2322,7 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tern_protocol::{PlanEntry, PlanStatus};
+    use tern_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
 
     #[test]
     fn timeline_carries_plan_and_call_times() {
@@ -2296,6 +2389,61 @@ mod tests {
         let _ = entries;
         let c = &tl.tool_calls[0];
         assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn overview_lists_turns_and_approval_waits() {
+        let dir = std::env::temp_dir().join(format!("tern-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let overview = |s: &mut Store, since| match s.handle(Request::Overview { since }).unwrap() {
+            Response::Overview(v) => v,
+            _ => panic!("overview"),
+        };
+        assert!(overview(&mut s, 0).is_empty());
+        let (_, turn) = s.begin_turn(&t, "hi").unwrap();
+        let approval = |id: &str| Event::ApprovalRequested {
+            thread_id: t.clone(),
+            approval_id: ApprovalId(id.into()),
+            tool_name: "Bash".into(),
+            input_summary: String::new(),
+            input_json: String::new(),
+            call_id: None,
+        };
+        s.emit(&t, None, vec![approval("a1"), approval("a2")])
+            .unwrap();
+        s.emit(
+            &t,
+            None,
+            vec![Event::ApprovalResolved {
+                approval_id: ApprovalId("a1".into()),
+                decision: ApprovalDecision::AllowOnce,
+                thread_id: t.clone(),
+            }],
+        )
+        .unwrap();
+        let v = overview(&mut s, 0);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].turns.len(), 1);
+        assert!(v[0].turns[0].finished_at.is_none());
+        assert!(v[0].waits[0].ended_at.is_some());
+        assert!(v[0].waits[1].ended_at.is_none());
+        // Ending the turn closes the approval it dropped.
+        s.finish_turn(&t, &turn, true, None, (0, 0, 0), None)
+            .unwrap();
+        let v = overview(&mut s, 0);
+        assert!(v[0].waits.iter().all(|w| w.ended_at.is_some()));
+        assert!(overview(&mut s, now_ms() + 60_000).is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 

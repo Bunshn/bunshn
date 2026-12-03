@@ -21,6 +21,7 @@ mod keymap;
 mod layout;
 mod modelpick;
 mod net;
+mod overview;
 mod palette;
 mod panel;
 mod picker;
@@ -72,11 +73,12 @@ const PANEL_LABELS: f32 = 560.;
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
-/// What fills the window: the thread view or the settings screen.
+/// What fills the window: the thread view, the settings screen or the Overview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Chat,
     Settings,
+    Overview,
 }
 
 /// A new thread that exists only in the composer until its first message is sent.
@@ -143,6 +145,7 @@ struct TernApp {
     show_archived: bool,
     timeline: ScrollHandle,
     view: View,
+    overview: overview::OverviewState,
     page: prefs::Page,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
@@ -352,14 +355,21 @@ impl TernApp {
         .detach();
         // Re-render each second so "Working for Ns" and running durations tick.
         cx.spawn(async move |this, cx| {
+            let mut tick = 0u64;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
+                tick += 1;
                 let alive = this.update(cx, |app, cx| {
+                    let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app
                         .selected_thread()
                         .is_some_and(|t| t.status == ThreadStatus::Working)
+                        // The Overview's "now" and running bars move slowly: every 10 s.
+                        || (app.view == View::Overview
+                            && tick.is_multiple_of(10)
+                            && (busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)))
                     {
                         cx.notify();
                     }
@@ -379,6 +389,7 @@ impl TernApp {
         window.focus(&focus, cx);
         Self {
             view: View::Chat,
+            overview: Default::default(),
             page: prefs::Page::Appearance,
             palette: None,
             prefs,
@@ -998,6 +1009,7 @@ impl TernApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.fetch_harnesses(env_id.clone(), window, cx);
+                    self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
                     if env_id == self.envs[0].cfg.id {
                         self.ensure_orchestrator(cx);
@@ -1075,6 +1087,10 @@ impl TernApp {
                 else {
                     return;
                 };
+                // The turn's after-snapshot is taken: its numbers are final.
+                if matches!(ev, Event::TurnCheckpointed { .. }) {
+                    self.overview_queue(cx);
+                }
                 if self.selected.as_ref() == Some(thread_id) {
                     match &ev {
                         // The diff compares checkpoints, so a reverted file stays listed; mark it.
@@ -1122,6 +1138,14 @@ impl TernApp {
                     sum.0.output_tokens += u.output_tokens;
                     sum.0.cost_usd += u.cost_usd;
                     sum.1 += 1;
+                }
+                if matches!(
+                    ev,
+                    Event::TurnStarted { .. }
+                        | Event::ApprovalRequested { .. }
+                        | Event::ApprovalResolved { .. }
+                ) {
+                    self.overview_queue(cx);
                 }
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
@@ -1215,7 +1239,9 @@ impl Render for TernApp {
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
         // One user-sized dock for every tab; maximised, it takes the chat's place.
-        let open = self.settings.details_open;
+        let in_overview = self.view == View::Overview;
+        // The Overview has its own inspector instead of the tool panel.
+        let open = self.settings.details_open && !in_overview;
         let max = open && self.settings.panel_max;
         let dock_kind = (open && !max).then_some(layout::Dock {
             min: PANEL_MIN,
@@ -1257,6 +1283,7 @@ impl Render for TernApp {
         };
         let view = self.cview();
         let main: AnyElement = match (title, view) {
+            _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
@@ -1297,7 +1324,7 @@ impl Render for TernApp {
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(cx),
-            View::Chat => {
+            View::Chat | View::Overview => {
                 let sidebar = self.render_sidebar(cx);
                 let range = |min: f32, max: f32| {
                     let top = plan.dock_max.min(max);
@@ -1381,7 +1408,7 @@ impl Render for TernApp {
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
-                } else if app.view == View::Settings {
+                } else if matches!(app.view, View::Settings | View::Overview) {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone()) {
@@ -1433,7 +1460,7 @@ impl TernApp {
     }
 
     /// Run a keymap command (from a shortcut or the palette).
-    fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             Key::NewThread => self.new_draft_here(window, cx),
             Key::Palette => {
@@ -1469,6 +1496,14 @@ impl TernApp {
             Key::ZoomIn => self.zoom_step(1, cx),
             Key::ZoomOut => self.zoom_step(-1, cx),
             Key::ZoomReset => self.set_zoom(1., cx),
+            Key::Overview => {
+                if self.view == View::Overview {
+                    self.view = View::Chat;
+                    cx.notify();
+                } else {
+                    self.open_overview(cx);
+                }
+            }
         }
     }
 

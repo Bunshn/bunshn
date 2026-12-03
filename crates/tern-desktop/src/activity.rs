@@ -109,7 +109,7 @@ fn tool_tone(pal: &Palette, name: &str) -> Hsla {
     }
 }
 
-fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
+pub(crate) fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
     div()
         .flex_1()
         .min_w_0()

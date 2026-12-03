@@ -32,6 +32,13 @@ pub static HARNESSES: [Harness; 4] = [
     },
 ];
 
+pub fn label(p: Provider) -> &'static str {
+    HARNESSES
+        .iter()
+        .find(|h| h.provider == Some(p))
+        .map_or("", |h| h.name)
+}
+
 /// The icon that stands for a harness everywhere (sidebar, composer, details, settings).
 pub fn glyph(p: Provider) -> &'static str {
     match p {

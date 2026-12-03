@@ -619,6 +619,18 @@ impl TernApp {
                     .items_center()
                     .gap(px(2.))
                     .child(new_thread)
+                    .child(
+                        Button::new("overview")
+                            .icon(icon("chart-gantt"))
+                            .ghost()
+                            .selected(self.view == crate::View::Overview)
+                            .tooltip(format!("Overview ({})", hint(Cmd::Overview).unwrap_or("")))
+                            .on_click(
+                                cx.listener(|app, _, window, cx| {
+                                    app.run(Cmd::Overview, window, cx)
+                                }),
+                            ),
+                    )
                     .child(search)
                     .child(
                         Button::new("show-archived")

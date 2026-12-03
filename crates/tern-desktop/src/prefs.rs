@@ -683,6 +683,7 @@ impl TernApp {
                     crate::keymap::Cmd::ZoomIn => "Zoom in",
                     crate::keymap::Cmd::ZoomOut => "Zoom out",
                     crate::keymap::Cmd::ZoomReset => "Reset zoom",
+                    crate::keymap::Cmd::Overview => "Overview",
                 };
                 row(pal, name, None, kbd(pal, label))
             })
