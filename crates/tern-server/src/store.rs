@@ -1497,28 +1497,46 @@ impl Store {
         Ok(Range { target, from, to })
     }
 
-    /// Validate a rewind and return what to restore: the project and the turn's before commit.
+    /// Validate a rewind and return what to restore: the project, the turn's before commit, and
+    /// the (before, after) commits of the live turns from it on, whose files are the ones put back.
+    #[allow(clippy::type_complexity)]
     pub fn rewind_target(
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
-    ) -> Result<(Target, String), ProtoError> {
+    ) -> Result<(Target, String, Vec<(String, Option<String>)>), ProtoError> {
         let ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is in progress"));
         }
+        let me = &ctx.thread;
+        let busy_beside = self.threads()?.iter().any(|t| {
+            t.id != me.id
+                && t.project_id == me.project_id
+                && t.workspace == me.workspace
+                && t.status != ThreadStatus::Idle
+        });
+        if busy_beside {
+            return Err(bad("another thread is working in this checkout"));
+        }
         let turns = self.turn_commits(thread_id)?;
-        let t = turns
+        let at = turns
             .iter()
-            .find(|t| t.0 == *turn_id)
+            .position(|t| t.0 == *turn_id)
             .ok_or_else(|| not_found("turn"))?;
-        if t.3 {
+        if turns[at].3 {
             return Err(bad("turn is already reverted"));
         }
-        let commit =
-            t.1.clone()
-                .ok_or_else(|| bad("no checkpoint for this turn"))?;
-        Ok((self.target(thread_id)?, commit))
+        let commit = turns[at]
+            .1
+            .clone()
+            .ok_or_else(|| bad("no checkpoint for this turn"))?;
+        let live = turns[at..]
+            .iter()
+            .filter(|t| !t.3)
+            .filter_map(|t| Some((t.1.clone()?, t.2.clone())))
+            .collect();
+        Ok((self.target(thread_id)?, commit, live))
     }
 
     /// After the work tree was restored: mark the turn and all later ones reverted, leave a note

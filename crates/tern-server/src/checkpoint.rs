@@ -352,10 +352,17 @@ impl Checkpoints {
         Ok(())
     }
 
-    /// Restore the whole work tree to `commit`: files that differ are restored or deleted;
-    /// ignored files are not touched. The state being discarded is kept under
-    /// `refs/tern/<thread>/rewound-<ms>`.
-    pub fn rewind(&self, target: &Target, thread_id: &ThreadId, commit: &str) -> Result<()> {
+    /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
+    /// changed: they are restored or deleted. Other files, changed by the user or by other
+    /// threads in the same checkout, and ignored files are not touched. The state being
+    /// discarded is kept under `refs/tern/<thread>/rewound-<ms>`.
+    pub fn rewind(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        commit: &str,
+        turns: &[(String, Option<String>)],
+    ) -> Result<()> {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
@@ -369,34 +376,47 @@ impl Checkpoints {
             &format!("refs/tern/{}/rewound-{ms}", thread_id.0),
             &saved,
         ])?;
-        let diff = repo.git(
-            &[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--name-status",
-                &now_tree,
-                commit,
-            ],
-            None,
-        )?;
-        if !diff.ok {
-            bail!("git diff-tree: {}", diff.stderr.trim());
+        let name_status = |from: &str, to: &str| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let diff = repo.git(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--no-renames",
+                    "--name-status",
+                    from,
+                    to,
+                ],
+                None,
+            )?;
+            if !diff.ok {
+                bail!("git diff-tree: {}", diff.stderr.trim());
+            }
+            let mut tokens = diff.stdout.split(|b| *b == 0).filter(|t| !t.is_empty());
+            let mut out = Vec::new();
+            while let (Some(status), Some(path)) = (tokens.next(), tokens.next()) {
+                out.push((status.to_vec(), path.to_vec()));
+            }
+            Ok(out)
+        };
+        let mut mine = std::collections::HashSet::new();
+        for (before, after) in turns {
+            let after = after.as_deref().unwrap_or(&now_tree);
+            mine.extend(name_status(before, after)?.into_iter().map(|(_, p)| p));
         }
         let (mut restore, mut delete) = (Vec::new(), Vec::new());
-        let mut tokens = diff.stdout.split(|b| *b == 0).filter(|t| !t.is_empty());
-        while let (Some(status), Some(path)) = (tokens.next(), tokens.next()) {
+        for (status, path) in name_status(&now_tree, commit)? {
+            if !mine.contains(&path) {
+                continue;
+            }
             // The diff runs now -> target, so `D` means "exists now, not then".
             if status.starts_with(b"D") {
-                delete.push(path.to_vec());
+                delete.push(path);
             } else {
-                restore.push(path.to_vec());
+                restore.push(path);
             }
         }
-        for path in &delete {
-            remove_file(&target.path, &String::from_utf8_lossy(path))?;
-        }
+        // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
         if !restore.is_empty() {
             let mut stdin = Vec::new();
             for p in &restore {
@@ -415,6 +435,9 @@ impl Checkpoints {
             if !out.ok {
                 bail!("git checkout: {}", out.stderr.trim());
             }
+        }
+        for path in &delete {
+            remove_file(&target.path, &String::from_utf8_lossy(path))?;
         }
         Ok(())
     }
@@ -652,8 +675,9 @@ pub fn rewind(
     thread_id: &ThreadId,
     turn_id: &TurnId,
 ) -> Result<Response, ProtoError> {
-    let (target, commit) = lock(store).rewind_target(thread_id, turn_id)?;
-    cp.rewind(&target, thread_id, &commit).map_err(proto)?;
+    let (target, commit, turns) = lock(store).rewind_target(thread_id, turn_id)?;
+    cp.rewind(&target, thread_id, &commit, &turns)
+        .map_err(proto)?;
     lock(store).finish_rewind(thread_id, turn_id)?;
     Ok(Response::Ok)
 }
@@ -926,7 +950,8 @@ mod tests {
         let files = cp.diff(&t, &a, &b).unwrap();
         assert_eq!(files.len(), 1, "{files:#?}");
         assert_eq!(files[0].path, "a.txt");
-        cp.rewind(&t, &ThreadId("th".into()), &a).unwrap();
+        cp.rewind(&t, &ThreadId("th".into()), &a, &[(a.clone(), Some(b.clone()))])
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("a.txt")).unwrap(),
             "tracked
@@ -994,7 +1019,6 @@ mod tests {
 ",
         );
         let c = snap(&cp, &t, "c");
-        let _ = (&b, &c);
 
         cp.revert_file(&t, &a, "keep.txt").unwrap();
         assert_eq!(
@@ -1023,7 +1047,8 @@ mod tests {
 ",
         );
         std::fs::remove_file(proj.join("gone.txt")).unwrap();
-        cp.rewind(&t, &th, &a).unwrap();
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b.clone())), (b, Some(c))])
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
             "v1
@@ -1034,7 +1059,8 @@ mod tests {
             "bye
 "
         );
-        assert!(!proj.join("x").exists());
+        // Not changed by the thread's turns (the user's or another thread's): kept.
+        assert!(proj.join("x/added.txt").exists());
         assert_eq!(
             std::fs::read_to_string(proj.join("run.log")).unwrap(),
             "ignored
