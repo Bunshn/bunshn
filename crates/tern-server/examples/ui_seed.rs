@@ -191,6 +191,76 @@ self.reader = tokio::spawn(read_loop(conn, sink.clone()));
             params![9_000_000 + i as i64, "wsfork", role, text, now - 120_000],
         )?;
     }
+    // Turns with usage and approval waits for the Overview: each thread works up to its last
+    // update (children over a shorter stretch); working ones run on, needs-you ones wait.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = |lo: i64, hi: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + (seed % (hi - lo + 1) as u64) as i64
+    };
+    let mut all: Vec<(&str, i64, i64, i64)> = THREADS
+        .iter()
+        .map(|(id, parent, _, _, _, mins, status, _)| {
+            let depth = match parent {
+                None => 0,
+                Some(p) if p.starts_with("d-") => 1,
+                Some(p) => 1 + i64::from(THREADS.iter().any(|t| t.0 == *p && t.1.is_some())),
+            };
+            (*id, *mins, *status, depth)
+        })
+        .collect();
+    all.push(("d-tern", 20, 0, 0));
+    for (id, mins, status, depth) in all {
+        let end = now - mins * 60_000;
+        let mut t = end - [300, 170, 90][depth.min(2) as usize] * 60_000;
+        db.execute(
+            "UPDATE threads SET created_at = ?2 WHERE id = ?1",
+            params![id, t - 60_000],
+        )?;
+        let mut n = 0;
+        while t < end {
+            let d = rnd(4, 26) * 60_000;
+            let last = t + d >= end;
+            let running = last && status != 0;
+            let wait = rnd(0, 3) == 0 || (last && status == 2);
+            if wait {
+                let w = rnd(2, 12) * 60_000;
+                let open = last && status == 2;
+                db.execute(
+                    "INSERT OR REPLACE INTO waits(approval_id, thread_id, started_at, ended_at) VALUES (?1,?2,?3,?4)",
+                    params![format!("w-{id}-{n}"), id, t + d / 3, (!open).then_some(t + d / 3 + w)],
+                )?;
+            }
+            let tokens = rnd(8, 140) * 1000;
+            let usage = format!(
+                r#"{{"input_tokens":{},"output_tokens":{},"cost_usd":{:.3},"context_used":{},"context_window":200000}}"#,
+                tokens * 9 / 10,
+                tokens / 10,
+                tokens as f64 * 0.000_009,
+                rnd(20, 160) * 1000
+            );
+            let files = rnd(0, 9);
+            db.execute(
+                "INSERT OR REPLACE INTO turns(turn_id, thread_id, started_at, finished_at, ok, files_changed, additions, deletions, usage)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    format!("t-{id}-{n}"),
+                    id,
+                    t,
+                    (!running).then_some((t + d).min(end)),
+                    (!running).then_some(rnd(0, 12) != 0),
+                    files,
+                    files * rnd(3, 40),
+                    files * rnd(0, 12),
+                    usage
+                ],
+            )?;
+            t += d + rnd(2, 18) * 60_000;
+            n += 1;
+        }
+    }
     println!("seeded {} threads", THREADS.len() + PROJECTS.len());
     Ok(())
 }

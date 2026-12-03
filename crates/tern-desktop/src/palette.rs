@@ -473,6 +473,12 @@ impl TernApp {
                     cmd("Dictate", "mic", key(Cmd::Dictate), Act::Run(Cmd::Dictate));
                 }
                 cmd(
+                    "Overview",
+                    "chart-gantt",
+                    key(Cmd::Overview),
+                    Act::Run(Cmd::Overview),
+                );
+                cmd(
                     "Toggle sidebar",
                     "panel-left",
                     key(Cmd::ToggleSidebar),

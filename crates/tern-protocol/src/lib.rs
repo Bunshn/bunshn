@@ -716,6 +716,29 @@ pub enum Request {
         project_id: ProjectId,
         provider: Provider,
     },
+    /// Turns and approval waits of every thread active at or after `since` (Unix ms), for the
+    /// Overview. Responds `Overview`.
+    Overview {
+        since: i64,
+    },
+}
+
+/// What one thread did over a period (`Response::Overview`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadActivity {
+    pub thread_id: ThreadId,
+    /// Oldest first.
+    pub turns: Vec<TurnInfo>,
+    /// Times the thread sat blocked on the user's approval, oldest first.
+    pub waits: Vec<Wait>,
+}
+
+/// An approval wait: requested at `started_at`, answered (or dropped) at `ended_at`, Unix ms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    pub started_at: i64,
+    /// `None` while still waiting.
+    pub ended_at: Option<i64>,
 }
 
 /// A definition found by tree-sitter (`Response::Symbols`, `CodeFile`). Lines are 0-based.
@@ -828,7 +851,8 @@ impl Request {
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
-            | Request::ListCommands { .. } => None,
+            | Request::ListCommands { .. }
+            | Request::Overview { .. } => None,
         }
     }
 }
@@ -892,6 +916,7 @@ pub enum Response {
         effort: Option<String>,
     },
     Commands(Vec<CommandInfo>),
+    Overview(Vec<ThreadActivity>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -20,6 +20,7 @@ pub enum Cmd {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    Overview,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -39,6 +40,7 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::ZoomIn, "ctrl-+", "Ctrl++"),
     (Cmd::ZoomOut, "ctrl--", "Ctrl+-"),
     (Cmd::ZoomReset, "ctrl-0", "Ctrl+0"),
+    (Cmd::Overview, "ctrl-shift-o", "Ctrl+Shift+O"),
     // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
@@ -60,7 +62,8 @@ actions!(
         Dictate,
         ZoomIn,
         ZoomOut,
-        ZoomReset
+        ZoomReset,
+        Overview
     ]
 );
 
@@ -87,6 +90,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::ZoomIn => KeyBinding::new(keys, ZoomIn, ctx),
         Cmd::ZoomOut => KeyBinding::new(keys, ZoomOut, ctx),
         Cmd::ZoomReset => KeyBinding::new(keys, ZoomReset, ctx),
+        Cmd::Overview => KeyBinding::new(keys, Overview, ctx),
     }
 }
 
@@ -111,7 +115,8 @@ pub fn handlers(root: Div, cx: &mut Context<TernApp>) -> Div {
     let root = on::<Dictate>(root, Cmd::Dictate, cx);
     let root = on::<ZoomIn>(root, Cmd::ZoomIn, cx);
     let root = on::<ZoomOut>(root, Cmd::ZoomOut, cx);
-    on::<ZoomReset>(root, Cmd::ZoomReset, cx)
+    let root = on::<ZoomReset>(root, Cmd::ZoomReset, cx);
+    on::<Overview>(root, Cmd::Overview, cx)
 }
 
 #[cfg(test)]
