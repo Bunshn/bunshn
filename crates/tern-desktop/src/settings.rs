@@ -34,6 +34,7 @@ pub enum PanelTab {
     Diff,
     Files,
     Automations,
+    Preview,
 }
 
 /// How the sidebar groups threads.
@@ -72,6 +73,27 @@ pub enum Density {
     Compact,
     #[default]
     Comfortable,
+}
+
+/// Chat column width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatWidth {
+    #[default]
+    Fixed,
+    Wider,
+    Full,
+}
+
+impl ChatWidth {
+    /// Widest the chat column (timeline and composer) gets, in px.
+    pub fn max(self) -> f32 {
+        match self {
+            ChatWidth::Fixed => crate::theme::layout::CHAT_MAX,
+            ChatWidth::Wider => crate::theme::layout::CHAT_WIDE,
+            ChatWidth::Full => f32::INFINITY,
+        }
+    }
 }
 
 /// Which Inbox sections list a thread tree.
@@ -224,6 +246,7 @@ pub struct Settings {
     /// Tool panel fills the window up to the sidebar.
     pub panel_max: bool,
     pub dictation: DictationSettings,
+    pub chat_width: ChatWidth,
 }
 
 impl Default for Settings {
@@ -252,6 +275,7 @@ impl Default for Settings {
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
+            chat_width: ChatWidth::default(),
         }
     }
 }

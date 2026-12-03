@@ -63,6 +63,7 @@ pub mod layout {
     pub const SIDEBAR: f32 = 256.;
     pub const TOPBAR: f32 = 40.;
     pub const CHAT_MAX: f32 = 736.;
+    pub const CHAT_WIDE: f32 = 1040.;
     pub const STATUSBAR: f32 = 24.;
 }
 

@@ -18,7 +18,7 @@ use crate::composer::{DEFAULT_MODEL, PROVIDERS, models_for, provider_label};
 use crate::keymap::KEYMAP;
 use crate::providers::HARNESSES;
 use crate::settings::{
-    Density, DictationMode, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice,
+    ChatWidth, Density, DictationMode, Group, InboxMode, NewOpens, PaletteChoice, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -1401,6 +1401,17 @@ impl TernApp {
                 app.save_settings();
                 cx.notify();
             }));
+        const WIDTHS: [ChatWidth; 3] = [ChatWidth::Fixed, ChatWidth::Wider, ChatWidth::Full];
+        let chat_width = RadioGroup::horizontal("chat-width")
+            .child(Radio::new("cw-fixed").label("Fixed"))
+            .child(Radio::new("cw-wider").label("Wider"))
+            .child(Radio::new("cw-full").label("Full"))
+            .selected_index(WIDTHS.iter().position(|w| *w == self.settings.chat_width))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.chat_width = WIDTHS[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
         let family = RadioGroup::horizontal("palette")
             .child(Radio::new("p-catppuccin").label("Catppuccin"))
             .child(Radio::new("p-neutral").label("Neutral"))
@@ -1501,6 +1512,12 @@ impl TernApp {
                         stamps,
                     ),
                     row(pal, "Density", Some("Sidebar row height"), density),
+                    row(
+                        pal,
+                        "Chat width",
+                        Some("Fixed 736px, wider 1040px, or the full window"),
+                        chat_width,
+                    ),
                 ],
             ))
             .child(heading("Sidebar", pal))

@@ -8,11 +8,13 @@ mod children;
 mod chrome;
 mod composer;
 mod context;
+mod diagram;
 mod dictate;
 mod diff;
 mod env;
 mod files;
 mod git;
+mod html;
 mod keymap;
 mod layout;
 mod net;
@@ -20,6 +22,7 @@ mod palette;
 mod panel;
 mod picker;
 mod prefs;
+mod preview;
 mod providers;
 mod remote;
 mod settings;
@@ -164,6 +167,14 @@ struct TernApp {
     shell_key: String,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
+    /// Mermaid and PlantUML diagrams rendered for the timeline.
+    diagrams: diagram::Cache,
+    /// The webview that snapshots HTML fences, open only while drawing.
+    html: html::Host,
+    /// The HTML source open in the Preview tab.
+    preview: Option<String>,
+    /// The Preview tab's last bounds sent to the webview.
+    preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
     /// Terminals seen this session, by thread.
     terms: HashMap<ThreadId, terminal::TermView>,
     /// The terminal drawer is shown (for whichever thread is selected).
@@ -404,6 +415,10 @@ impl TernApp {
             shells: HashMap::new(),
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
+            diagrams: Default::default(),
+            html: Default::default(),
+            preview: None,
+            preview_rect: Default::default(),
             terms: HashMap::new(),
             term_open: false,
             term_focus: cx.focus_handle(),
@@ -1099,6 +1114,7 @@ impl Render for TernApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
+        self.sync_preview(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
@@ -1124,8 +1140,9 @@ impl Render for TernApp {
             win_w,
             if plan.sidebar { sidebar_w } else { 0. },
             dock_w,
-            theme::layout::CHAT_MAX,
+            self.settings.chat_width.max(),
         ) - 24.;
+        let chat_max = self.settings.chat_width.max();
         let selected = self.selected_thread().cloned();
         let usage = selected
             .as_ref()
@@ -1157,7 +1174,7 @@ impl Render for TernApp {
                             .flex()
                             .flex_col()
                             .size_full()
-                            .max_w(px(theme::layout::CHAT_MAX))
+                            .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .child(self.render_timeline(view.status == ThreadStatus::Working, cx)),
                     ),
                 )
@@ -1165,7 +1182,7 @@ impl Render for TernApp {
                     div().flex().justify_center().px_3().pb_3().child(
                         div()
                             .w_full()
-                            .max_w(px(theme::layout::CHAT_MAX))
+                            .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .child(self.render_composer(&view, cx)),
                     ),
                 )

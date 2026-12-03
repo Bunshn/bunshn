@@ -55,12 +55,13 @@ pub(crate) fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + '
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 5] = [
+    pub(crate) const ALL: [PanelTab; 6] = [
         PanelTab::Context,
         PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
         PanelTab::Automations,
+        PanelTab::Preview,
     ];
 
     fn label(self) -> &'static str {
@@ -70,6 +71,7 @@ impl PanelTab {
             PanelTab::Diff => "Diff",
             PanelTab::Files => "Files",
             PanelTab::Automations => "Automations",
+            PanelTab::Preview => "Preview",
         }
     }
 
@@ -80,6 +82,7 @@ impl PanelTab {
             PanelTab::Diff => "diff",
             PanelTab::Files => "folder-tree",
             PanelTab::Automations => "zap",
+            PanelTab::Preview => "globe",
         }
     }
 }
@@ -181,7 +184,7 @@ impl TernApp {
             }
             PanelTab::Files => self.files_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
-            PanelTab::Activity | PanelTab::Automations => {}
+            PanelTab::Activity | PanelTab::Automations | PanelTab::Preview => {}
         }
         self.save_settings();
         cx.notify();
@@ -195,12 +198,19 @@ impl TernApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let tab = self.settings.panel_tab;
+        // The Preview tab exists only while a page is open in it.
+        let tab = match self.settings.panel_tab {
+            PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
+            t => t,
+        };
         let max = self.settings.panel_max;
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
-        let tabs = div().flex().h_full().children(PanelTab::ALL.map(|t| {
+        let shown = PanelTab::ALL
+            .into_iter()
+            .filter(|&t| t != PanelTab::Preview || self.preview.is_some());
+        let tabs = div().flex().h_full().children(shown.map(|t| {
             let on = t == tab;
             div()
                 .id(SharedString::from(format!("panel-tab-{}", t.label())))
@@ -226,6 +236,7 @@ impl TernApp {
                 .on_click(cx.listener(move |app, _, window, cx| app.set_panel_tab(t, window, cx)))
         }));
         let body: AnyElement = match thread {
+            _ if tab == PanelTab::Preview => self.render_preview(cx),
             None => div()
                 .p_4()
                 .text_size(px(crate::theme::text::MD))
@@ -241,7 +252,7 @@ impl TernApp {
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
-                PanelTab::Context | PanelTab::Activity => div()
+                PanelTab::Context | PanelTab::Activity | PanelTab::Preview => div()
                     .id("panel-body")
                     .size_full()
                     .overflow_y_scroll()
