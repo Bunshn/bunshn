@@ -12,7 +12,7 @@ pub use model::Model;
 
 /// File name of the weights in the models directory.
 pub const MODEL_FILE: &str = "parakeet-tdt-0.6b-v3.q8_0.gguf";
-pub const MODEL_URL: &str = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/main/parakeet-tdt-0.6b-v3.q8_0.gguf";
+pub const MODEL_URL: &str = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf";
 /// Size of the published file, for download progress and a completeness check.
 pub const MODEL_BYTES: u64 = 713_975_456;
 
