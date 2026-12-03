@@ -478,7 +478,7 @@ impl TernApp {
         self.envs.iter().find(|e| e.cfg.id == id)
     }
 
-    fn env_mut(&mut self, id: &str) -> Option<&mut env::Env> {
+    pub(crate) fn env_mut(&mut self, id: &str) -> Option<&mut env::Env> {
         self.envs.iter_mut().find(|e| e.cfg.id == id)
     }
 
@@ -550,6 +550,8 @@ impl TernApp {
                 this.update_in(cx, |app, window, cx| {
                     if let Some(e) = app.env_mut(&env_id) {
                         e.harnesses = Some(list);
+                        // Ask again after a reconnect: the server may have changed.
+                        e.defaults.clear();
                     }
                     // The harness select marks what this environment lacks.
                     app.sync_selects(window, cx);
@@ -1142,6 +1144,7 @@ fn start_env(
         version: None,
         cmds: cmd_tx,
         harnesses: None,
+        defaults: Vec::new(),
     }
 }
 

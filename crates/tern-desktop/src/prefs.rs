@@ -12,10 +12,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use tern_protocol::{Effort, Provider};
-
-use crate::composer::{DEFAULT_MODEL, PROVIDERS, models_for, provider_label};
 use crate::keymap::KEYMAP;
+use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
     ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight, NewOpens,
@@ -130,28 +128,8 @@ pub struct PrefSelects {
     syntax_theme: Entity<Choice>,
     ui_font: Entity<Choice>,
     chat_font: Entity<Choice>,
-    /// Default model per harness row of `HARNESSES` (None for harnesses not wired up).
-    models: Vec<Option<Entity<Choice>>>,
     dict_mode: Entity<Choice>,
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
-    dict_harness: Entity<Choice>,
-    dict_model: Entity<Choice>,
-    dict_effort: Entity<Choice>,
-}
-
-/// Effort choices; the first is the harness default.
-const EFFORTS: [(&str, Option<Effort>); 6] = [
-    ("Default", None),
-    ("Low", Some(Effort::Low)),
-    ("Medium", Some(Effort::Medium)),
-    ("High", Some(Effort::High)),
-    ("Extra high", Some(Effort::XHigh)),
-    ("Max", Some(Effort::Max)),
-];
-
-/// The select value of an optional model.
-fn model_value(m: &Option<String>) -> SharedString {
-    SharedString::from(m.clone().unwrap_or_else(|| DEFAULT_MODEL.to_owned()))
 }
 
 /// A select's confirmed value, if any.
@@ -333,37 +311,6 @@ impl PrefSelects {
         })
         .detach();
 
-        let models = HARNESSES
-            .iter()
-            .map(|h| {
-                let p = h.provider?;
-                let sel = choice(opts(models_for(p).iter().copied()), window, cx);
-                let cur = app
-                    .default_models
-                    .get(h.key)
-                    .map_or(DEFAULT_MODEL.to_owned(), Clone::clone);
-                sel.update(cx, |s, cx| {
-                    s.set_selected_value(&SharedString::from(cur), window, cx)
-                });
-                let key = h.key;
-                cx.subscribe_in(&sel, window, move |this, _, ev: &SelectEvent<_>, _, cx| {
-                    if let SelectEvent::Confirm(Some(v)) = ev {
-                        if v.as_ref() == DEFAULT_MODEL {
-                            this.settings.default_models.remove(key);
-                        } else {
-                            this.settings
-                                .default_models
-                                .insert(key.to_owned(), v.to_string());
-                        }
-                        this.save_settings();
-                        cx.notify();
-                    }
-                })
-                .detach();
-                Some(sel)
-            })
-            .collect();
-
         let d = &app.dictation;
         let dict_mode = choice(
             opts(DictationMode::ALL.map(DictationMode::label)),
@@ -401,55 +348,6 @@ impl PrefSelects {
             },
         )
         .detach();
-        let dict_harness = choice(opts(PROVIDERS.map(|(l, _)| l)), window, cx);
-        dict_harness.update(cx, |s, cx| {
-            s.set_selected_value(&SharedString::from(provider_label(d.provider)), window, cx)
-        });
-        cx.subscribe_in(&dict_harness, window, |this, _, ev, window, cx| {
-            if let Some(v) = confirmed(ev)
-                && let Some((_, p)) = PROVIDERS.iter().find(|(l, _)| *l == v)
-                && this.settings.dictation.provider != *p
-            {
-                let d = &mut this.settings.dictation;
-                d.provider = *p;
-                // Claude Code's fastest model is a sound default; others use their own.
-                d.model = (*p == Provider::ClaudeCode).then(|| "haiku".to_owned());
-                this.save_settings();
-                this.sync_dict_models(window, cx);
-                cx.notify();
-            }
-        })
-        .detach();
-        let dict_model = choice(opts(models_for(d.provider).iter().copied()), window, cx);
-        dict_model.update(cx, |s, cx| {
-            s.set_selected_value(&model_value(&d.model), window, cx)
-        });
-        cx.subscribe_in(&dict_model, window, |this, _, ev, _, cx| {
-            if let Some(v) = confirmed(ev) {
-                this.settings.dictation.model = (v != DEFAULT_MODEL).then_some(v);
-                this.save_settings();
-                cx.notify();
-            }
-        })
-        .detach();
-        let dict_effort = choice(opts(EFFORTS.map(|(l, _)| l)), window, cx);
-        let label = EFFORTS
-            .iter()
-            .find(|(_, e)| *e == d.effort)
-            .map_or("Default", |(l, _)| l);
-        dict_effort.update(cx, |s, cx| {
-            s.set_selected_value(&SharedString::from(label), window, cx)
-        });
-        cx.subscribe_in(&dict_effort, window, |this, _, ev, _, cx| {
-            if let Some(v) = confirmed(ev)
-                && let Some((_, e)) = EFFORTS.iter().find(|(l, _)| *l == v)
-            {
-                this.settings.dictation.effort = *e;
-                this.save_settings();
-                cx.notify();
-            }
-        })
-        .detach();
         Self {
             inbox,
             group,
@@ -459,12 +357,8 @@ impl PrefSelects {
             syntax_theme,
             ui_font,
             chat_font,
-            models,
             dict_mode,
             dict_custom,
-            dict_harness,
-            dict_model,
-            dict_effort,
         }
     }
 }
@@ -685,7 +579,7 @@ impl TernApp {
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Models => self.page_models(&pal),
-            Page::Dictation => self.page_dictation(&pal),
+            Page::Dictation => self.page_dictation(&pal, cx),
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal),
@@ -811,22 +705,7 @@ impl TernApp {
             .into_any_element()
     }
 
-    /// Refill the dictation model select for the chosen harness.
-    fn sync_dict_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let d = &self.settings.dictation;
-        let items = opts(models_for(d.provider).iter().copied());
-        let value = model_value(&d.model);
-        self.prefs.dict_model.update(cx, |s, cx| {
-            s.set_items(
-                gpui_kit::component::searchable_list::SearchableVec::new(items),
-                window,
-                cx,
-            );
-            s.set_selected_value(&value, window, cx);
-        });
-    }
-
-    fn page_dictation(&self, pal: &Palette) -> AnyElement {
+    fn page_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let d = &self.settings.dictation;
         let rewrites = d.mode.instruction(&d.custom).is_some();
         let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
@@ -888,20 +767,13 @@ impl TernApp {
                 vec![
                     row(
                         pal,
-                        "Harness",
+                        "Harness, model and effort",
                         Some(if rewrites {
-                            "Rewrites the transcript in this computer's environment, with no tools"
+                            "Rewrites the transcript on this computer, with no tools; lower effort is faster"
                         } else {
                             "Not used by this mode"
                         }),
-                        pick(&self.prefs.dict_harness, 200.),
-                    ),
-                    row(pal, "Model", None, pick(&self.prefs.dict_model, 240.)),
-                    row(
-                        pal,
-                        "Effort",
-                        Some("Lower is faster; each harness uses its nearest level"),
-                        pick(&self.prefs.dict_effort, 200.),
+                        self.render_settings_pick(PickTarget::Dictation, 300., cx),
                     ),
                 ],
             ))
@@ -1841,11 +1713,10 @@ impl TernApp {
                     app.sync_selects(window, cx);
                     cx.notify();
                 }));
-            let model = self.prefs.models[i]
-                .as_ref()
-                .filter(|_| wired)
-                .map(|m| pick(m, 220.).into_any_element())
-                .unwrap_or_else(|| div().w(px(220.)).into_any_element());
+            let model = match h.provider.filter(|_| wired) {
+                Some(p) => self.render_settings_pick(PickTarget::Default(p), 240., cx),
+                None => div().w(px(240.)).into_any_element(),
+            };
             rows.push(
                 div()
                     .flex()

@@ -37,7 +37,7 @@ pub struct Models {
 
 /// Select labels for listed models: the name, or the id where names repeat (OpenCode lists
 /// the same model under several providers).
-fn model_labels(list: &[ModelInfo]) -> Vec<String> {
+pub(crate) fn model_labels(list: &[ModelInfo]) -> Vec<String> {
     list.iter()
         .map(|m| {
             if list.iter().filter(|o| o.name == m.name).count() > 1 {
@@ -249,7 +249,10 @@ impl TernApp {
             .filter(|_| !view.draft)
             .and_then(|t| self.models.get(&t.id).filter(|m| m.provider == t.provider))
             .filter(|m| !m.list.is_empty());
-        match listed {
+        let default = self
+            .env_of_project(&view.project_id)
+            .default_label(view.provider);
+        let choices: Vec<(String, Option<String>)> = match listed {
             Some(m) => std::iter::once((DEFAULT_MODEL.to_owned(), None))
                 .chain(
                     model_labels(&m.list)
@@ -267,7 +270,11 @@ impl TernApp {
                     )
                 })
                 .collect(),
-        }
+        };
+        choices
+            .into_iter()
+            .map(|(l, id)| (if id.is_none() { default.clone() } else { l }, id))
+            .collect()
     }
 
     /// The label of the view's model: its listed label, else the id.
@@ -498,7 +505,8 @@ impl TernApp {
                     pick_project,
                     cx,
                 ))
-                .child(self.render_model_pick(view, true, 40., cx))
+                // The picker keeps its label: harness, model, effort and agent must stay readable.
+                .child(self.render_model_pick(view, false, (card - 260.).clamp(120., pick_w), cx))
                 .child(self.compact_menu(
                     "c-mode",
                     "shield-check",

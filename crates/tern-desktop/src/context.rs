@@ -6,7 +6,7 @@ use gpui_kit::*;
 use tern_protocol::{Thread, ThreadStatus, Usage, Workspace};
 
 use crate::TernApp;
-use crate::composer::{mode_label, model_label, provider_label};
+use crate::composer::{mode_label, provider_label};
 use crate::panel::{section, tip};
 use crate::shell::ellipsize_middle;
 use crate::sidebar::icon;
@@ -125,7 +125,10 @@ impl TernApp {
                     ))
                     .child(sub(format!(
                         "{} · {}",
-                        model_label(&t.model),
+                        match &t.model {
+                            Some(m) => m.clone(),
+                            None => self.env_of_project(&t.project_id).default_label(t.provider),
+                        },
                         mode_label(t.permission_mode)
                     )))
                     .into_any_element(),

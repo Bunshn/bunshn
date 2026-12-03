@@ -509,7 +509,9 @@ impl OpenCodeHttp {
                 .thread
                 .agent
                 .clone()
-                .or_else(|| opened["agent"].as_str().map(str::to_owned));
+                .or_else(|| opened["agent"].as_str().map(str::to_owned))
+                // OpenCode's own clients take the first primary agent as the default.
+                .or_else(|| primaries.first().map(|a| a.id.clone()));
             st.models = models;
             st.model = opened["model"].as_str().map(str::to_owned);
             st.limits = limits;
