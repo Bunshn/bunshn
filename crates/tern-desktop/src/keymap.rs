@@ -1,5 +1,5 @@
 //! The one keymap table. Change a shortcut here; the palette hints and tooltips follow.
-//! These are placeholders mirroring t3code where known.
+//! These are placeholders using common defaults.
 
 use gpui_kit::*;
 

@@ -1,4 +1,4 @@
-# Thread nesting (DCHALK-20): implementation options
+# Thread nesting: implementation options
 
 The UX is decided (PLAN.md §9: children nested under parents, Inbox once per tree, global
 orchestrator opt-in, per-project default thread). The protocol already carries

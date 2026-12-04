@@ -1,39 +1,15 @@
 # Contributing
 
-Thanks for helping. Questions, bugs and ideas all go in [issues](SUPPORT.md); security problems
-go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
-[code of conduct](CODE_OF_CONDUCT.md).
+Thanks for helping. Start with [docs/DEVELOPING.md](docs/DEVELOPING.md) for the layout, build and
+test commands; [CLAUDE.md](CLAUDE.md) holds the project rules (also read by coding agents).
 
-## Before you start
-
-- Start with [docs/DEVELOPING.md](docs/DEVELOPING.md) for the layout, build and test commands.
-  [CLAUDE.md](CLAUDE.md) holds the project rules; coding agents read it too, so it works as
-  your agent's instructions if you use one.
-- For anything bigger than a small fix, open an issue first so we can agree the approach.
-  Issues labelled `good first issue` or `help wanted` are open for anyone to pick up; say so in
-  the issue to avoid two people doing the same work.
-
-## What fits Tern
-
-- Native Rust only: no Electron, webview UI, Tauri or JavaScript in the app (HTML previews in
-  chat are the one exception).
-- Low memory and CPU: say what a change costs if it adds a dependency, a background task or
-  redraws.
-- The server owns all state and agent processes; the desktop stays a thin view.
+- Open an issue before large changes, so we can agree the approach first.
+- Keep changes small and focused; one concern per pull request.
+- Before opening a pull request, run `cargo fmt --all`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
 - Protocol changes are append-only (see CLAUDE.md, "Rules").
-- Dependencies and bundled assets must be permissively licensed (MIT, Apache-2.0, BSD, OFL for
-  fonts); no GPL.
-
-## Pull requests
-
-- Keep each pull request to one concern, with a short description of what and why.
-- Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
-  `cargo test --workspace` first; CI runs the same.
-- For UI changes, add a screenshot or a short recording.
-- Tern is maintained in spare time: expect a first response within about a week. A pull
-  request may be declined if it does not fit the points above, even if it works.
-
-## Licence
+- New dependencies must be permissively licensed (MIT, Apache-2.0, BSD); no GPL.
+- Security problems go through [SECURITY.md](SECURITY.md), not public issues.
 
 By contributing you agree that your work is licensed under MIT OR Apache-2.0, as described in
 [docs/ABOUT.md](docs/ABOUT.md).

@@ -153,7 +153,7 @@ const MOCHA: Roles = [
     ("terminal-cursor", 0xF5E0DC),
 ];
 
-/// Neutral light: zinc greys with a blue accent, like t3code's stock theme.
+/// Neutral light: zinc greys with a blue accent.
 const NEUTRAL_LIGHT: Roles = [
     ("background", 0xFFFFFF),
     ("foreground", 0x09090B),
