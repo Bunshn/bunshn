@@ -380,6 +380,11 @@ pub fn remove_worktree(
             break;
         }
         last = out.stderr.trim().to_owned();
+        // On Windows an earlier attempt can delete the worktree's `.git` file and then stop at a
+        // file still held open, leaving a folder git no longer calls a worktree: delete it here.
+        if force && last.contains("is not a working tree") {
+            let _ = std::fs::remove_dir_all(worktree);
+        }
         // Already gone (e.g. deleted by hand): just forget it.
         if !worktree.exists() {
             let _ = run_git(project, &["worktree", "prune"], LOCAL);
