@@ -33,7 +33,7 @@ plantuml-core = "0.6.0"
 gpui-pre-windows = "=0.3.15"
 # Tray icon (tray.rs); both are already in the lock file through gpui.
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
@@ -58,7 +58,7 @@ embed-resource = "3.0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",

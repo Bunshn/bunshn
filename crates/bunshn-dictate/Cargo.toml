@@ -11,4 +11,4 @@ thiserror = "2.0.21"
 
 [target.'cfg(windows)'.dependencies]
 # waveIn microphone capture (mic.rs); already in the lock file through gpui.
-windows-sys = { version = "0.61", features = ["Win32_Media_Audio"] }
+windows-sys = { version = "0.101", features = ["Win32_Media_Audio"] }
