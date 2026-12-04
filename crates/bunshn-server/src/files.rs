@@ -1,0 +1,202 @@
+//! Read-only file access for the desktop's Files tab: list a directory and read a file in a
+//! thread's workspace. Paths are relative to the workspace; `..`, absolute paths, `.git` and
+//! symlinks that lead outside it are refused.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use bunshn_protocol::{DirEntry, FileText};
+
+/// Largest part of a file sent for viewing.
+pub const READ_MAX: u64 = 1 << 20;
+
+/// `rel` inside `root` ("" is the root itself), with links resolved and still inside `root`.
+pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
+    let root = dunce_canon(root).context("workspace is missing")?;
+    if rel.trim_matches(['/', '\\']).is_empty() {
+        return Ok(root);
+    }
+    let clean = crate::checkpoint::clean_path(rel)?;
+    let full = dunce_canon(&root.join(clean)).with_context(|| format!("no such path: {rel}"))?;
+    let Ok(inside) = full.strip_prefix(&root) else {
+        bail!("path is outside the workspace: {rel}");
+    };
+    // Checked again on the resolved path: Windows maps `.git.`, `.git ` and `GIT~1` to `.git`.
+    if inside
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        bail!("invalid path: {rel}");
+    }
+    Ok(full)
+}
+
+/// `canonicalize` without Windows' `\\?\` prefix, so `starts_with` compares like with like.
+fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && !rest.starts_with("UNC\\")
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(c)
+}
+
+/// Directories first, then files, each by name (case-insensitive).
+pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>> {
+    let dir = resolve(root, rel)?;
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&dir).with_context(|| format!("not a directory: {rel}"))? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        // Follow links for the kind, but a dangling one is still listed as a file.
+        let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata())?;
+        out.push(DirEntry {
+            name,
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Up to `READ_MAX` bytes of a file; `text` is `None` when it looks binary (a NUL byte or
+/// invalid UTF-8 near the start).
+pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
+    let path = resolve(root, rel)?;
+    if path.is_dir() {
+        bail!("is a directory: {rel}");
+    }
+    let size = std::fs::metadata(&path)?.len();
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(READ_MAX)
+        .read_to_end(&mut bytes)?;
+    let truncated = size > bytes.len() as u64;
+    let head = &bytes[..bytes.len().min(8192)];
+    let text = if head.contains(&0) {
+        None
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            // A cut through a multi-byte character at the read limit is still text.
+            Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+                let mut b = e.into_bytes();
+                let valid = std::str::from_utf8(&b).map_or_else(|e| e.valid_up_to(), |s| s.len());
+                b.truncate(valid);
+                String::from_utf8(b).ok()
+            }
+            Err(_) => None,
+        }
+    };
+    Ok(FileText {
+        path: rel.replace('\\', "/"),
+        size,
+        text,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bunshn-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join("src/deep")).unwrap();
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(d.join("README.md"), "# hi\n").unwrap();
+        std::fs::write(d.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        d
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_are_refused() {
+        let (d, outside) = (tmp(), tmp());
+        let link = d.join("out");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        assert!(made, "could not make a link");
+        assert!(resolve(&d, "out/README.md").is_err());
+        assert!(read_file(&d, "out/README.md").is_err());
+        assert!(list_dir(&d, "out").is_err());
+        assert!(resolve(&d, "src/main.rs").is_ok());
+    }
+
+    #[test]
+    fn git_aliases_are_refused() {
+        let d = tmp();
+        std::fs::write(d.join(".git/config"), "[core]\n").unwrap();
+        for p in [".git/config", ".git./config", "GIT~1/config", ".git"] {
+            assert!(read_file(&d, p).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn lists_dirs_first_without_git() {
+        let d = tmp();
+        let names: Vec<_> = list_dir(&d, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("src".to_owned(), true),
+                ("blob.bin".to_owned(), false),
+                ("README.md".to_owned(), false)
+            ]
+        );
+        assert_eq!(list_dir(&d, "src").unwrap()[0].name, "deep");
+    }
+
+    #[test]
+    fn reads_text_and_spots_binary() {
+        let d = tmp();
+        let f = read_file(&d, "src/main.rs").unwrap();
+        assert_eq!(f.text.as_deref(), Some("fn main() {}\n"));
+        assert!(!f.truncated && f.size == 13);
+        assert_eq!(read_file(&d, "blob.bin").unwrap().text, None);
+    }
+
+    #[test]
+    fn refuses_paths_outside_the_workspace() {
+        let d = tmp();
+        for p in [
+            "../x",
+            "/etc/passwd",
+            "C:/Windows",
+            ".git/config",
+            "src/../../x",
+        ] {
+            assert!(read_file(&d, p).is_err(), "{p}");
+            assert!(list_dir(&d, p).is_err(), "{p}");
+        }
+        assert!(read_file(&d, "src").is_err());
+    }
+}

@@ -1,4 +1,4 @@
-// Tern design tokens, Catppuccin default, Neutral alternate. Run: openpencil eval tern.fig --stdin -w < tokens.js
+// Bunshn design tokens, Catppuccin default, Neutral alternate. Run: openpencil eval bunshn.fig --stdin -w < tokens.js
 // Default theme: Catppuccin (Latte = light, Mocha = dark). Roles follow shadcn-style tokens; values from the Catppuccin palette.
 const LIGHT = {"background":"#EFF1F5","foreground":"#4C4F69","card":"#E6E9EF","popover":"#E6E9EF","primary":"#1E66F5","primary-fg":"#EFF1F5","muted":"#E6E9EF","muted-fg":"#6C6F85","accent":"#CCD0DA","border":"#CCD0DA","input":"#BCC0CC","sidebar":"#E6E9EF","message-surface":"#CCD0DA","code-bg":"#DCE0E8","error":"#D20F39","error-fg":"#D20F39","success":"#40A02B","success-fg":"#40A02B","warning":"#DF8E1D","warning-fg":"#FE640B","info":"#209FB5","info-fg":"#1E66F5","terminal-cursor":"#DC8A78"}
 const DARK = {"background":"#1E1E2E","foreground":"#CDD6F4","card":"#181825","popover":"#181825","primary":"#89B4FA","primary-fg":"#11111B","muted":"#181825","muted-fg":"#A6ADC8","accent":"#313244","border":"#313244","input":"#45475A","sidebar":"#181825","message-surface":"#313244","code-bg":"#11111B","error":"#F38BA8","error-fg":"#F38BA8","success":"#A6E3A1","success-fg":"#A6E3A1","warning":"#F9E2AF","warning-fg":"#FAB387","info":"#74C7EC","info-fg":"#89B4FA","terminal-cursor":"#F5E0DC"}
@@ -22,7 +22,7 @@ for (const n of [...figma.currentPage.children]) n.remove()
 figma.currentPage.name = "Tokens"
 for (const c of figma.variables.getLocalVariableCollections()) c.remove()
 
-const col = figma.variables.createVariableCollection("Tern")
+const col = figma.variables.createVariableCollection("Bunshn")
 const light = col.modes[0].modeId; col.renameMode(light, "Latte")
 const dark = col.addMode("Mocha"), t3l = col.addMode("Neutral Light"), t3d = col.addMode("Neutral Dark")
 const vars = {}
@@ -51,8 +51,8 @@ function sheet(name, P, modeId, x) {
   const s = frame(null, name, "VERTICAL", 32, 40); s.x = x; s.y = 0
   s.fills = [{ type: "SOLID", color: hex(P.background) }]
   s.setExplicitVariableModeForCollection(col, modeId)
-  text(s, "Tern tokens · " + name, 20, 600, P.foreground)
-  text(s, "Default theme: Catppuccin. Roles follow shadcn-style tokens. Colours are bound to the Tern collection (modes: Latte, Mocha, Neutral Light, Neutral Dark).", 12, 400, P["muted-fg"])
+  text(s, "Bunshn tokens · " + name, 20, 600, P.foreground)
+  text(s, "Default theme: Catppuccin. Roles follow shadcn-style tokens. Colours are bound to the Bunshn collection (modes: Latte, Mocha, Neutral Light, Neutral Dark).", 12, 400, P["muted-fg"])
 
   // colours
   text(s, "Colour", 14, 600, P.foreground)
@@ -78,7 +78,7 @@ function sheet(name, P, modeId, x) {
   }
   const mr = frame(ty, "mono", "HORIZONTAL", 16, 0); mr.counterAxisAlignItems = "CENTER"
   const ml = text(mr, "mono  13/20 · 400", 11, 400, P["muted-fg"], MONO); ml.textAutoResize = "NONE"; ml.resize(170, 16)
-  text(mr, "cargo run -p tern-server  # ws://127.0.0.1:7878", 13, 400, P.foreground, MONO)
+  text(mr, "cargo run -p bunshn-server  # ws://127.0.0.1:7878", 13, 400, P.foreground, MONO)
 
   // spacing + radius
   text(s, "Spacing (4px base) · Radius", 14, 600, P.foreground)

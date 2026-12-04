@@ -1,4 +1,4 @@
-# Testing Tern by hand, and a review guide
+# Testing Bunshn by hand, and a review guide
 
 Part 1 is a hands-on script: real machines, real harnesses, real git. Part 2 is a review
 guide: where the risk is and what to look at hard.
@@ -13,26 +13,26 @@ cargo test --workspace            # unit + QUIC integration tests with fake harn
 ```
 
 Screenshot test (Windows, needs an unlocked desktop session; it takes over the keyboard for
-~30 s): `cargo test -p tern-desktop --test screens -- --ignored`. It seeds a server with the
+~30 s): `cargo test -p bunshn-desktop --test screens -- --ignored`. It seeds a server with the
 fake Claude, opens chat, diff, terminal, palette, settings and Latte in the real desktop, and
-compares each with `crates/tern-desktop/tests/screens/*.png` (fails above 0.2% differing
+compares each with `crates/bunshn-desktop/tests/screens/*.png` (fails above 0.2% differing
 pixels; `target/screens/out` gets `*.actual.png` and `*.diff.png`). References depend on
 fonts and display scaling: after a deliberate UI change, or on another machine, regenerate
-them with `TERN_UPDATE_SCREENS=1` and review the new images before committing.
+them with `BUNSHN_UPDATE_SCREENS=1` and review the new images before committing.
 
-Real-harness smokes (cost money, need logins): `cargo test -p tern-server --test integration -- --ignored real_claude real_opencode real_grok` (and `real_codex` once a Codex subscription is back).
+Real-harness smokes (cost money, need logins): `cargo test -p bunshn-server --test integration -- --ignored real_claude real_opencode real_grok` (and `real_codex` once a Codex subscription is back).
 
 ---
 
 ## Part 1 · Hands-on script
 
 Tick each step; note anything odd with the time, so it can be found in the logs
-(`tern-server` logs to stderr).
+(`bunshn-server` logs to stderr).
 
 ### 0. Setup
 
-- [ ] Build release: `cargo build --release -p tern-server -p tern-desktop`.
-- [ ] On this computer: `tern-server` (leave running), then `tern-desktop`.
+- [ ] Build release: `cargo build --release -p bunshn-server -p bunshn-desktop`.
+- [ ] On this computer: `bunshn-server` (leave running), then `bunshn-desktop`.
 - [ ] First run with no projects shows **Connect to an environment**; once the server is up it moves to **Add a project**.
 
 ### 1. Each harness (one short task per harness, in a scratch git repo)
@@ -58,7 +58,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 ### 3. Worktrees, commit, push, PR (use a throwaway GitHub repo)
 
-- [ ] New thread with **New worktree** (pick a base branch) → the first prompt runs in `<data>/worktrees/...` on branch `tern/<slug>`.
+- [ ] New thread with **New worktree** (pick a base branch) → the first prompt runs in `<data>/worktrees/...` on branch `bunshn/<slug>`.
 - [ ] Header git menu: **Commit…** with Generate, choose files, Commit & push.
 - [ ] **Create pull request…**: with `gh` logged in a PR is opened; without `gh`, the GitHub API with your git credentials; without either, a compare link opens.
 - [ ] **Remove worktree…** (with Delete branch): the thread returns to the main checkout with a note.
@@ -77,8 +77,8 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 On machine B:
 
-- [ ] `tern-server --addr 0.0.0.0:7878` (allow it through the firewall, UDP 7878).
-- [ ] `tern-server pair` → note address, token, certificate.
+- [ ] `bunshn-server --addr 0.0.0.0:7878` (allow it through the firewall, UDP 7878).
+- [ ] `bunshn-server pair` → note address, token, certificate.
 
 On this machine:
 
@@ -92,12 +92,12 @@ On this machine:
 
 ### 6. An SSH host
 
-Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` once by hand). `tern-server` must be on the host's PATH, or give its full path as the remote command.
+Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` once by hand). `bunshn-server` must be on the host's PATH, or give its full path as the remote command.
 
-- [ ] Add environment › **SSH host**: `user@host` (or a Host from `~/.ssh/config`, offered as chips) → **Test connection** shows "Connected over SSH · tern-server x.y · N projects" → **Add**.
+- [ ] Add environment › **SSH host**: `user@host` (or a Host from `~/.ssh/config`, offered as chips) → **Test connection** shows "Connected over SSH · bunshn-server x.y · N projects" → **Add**.
 - [ ] A host that rejects the key shows ssh's own message (e.g. "Permission denied (publickey)").
 - [ ] Projects, turns, terminal and git all work on the host.
-- [ ] Kill the ssh connection (e.g. drop Wi-Fi briefly): it reconnects; if no tern-server was running on the host, the one started for the session went away with it, so threads resume their sessions on the next prompt.
+- [ ] Kill the ssh connection (e.g. drop Wi-Fi briefly): it reconnects; if no bunshn-server was running on the host, the one started for the session went away with it, so threads resume their sessions on the next prompt.
 
 ### 7. Settings
 
@@ -131,17 +131,17 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 | Area | Files | Summary |
 |---|---|---|
-| Providers | `tern-server/src/{codex,grok,acp_adapter,opencode}.rs`, `docs/providers/*` | Codex app-server (one process, per-turn policy), Grok Build over ACP with vendor extensions, agent (mode) listing, live model lists, context usage, kill after an ignored cancel. |
-| Remote (M5) | `tern-client/src/lib.rs`, `tern-server/src/{stdio,identity,main}.rs`, `tern-desktop/src/{env,net,remote}.rs` | Stream-agnostic client, certificate probe, `--stdio` proxy, `pair`, one connection per environment, request routing, add/remove UI, onboarding. |
-| Terminal (M6) | `tern-server/src/terminal.rs`, `tern-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
-| Harness detection | `tern-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
+| Providers | `bunshn-server/src/{codex,grok,acp_adapter,opencode}.rs`, `docs/providers/*` | Codex app-server (one process, per-turn policy), Grok Build over ACP with vendor extensions, agent (mode) listing, live model lists, context usage, kill after an ignored cancel. |
+| Remote (M5) | `bunshn-client/src/lib.rs`, `bunshn-server/src/{stdio,identity,main}.rs`, `bunshn-desktop/src/{env,net,remote}.rs` | Stream-agnostic client, certificate probe, `--stdio` proxy, `pair`, one connection per environment, request routing, add/remove UI, onboarding. |
+| Terminal (M6) | `bunshn-server/src/terminal.rs`, `bunshn-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
+| Harness detection | `bunshn-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
 | Desktop UX | `chrome.rs`, `shell.rs`, `sidebar.rs`, `composer.rs`, `diff.rs`, `prefs.rs`, `timeline.rs` | Frameless window, settings pages (all built), split diff, sidebar naming, plan card kept in place in history (`Timeline.plan_after_message_id`), no idle redraws. |
-| Since (0.1.3–0.1.8) | `tern-server/src/{mcp,automation,lsp,code,polish}.rs`, `tern-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` in `vendor/`). |
+| Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` in `vendor/`). |
 
 ### Where the risk is (look here hardest)
 
-1. **Pairing security** (`remote.rs` `AddEnvView`, `tern-client` `probe`/`SeenCert`). The token must never be sent before the user trusts the certificate; `SeenCert` accepts any certificate but still checks the handshake signature. Tokens are stored in `desktop.json` (owner-only on Unix; on Windows it relies on the profile folder's ACL).
-2. **`--stdio` proxy** (`tern-server/src/stdio.rs`). It replaces the hello token with the server's own, i.e. anyone who can run `tern-server --stdio` as that user gets full access. That is intended (SSH did the auth) but worth a second opinion. It also starts an in-process server when none answers within 3 s.
+1. **Pairing security** (`remote.rs` `AddEnvView`, `bunshn-client` `probe`/`SeenCert`). The token must never be sent before the user trusts the certificate; `SeenCert` accepts any certificate but still checks the handshake signature. Tokens are stored in `desktop.json` (owner-only on Unix; on Windows it relies on the profile folder's ACL).
+2. **`--stdio` proxy** (`bunshn-server/src/stdio.rs`). It replaces the hello token with the server's own, i.e. anyone who can run `bunshn-server --stdio` as that user gets full access. That is intended (SSH did the auth) but worth a second opinion. It also starts an in-process server when none answers within 3 s.
 3. **Request routing** (`main.rs` `route`, `Request::thread_id()`). A request routed to the wrong environment acts on the wrong machine. `AnswerApproval` has no thread id and goes to the *current* environment; check that an approval card can only be answered while its thread is selected.
 4. **Terminal** (`terminal.rs` both sides). Shell lifetime (waiter thread, ConPTY close ordering), the 256 KiB scrollback and 16 KiB chunks, input written on a blocking thread, the re-attach-on-gap path. Keys: app shortcuts win over the terminal except Ctrl+N/P/B/K.
 5. **Codex adapter**: never run against the real service in this period (no subscription); the sandbox issue in `docs/providers/codex.md` is open.
@@ -155,7 +155,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Language servers are found on `PATH` only; none is installed by Tern. Mic capture is Windows-only; zoom works on Windows only.
+- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture is Windows-only; zoom works on Windows only.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 
 ---
@@ -169,7 +169,7 @@ was connected to two servers (Local and a second "devbox" server on the same mac
 three projects. Agent processes (claude, opencode, …) are the harnesses' own and are not
 counted.
 
-| State | tern-desktop WS / private | tern-desktop CPU | tern-server WS / private | tern-server CPU |
+| State | bunshn-desktop WS / private | bunshn-desktop CPU | bunshn-server WS / private | bunshn-server CPU |
 |---|---|---|---|---|
 | Server alone, no client | – | – | 13.7 / 3.5 MB | 0% |
 | Idle, connected to 2 servers | 103 / 82 MB | 0.6% | 11.5 / 5.9 MB (each ~12) | 0% |
@@ -177,7 +177,7 @@ counted.
 | Terminal printing ~8,400 lines/s | 124 / 103 MB | 11% (was 124%) | 23 / 5.7 MB | 15% (was 47%) |
 | After an agent turn, terminal open | 119 / 101 MB | 0.7% | 12.7 / 6.4 MB | 0.1% |
 
-Binary sizes: `tern-desktop.exe` 38 MB, `tern-server.exe` 7.7 MB.
+Binary sizes: `bunshn-desktop.exe` 38 MB, `bunshn-server.exe` 7.7 MB.
 
 Found and fixed while measuring (commit "Desktop: stop redrawing every frame while idle"):
 the sidebar's Working chip always held an animated spinner, which redraws the window every
@@ -207,7 +207,7 @@ and terminal state are small by comparison.
 
 Same machine and method, one server, a clone of this repo (111 indexed files) as the project.
 
-| State | tern-desktop WS / private | tern-desktop CPU | tern-server WS / private | tern-server CPU |
+| State | bunshn-desktop WS / private | bunshn-desktop CPU | bunshn-server WS / private | bunshn-server CPU |
 |---|---|---|---|---|
 | Server alone | – | – | 12.7 / 3.6 MB | 0% |
 | Idle, Context tab | 104 / 86 MB | 1.8% | 15.1 / 4.0 MB | 0% |
@@ -226,9 +226,9 @@ Same machine and method, one server, a clone of this repo (111 indexed files) as
   files; the listing is now reused for 10 s (`LIST_TTL`), so a search keystroke costs 13 ms.
   Queries compile per language on first use (all nine took 200 ms).
 - Language servers run as their own processes (not counted); at most 4, closed after 10 min idle.
-- Binary sizes: `tern-desktop.exe` 63 MB (was 38), `tern-server.exe` 21 MB (was 7.7; the
+- Binary sizes: `bunshn-desktop.exe` 63 MB (was 38), `bunshn-server.exe` 21 MB (was 7.7; the
   tree-sitter grammars). Only touched pages are resident.
 
 To repeat: start release builds, then `scratchpad/measure.ps1`-style sampling
-(`Get-Process tern-server, tern-desktop` → `WorkingSet64`, `PrivateMemorySize64`,
+(`Get-Process bunshn-server, bunshn-desktop` → `WorkingSet64`, `PrivateMemorySize64`,
 `TotalProcessorTime` deltas).

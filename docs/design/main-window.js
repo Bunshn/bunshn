@@ -3,22 +3,22 @@
 
 // ---- Sidebar. sidebar(body, P, mode) mode: "inbox" (default) | "projects" | "environment" | "none"
 const SB_PROJ = {
-  tern: { l: "T", tone: "primary", name: "tern", env: "Local", remote: false },
+  bunshn: { l: "T", tone: "primary", name: "bunshn", env: "Local", remote: false },
   godot: { l: "G", tone: "success", name: "godot-game", env: "devbox", remote: true },
   dot: { l: "D", tone: "warning-fg", name: "dotfiles", env: "Local", remote: false },
 }
 const SB_PROV = { claude: "sparkles", codex: "bot", opencode: "code" }
 // noinbox: omitted from Inbox "Recent" (keeps the 900px mock window uncluttered). id/par/origin: thread tree (PLAN §9). def: the project's pinned default thread. quiet: not "recent" (hidden from Inbox/None unless active).
 const SB_THREADS = [ // by recent activity
-  { id: "ws", p: "tern", t: "Fix WS reconnect race", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
-  { id: "wsfork", par: "ws", origin: "fork", p: "tern", t: "Try exponential backoff", time: "2m", st: "ask", prov: "claude", wt: 0, br: "main", sel: 1 },
-  { id: "approvals", p: "tern", t: "Shell tool approvals", time: "3m", st: "ask", prov: "codex", wt: 1, br: "wt/approvals", pr: ["42", "open"] },
+  { id: "ws", p: "bunshn", t: "Fix WS reconnect race", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
+  { id: "wsfork", par: "ws", origin: "fork", p: "bunshn", t: "Try exponential backoff", time: "2m", st: "ask", prov: "claude", wt: 0, br: "main", sel: 1 },
+  { id: "approvals", p: "bunshn", t: "Shell tool approvals", time: "3m", st: "ask", prov: "codex", wt: 1, br: "wt/approvals", pr: ["42", "open"] },
   { id: "chunk", p: "godot", t: "Fix chunk loader stutter", time: "12m", st: "work", prov: "opencode", wt: 0, br: "fix/chunk-loader-stutter", pr: ["118", "open"] },
-  { id: "dtern", p: "tern", def: 1, t: "tern", time: "20m", st: null, prov: "claude", wt: 0, br: "main" },
-  { id: "tests", par: "dtern", origin: "spawn", p: "tern", t: "Write reconnect tests", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
-  { id: "textarea", p: "tern", t: "Composer as Textarea", time: "1h", st: "unread", prov: "claude", wt: 0, br: "main" },
-  { id: "diff", envHide: 1, p: "tern", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
-  { id: "bump", noinbox: 1, envHide: 1, p: "tern", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "dtern", p: "bunshn", def: 1, t: "bunshn", time: "20m", st: null, prov: "claude", wt: 0, br: "main" },
+  { id: "tests", par: "dtern", origin: "spawn", p: "bunshn", t: "Write reconnect tests", time: "now", st: "work", prov: "claude", wt: 0, br: "main" },
+  { id: "textarea", p: "bunshn", t: "Composer as Textarea", time: "1h", st: "unread", prov: "claude", wt: 0, br: "main" },
+  { id: "diff", envHide: 1, p: "bunshn", t: "Diff panel wiring", time: "2h", st: null, prov: "opencode", wt: 1, br: "wt/diff-panel", pr: ["39", "merged"] },
+  { id: "bump", noinbox: 1, envHide: 1, p: "bunshn", t: "Bump gpui-kit to 0.12", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "prune", noinbox: 1, p: "godot", t: "Prune recent worktrees", time: "1d", st: null, prov: "claude", wt: 0, br: "main" },
   { id: "enemy", p: "godot", t: "Enemy AI pathing", time: "3d", st: null, prov: "codex", wt: 1, br: "wt/enemy-ai", pr: ["112", "merged"] },
   { id: "navmesh", par: "enemy", origin: "agent", p: "godot", t: "Grid navmesh spike", time: "5m", st: "work", prov: "claude", wt: 1, br: "wt/navmesh" },
@@ -160,7 +160,7 @@ function sidebar(body, P, mode = "inbox") {
   const sb = frame(body, "gk:Sidebar", "VERTICAL", 0, 0, { w: LAYOUT.sidebar, fill: P.sidebar }); fill(sb, "h")
   const hd = frame(sb, "gk:Sidebar/Header", "HORIZONTAL", 8, [0, 12], { h: 44, cross: "CENTER" }); fill(hd, "w")
   monogram(hd, P, "T", 20, "primary")
-  text(hd, "Tern", 14, 600, P.foreground)
+  text(hd, "Bunshn", 14, 600, P.foreground)
   spacer(hd)
   button(hd, P, null, { icon: "square-pen", name: "gk:Button(icon) new-thread Ctrl+N" })
   button(hd, P, null, { icon: "search", name: "gk:Button(icon) search Ctrl+K" })
@@ -189,12 +189,12 @@ function sidebar(body, P, mode = "inbox") {
   const roots = (p) => [...sbTop(p).filter(t => t.def), ...sbTop(p).filter(t => !t.def)] // default thread pinned first
   const collapse = new Set(["enemy"])
   if (mode === "projects") {
-    sbProject(list, P, "tern", true, cnt("tern")); for (const t of roots("tern")) sbTree(list, P, t, { lp: 20, collapse: new Set() })
+    sbProject(list, P, "bunshn", true, cnt("bunshn")); for (const t of roots("bunshn")) sbTree(list, P, t, { lp: 20, collapse: new Set() })
     sbProject(list, P, "godot", true, cnt("godot")); for (const t of roots("godot")) sbTree(list, P, t, { lp: 20, collapse })
     sbProject(list, P, "dot", false, cnt("dot"))
   } else if (mode === "environment") {
-    sbEnv(list, P, "Local", false, cnt("tern") + cnt("dot"))
-    sbProject(list, P, "tern", true, cnt("tern"), { noEnv: 1, lp: 16 }); for (const t of roots("tern").filter(t => !t.envHide)) sbTree(list, P, t, { lp: 28 }) // envHide: trimmed so the global thread fits 900px
+    sbEnv(list, P, "Local", false, cnt("bunshn") + cnt("dot"))
+    sbProject(list, P, "bunshn", true, cnt("bunshn"), { noEnv: 1, lp: 16 }); for (const t of roots("bunshn").filter(t => !t.envHide)) sbTree(list, P, t, { lp: 28 }) // envHide: trimmed so the global thread fits 900px
     sbProject(list, P, "dot", false, cnt("dot"), { noEnv: 1, lp: 16 })
     rect(list, "gap", 1, 6, null)
     sbEnv(list, P, "devbox", true, cnt("godot"))
@@ -243,12 +243,12 @@ function terminal(col, P) {
   spacer(tabs); button(tabs, P, null, { icon: "x", size: "xs", name: "gk:Button(icon) close-terminal" })
   divider(d, P)
   const out = frame(d, "custom:TerminalView", "VERTICAL", 0, [8, 14], {}); fill(out, "w"); fill(out, "h")
-  const path = "PS D:\\Projects\\Tern>"
-  termLine(out, P, [[path, P.success], [" cargo build -p tern-server", P.foreground]])
-  termLine(out, P, [["   Compiling", P.success], [" tern-proto v0.1.0 (D:\\Projects\\Tern\\crates\\tern-proto)", P["muted-fg"]]])
-  termLine(out, P, [["   Compiling", P.success], [" tern-server v0.1.0 (D:\\Projects\\Tern\\crates\\tern-server)", P["muted-fg"]]])
+  const path = "PS D:\\Projects\\Bunshn>"
+  termLine(out, P, [[path, P.success], [" cargo build -p bunshn-server", P.foreground]])
+  termLine(out, P, [["   Compiling", P.success], [" bunshn-proto v0.1.0 (D:\\Projects\\Bunshn\\crates\\bunshn-proto)", P["muted-fg"]]])
+  termLine(out, P, [["   Compiling", P.success], [" bunshn-server v0.1.0 (D:\\Projects\\Bunshn\\crates\\bunshn-server)", P["muted-fg"]]])
   termLine(out, P, [["warning", P["warning-fg"]], [": unused import: `std::time::Duration`", P.foreground]])
-  termLine(out, P, [["  --> ", P.info], ["crates\\tern-server\\src\\ws.rs:4:5", P["muted-fg"]]])
+  termLine(out, P, [["  --> ", P.info], ["crates\\bunshn-server\\src\\ws.rs:4:5", P["muted-fg"]]])
   termLine(out, P, [["    Finished", P.success], [" `dev` profile [unoptimized + debuginfo] target(s) in 6.42s", P["muted-fg"]]])
   const pl = termLine(out, P, [[path, P.success], [" ", P.foreground]])
   rect(pl, "cursor", 8, 16, P["terminal-cursor"])
@@ -302,8 +302,8 @@ function timeline(col, P) {
   }
   logRow("file-text", [["Read 3 files"]])
   logRow("search", [["Searched "], ["reconnect", 1], [" in "], ["crates/", 1]])
-  logRow("file-pen", [["Edited "], ["crates/tern-server/src/ws.rs", 1]], true)
-  logRow("terminal", [["Ran "], ["cargo test -p tern-server", 1]])
+  logRow("file-pen", [["Edited "], ["crates/bunshn-server/src/ws.rs", 1]], true)
+  logRow("terminal", [["Ran "], ["cargo test -p bunshn-server", 1]])
   // assistant reply
   const as = frame(vl, "gk:TextView(markdown)", "VERTICAL", 8, 0, {}); fill(as, "w")
   text(as, "Root cause", 16, 600, P.foreground, { w: 736 })
@@ -328,7 +328,7 @@ function header(col, P) {
   icon(bc, "git-fork", 14, P.foreground).name = "icon:origin(fork)"
   text(bc, "Try exponential backoff", 14, 600, P.foreground, { name: "gk:Breadcrumb/Page" })
   const chip = (ic, label, nm) => { const c = frame(h, nm, "HORIZONTAL", 4, [0, 7], { h: 22, cross: "CENTER", stroke: P.border, r: RADIUS.md }); icon(c, ic, 12, P["muted-fg"]); text(c, label, 12, 500, P["muted-fg"]) }
-  chip("folder-git-2", "tern", "gk:Badge(project)"); chip("git-branch", "main", "gk:Badge(branch)")
+  chip("folder-git-2", "bunshn", "gk:Badge(project)"); chip("git-branch", "main", "gk:Badge(branch)")
   spacer(h)
   button(h, P, null, { icon: "code-xml", name: "gk:Button(icon) open-in-editor" })
   button(h, P, null, { icon: "git-commit-horizontal", name: "gk:Button(icon) git" })
@@ -348,7 +348,7 @@ function details(body, P) {
   const kv = (name, l) => { const g = frame(c, name, "VERTICAL", 4, 0, {}); fill(g, "w"); label(g, l); return g }
   let g = kv("Provider", "PROVIDER"); let r = frame(g, "row", "HORIZONTAL", 6, 0, { cross: "CENTER" }); icon(r, "sparkles", 14, P.foreground); text(r, "Claude Opus 4.5", 13, 500, P.foreground)
   text(g, "Anthropic \u00b7 effort High \u00b7 Supervised", 12, 400, P["muted-fg"])
-  g = kv("Workspace", "WORKSPACE"); r = frame(g, "row", "HORIZONTAL", 6, 0, { cross: "CENTER" }); icon(r, "folder-git-2", 14, P.foreground); mono(r, "D:\\Projects\\Tern", 12, P.foreground)
+  g = kv("Workspace", "WORKSPACE"); r = frame(g, "row", "HORIZONTAL", 6, 0, { cross: "CENTER" }); icon(r, "folder-git-2", 14, P.foreground); mono(r, "D:\\Projects\\Bunshn", 12, P.foreground)
   text(g, "Local environment", 12, 400, P["muted-fg"])
   g = kv("Branch", "BRANCH"); r = frame(g, "row", "HORIZONTAL", 6, 0, { cross: "CENTER" }); icon(r, "git-branch", 14, P.foreground); mono(r, "main", 12, P.foreground); text(r, "\u00b7 2 ahead", 12, 400, P["muted-fg"])
   g = kv("Changes", "CHANGES THIS TURN")

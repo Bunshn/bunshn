@@ -1,0 +1,4210 @@
+use std::path::{Path, PathBuf};
+
+use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
+use bunshn_protocol::{
+    ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
+    FileStatus, Pairing, PermissionMode, Project, Provider, Request, Response, Role, ServerMsg,
+    ThreadId, ThreadOrigin, ThreadStatus,
+};
+use bunshn_server::{Config, Server};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bunshn-test-{label}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
+    Server::start(Config {
+        data_dir: data_dir.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin,
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        opencode_acp: true,
+        codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
+        grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    })
+    .await
+    .unwrap()
+}
+
+async fn start(data_dir: &Path) -> Server {
+    start_with(data_dir, None).await
+}
+
+async fn start_fake(data_dir: &Path) -> Server {
+    start_with(data_dir, Some(env!("CARGO_BIN_EXE_fake-claude").into())).await
+}
+
+/// Send a request, then read until its response and `n_events` events have arrived.
+async fn call(
+    tx: &mut ClientTx,
+    rx: &mut ClientRx,
+    id: u64,
+    req: Request,
+    n_events: usize,
+) -> (Response, Vec<(u64, Event)>) {
+    tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    let (mut response, mut events) = (None, Vec::new());
+    while response.is_none() || events.len() < n_events {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { id: rid, result } => {
+                assert_eq!(rid, id);
+                response = Some(result.unwrap());
+            }
+            ServerMsg::Event { seq, event } => events.push((seq, event)),
+            // Live-only output (e.g. a terminal printing meanwhile).
+            ServerMsg::Ephemeral(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (response.unwrap(), events)
+}
+
+async fn recv_events(rx: &mut ClientRx, n: usize) -> Vec<(u64, Event)> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let ServerMsg::Event { seq, event } = rx.recv().await.unwrap() else {
+            panic!("not an event")
+        };
+        out.push((seq, event));
+    }
+    out
+}
+
+async fn welcome(pairing: &Pairing, last_seq: Option<u64>) -> (ClientTx, ClientRx, Welcome) {
+    connect(pairing, last_seq).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_to_end() {
+    let data = temp_dir("data");
+    let project_dir = temp_dir("project");
+    let server = start(&data).await;
+    let pairing = server.pairing().clone();
+    assert_eq!(load_pairing(&data).unwrap(), pairing);
+
+    // Fresh server: Welcome carries an empty snapshot.
+    let (mut tx, mut rx, w) = welcome(&pairing, None).await;
+    assert_eq!(w.seq, 0);
+    let snap = w.snapshot.expect("snapshot on first connect");
+    assert!(snap.projects.is_empty() && snap.threads.is_empty());
+
+    let (resp, events) = call(
+        &mut tx,
+        &mut rx,
+        1,
+        Request::AddProject {
+            path: project_dir.to_string_lossy().into(),
+        },
+        2,
+    )
+    .await;
+    let Response::Project(project) = resp else {
+        panic!("expected project")
+    };
+    assert_eq!(events[0], (1, Event::ProjectAdded(project.clone())));
+    // Adding a project also creates its default thread, titled with the project name.
+    let (2, Event::ThreadCreated(default)) = &events[1] else {
+        panic!("expected the default thread")
+    };
+    assert_eq!(default.id, project.default_thread_id);
+    assert_eq!(default.title, project.name);
+    assert_eq!(default.project_id, project.id);
+
+    // Same path again is rejected and logs nothing.
+    tx.send(&ClientMsg::Request {
+        id: 2,
+        req: Request::AddProject {
+            path: project.path.clone(),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Response { result, .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert!(result.is_err());
+
+    let (resp, events) = call(
+        &mut tx,
+        &mut rx,
+        3,
+        Request::CreateThread {
+            project_id: project.id.clone(),
+            title: "first".into(),
+            provider: Provider::ClaudeCode,
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::Plan,
+        },
+        1,
+    )
+    .await;
+    let Response::Thread(thread) = resp else {
+        panic!("expected thread")
+    };
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(events, vec![(3, Event::ThreadCreated(thread.clone()))]);
+    assert_eq!(thread.model.as_deref(), Some("haiku"));
+    assert_eq!(thread.permission_mode, PermissionMode::Plan);
+    assert_eq!((thread.parent_id.as_ref(), thread.origin), (None, None));
+
+    // Prompting an unstarted-turn thread history is empty.
+    let (resp, _) = call(
+        &mut tx,
+        &mut rx,
+        50,
+        Request::GetMessages {
+            thread_id: thread.id.clone(),
+        },
+        0,
+    )
+    .await;
+    assert_eq!(resp, Response::Messages(Vec::new()));
+
+    // Unknown thread is a NotFound error.
+    tx.send(&ClientMsg::Request {
+        id: 5,
+        req: Request::SendPrompt {
+            thread_id: bunshn_protocol::ThreadId("nope".into()),
+            text: "x".into(),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Response { result: Err(e), .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(e.code, bunshn_protocol::ErrorCode::NotFound);
+
+    tx.send(&ClientMsg::Request {
+        id: 51,
+        req: Request::GetMessages {
+            thread_id: bunshn_protocol::ThreadId("nope".into()),
+        },
+    })
+    .await
+    .unwrap();
+    let ServerMsg::Response { result: Err(e), .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(e.code, bunshn_protocol::ErrorCode::NotFound);
+
+    // A second client sees live events from the first.
+    let (_tx2, mut rx2, w2) = welcome(&pairing, Some(3)).await;
+    assert!(w2.snapshot.is_none() && w2.seq == 3);
+    call(
+        &mut tx,
+        &mut rx,
+        6,
+        Request::CreateThread {
+            project_id: project.id.clone(),
+            title: "second".into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        },
+        1,
+    )
+    .await;
+    let live = recv_events(&mut rx2, 1).await;
+    assert_eq!(live[0].0, 4);
+
+    // Reconnect with last_seq: only the missed events, no snapshot.
+    let (_t, mut r, w) = welcome(&pairing, Some(1)).await;
+    assert!(w.snapshot.is_none());
+    assert_eq!(w.seq, 4);
+    let replay = recv_events(&mut r, 3).await;
+    assert_eq!(
+        replay.iter().map(|e| e.0).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert!(matches!(replay[0].1, Event::ThreadCreated(_)));
+
+    // Fully caught up: nothing to replay.
+    let (_t, _r, w) = welcome(&pairing, Some(4)).await;
+    assert!(w.snapshot.is_none());
+
+    // Unknown seq (ahead of the log) falls back to a snapshot.
+    let (_t, _r, w) = welcome(&pairing, Some(999)).await;
+    let snap = w.snapshot.expect("snapshot");
+    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
+
+    // State and identity survive a restart.
+    drop((tx, rx, _tx2, rx2));
+    server.shutdown().await;
+    let server = start(&data).await;
+    let again = server.pairing();
+    assert_eq!(
+        (&again.cert_sha256, &again.token),
+        (&pairing.cert_sha256, &pairing.token)
+    );
+    let (_t, _r, w) = welcome(again, None).await;
+    assert_eq!(w.seq, 4);
+    assert_eq!(w.snapshot.unwrap().threads.len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_bad_credentials() {
+    let data = temp_dir("auth");
+    let server = start(&data).await;
+    let good = server.pairing().clone();
+
+    let bad_token = Pairing {
+        token: "wrong".into(),
+        ..good.clone()
+    };
+    let err = connect(&bad_token, None)
+        .await
+        .err()
+        .expect("bad token must fail");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
+
+    let bad_fp = Pairing {
+        cert_sha256: "00".repeat(32),
+        ..good.clone()
+    };
+    let err = connect(&bad_fp, None)
+        .await
+        .err()
+        .expect("wrong fingerprint must fail");
+    assert!(format!("{err:#}").contains("handshake"), "{err:#}");
+
+    server.shutdown().await;
+}
+
+// ---- Claude Code adapter, against the fake `claude` (tests/support/fake_claude.rs) ----
+
+use std::time::Duration;
+
+/// A connected client with a project and one thread.
+struct Rig {
+    tx: ClientTx,
+    rx: ClientRx,
+    next_id: u64,
+    project: Project,
+    thread: ThreadId,
+    dir: PathBuf,
+    pairing: Pairing,
+    /// Events seen so far, in order (live and replayed).
+    events: Vec<(u64, Event)>,
+    deltas: Vec<(String, String)>,
+}
+
+impl Rig {
+    async fn new(pairing: &Pairing, project_dir: &Path) -> Rig {
+        let (tx, rx, _w) = connect(pairing, None).await.unwrap();
+        let mut rig = Rig {
+            tx,
+            rx,
+            next_id: 0,
+            project: Project {
+                id: bunshn_protocol::ProjectId(String::new()),
+                path: String::new(),
+                name: String::new(),
+                default_thread_id: ThreadId(String::new()),
+            },
+            thread: ThreadId(String::new()),
+            dir: project_dir.to_path_buf(),
+            pairing: pairing.clone(),
+            events: Vec::new(),
+            deltas: Vec::new(),
+        };
+        let Response::Project(p) = rig
+            .call(Request::AddProject {
+                path: project_dir.to_string_lossy().into(),
+            })
+            .await
+        else {
+            panic!("expected project")
+        };
+        rig.thread = p.default_thread_id.clone();
+        rig.project = p;
+        rig
+    }
+
+    /// Reconnect to a project that already exists in the data dir.
+    async fn new_existing(pairing: &Pairing, project_dir: &Path, thread: ThreadId) -> Rig {
+        let (tx, rx, w) = connect(pairing, None).await.unwrap();
+        let project = w.snapshot.unwrap().projects.remove(0);
+        Rig {
+            tx,
+            rx,
+            next_id: 0,
+            project,
+            thread,
+            dir: project_dir.to_path_buf(),
+            pairing: pairing.clone(),
+            events: Vec::new(),
+            deltas: Vec::new(),
+        }
+    }
+
+    async fn call(&mut self, req: Request) -> Response {
+        self.try_call(req).await.unwrap()
+    }
+
+    async fn try_call(&mut self, req: Request) -> Result<Response, bunshn_protocol::ProtoError> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+        loop {
+            match self.next_msg().await {
+                ServerMsg::Response { id: rid, result } if rid == id => return result,
+                other => self.absorb(other),
+            }
+        }
+    }
+
+    async fn next_msg(&mut self) -> ServerMsg {
+        tokio::time::timeout(Duration::from_secs(90), self.rx.recv())
+            .await
+            .expect("timed out waiting for the server")
+            .unwrap()
+    }
+
+    fn absorb(&mut self, msg: ServerMsg) {
+        if std::env::var_os("RIG_DEBUG").is_some() {
+            eprintln!("rig: {msg:?}");
+        }
+        match msg {
+            ServerMsg::Event { seq, event } => self.events.push((seq, event)),
+            ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
+                message_id, text, ..
+            }) => self.deltas.push((message_id, text)),
+            ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+        }
+    }
+
+    /// Read until an event matching `pred` has arrived (it may already have).
+    async fn wait_event(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
+        let mut from = 0;
+        loop {
+            if let Some((_, e)) = self.events[from..].iter().find(|(_, e)| pred(e)) {
+                return e.clone();
+            }
+            from = self.events.len();
+            let msg = self.next_msg().await;
+            self.absorb(msg);
+        }
+    }
+
+    async fn wait_idle_after_turn(&mut self) -> Event {
+        let done = self
+            .wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+            .await;
+        // The status flip to Idle is broadcast with the completion.
+        self.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
+            .await;
+        done
+    }
+
+    async fn prompt(&mut self, text: &str) {
+        self.events.clear();
+        self.deltas.clear();
+        let r = self
+            .call(Request::SendPrompt {
+                thread_id: self.thread.clone(),
+                text: text.into(),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+
+    async fn answer(
+        &mut self,
+        id: &bunshn_protocol::ApprovalId,
+        d: ApprovalDecision,
+        m: Option<&str>,
+    ) {
+        let r = self
+            .call(Request::AnswerApproval {
+                approval_id: id.clone(),
+                decision: d,
+                message: m.map(Into::into),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+
+    async fn timeline(&mut self) -> bunshn_protocol::Timeline {
+        let Response::Timeline(t) = self
+            .call(Request::GetTimeline {
+                thread_id: self.thread.clone(),
+            })
+            .await
+        else {
+            panic!("expected timeline")
+        };
+        t
+    }
+
+    fn fake_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-claude.log")).unwrap_or_default()
+    }
+
+    fn acp_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-acp.log")).unwrap_or_default()
+    }
+
+    fn codex_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("fake-codex.log")).unwrap_or_default()
+    }
+
+    fn kinds(&self) -> Vec<&'static str> {
+        self.events
+            .iter()
+            .map(|(_, e)| match e {
+                Event::MessageAppended { .. } => "message",
+                Event::TurnStarted { .. } => "turn_started",
+                Event::ToolCallStarted { .. } => "tool_started",
+                Event::ToolCallFinished { .. } => "tool_finished",
+                Event::ApprovalRequested { .. } => "approval_requested",
+                Event::ApprovalResolved { .. } => "approval_resolved",
+                Event::TurnCompleted { .. } => "turn_completed",
+                Event::TurnCheckpointed { .. } => "turn_checkpointed",
+                Event::ThreadUpdated(_) => "thread",
+                _ => "other",
+            })
+            .collect()
+    }
+}
+
+fn approval_id(e: &Event) -> bunshn_protocol::ApprovalId {
+    let Event::ApprovalRequested { approval_id, .. } = e else {
+        panic!("expected approval request")
+    };
+    approval_id.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_text_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    rig.prompt("hello [text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok && error.is_none());
+    let usage = usage.expect("usage");
+    assert!(usage.output_tokens > 0 && usage.input_tokens > 0 && usage.cost_usd > 0.0);
+
+    // user message, turn start, Working, assistant message, completion, Idle.
+    assert_eq!(
+        rig.kinds(),
+        vec![
+            "message",
+            "turn_started",
+            "thread",
+            "message",
+            "turn_completed",
+            "turn_checkpointed",
+            "thread"
+        ]
+    );
+    let Event::MessageAppended {
+        role,
+        text,
+        message_id,
+        ..
+    } = &rig.events[3].1
+    else {
+        panic!()
+    };
+    assert_eq!((*role, text.as_str()), (Role::Assistant, "pong"));
+    // Deltas streamed live, tied to the final message, and are not part of the log.
+    let id = message_id.clone().expect("provider message id");
+    assert!(!rig.deltas.is_empty() && rig.deltas.iter().all(|(m, _)| *m == id));
+    assert_eq!(
+        rig.deltas
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<String>(),
+        "pong"
+    );
+    let args = rig.fake_log();
+    assert!(args.contains("--permission-prompt-tool stdio") && args.contains("--session-id"));
+
+    // A late client sees the final message through the timeline; replay holds no deltas.
+    let tl = rig.timeline().await;
+    let got: Vec<_> = tl
+        .messages
+        .iter()
+        .map(|m| (m.role, m.text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(Role::User, "hello [text]"), (Role::Assistant, "pong")]
+    );
+    assert!(tl.tool_calls.is_empty() && tl.approvals.is_empty());
+    let (_t, mut r, w) = connect(server.pairing(), Some(0)).await.unwrap();
+    assert!(w.snapshot.is_none());
+    let mut late = Vec::new();
+    while late.len() < w.seq as usize {
+        match r.recv().await.unwrap() {
+            ServerMsg::Event { seq, event } => late.push((seq, event)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A second turn reuses the same process.
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(rig.fake_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_call_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[tool]").await;
+    rig.wait_idle_after_turn().await;
+    let started = rig
+        .events
+        .iter()
+        .find_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                call_id,
+                name,
+                input_summary,
+                input_json,
+                ..
+            } => Some((
+                call_id.clone(),
+                name.clone(),
+                input_summary.clone(),
+                input_json.clone(),
+            )),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(
+        (started.1.as_str(), started.2.as_str()),
+        ("Bash", "echo hi")
+    );
+    assert!(started.3.contains("\"command\":\"echo hi\""));
+    assert!(rig.events.iter().any(|(_, e)| matches!(e,
+        Event::ToolCallFinished { call_id, ok: true, output_excerpt, .. }
+            if *call_id == started.0 && output_excerpt == "hi")));
+    // Text before and after the tool call; the card sits between the messages.
+    let tl = rig.timeline().await;
+    assert_eq!(tl.tool_calls.len(), 1);
+    assert_eq!(tl.tool_calls[0].ok, Some(true));
+    assert_eq!(tl.tool_calls[0].output_excerpt.as_deref(), Some("hi"));
+    let last_user = tl.messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    assert!(tl.tool_calls[0].after_message_id >= last_user.id);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_round_trips() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    // Allow once.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "Bash");
+    assert!(input_summary.starts_with("touch bunshn_probe.txt"));
+    assert!(call_id.is_some());
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.approvals.len(), 1);
+    assert_eq!(tl.approvals[0].approval_id, approval_id(&req));
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::AllowOnce,
+            ..
+        }
+    )));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: true, .. }))
+    );
+    assert!(rig.timeline().await.approvals.is_empty());
+    let log = rig.fake_log();
+    assert!(log.contains("\"behavior\":\"allow\"") && log.contains("\"updatedInput\""));
+
+    // Deny with a message: the tool result is an error, the turn still completes.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("nope"))
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::Deny,
+            ..
+        }
+    )));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: false, .. }))
+    );
+    assert!(
+        rig.fake_log()
+            .contains("\"behavior\":\"deny\",\"message\":\"nope\"")
+    );
+
+    // Allow always: later requests for the same tool are answered without asking.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowAlways, None)
+        .await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("[allow]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(!rig.kinds().contains(&"approval_requested"));
+
+    // Unknown approvals are rejected.
+    let err = rig
+        .try_call(Request::AnswerApproval {
+            approval_id: bunshn_protocol::ApprovalId("nope".into()),
+            decision: ApprovalDecision::AllowOnce,
+            message: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, bunshn_protocol::ErrorCode::BadRequest);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    rig.prompt("[slow]").await;
+    // A second prompt while the turn runs is refused.
+    assert!(
+        rig.try_call(Request::SendPrompt {
+            thread_id: rig.thread.clone(),
+            text: "x".into()
+        })
+        .await
+        .is_err()
+    );
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let r = rig
+        .call(Request::Interrupt {
+            thread_id: rig.thread.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok);
+    assert_eq!(error.as_deref(), Some("interrupted"));
+    assert!(rig.fake_log().contains("\"subtype\":\"interrupt\""));
+
+    // The same process takes the next turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert_eq!(rig.fake_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_after_restart_and_option_changes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let first = rig.fake_log();
+    let session = first
+        .split("--session-id ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("first run uses --session-id")
+        .to_owned();
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server, same data dir: the stored session id is resumed.
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[resume]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    let log = rig.fake_log();
+    let second = log
+        .lines()
+        .filter(|l| l.starts_with("args:"))
+        .nth(1)
+        .unwrap();
+    assert!(second.contains(&format!("--resume {session}")), "{second}");
+    assert!(!second.contains("--session-id"));
+
+    // Changing options restarts the process on the next turn, still resuming the session.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("opus".into()),
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let third = log
+        .lines()
+        .filter(|l| l.starts_with("args:"))
+        .nth(2)
+        .unwrap();
+    assert!(third.contains("--model opus") && third.contains("--permission-mode acceptEdits"));
+    assert!(third.contains(&format!("--resume {session}")), "{third}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_failures_complete_the_turn() {
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_with(&data, Some(dir.join("no-such-claude"))).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok && error.unwrap().contains("failed to start claude"));
+    server.shutdown().await;
+
+    // The process dies mid-turn.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted { ok, error, .. } = done else {
+        unreachable!()
+    };
+    assert!(!ok && error.unwrap().contains("boom"));
+    // The next turn starts a fresh process.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    server.shutdown().await;
+}
+
+// ---- OpenCode through the generic ACP adapter, against the fake agent (tests/support/fake_acp.rs) ----
+
+async fn opencode_rig(pairing: &Pairing, dir: &Path) -> Rig {
+    let mut rig = Rig::new(pairing, dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig
+}
+
+fn completed(e: &Event) -> (bool, Option<String>) {
+    let Event::TurnCompleted { ok, error, .. } = e else {
+        panic!("expected TurnCompleted, got {e:?}")
+    };
+    (*ok, error.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_streamed_and_tool_turns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    // Switching harness leaves a visible marker and a ThreadUpdated with the new provider.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::OpenCode))
+        .await;
+    let tl = rig.timeline().await;
+    assert!(
+        tl.messages
+            .iter()
+            .any(|m| m.role == Role::System && m.text == "Switched to OpenCode")
+    );
+
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert!(u.output_tokens == 3 && u.input_tokens > 19000);
+    // Context use comes from the last usage_update.
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(19248), Some(1048576))
+    );
+    assert_eq!(rig.deltas.len(), 1);
+    assert_eq!(rig.deltas[0].1, "hi");
+    let msg = rig
+        .events
+        .iter()
+        .find_map(|(_, e)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                message_id,
+                ..
+            } => Some((text.clone(), message_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(msg.0, "hi");
+    assert_eq!(msg.1.as_deref(), Some(rig.deltas[0].0.as_str()));
+    let log = rig.acp_log();
+    assert!(
+        log.contains("set \"model\"=\"opencode-go/glm-5.3-flash\""),
+        "{log}"
+    );
+    // No mode is forced: the session keeps its default agent.
+    assert!(!log.contains("set \"mode\""), "{log}");
+    assert!(log.contains(r#""edit":"ask""#) && log.contains(r#""bash":"ask""#));
+
+    // Tool calls: started once with the real input, finished ok or failed.
+    rig.prompt("[tool]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let started: Vec<_> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                name,
+                input_summary,
+                ..
+            } => Some((name.clone(), input_summary.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert_eq!(started[0].0, "execute");
+    assert_eq!(started[1], ("read".to_owned(), "acp.txt".to_owned()));
+    let finished: Vec<bool> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallFinished { ok, .. } => Some(*ok),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 2);
+    assert!(finished.contains(&true) && finished.contains(&false));
+    let tl = rig.timeline().await;
+    assert_eq!(tl.tool_calls.len(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Allow once, twice in one turn (a shell command, then a file write).
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "shell");
+    assert_eq!(input_summary, "echo bunshn");
+    assert!(call_id.is_some());
+    // The tool call is announced before its approval.
+    let kinds = rig.kinds();
+    assert!(
+        kinds.iter().position(|k| *k == "tool_started")
+            < kinds.iter().position(|k| *k == "approval_requested")
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(
+            |e| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "write"),
+        )
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains(r#""optionId":"once""#), "{log}");
+    assert!(log.contains(r#""optionId":"always""#));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // Deny: OpenCode ends the turn as `cancelled`, which Bunshn reports as a completed turn.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"reject""#));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: false, .. }))
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_agents_are_listed_and_picked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Listing starts a session (no prompt) and reports the agents it offers.
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["orchestrator", "build", "plan"]);
+    assert_eq!(current.as_deref(), Some("orchestrator"));
+    assert!(!rig.acp_log().contains("prompt:"));
+
+    // The same session reports its models; the thread's model is the current one.
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    assert!(
+        models.iter().any(|m| m.id == "opencode-go/glm-5.3-flash"),
+        "{models:?}"
+    );
+    assert_eq!(current.as_deref(), Some("opencode-go/glm-5.3-flash"));
+    assert_eq!(rig.acp_log().matches("args:").count(), 1);
+
+    // Picking an agent restarts the session with that mode on the next turn.
+    let r = rig
+        .call(Request::SetThreadAgent {
+            thread_id: rig.thread.clone(),
+            agent: Some("plan".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.agent.as_deref() == Some("plan")))
+        .await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert_eq!(log.matches("args:").count(), 2, "{log}");
+    assert!(log.contains(r#"set "mode"="plan""#));
+    let Response::Agents { current, .. } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    assert_eq!(current.as_deref(), Some("plan"));
+
+    // A harness switch clears the pick; harnesses without agents list none.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::ClaudeCode,
+            model: None,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::ClaudeCode && t.agent.is_none())
+    })
+    .await;
+    let r = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await;
+    assert_eq!(
+        r,
+        Response::Agents {
+            agents: Vec::new(),
+            current: None
+        }
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_cancel() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Cancel a running tool.
+    rig.prompt("[cancel]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.acp_log().contains("session/cancel"));
+
+    // Cancel while a permission prompt is open: it resolves as denied.
+    rig.prompt("[cancel_pending]").await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.events.iter().any(|(_, e)| matches!(
+        e,
+        Event::ApprovalResolved {
+            decision: ApprovalDecision::Deny,
+            ..
+        }
+    )));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // The same process takes the next turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.acp_log().matches("args:").count(), 1);
+
+    // An agent that ignores the cancel is killed after a grace period; a new one takes over.
+    rig.prompt("[hang]").await;
+    while !rig.acp_log().contains("prompt: [hang]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.acp_log().contains("ignored:"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.acp_log().matches("args:").count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_resume_and_switching() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.acp_log();
+    assert!(log.contains("new cwd="));
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server, same data dir: the stored session is loaded, and its replayed history is
+    // not turned into events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains("load ses_fake"), "{log}");
+    let assistant = rig
+        .events
+        .iter()
+        .filter(|(_, e)| {
+            matches!(
+                e,
+                Event::MessageAppended {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(assistant, 1);
+    assert!(rig.deltas.len() == 1);
+
+    // A model change restarts the process, which resumes the session.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("opencode/claude-haiku-5-5".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.acp_log();
+    assert_eq!(log.matches("load ").count(), 2, "{log}");
+    assert!(log.contains(r#""edit":"allow""#) && log.contains(r#""bash":"allow""#));
+    assert!(log.contains("set \"model\"=\"opencode/claude-haiku-5-5\""));
+
+    // Switching harness starts over: no session carries across, and the marker is recorded.
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::ClaudeCode,
+            model: None,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.last().unwrap().text, "Switched to Claude Code");
+    assert_eq!(tl.messages.last().unwrap().role, Role::System);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_failures_complete_the_turn() {
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: Some(dir.join("no-such-opencode")),
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: Some(dir.join("no-such-grok")),
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    })
+    .await
+    .unwrap();
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("failed to start opencode"));
+    server.shutdown().await;
+
+    // The process dies mid-turn.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("boom"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    server.shutdown().await;
+}
+
+// ---- Codex through `codex app-server`, against tests/support/fake_codex.rs ----
+
+async fn provider_rig(pairing: &Pairing, dir: &Path, provider: Provider, model: &str) -> Rig {
+    let mut rig = Rig::new(pairing, dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider,
+            model: Some(model.into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig
+}
+
+fn tools_started(rig: &Rig) -> Vec<(String, String)> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallStarted {
+                name,
+                input_summary,
+                ..
+            } => Some((name.clone(), input_summary.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tools_finished(rig: &Rig) -> Vec<bool> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ToolCallFinished { ok, .. } => Some(*ok),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assistant_texts(rig: &Rig) -> Vec<(String, Option<String>)> {
+    rig.events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                message_id,
+                ..
+            } => Some((text.clone(), message_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_turns_and_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.last().unwrap().text, "Switched to Codex");
+
+    // Streamed text: deltas, one message with the item id, usage summed over model calls.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert!(u.input_tokens == 16008 && u.output_tokens == 20);
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(16028), Some(258400))
+    );
+    assert_eq!(rig.deltas.len(), 16);
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        msgs[0].0,
+        "`echo bunshn` ran, and `a.txt` now contains `hi`."
+    );
+    assert_eq!(msgs[0].1.as_deref(), Some(rig.deltas[0].0.as_str()));
+    let log = rig.codex_log();
+    assert!(log.contains(r#""approvalsReviewer":"user""#), "{log}");
+    assert!(log.contains(r#""approvalPolicy":"untrusted""#));
+    assert!(log.contains(r#""sandbox":"read-only""#));
+    assert!(log.contains(r#""model":"gpt-6-luna""#));
+
+    // Two command approvals in one turn: allow once, then for the session.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_summary,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (tool_name.as_str(), input_summary.as_str()),
+        ("shell", "echo bunshn")
+    );
+    assert!(call_id.as_deref().is_some_and(|c| c.starts_with("exec-")));
+    let kinds = rig.kinds();
+    assert!(
+        kinds.iter().position(|k| *k == "tool_started")
+            < kinds.iter().position(|k| *k == "approval_requested")
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(|e| {
+            matches!(e, Event::ApprovalRequested { input_summary, .. }
+                if input_summary.starts_with("Set-Content"))
+        })
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(tools_finished(&rig), vec![true, true]);
+    let log = rig.codex_log();
+    assert!(log.contains(r#"{"decision":"accept"}"#), "{log}");
+    assert!(log.contains(r#"{"decision":"acceptForSession"}"#));
+    assert!(rig.timeline().await.approvals.is_empty());
+
+    // Declining a command does not end the turn; the tool fails.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(tools_finished(&rig), vec![false]);
+    assert!(rig.codex_log().contains(r#"{"decision":"decline"}"#));
+
+    // A file change is a `patch` tool with its path.
+    rig.prompt("[edit_deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, input_json, .. }
+        if tool_name == "patch" && input_summary.ends_with("a.txt") && input_json.contains("+ok"))
+    );
+    let started = tools_started(&rig);
+    assert_eq!(started[0].0, "patch");
+    assert!(started[0].1.ends_with("a.txt"), "{started:?}");
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // Models come from the app-server's model/list.
+    let Response::Models { models, .. } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"]);
+
+    // One app-server, one Codex thread for all of it.
+    let log = rig.codex_log();
+    assert_eq!(log.matches("start thr_").count(), 1, "{log}");
+    assert_eq!(log.matches("resume ").count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_interrupt_failures_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+
+    // Interrupt a running command: the open tool is closed as failed.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { .. }))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert_eq!(tools_finished(&rig), vec![false]);
+    assert!(rig.codex_log().contains("turn/interrupt"));
+
+    // A failed turn carries Codex's error.
+    rig.prompt("[fail]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("not supported"));
+
+    // Permission and model changes go with the next turn, without a restart.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("gpt-5.6-terra".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.codex_log();
+    let last = log.lines().rev().find(|l| l.starts_with("turn ")).unwrap();
+    assert!(
+        last.contains(r#""sandboxPolicy":{"type":"dangerFullAccess"}"#),
+        "{last}"
+    );
+    assert!(last.contains(r#""approvalPolicy":"never""#));
+    assert!(last.contains(r#""model":"gpt-5.6-terra""#));
+    assert_eq!(log.matches("args:").count(), 1);
+
+    // The process dies mid-turn; the next turn starts a new one and resumes the thread.
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("boom"));
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.codex_log().matches("resume thr_").count(), 1);
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // After a server restart the stored Codex thread is resumed.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.codex_log();
+    assert_eq!(log.matches("resume thr_").count(), 2, "{log}");
+    assert!(log.contains(r#""excludeTurns":true"#));
+    server.shutdown().await;
+
+    // Missing executable.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: Some(dir.join("no-such-codex")),
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    })
+    .await
+    .unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("hi").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(!ok && error.unwrap().contains("failed to start codex"));
+    server.shutdown().await;
+}
+
+// ---- Grok Build through the generic ACP adapter, against fake-acp (tests/fixtures/grok) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_turns_approvals_and_plan() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Grok,
+        "grok-4.7-build-fast",
+    )
+    .await;
+
+    // Text with no message ids: one synthesised id; usage and cost from `_meta`.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (19765, 133));
+    assert!((u.cost_usd - 0.076048).abs() < 1e-9, "{u:?}");
+    let msgs = assistant_texts(&rig);
+    assert_eq!(msgs.len(), 1);
+    assert!(!rig.deltas.is_empty());
+    assert!(
+        rig.deltas
+            .iter()
+            .all(|(id, _)| Some(id) == msgs[0].1.as_ref())
+    );
+    let log = rig.acp_log();
+    assert!(log.contains("args: agent --no-leader stdio"), "{log}");
+    assert!(log.contains(r#""permission_mode":"ask""#) && log.contains(r#""yolo_mode":false"#));
+    assert!(log.contains(r#"mode "default""#));
+    assert!(log.contains(r#"set "model"="grok-4.7-build-fast""#));
+
+    // An edit approval, allowed once.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
+        if tool_name == "edit" && input_summary.ends_with("c.txt"))
+    );
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"allow-once""#));
+
+    // Rejecting ends Grok's turn as `cancelled`, reported as completed.
+    rig.prompt("[deny]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert!(matches!(&req, Event::ApprovalRequested { tool_name, .. } if tool_name == "execute"));
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains(r#""optionId":"reject-once""#));
+
+    // Plan mode: the plan comes as an ExitPlanMode approval, then the work asks as usual.
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("grok-4.7-build-fast".into()),
+            permission_mode: PermissionMode::Plan,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[plan]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "ExitPlanMode");
+    assert!(input_json.contains("d.txt"), "{input_json}");
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let req2 = rig
+        .wait_event(
+            |e| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "write"),
+        )
+        .await;
+    rig.answer(&approval_id(&req2), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.acp_log();
+    assert!(log.contains(r#"mode "plan""#), "{log}");
+    assert!(log.contains(r#"{"outcome":"approved"}"#));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_cancel_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(
+        server.pairing(),
+        &dir,
+        Provider::Grok,
+        "grok-4.7-build-fast",
+    )
+    .await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("grok-4.7-build-fast".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+
+    // Cancel a running command: Grok leaves it in progress, Bunshn closes it as failed.
+    rig.prompt("[cancel]").await;
+    rig.wait_event(|e| matches!(e, Event::ToolCallStarted { name, .. } if name == "execute"))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert_eq!(tools_finished(&rig), vec![true, false]);
+    let log = rig.acp_log();
+    assert!(log.contains(r#""yolo_mode":true"#), "{log}");
+    assert!(log.contains("session/cancel"));
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // New server: the session is loaded and its replayed history is not new events.
+    let server = start(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.acp_log().contains("load ses_fake"));
+    assert_eq!(assistant_texts(&rig).len(), 1);
+    server.shutdown().await;
+}
+
+/// Needs the real `codex` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_codex`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_codex_smoke() {
+    real_provider_smoke(Provider::Codex, "gpt-6-luna").await;
+}
+
+/// Needs the real `grok` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_grok`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_grok_smoke() {
+    real_provider_smoke(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// A text turn, a command approval (allowed), and a resume after a server restart.
+async fn real_provider_smoke(provider: Provider, model: &str) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let real = |data: &Path| Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    };
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
+    rig.prompt("Reply with exactly the word: pelican").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.to_lowercase().contains("pelican"))
+    );
+
+    rig.prompt("Create a file named bunshn.txt containing hi, using a tool. Then reply done.")
+        .await;
+    loop {
+        let e = rig
+            .wait_event(|e| {
+                matches!(
+                    e,
+                    Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+                )
+            })
+            .await;
+        match &e {
+            Event::ApprovalRequested { .. } => {
+                let id = approval_id(&e);
+                rig.events.retain(|(_, x)| x != &e);
+                rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+            }
+            _ => break,
+        }
+    }
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
+        .await;
+    assert_eq!(read(&dir, "bunshn.txt").trim(), "hi");
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("What was the word I asked you to reply with? Reply with just the word.")
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        assistant_texts(&rig)
+            .iter()
+            .any(|(t, _)| t.to_lowercase().contains("pelican"))
+    );
+    server.shutdown().await;
+}
+
+/// Needs the real `opencode` CLI (logged in) and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_opencode`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_opencode_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let real = |data: &Path| Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    };
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/glm-5.3-flash".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("Reply with exactly: pong").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok, "{error:?}");
+    assert!(usage.is_some_and(|u| u.output_tokens > 0));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(text.is_some_and(|t| t.contains("pong")));
+    assert!(!rig.deltas.is_empty(), "expected streamed deltas");
+
+    // Resume in a second process: the model remembers the first turn.
+    rig.prompt("Remember the word 'kumquat'. Reply: ok").await;
+    rig.wait_idle_after_turn().await;
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    let server = Server::start(real(&data)).await.unwrap();
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("Which word did I ask you to remember? Reply with that word only.")
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(
+        text.is_some_and(|t| t.contains("kumquat")),
+        "resume lost context"
+    );
+    server.shutdown().await;
+}
+
+/// Needs the real, authenticated `claude` CLI and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_claude`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_claude_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::Default,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("Reply with exactly: pong").await;
+    let done = rig.wait_idle_after_turn().await;
+    let Event::TurnCompleted {
+        ok, error, usage, ..
+    } = done
+    else {
+        unreachable!()
+    };
+    assert!(ok, "{error:?}");
+    assert!(usage.is_some_and(|u| u.output_tokens > 0));
+    let text = rig.events.iter().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            role: Role::Assistant,
+            text,
+            ..
+        } => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(text.is_some_and(|t| t.contains("pong")));
+    assert!(!rig.deltas.is_empty(), "expected streamed deltas");
+    server.shutdown().await;
+}
+
+// ---- Checkpoints (M3): diffs, revert, rewind ----
+
+impl Rig {
+    async fn turns(&mut self) -> Vec<bunshn_protocol::TurnInfo> {
+        match self
+            .call(Request::GetTurns {
+                thread_id: self.thread.clone(),
+            })
+            .await
+        {
+            Response::Turns(t) => t,
+            other => panic!("expected turns, got {other:?}"),
+        }
+    }
+
+    async fn diff(&mut self, scope: DiffScope) -> Vec<FileDiff> {
+        match self
+            .call(Request::GetDiff {
+                thread_id: self.thread.clone(),
+                scope,
+            })
+            .await
+        {
+            Response::Diff(d) => d
+                .into_iter()
+                // The fake provider logs into the project directory.
+                .filter(|f| f.path != "fake-claude.log")
+                .collect(),
+            other => panic!("expected diff, got {other:?}"),
+        }
+    }
+
+    /// Send a prompt and wait for the turn, its checkpoint and the Idle flip.
+    async fn turn(&mut self, text: &str) -> bunshn_protocol::TurnInfo {
+        self.prompt(text).await;
+        self.wait_idle_after_turn().await;
+        let Event::TurnCheckpointed { turn, .. } = self
+            .wait_event(|e| matches!(e, Event::TurnCheckpointed { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        turn
+    }
+}
+
+fn read(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap()
+}
+
+fn file<'a>(files: &'a [FileDiff], path: &str) -> &'a FileDiff {
+    files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} not in {files:#?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_diff_revert_and_rewind() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // A plain folder: no git repository of its own.
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(dir.join("keep.txt"), "original\n").unwrap();
+    std::fs::write(dir.join("del.txt"), "doomed\n").unwrap();
+    std::fs::write(dir.join("ignored.log"), "mine\n").unwrap();
+    let body: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("old.txt"), &body).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    let t1 = rig
+        .turn(
+            "[fs write keep.txt=changed; write new/sub/new.txt=fresh; rm del.txt; \
+             mv old.txt renamed.txt; bin pic.bin; write noise.log=x] [text]",
+        )
+        .await;
+    assert!(t1.has_checkpoint && t1.ok == Some(true) && !t1.reverted);
+    assert_eq!((t1.files_changed, t1.deletions > 0), (5, true));
+    // The turn's usage is stored with it, so cost history survives a restart.
+    let u = t1.usage.clone().expect("usage on the turn");
+    assert!(u.cost_usd > 0. && u.output_tokens > 0);
+    assert_eq!(rig.turns().await[0].usage, Some(u));
+
+    let d1 = rig.diff(DiffScope::Turn(t1.turn_id.clone())).await;
+    let mut paths: Vec<_> = d1.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    // noise.log is gitignored, so it is not part of any checkpoint.
+    assert_eq!(
+        paths,
+        [
+            "del.txt",
+            "keep.txt",
+            "new/sub/new.txt",
+            "pic.bin",
+            "renamed.txt"
+        ]
+    );
+    assert_eq!(file(&d1, "keep.txt").status, FileStatus::Modified);
+    assert_eq!(file(&d1, "new/sub/new.txt").status, FileStatus::Added);
+    assert_eq!(file(&d1, "del.txt").status, FileStatus::Deleted);
+    let renamed = file(&d1, "renamed.txt");
+    assert_eq!(renamed.status, FileStatus::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
+    let pic = file(&d1, "pic.bin");
+    assert!(pic.binary && pic.hunks.is_empty());
+    let keep = file(&d1, "keep.txt");
+    assert_eq!((keep.additions, keep.deletions), (1, 1));
+
+    let t2 = rig
+        .turn("[fs write keep.txt=second; write extra.txt=e] [text]")
+        .await;
+    let turns = rig.turns().await;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].turn_id, t2.turn_id);
+
+    // Thread diff spans both turns: keep.txt goes original -> second.
+    let all = rig.diff(DiffScope::Thread).await;
+    let keep = file(&all, "keep.txt");
+    let texts: Vec<_> = keep.hunks[0]
+        .lines
+        .iter()
+        .map(|l| (l.kind, l.text.as_str()))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            (DiffLineKind::Del, "original"),
+            (DiffLineKind::Add, "second")
+        ]
+    );
+    assert_eq!(file(&all, "extra.txt").status, FileStatus::Added);
+
+    // Revert one file for a turn, and one added file for the whole thread.
+    let r = rig
+        .call(Request::RevertFile {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Turn(t2.turn_id.clone()),
+            path: "keep.txt".into(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert_eq!(read(&dir, "keep.txt"), "changed\n");
+    rig.wait_event(|e| matches!(e, Event::FilesReverted { paths, .. } if paths == &["keep.txt"]))
+        .await;
+    rig.call(Request::RevertFile {
+        thread_id: rig.thread.clone(),
+        scope: DiffScope::Thread,
+        path: "new/sub/new.txt".into(),
+    })
+    .await;
+    assert!(!dir.join("new").exists());
+    assert!(
+        rig.try_call(Request::RevertFile {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Thread,
+            path: "../escape".into(),
+        })
+        .await
+        .is_err()
+    );
+
+    // Rewinding is refused while a turn runs.
+    rig.prompt("[slow]").await;
+    let slow = loop {
+        let turns = rig.turns().await;
+        if turns.len() == 3 {
+            break turns[2].turn_id.clone();
+        }
+    };
+    assert!(
+        rig.try_call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t1.turn_id.clone(),
+        })
+        .await
+        .is_err()
+    );
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    let turns = rig.turns().await;
+    assert_eq!(turns[2].turn_id, slow);
+    assert_eq!(turns[2].ok, Some(false));
+    assert!(
+        turns[2].has_checkpoint,
+        "interrupted turns are checkpointed"
+    );
+
+    // Rewind to turn 2: extra.txt goes, keep.txt is back to its state before turn 2.
+    let r = rig
+        .call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t2.turn_id.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert!(!dir.join("extra.txt").exists());
+    assert_eq!(read(&dir, "keep.txt"), "changed\n");
+    let flags: Vec<_> = rig.turns().await.iter().map(|t| t.reverted).collect();
+    assert_eq!(flags, [false, true, true]);
+    rig.wait_event(|e| matches!(e, Event::ThreadRewound { turn_id, .. } if *turn_id == t2.turn_id))
+        .await;
+    // An already reverted turn cannot be the target.
+    assert!(
+        rig.try_call(Request::RewindToTurn {
+            thread_id: rig.thread.clone(),
+            turn_id: t2.turn_id.clone(),
+        })
+        .await
+        .is_err()
+    );
+
+    // Rewind to turn 1: everything is as it was; ignored files were never touched.
+    rig.call(Request::RewindToTurn {
+        thread_id: rig.thread.clone(),
+        turn_id: t1.turn_id.clone(),
+    })
+    .await;
+    assert_eq!(read(&dir, "keep.txt"), "original\n");
+    assert_eq!(read(&dir, "del.txt"), "doomed\n");
+    assert_eq!(read(&dir, "old.txt"), body);
+    assert!(!dir.join("renamed.txt").exists() && !dir.join("pic.bin").exists());
+    assert_eq!(read(&dir, "ignored.log"), "mine\n");
+    assert_eq!(read(&dir, "noise.log"), "x\n");
+    assert!(rig.turns().await.iter().all(|t| t.reverted));
+    // Nothing live is left, so there is no thread diff.
+    assert!(
+        rig.try_call(Request::GetDiff {
+            thread_id: rig.thread.clone(),
+            scope: DiffScope::Thread,
+        })
+        .await
+        .is_err()
+    );
+
+    // The next prompt carries the rewind note to the provider (not into the timeline).
+    let t4 = rig.turn("after rewind [fs write again.txt=1] [text]").await;
+    let log = rig.fake_log();
+    assert!(
+        log.contains("rewound to before turn 1; files changed after that point were reverted"),
+        "{log}"
+    );
+    let tl = rig.timeline().await;
+    assert!(
+        tl.messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .all(|m| !m.text.contains("rewound"))
+    );
+    assert_eq!(rig.diff(DiffScope::Thread).await.len(), 1);
+    assert!(t4.files_changed >= 1);
+    // The note is sent once.
+    rig.turn("[text]").await;
+    assert_eq!(
+        rig.fake_log().matches("rewound to before turn 1").count(),
+        1
+    );
+    server.shutdown().await;
+}
+
+/// Git snapshots live in the server's data dir; the user's own repository is not touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_leave_the_users_repo_alone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=u", "-c", "user.email=u@x"])
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let state = || {
+        (
+            git(&["rev-parse", "HEAD"]),
+            git(&["for-each-ref"]),
+            std::fs::read(dir.join(".git/index")).unwrap(),
+        )
+    };
+    let before = state();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig
+        .turn("[fs write a.txt=two; write b.txt=new] [text]")
+        .await;
+    assert!(t.has_checkpoint);
+    let files = rig.diff(DiffScope::Turn(t.turn_id)).await;
+    assert_eq!(files.len(), 2);
+    assert_eq!(state(), before);
+    assert!(data.join("checkpoints").is_dir());
+    assert!(!dir.join(".git/refs/bunshn").exists());
+    server.shutdown().await;
+}
+
+/// Needs the real, authenticated `claude` CLI and costs a little. Run with
+/// `cargo test -p bunshn-server --test integration -- --ignored real_claude_checkpoint`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_claude_checkpoint_smoke() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let turn = rig
+        .turn("Create a file named hello.txt containing exactly the line: hello from claude. Then reply done.")
+        .await;
+    assert!(turn.has_checkpoint && turn.ok == Some(true), "{turn:?}");
+    let files = rig.diff(DiffScope::Turn(turn.turn_id)).await;
+    println!("{files:#?}");
+    let hello = file(&files, "hello.txt");
+    assert_eq!(hello.status, FileStatus::Added);
+    assert!(
+        hello.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.text.contains("hello from claude"))
+    );
+    server.shutdown().await;
+}
+
+// ---- Workspaces and git (M4): worktrees, commit, push, pull requests ----
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A repository on `main` with one commit and a configured identity.
+fn init_repo(dir: &Path) {
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "Test User"]);
+    git_in(dir, &["config", "user.email", "test@example.com"]);
+    git_in(dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", "init"]);
+}
+
+/// `init_repo` plus a local bare repository as `origin`, with `main` pushed.
+fn repo_with_origin(dir: &Path) -> PathBuf {
+    init_repo(dir);
+    let bare = temp_dir("bare");
+    git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    git_in(dir, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+    bare
+}
+
+/// A fake-claude server whose pull requests can only end in the compare URL.
+async fn start_offline(data: &Path) -> Server {
+    Server::start(Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        opencode_acp: true,
+        codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
+        grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
+        gh_bin: Some(data.join("no-such-gh")),
+        github_api: Some(String::new()),
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    })
+    .await
+    .unwrap()
+}
+
+impl Rig {
+    async fn new_thread(&mut self, title: &str) -> ThreadId {
+        let Response::Thread(t) = self
+            .call(Request::CreateThread {
+                project_id: self.project.id.clone(),
+                title: title.into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .await
+        else {
+            panic!("expected thread")
+        };
+        t.id
+    }
+
+    async fn worktree(&mut self, thread: &ThreadId, base: Option<&str>) -> (PathBuf, String) {
+        let Response::Thread(t) = self
+            .call(Request::CreateWorktree {
+                thread_id: thread.clone(),
+                base: base.map(Into::into),
+            })
+            .await
+        else {
+            panic!("expected thread")
+        };
+        let bunshn_protocol::Workspace::Worktree { path, branch } = t.workspace else {
+            panic!("not moved to a worktree")
+        };
+        assert_eq!(t.branch.as_deref(), Some(branch.as_str()));
+        (PathBuf::from(path), branch)
+    }
+
+    async fn git_status(&mut self, thread: &ThreadId) -> bunshn_protocol::GitStatus {
+        match self
+            .call(Request::GetGitStatus {
+                thread_id: thread.clone(),
+            })
+            .await
+        {
+            Response::GitStatus(s) => s,
+            other => panic!("expected status, got {other:?}"),
+        }
+    }
+
+    async fn snapshot_thread(&mut self, thread: &ThreadId) -> bunshn_protocol::Thread {
+        let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
+        w.snapshot
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == *thread)
+            .unwrap()
+    }
+}
+
+async fn turn_in(
+    rig: &mut Rig,
+    t: &ThreadId,
+    wt: &Path,
+    prompt: &str,
+) -> bunshn_protocol::TurnInfo {
+    rig.thread = t.clone();
+    rig.dir = wt.to_path_buf();
+    rig.turn(prompt).await
+}
+
+fn non_log(files: Vec<FileDiff>) -> Vec<String> {
+    let mut v: Vec<String> = files
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| p != "fake-claude.log")
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_turn_commit_push_pull_request_remove() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let bare = repo_with_origin(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.new_thread("Fix the login!").await;
+
+    // Main checkout status, and the branch is known right after creation.
+    let st = rig.git_status(&thread).await;
+    assert_eq!(st.branch.as_deref(), Some("main"));
+    assert!(!st.is_worktree && st.dirty_files.is_empty());
+    assert_eq!(st.default_branch.as_deref(), Some("main"));
+    assert_eq!(st.remote_url, Some(bare.to_string_lossy().into_owned()));
+    assert_eq!(
+        rig.snapshot_thread(&thread).await.branch.as_deref(),
+        Some("main")
+    );
+    let branches = match rig
+        .call(Request::ListBranches {
+            thread_id: thread.clone(),
+        })
+        .await
+    {
+        Response::Branches(b) => b,
+        other => panic!("{other:?}"),
+    };
+    assert!(branches.contains(&"main".to_owned()) && branches.contains(&"origin/main".to_owned()));
+
+    // Not pushed yet: no pull request.
+    let (wt, branch) = rig.worktree(&thread, None).await;
+    assert_eq!(branch, "bunshn/fix-the-login");
+    assert!(wt.starts_with(data.join("worktrees")) && wt.is_dir());
+    assert_eq!(wt.file_name().unwrap(), "fix-the-login");
+    let pr = |rig: &Rig, base: Option<&str>| Request::CreatePullRequest {
+        thread_id: rig.thread.clone(),
+        title: "Fix login".into(),
+        body: "Body & more".into(),
+        base: base.map(Into::into),
+        draft: false,
+    };
+    rig.thread = thread.clone();
+    rig.dir = wt.clone();
+    assert!(rig.try_call(pr(&rig, None)).await.is_err());
+
+    // The turn writes into the worktree, not the main checkout.
+    let t1 = rig
+        .turn("[fs write w.txt=hello; write sub/x.txt=1] [text]")
+        .await;
+    assert!(t1.has_checkpoint);
+    assert_eq!(read(&wt, "w.txt"), "hello\n");
+    assert!(!dir.join("w.txt").exists() && !dir.join("sub").exists());
+    assert_eq!(
+        non_log(rig.diff(DiffScope::Turn(t1.turn_id.clone())).await),
+        ["sub/x.txt", "w.txt"]
+    );
+    assert_eq!(git_in(&dir, &["status", "--porcelain"]), "");
+    let Event::GitStatusChanged { status, .. } = rig
+        .wait_event(|e| matches!(e, Event::GitStatusChanged { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(status.is_worktree);
+    assert!(
+        status
+            .dirty_files
+            .iter()
+            .any(|f| f.path == "w.txt" && f.status == bunshn_protocol::DirtyStatus::Untracked)
+    );
+
+    // Commit one path, then everything, with the user's identity.
+    let r = rig
+        .call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "feat: add w".into(),
+            paths: Some(vec!["w.txt".into()]),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    assert_eq!(
+        git_in(&wt, &["log", "-1", "--format=%an <%ae>|%s"]),
+        "Test User <test@example.com>|feat: add w"
+    );
+    assert_eq!(
+        git_in(&wt, &["show", "--name-only", "--format=", "HEAD"]),
+        "w.txt"
+    );
+    let st = rig.git_status(&thread).await;
+    assert!(st.dirty_files.iter().all(|f| f.path != "w.txt"));
+    assert!(st.dirty_files.iter().any(|f| f.path == "sub/x.txt"));
+    assert!(
+        rig.try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "  ".into(),
+            paths: None,
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        rig.try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "x".into(),
+            paths: Some(vec!["../escape".into()]),
+        })
+        .await
+        .is_err()
+    );
+    rig.call(Request::Commit {
+        thread_id: thread.clone(),
+        message: "chore: the rest".into(),
+        paths: None,
+    })
+    .await;
+    let st = rig.git_status(&thread).await;
+    assert!(st.dirty_files.is_empty() && st.ahead == 0 && st.upstream.is_none());
+    let err = rig
+        .try_call(Request::Commit {
+            thread_id: thread.clone(),
+            message: "again".into(),
+            paths: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("nothing to commit"), "{err:?}");
+    // The main checkout stayed on main with its own history.
+    assert_eq!(git_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    assert_eq!(git_in(&dir, &["rev-list", "--count", "HEAD"]), "1");
+
+    // Push creates the branch upstream.
+    rig.events.clear();
+    assert_eq!(
+        rig.call(Request::Push {
+            thread_id: thread.clone()
+        })
+        .await,
+        Response::Ok
+    );
+    git_in(
+        &bare,
+        &["rev-parse", "--verify", "refs/heads/bunshn/fix-the-login"],
+    );
+    let Event::GitStatusChanged { status, .. } = rig
+        .wait_event(|e| matches!(e, Event::GitStatusChanged { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        status.upstream.as_deref(),
+        Some("origin/bunshn/fix-the-login")
+    );
+    assert_eq!((status.ahead, status.behind), (0, 0));
+
+    // A non-GitHub remote cannot take a pull request; a GitHub one falls back to the compare
+    // URL when neither gh nor the API is usable (no network is touched).
+    assert!(rig.try_call(pr(&rig, None)).await.is_err());
+    git_in(
+        &dir,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    let Response::PullRequest { url, number } = rig.call(pr(&rig, None)).await else {
+        panic!("expected a pull request response")
+    };
+    assert_eq!(number, None);
+    assert_eq!(
+        url,
+        "https://github.com/acme/widgets/compare/main...bunshn/fix-the-login?expand=1&title=Fix%20login&body=Body%20%26%20more"
+    );
+    assert_eq!(rig.snapshot_thread(&thread).await.pr, None);
+
+    // Removal: refused with uncommitted changes, allowed forced; the branch goes when asked.
+    std::fs::write(wt.join("dirty.txt"), "x\n").unwrap();
+    let remove = |force, delete_branch| Request::RemoveWorktree {
+        thread_id: thread.clone(),
+        delete_branch,
+        force,
+    };
+    let err = rig.try_call(remove(false, true)).await.unwrap_err();
+    assert!(err.message.contains("uncommitted"), "{err:?}");
+    assert!(wt.is_dir());
+    assert_eq!(rig.call(remove(true, true)).await, Response::Ok);
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", "bunshn/*"]), "");
+    assert_eq!(
+        git_in(&dir, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    let th = rig.snapshot_thread(&thread).await;
+    assert_eq!(th.workspace, bunshn_protocol::Workspace::Main);
+    assert_eq!(th.branch.as_deref(), Some("main"));
+    // Back in the main checkout: the next turn runs there with a fresh provider session.
+    rig.dir = dir.clone();
+    rig.turn("[fs write back.txt=1] [text]").await;
+    assert!(dir.join("back.txt").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktrees_of_one_project_do_not_interfere() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "shared"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (a, b, m) = (
+        rig.new_thread("Same title").await,
+        rig.new_thread("Same title").await,
+        rig.new_thread("In main").await,
+    );
+    let (wa, ba) = rig.worktree(&a, None).await;
+    let (wb, bb) = rig.worktree(&b, Some("main")).await;
+    // Same title: slugs and branches are de-duplicated.
+    assert_eq!(
+        (ba.as_str(), bb.as_str()),
+        ("bunshn/same-title", "bunshn/same-title-2")
+    );
+    assert_ne!(wa, wb);
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: a.clone(),
+            base: None
+        })
+        .await
+        .is_err(),
+        "a thread gets one worktree"
+    );
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: m.clone(),
+            base: Some("no-such-branch".into())
+        })
+        .await
+        .is_err()
+    );
+
+    let ta = turn_in(
+        &mut rig,
+        &a,
+        &wa,
+        "[fs write only-a.txt=A; write shared.txt=from a] [text]",
+    )
+    .await;
+    let tb = turn_in(&mut rig, &b, &wb, "[fs write only-b.txt=B] [text]").await;
+    let tm = turn_in(&mut rig, &m, &dir, "[fs write only-m.txt=M] [text]").await;
+    assert!(ta.has_checkpoint && tb.has_checkpoint && tm.has_checkpoint);
+
+    rig.thread = a.clone();
+    assert_eq!(
+        non_log(rig.diff(DiffScope::Thread).await),
+        ["only-a.txt", "shared.txt"]
+    );
+    rig.thread = b.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-b.txt"]);
+    rig.thread = m.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-m.txt"]);
+    assert_eq!(read(&wb, "shared.txt").trim(), "base");
+    assert_eq!(read(&dir, "shared.txt").trim(), "base");
+    assert!(!wa.join("only-b.txt").exists() && !wb.join("only-a.txt").exists());
+
+    // Each thread has its own checkpoint index in the project's shadow repository.
+    let shadow = std::fs::read_dir(data.join("checkpoints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for t in [&a, &b, &m] {
+        assert!(shadow.join(format!("bunshn-index-{}", t.0)).is_file());
+    }
+
+    // Reverting and rewinding in one worktree leaves the others alone.
+    rig.thread = a.clone();
+    rig.call(Request::RevertFile {
+        thread_id: a.clone(),
+        scope: DiffScope::Thread,
+        path: "shared.txt".into(),
+    })
+    .await;
+    assert_eq!(read(&wa, "shared.txt").trim(), "base");
+    rig.call(Request::RewindToTurn {
+        thread_id: a.clone(),
+        turn_id: ta.turn_id.clone(),
+    })
+    .await;
+    assert!(!wa.join("only-a.txt").exists());
+    assert!(wb.join("only-b.txt").exists() && dir.join("only-m.txt").exists());
+    rig.thread = b.clone();
+    assert_eq!(non_log(rig.diff(DiffScope::Thread).await), ["only-b.txt"]);
+
+    // A clean worktree is removed without force, and its branch is deleted.
+    let c = rig.new_thread("Scratch").await;
+    let (wc, _) = rig.worktree(&c, None).await;
+    assert_eq!(
+        rig.call(Request::RemoveWorktree {
+            thread_id: c.clone(),
+            delete_branch: true,
+            force: false
+        })
+        .await,
+        Response::Ok
+    );
+    assert!(!wc.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", "bunshn/scratch"]), "");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_requests_fail_cleanly() {
+    let (data, plain) = (temp_dir("data"), temp_dir("plain"));
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &plain).await;
+    let t = rig.thread.clone();
+
+    // Not a git repository.
+    for req in [
+        Request::GetGitStatus {
+            thread_id: t.clone(),
+        },
+        Request::ListBranches {
+            thread_id: t.clone(),
+        },
+        Request::CreateWorktree {
+            thread_id: t.clone(),
+            base: None,
+        },
+        Request::Push {
+            thread_id: t.clone(),
+        },
+        Request::Commit {
+            thread_id: t.clone(),
+            message: "x".into(),
+            paths: None,
+        },
+        Request::GenerateCommitMessage {
+            thread_id: t.clone(),
+        },
+    ] {
+        let err = rig.try_call(req).await.unwrap_err();
+        assert!(err.message.contains("not a git repository"), "{err:?}");
+    }
+    assert!(
+        rig.try_call(Request::RemoveWorktree {
+            thread_id: t.clone(),
+            delete_branch: false,
+            force: false
+        })
+        .await
+        .is_err()
+    );
+    let missing = rig
+        .try_call(Request::GetGitStatus {
+            thread_id: ThreadId("nope".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, bunshn_protocol::ErrorCode::NotFound);
+
+    // A repository without commits or remotes.
+    let empty = temp_dir("empty");
+    git_in(&empty, &["init", "-q", "-b", "main"]);
+    let mut rig2 = Rig::new(server.pairing(), &empty).await;
+    let t2 = rig2.thread.clone();
+    let err = rig2
+        .try_call(Request::CreateWorktree {
+            thread_id: t2.clone(),
+            base: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("no commits"), "{err:?}");
+
+    // No remote: push fails with a clear message instead of hanging.
+    let repo = temp_dir("repo");
+    init_repo(&repo);
+    let mut rig3 = Rig::new(server.pairing(), &repo).await;
+    let t3 = rig3.thread.clone();
+    let err = rig3
+        .try_call(Request::Push {
+            thread_id: t3.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("no git remote"), "{err:?}");
+    let err = rig3
+        .try_call(Request::CreatePullRequest {
+            thread_id: t3.clone(),
+            title: "t".into(),
+            body: String::new(),
+            base: None,
+            draft: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("remote"), "{err:?}");
+    // A worktree is only possible before the first turn.
+    rig3.turn("[text]").await;
+    let err = rig3
+        .try_call(Request::CreateWorktree {
+            thread_id: t3.clone(),
+            base: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("first turn"), "{err:?}");
+    // An unreachable remote fails fast (no credential prompt).
+    git_in(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &data.join("missing.git").to_string_lossy(),
+        ],
+    );
+    let err = rig3
+        .try_call(Request::Push { thread_id: t3 })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("git push"), "{err:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_removal_is_refused_while_working() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Busy").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    rig.thread = t.clone();
+    rig.dir = wt.clone();
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let remove = Request::RemoveWorktree {
+        thread_id: t.clone(),
+        delete_branch: true,
+        force: true,
+    };
+    let err = rig.try_call(remove.clone()).await.unwrap_err();
+    assert!(err.message.contains("in progress"), "{err:?}");
+    assert!(
+        rig.try_call(Request::CreateWorktree {
+            thread_id: t.clone(),
+            base: None
+        })
+        .await
+        .is_err()
+    );
+    rig.call(Request::Interrupt {
+        thread_id: t.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    // Idle again (a turn was run, so the session process exists and is stopped first).
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!wt.exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn worktree_shared_with_a_child_is_not_removed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Parent").await;
+    let (wt, _) = rig.worktree(&t, None).await;
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: t.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    for id in [&child.id, &t] {
+        let err = rig
+            .try_call(Request::RemoveWorktree {
+                thread_id: id.clone(),
+                delete_branch: true,
+                force: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("another thread"), "{err:?}");
+    }
+    assert!(wt.exists());
+    server.shutdown().await;
+}
+
+// ---- Remote: `bunshn-server --stdio` (what `ssh host bunshn-server --stdio` runs) and probe ----
+
+/// Run `bunshn-server --stdio` against `data` and drive one project add through it. The pipes
+/// are blocking std ones wrapped for async, so this runs on a blocking thread.
+fn stdio_round_trip(data: PathBuf) {
+    use futures_lite::io::AssertAsync;
+    use std::process::{Command, Stdio};
+    // Through the ssh stand-in, as the desktop runs it: ssh -T … -- HOST COMMAND.
+    let remote = format!(
+        "\"{}\" --stdio --data-dir \"{}\"",
+        env!("CARGO_BIN_EXE_bunshn-server"),
+        data.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fake-ssh"))
+        .args(["-T", "-o", "BatchMode=yes", "--", "devbox", &remote])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut tx, mut rx) = bunshn_client::from_stream(
+        AssertAsync::new(child.stdout.take().unwrap()),
+        AssertAsync::new(child.stdin.take().unwrap()),
+        (),
+    );
+    futures_lite::future::block_on(async {
+        // SSH authenticated the user; the token is replaced by the proxy.
+        let w = bunshn_client::handshake(&mut tx, &mut rx, "", None)
+            .await
+            .unwrap();
+        assert!(w.snapshot.is_some());
+        let work = temp_dir("stdio-work");
+        let (res, events) = call(
+            &mut tx,
+            &mut rx,
+            1,
+            Request::AddProject {
+                path: work.to_string_lossy().into_owned(),
+            },
+            1,
+        )
+        .await;
+        assert!(matches!(res, Response::Project(_)), "{res:?}");
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, Event::ProjectAdded(_))),
+            "{events:?}"
+        );
+    });
+    drop(tx);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_proxies_to_the_running_server() {
+    let data = temp_dir("stdio");
+    let server = start(&data).await;
+    let d = data.clone();
+    tokio::task::spawn_blocking(move || stdio_round_trip(d))
+        .await
+        .unwrap();
+    // The project went to the running server.
+    let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
+    let _ = (&mut tx, &mut rx);
+    assert_eq!(w.snapshot.unwrap().projects.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_starts_a_server_when_none_runs() {
+    let data = temp_dir("stdio-own");
+    tokio::task::spawn_blocking(move || stdio_round_trip(data))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_reports_the_pinned_fingerprint() {
+    let data = temp_dir("probe");
+    let server = start(&data).await;
+    let p = server.pairing().clone();
+    assert_eq!(bunshn_client::probe(&p.addr).await.unwrap(), p.cert_sha256);
+    // Names resolve too.
+    let port = p.addr.rsplit(':').next().unwrap();
+    assert_eq!(
+        bunshn_client::probe(&format!("localhost:{port}"))
+            .await
+            .unwrap(),
+        p.cert_sha256
+    );
+    server.shutdown().await;
+}
+
+// ---- Terminal: a shell per thread on a pseudo-terminal ----
+
+/// Read until a terminal event for which `done` holds, collecting `TerminalOutput` bytes
+/// from `from` on. Other messages are skipped.
+async fn terminal_until(
+    rx: &mut ClientRx,
+    from: u64,
+    out: &mut Vec<u8>,
+    done: impl Fn(&EphemeralEvent, &[u8]) -> bool,
+) {
+    let wait = async {
+        loop {
+            if let ServerMsg::Ephemeral(ev) = rx.recv().await.unwrap() {
+                if let EphemeralEvent::TerminalOutput { offset, data, .. } = &ev {
+                    // Join by offset: skip what was already seen.
+                    let seen = (from + out.len() as u64).saturating_sub(*offset) as usize;
+                    if seen < data.len() {
+                        out.extend_from_slice(&data[seen..]);
+                    }
+                }
+                if done(&ev, out) {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("terminal: timed out; got {}", String::from_utf8_lossy(out)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_runs_reattaches_and_closes() {
+    let data = temp_dir("term");
+    let work = temp_dir("term-work");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(
+        &mut tx,
+        &mut rx,
+        1,
+        Request::AddProject {
+            path: work.to_string_lossy().into_owned(),
+        },
+        1,
+    )
+    .await;
+    let Response::Project(p) = res else { panic!() };
+    let thread_id = p.default_thread_id.clone();
+
+    let (res, _) = call(
+        &mut tx,
+        &mut rx,
+        2,
+        Request::OpenTerminal {
+            thread_id: thread_id.clone(),
+            cols: 100,
+            rows: 30,
+        },
+        0,
+    )
+    .await;
+    let Response::Terminal { fresh, end, .. } = res else {
+        panic!("{res:?}")
+    };
+    assert!(fresh);
+    assert_eq!(end, 0);
+
+    // The shell starts in the project directory and runs what is typed.
+    let mut out = Vec::new();
+    let mut input = Vec::new();
+    if cfg!(windows) {
+        // ConPTY first asks where the cursor is (ESC[6n) and waits for the terminal's
+        // answer, as a terminal emulator gives it.
+        terminal_until(&mut rx, 0, &mut out, |_, o| {
+            String::from_utf8_lossy(o).contains("\x1b[6n")
+        })
+        .await;
+        input.extend_from_slice(b"\x1b[1;1R");
+    }
+    input.extend_from_slice(b"echo bunshn-term-$((6*7))\r");
+    tx.send(&ClientMsg::Request {
+        id: 3,
+        req: Request::TerminalInput {
+            thread_id: thread_id.clone(),
+            data: input,
+        },
+    })
+    .await
+    .unwrap();
+    // `$((6*7))` is arithmetic in sh; PowerShell prints it as is. Either way the marker shows.
+    terminal_until(&mut rx, 0, &mut out, |_, o| {
+        String::from_utf8_lossy(o).matches("bunshn-term-").count() >= 2
+    })
+    .await;
+
+    // A second client attaches and gets the scrollback, not a new shell.
+    let (mut tx2, mut rx2, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        1,
+        Request::OpenTerminal {
+            thread_id: thread_id.clone(),
+            cols: 80,
+            rows: 24,
+        },
+        0,
+    )
+    .await;
+    let Response::Terminal {
+        scrollback,
+        end,
+        fresh,
+    } = res
+    else {
+        panic!("{res:?}")
+    };
+    assert!(!fresh);
+    assert!(end >= scrollback.len() as u64 && end > 0);
+    assert!(String::from_utf8_lossy(&scrollback).contains("bunshn-term-"));
+
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        2,
+        Request::ResizeTerminal {
+            thread_id: thread_id.clone(),
+            cols: 120,
+            rows: 40,
+        },
+        0,
+    )
+    .await;
+    assert_eq!(res, Response::Ok);
+
+    // Closing ends the shell for everyone.
+    let (res, _) = call(
+        &mut tx2,
+        &mut rx2,
+        3,
+        Request::CloseTerminal {
+            thread_id: thread_id.clone(),
+        },
+        0,
+    )
+    .await;
+    assert_eq!(res, Response::Ok);
+    let mut rest = Vec::new();
+    terminal_until(&mut rx2, end, &mut rest, |ev, _| {
+        matches!(ev, EphemeralEvent::TerminalExited { thread_id: t, .. } if *t == thread_id)
+    })
+    .await;
+    // Input after the end is refused.
+    let (tx2_res, _) = {
+        tx2.send(&ClientMsg::Request {
+            id: 4,
+            req: Request::TerminalInput {
+                thread_id: thread_id.clone(),
+                data: b"x".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+        loop {
+            if let ServerMsg::Response { id: 4, result } = rx2.recv().await.unwrap() {
+                break (result, ());
+            }
+        }
+    };
+    assert!(tx2_res.is_err());
+    let _ = (&mut tx, &mut rx);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn harnesses_are_listed_with_the_server_binaries() {
+    let data = temp_dir("harness");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (res, _) = call(&mut tx, &mut rx, 1, Request::ListHarnesses, 0).await;
+    let Response::Harnesses(list) = res else {
+        panic!("{res:?}")
+    };
+    let providers: Vec<Provider> = list.iter().map(|h| h.provider).collect();
+    assert_eq!(
+        providers,
+        [
+            Provider::ClaudeCode,
+            Provider::OpenCode,
+            Provider::Codex,
+            Provider::Grok
+        ]
+    );
+    // The configured executables are what is reported (the fakes, here).
+    assert_eq!(list[1].path, env!("CARGO_BIN_EXE_fake-acp"));
+    assert_eq!(list[2].path, env!("CARGO_BIN_EXE_fake-codex"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawned_children_report_back_and_forks_carry_the_conversation() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let parent = rig.thread.clone();
+    let is_note = |e: &Event, id: &ThreadId| matches!(e, Event::MessageAppended { thread_id, role: Role::System, .. } if thread_id == id);
+
+    // Spawn: a child of the parent, which hears about each of the child's turns.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    assert_eq!(child.parent_id.as_ref(), Some(&parent));
+    assert_eq!(child.origin, Some(ThreadOrigin::Spawn));
+    assert_eq!(child.project_id, rig.project.id);
+    rig.thread = child.id.clone();
+    rig.prompt("do it [text]").await;
+    rig.wait_idle_after_turn().await;
+    let note = rig.wait_event(|e| is_note(e, &parent)).await;
+    let Event::MessageAppended { text, .. } = note else {
+        unreachable!()
+    };
+    assert!(
+        text.contains("\u{201c}Child\u{201d} finished") && text.contains("pong"),
+        "{text}"
+    );
+
+    // Three levels at most.
+    let grandchild = match rig
+        .call(Request::SpawnThread {
+            parent_id: child.id.clone(),
+            title: "Grandchild".into(),
+        })
+        .await
+    {
+        Response::Thread(t) => t,
+        other => panic!("{other:?}"),
+    };
+    let too_deep = rig
+        .try_call(Request::SpawnThread {
+            parent_id: grandchild.id.clone(),
+            title: "Too deep".into(),
+        })
+        .await;
+    assert!(too_deep.is_err());
+
+    // Fork before the parent's second prompt: the fork's first prompt carries the
+    // conversation up to there.
+    rig.thread = parent.clone();
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: parent.clone(),
+            before_user_message: Some(1),
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    assert_eq!(fork.origin, Some(ThreadOrigin::Fork));
+    assert!(fork.title.ends_with("(fork)"));
+    rig.thread = fork.id.clone();
+    rig.prompt("next [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let seeded = log
+        .split("user: ")
+        .find(|p| p.contains("next [text]"))
+        .expect("fork prompt");
+    assert!(seeded.contains("is a fork of the thread"), "{seeded}");
+    assert!(seeded.contains("User: hello [text]") && seeded.contains("Assistant: pong"));
+    assert!(
+        !seeded.contains("do it") && !seeded.contains("again"),
+        "only the parent's first exchange: {seeded}"
+    );
+    // The fork shows the user's own words; the seed goes only to the agent.
+    let tl = rig.timeline().await;
+    let users: Vec<_> = tl
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(users, vec!["next [text]"]);
+    // A fork does not report to its parent.
+    rig.thread = parent.clone();
+    let notes = rig
+        .timeline()
+        .await
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::System)
+        .count();
+    assert_eq!(notes, 1);
+    server.shutdown().await;
+}
+
+// ---- Agent tools over MCP (`bunshn-server mcp`) and automations ----
+
+/// A `bunshn-server mcp` shim speaking JSON-RPC on its stdio.
+struct Mcp {
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    next: u64,
+}
+
+impl Mcp {
+    fn start(data: &Path, token: &str) -> Mcp {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+            .args(["mcp", "--data-dir"])
+            .arg(data)
+            .env("BUNSHN_MCP_TOKEN", token)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        use tokio::io::AsyncBufReadExt;
+        Mcp {
+            stdin: child.stdin.take().unwrap(),
+            lines: tokio::io::BufReader::new(child.stdout.take().unwrap()).lines(),
+            _child: child,
+            next: 0,
+        }
+    }
+
+    async fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use tokio::io::AsyncWriteExt;
+        self.next += 1;
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params});
+        self.stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+            .await
+            .expect("mcp timed out")
+            .unwrap()
+            .expect("mcp closed");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], self.next, "{v}");
+        v
+    }
+
+    /// Call a tool: `Ok(structured result)` or `Err(error text)`.
+    async fn tool(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let v = self
+            .rpc(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": args}),
+            )
+            .await;
+        let r = &v["result"];
+        if r["isError"] == true {
+            Err(r["content"][0]["text"].as_str().unwrap_or("").to_owned())
+        } else {
+            Ok(r["structuredContent"].clone())
+        }
+    }
+}
+
+/// The token Claude Code was given for `thread` (from its `--mcp-config` file).
+fn mcp_token(data: &Path, thread: &ThreadId) -> String {
+    let cfg = std::fs::read_to_string(data.join("mcp").join(format!("{}.json", thread.0))).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+    v["mcpServers"]["bunshn"]["env"]["BUNSHN_MCP_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_stay_inside_their_access_scope() {
+    let (data, dir, elsewhere) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let sibling = rig.new_thread("Sibling").await;
+    let Response::Project(other) = rig
+        .call(Request::AddProject {
+            path: elsewhere.to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project")
+    };
+    let foreign = other.default_thread_id;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    mcp.rpc("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}))
+        .await;
+    let set = |access| Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(access),
+    };
+    use bunshn_protocol::AgentAccess::{All, Project, Tree};
+    let id = |t: &ThreadId| serde_json::json!({"thread_id": t.0});
+    let msg = |t: &ThreadId| serde_json::json!({"thread_id": t.0, "text": "hi [text]"});
+
+    // Tree: a sibling is outside it, for every tool that names a thread.
+    assert_eq!(rig.call(set(Tree)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&sibling)).await.is_err());
+    assert!(mcp.tool("send_message", msg(&sibling)).await.is_err());
+    assert!(mcp.tool("interrupt_thread", id(&sibling)).await.is_err());
+    // Project: the sibling is in, another project's thread is not.
+    assert_eq!(rig.call(set(Project)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&sibling)).await.is_ok());
+    assert!(mcp.tool("read_thread", id(&foreign)).await.is_err());
+    assert!(mcp.tool("send_message", msg(&foreign)).await.is_err());
+    // All reaches it.
+    assert_eq!(rig.call(set(All)).await, Response::Ok);
+    assert!(mcp.tool("read_thread", id(&foreign)).await.is_ok());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_spawn_wait_message_and_automate() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let parent = rig.thread.clone();
+    // Claude got the config and may run the read-only tools unasked.
+    let log = rig.fake_log();
+    assert!(
+        log.contains("--mcp-config") && log.contains("mcp__bunshn__wait_thread"),
+        "{log}"
+    );
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let init = mcp
+        .rpc("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}))
+        .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "bunshn");
+    let tools = mcp.rpc("tools/list", serde_json::json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"spawn_thread") && names.contains(&"wait_thread"),
+        "{names:?}"
+    );
+
+    // Spawn a child and wait for its answer.
+    let spawned = mcp
+        .tool(
+            "spawn_thread",
+            serde_json::json!({"prompt": "child work [text]", "title": "Worker"}),
+        )
+        .await
+        .unwrap();
+    let child = ThreadId(spawned["thread_id"].as_str().unwrap().to_owned());
+    let done = mcp
+        .tool(
+            "wait_thread",
+            serde_json::json!({"thread_id": child.0, "timeout_seconds": 20}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "idle", "{done}");
+    assert_eq!(done["last_reply"], "pong", "{done}");
+    let created = rig
+        .wait_event(|e| matches!(e, Event::ThreadCreated(t) if t.id == child))
+        .await;
+    let Event::ThreadCreated(c) = created else {
+        unreachable!()
+    };
+    assert_eq!(c.origin, Some(ThreadOrigin::Agent));
+    assert_eq!(c.parent_id.as_ref(), Some(&parent));
+
+    let read = mcp
+        .tool("read_thread", serde_json::json!({"thread_id": child.0}))
+        .await
+        .unwrap();
+    assert_eq!(read["messages"][1]["text"], "child work [text]", "{read}");
+    let list = mcp
+        .tool("list_threads", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == child.0.as_str())
+    );
+    // Never itself.
+    let own = mcp
+        .tool(
+            "send_message",
+            serde_json::json!({"thread_id": parent.0, "text": "x"}),
+        )
+        .await;
+    assert!(own.is_err());
+
+    // Auto-continue: the child's next report becomes the parent's prompt.
+    assert_eq!(
+        rig.call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: true
+        })
+        .await,
+        Response::Ok
+    );
+    let sent = mcp
+        .tool(
+            "send_message",
+            serde_json::json!({"thread_id": child.0, "text": "more [text]"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["delivery"], "sent");
+    rig.wait_event(|e| matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. } if *thread_id == parent && text.starts_with("[Bunshn] Child thread")))
+        .await;
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == parent))
+        .await;
+
+    // Automations: create, list, delete; a Tree thread may not target a new top thread.
+    let a = mcp
+        .tool(
+            "create_automation",
+            serde_json::json!({"name": "Nightly", "prompt": "check [text]", "daily_at": "03:00"}),
+        )
+        .await
+        .unwrap();
+    let id = a["id"].as_str().unwrap().to_owned();
+    let saved = rig
+        .wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.id == id))
+        .await;
+    let Event::AutomationSaved(saved) = saved else {
+        unreachable!()
+    };
+    assert!(saved.next_run.is_some() && saved.created_by.as_ref() == Some(&parent));
+    let all = mcp
+        .tool("list_automations", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(all["automations"].as_array().unwrap().len(), 1);
+    assert!(
+        mcp.tool(
+            "create_automation",
+            serde_json::json!({"name": "x", "prompt": "y", "every_minutes": 1})
+        )
+        .await
+        .is_err()
+    );
+    mcp.tool("delete_automation", serde_json::json!({"id": id}))
+        .await
+        .unwrap();
+
+    // An event automation: when the child ends a turn, a new child of the parent gets a prompt.
+    let a = mcp
+        .tool(
+            "create_automation",
+            serde_json::json!({"name": "Follow-up", "prompt": "review {title} [text]", "when_thread_ends": child.0, "target": "new_child"}),
+        )
+        .await
+        .unwrap();
+    assert!(a["trigger"].as_str().unwrap().contains("when a turn"));
+    assert_eq!(
+        rig.call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: false
+        })
+        .await,
+        Response::Ok
+    );
+    mcp.tool(
+        "send_message",
+        serde_json::json!({"thread_id": child.0, "text": "again [text]"}),
+    )
+    .await
+    .unwrap();
+    rig.wait_event(|e| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "review Worker [text]"))
+        .await;
+
+    // Access Off: no tools.
+    assert_eq!(
+        rig.call(Request::SetAgentAccess {
+            thread_id: parent.clone(),
+            access: Some(bunshn_protocol::AgentAccess::Off)
+        })
+        .await,
+        Response::Ok
+    );
+    let tools = mcp.rpc("tools/list", serde_json::json!({})).await;
+    assert!(tools["result"]["tools"].as_array().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+/// Real Claude (haiku) spawns a child through the Bunshn tools (approved, as the thread's
+/// permission mode asks), waits on it and reports its reply.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude CLI"]
+async fn real_claude_agent_tools() {
+    real_agent_tools(Provider::ClaudeCode, "haiku").await;
+}
+
+/// The same with real OpenCode (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real opencode CLI"]
+async fn real_opencode_agent_tools() {
+    real_agent_tools(Provider::OpenCode, "opencode-go/glm-5.3-flash").await;
+}
+
+/// The same with real Grok Build (ACP `mcpServers`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real grok CLI"]
+async fn real_grok_agent_tools() {
+    real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+async fn real_agent_tools(provider: Provider, model: &str) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    if provider != Provider::ClaudeCode {
+        let r = rig
+            .call(Request::SetThreadProvider {
+                thread_id: rig.thread.clone(),
+                provider,
+                model: Some(model.into()),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+    }
+    let r = rig
+        .call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some(model.into()),
+            permission_mode: PermissionMode::Default,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let parent = rig.thread.clone();
+    rig.prompt(
+        "Use the bunshn spawn_thread tool to start a child thread with the prompt \
+         \"Reply with exactly the word: banana\". Then call the bunshn wait_thread tool on it \
+         and tell me the child's reply.",
+    )
+    .await;
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        let e = rig
+            .wait_event(|e| {
+                matches!(e, Event::ApprovalRequested { approval_id, .. } if !answered.contains(approval_id))
+                    || matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == parent)
+            })
+            .await;
+        match e {
+            Event::ApprovalRequested {
+                approval_id,
+                tool_name,
+                input_summary,
+                ..
+            } => {
+                eprintln!("approving {tool_name} {input_summary}");
+                answered.insert(approval_id.clone());
+                rig.answer(&approval_id, ApprovalDecision::AllowOnce, None)
+                    .await;
+            }
+            Event::TurnCompleted { ok, error, .. } => {
+                assert!(ok, "{error:?}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let child = rig.events.iter().find_map(|(_, e)| match e {
+        Event::ThreadCreated(t) if t.origin == Some(ThreadOrigin::Agent) => Some(t.clone()),
+        _ => None,
+    });
+    assert!(child.is_some_and(|c| c.parent_id.as_ref() == Some(&parent)));
+    let reply = rig.events.iter().rev().find_map(|(_, e)| match e {
+        Event::MessageAppended {
+            thread_id,
+            role: Role::Assistant,
+            text,
+            ..
+        } if *thread_id == parent => Some(text.to_lowercase()),
+        _ => None,
+    });
+    assert!(
+        reply.as_deref().is_some_and(|t| t.contains("banana")),
+        "{reply:?}"
+    );
+    server.shutdown().await;
+}
+
+// ---- Language servers (`lsp.rs`, MCP `lsp_*`, `Request::LspDiagnostics`/`LspHover`) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lsp_tools_answer_from_the_workspace_language_server() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let main = dir.join("src").join("main.rs");
+    std::fs::write(&main, "fn helper() {}\nfn main() {\n    helper();\n}\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+    let tools = mcp.rpc("tools/list", json!({})).await.to_string();
+    for t in [
+        "lsp_diagnostics",
+        "lsp_hover",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_symbols",
+    ] {
+        assert!(tools.contains(t), "{t} missing");
+    }
+
+    let d = mcp
+        .tool("lsp_diagnostics", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(d["diagnostics"], json!([]), "{d}");
+    assert_eq!(d["still_checking"], false);
+
+    // The agent edits the file on disk; the next ask re-reads it. The emoji is two UTF-16 units.
+    std::fs::write(
+        &main,
+        "fn helper() {}\nfn main() {\n    let s = \"😀\"; ERROR\n    helper();\n}\n",
+    )
+    .unwrap();
+    let d = mcp
+        .tool("lsp_diagnostics", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    let first = &d["diagnostics"][0];
+    assert_eq!(first["at"], "src/main.rs:3:18", "{d}");
+    assert_eq!(first["severity"], "error");
+    assert_eq!(first["source"], "fake");
+    assert_eq!(first["code"], "7");
+    let all = mcp.tool("lsp_diagnostics", json!({})).await.unwrap();
+    assert_eq!(all["diagnostics"].as_array().unwrap().len(), 1, "{all}");
+
+    let at = json!({"path": "src/main.rs", "line": 4, "column": 6});
+    let h = mcp.tool("lsp_hover", at.clone()).await.unwrap();
+    assert_eq!(h["hover"], "hover helper");
+    let def = mcp.tool("lsp_definition", at.clone()).await.unwrap();
+    assert_eq!(def["locations"][0]["at"], "src/main.rs:1:4", "{def}");
+    assert_eq!(def["locations"][0]["text"], "fn helper() {}");
+    let refs = mcp.tool("lsp_references", at).await.unwrap();
+    assert_eq!(refs["count"], 2, "{refs}");
+    let outline = mcp
+        .tool("lsp_symbols", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    let names: Vec<_> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["helper", "main"]);
+    assert_eq!(outline["symbols"][0]["kind"], "function");
+    let found = mcp
+        .tool("lsp_symbols", json!({"query": "help"}))
+        .await
+        .unwrap();
+    assert_eq!(found["symbols"][0]["at"], "src/main.rs:1", "{found}");
+
+    std::fs::write(dir.join("notes.txt"), "x").unwrap();
+    let err = mcp
+        .tool("lsp_diagnostics", json!({"path": "notes.txt"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no language server"), "{err}");
+    let err = mcp
+        .tool(
+            "lsp_hover",
+            json!({"path": "../x.rs", "line": 1, "column": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.is_empty());
+
+    // The desktop's requests: 0-based positions.
+    match rig
+        .call(Request::LspDiagnostics {
+            thread_id: rig.thread.clone(),
+            path: "src/main.rs".into(),
+        })
+        .await
+    {
+        Response::Diagnostics {
+            diagnostics,
+            pending,
+        } => {
+            assert!(!pending);
+            assert_eq!(
+                (
+                    diagnostics[0].line,
+                    diagnostics[0].column,
+                    diagnostics[0].end_column
+                ),
+                (2, 17, 22)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let hover = rig
+        .call(Request::LspHover {
+            thread_id: rig.thread.clone(),
+            path: "src/main.rs".into(),
+            line: 3,
+            column: 5,
+        })
+        .await;
+    assert_eq!(hover, Response::Text("hover helper".into()));
+    server.shutdown().await;
+}
+
+/// Real language server: `gopls` on `PATH` (or `BUNSHN_LSP_GO`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs gopls"]
+async fn real_gopls() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join("go.mod"), "module demo\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        dir.join("main.go"),
+        "package main\n\nfunc add(a, b int) int { return a + b }\n\nfunc main() {\n\tvar s string = add(1, 2)\n\t_ = s\n}\n",
+    )
+    .unwrap();
+    let server = Server::start(Config {
+        data_dir: data.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: None,
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+    let d = mcp
+        .tool(
+            "lsp_diagnostics",
+            json!({"path": "main.go", "wait_seconds": 60}),
+        )
+        .await
+        .unwrap();
+    eprintln!("{d:#}");
+    assert!(
+        d["diagnostics"][0]["at"]
+            .as_str()
+            .unwrap()
+            .starts_with("main.go:6:"),
+        "{d}"
+    );
+    let h = mcp
+        .tool(
+            "lsp_hover",
+            json!({"path": "main.go", "line": 6, "column": 17}),
+        )
+        .await
+        .unwrap();
+    eprintln!("{h:#}");
+    assert!(h["hover"].as_str().unwrap().contains("func add"), "{h}");
+    let def = mcp
+        .tool(
+            "lsp_definition",
+            json!({"path": "main.go", "line": 6, "column": 17}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(def["locations"][0]["at"], "main.go:3:6", "{def}");
+    server.shutdown().await;
+}
+
+// ---- Code index (`code.rs`, MCP `code_*`, `Request::CodeOutline`/`CodeSearch`/`CodeMap`) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_tools_map_outline_and_search_the_workspace() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/store.rs"),
+        "pub struct Store { n: u32 }\nimpl Store {\n    pub fn open() -> Store { Store { n: 0 } }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() {\n    let s = Store::open();\n    run(s);\n}\nfn run(s: Store) {}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("tool.py"), "def helper():\n    pass\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", json!({})).await;
+
+    let map = mcp.tool("code_map", json!({})).await.unwrap();
+    let text = map["map"].as_str().unwrap();
+    // store.rs is used by main.rs, so it ranks first.
+    assert!(text.starts_with("src/store.rs:\n"), "{text}");
+    assert!(text.contains("    pub fn open() -> Store  [3]"), "{text}");
+    let outline = mcp
+        .tool("code_outline", json!({"path": "src/main.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(outline["symbols"][0]["name"], "main", "{outline}");
+    assert_eq!(outline["symbols"][1]["at"], "src/main.rs:5");
+    let found = mcp
+        .tool("code_symbols", json!({"query": "help"}))
+        .await
+        .unwrap();
+    assert_eq!(found["symbols"][0]["at"], "tool.py:1", "{found}");
+    let refs = mcp
+        .tool("code_references", json!({"name": "run"}))
+        .await
+        .unwrap();
+    assert_eq!(refs["references"][0]["at"], "src/main.rs:3", "{refs}");
+
+    match rig
+        .call(Request::CodeSearch {
+            thread_id: rig.thread.clone(),
+            query: "open".into(),
+        })
+        .await
+    {
+        Response::Symbols(s) => {
+            assert_eq!((s[0].name.as_str(), s[0].line, s[0].depth), ("open", 2, 1))
+        }
+        other => panic!("{other:?}"),
+    }
+    match rig
+        .call(Request::CodeMap {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    {
+        Response::CodeMap(files) => {
+            assert_eq!(files[0].path, "src/store.rs");
+            assert_eq!(files[0].rank, 1.0);
+            assert_eq!(files.len(), 3);
+        }
+        other => panic!("{other:?}"),
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_server_per_data_dir() {
+    let dir = temp_dir("lock");
+    let first = start(&dir).await;
+    let second = Server::start(Config {
+        data_dir: dir.clone(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: None,
+        lsp_bin: None,
+    })
+    .await;
+    let err = second
+        .err()
+        .expect("a second server on the same data dir is refused");
+    assert!(
+        format!("{err:#}").contains("another bunshn-server"),
+        "{err:#}"
+    );
+    first.shutdown().await;
+    // The lock goes with the server.
+    start(&dir).await.shutdown().await;
+}
+
+// ---- OpenCode through its HTTP API, against the fake server (tests/support/fake_opencode.rs) ----
+
+async fn start_http(data: &Path) -> Server {
+    Server::start(Config {
+        data_dir: data.to_path_buf(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: None,
+    })
+    .await
+    .unwrap()
+}
+
+fn http_log(rig: &Rig) -> String {
+    std::fs::read_to_string(rig.dir.join("fake-opencode.log")).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_turns_and_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    // Plain turn: one delta (the duplicate event is dropped), message, usage with context.
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.deltas.len(), 1, "{:?}", rig.deltas);
+    let Event::TurnCompleted { usage, .. } = done else {
+        unreachable!()
+    };
+    let u = usage.unwrap();
+    assert_eq!((u.input_tokens, u.output_tokens), (19248, 3));
+    assert_eq!(
+        (u.context_used, u.context_window),
+        (Some(19251), Some(1048576))
+    );
+    let log = http_log(&rig);
+    assert!(
+        log.contains("args: serve --hostname 127.0.0.1 --port"),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#""edit":"ask""#) && log.contains(r#""mcp":{"bunshn""#),
+        "{log}"
+    );
+    assert!(log.contains(r#""providerID":"opencode-go""#), "{log}");
+
+    // An edit permission: diff preview input, allowed once.
+    rig.prompt("[write]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        call_id,
+        ..
+    } = &req
+    else {
+        unreachable!()
+    };
+    assert_eq!(tool_name, "edit");
+    assert!(input_json.contains(r#""diff""#), "{input_json}");
+    assert_eq!(call_id.as_deref(), Some("call_1"));
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(http_log(&rig).contains(r#"reply ses_fake1 per_1 "once""#));
+    assert!(
+        rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ToolCallFinished { ok: true, .. }))
+    );
+
+    // Rejected: the run ends interrupted, reported as a completed turn.
+    rig.prompt("[write]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+
+    // A subagent session's permission is surfaced and answered on that session.
+    rig.prompt("[child]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowAlways, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(http_log(&rig).contains(r#"reply ses_child per_1 "always""#));
+
+    // A failed step fails the turn with its message.
+    rig.prompt("[fail]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("model exploded".into())));
+    assert_eq!(http_log(&rig).matches("args: serve").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_agents_subagents_and_interrupt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    let ids: Vec<(&str, bool)> = agents.iter().map(|a| (a.id.as_str(), a.subagent)).collect();
+    assert_eq!(
+        ids,
+        [("orchestrator", false), ("plan", false), ("explorer", true)]
+    );
+    assert_eq!(current.as_deref(), Some("orchestrator"));
+    let Response::Models { models, current } = rig
+        .call(Request::ListModels {
+            thread_id: rig.thread.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    assert_eq!(models[0].id, "opencode-go/glm-5.3-flash");
+    assert_eq!(current.as_deref(), Some("opencode-go/glm-5.3-flash"));
+
+    // A subagent pick keeps the primary agent and mentions the subagent in each prompt.
+    rig.call(Request::SetThreadAgent {
+        thread_id: rig.thread.clone(),
+        agent: Some("explorer".into()),
+    })
+    .await;
+    rig.prompt("look around").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = http_log(&rig);
+    assert!(log.contains(r#""text":"@explorer look around""#), "{log}");
+    assert!(log.contains(r#""agents":[{"mention""#) || log.contains(r#""name":"explorer""#));
+
+    // Effort maps to the model's nearest variant; a primary pick is sent on create.
+    rig.call(Request::SetThreadEffort {
+        thread_id: rig.thread.clone(),
+        effort: Some(bunshn_protocol::Effort::Max),
+    })
+    .await;
+    rig.call(Request::SetThreadAgent {
+        thread_id: rig.thread.clone(),
+        agent: Some("plan".into()),
+    })
+    .await;
+    rig.prompt("plan it").await;
+    rig.wait_idle_after_turn().await;
+    let log = http_log(&rig);
+    assert!(log.contains(r#""variant":"high""#), "{log}");
+    assert!(
+        log.contains("resume ses_fake1") && log.contains("agent ses_fake1"),
+        "{log}"
+    );
+
+    // Interrupt ends the run.
+    rig.prompt("[hang]").await;
+    while !http_log(&rig).contains("[hang]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(http_log(&rig).contains("interrupt ses_fake1"));
+
+    // A crash fails the turn with stderr; the next turn starts a new server.
+    rig.prompt("[crash]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, err) = completed(&done);
+    assert!(!ok && err.unwrap().contains("boom"));
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    server.shutdown().await;
+}

@@ -1,6 +1,6 @@
-# Tern
+# Bunshn
 
-Tern is a desktop app for running coding agents. Start threads with Claude Code, Codex, OpenCode
+Bunshn is a desktop app for running coding agents. Start threads with Claude Code, Codex, OpenCode
 or Grok Build, watch them work, approve what they do, and review every change, on this machine
 or on another one over the network.
 
@@ -31,13 +31,13 @@ interface, so it starts fast and stays light on memory and CPU.
 1. Install [Rust](https://rustup.rs) (the pinned toolchain installs itself) and, on Windows,
    the Visual Studio C++ Build Tools with the Windows SDK, plus CMake.
 2. `cargo build --release`
-3. Run `target/release/tern-desktop`. It starts its own server; you need the agent CLIs you
+3. Run `target/release/bunshn-desktop`. It starts its own server; you need the agent CLIs you
    want to use (`claude`, `codex`, `opencode`, `grok`) and `git` on `PATH`.
 
 Or hand it to a coding agent:
 
-> Build and run Tern from this repository. Follow docs/DEVELOPING.md: install any missing
-> prerequisites, run `cargo build --release`, then start `target/release/tern-desktop`, and
+> Build and run Bunshn from this repository. Follow docs/DEVELOPING.md: install any missing
+> prerequisites, run `cargo build --release`, then start `target/release/bunshn-desktop`, and
 > tell me which agent CLIs it found.
 
 ## More

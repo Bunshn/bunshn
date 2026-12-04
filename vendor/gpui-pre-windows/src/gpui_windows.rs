@@ -40,7 +40,7 @@ pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
 
-// ---- Tern patch: window zoom ---------------------------------------------------------------
+// ---- Bunshn patch: window zoom ---------------------------------------------------------------
 // A factor multiplied into every window's DPI scale, so GPUI lays out, rasterises and hit-tests
 // at the zoomed scale (like a browser's page zoom). See `vendor/README.md`.
 
@@ -62,7 +62,7 @@ pub fn set_zoom(zoom: f32) {
     // Posted, not sent: the caller is usually inside a GPUI update, where the resize callback
     // could not run.
     unsafe extern "system" fn rescale(hwnd: HWND, _: LPARAM) -> windows::core::BOOL {
-        unsafe { PostMessageW(Some(hwnd), WM_TERN_ZOOM_CHANGED, WPARAM(0), LPARAM(0)) }.ok();
+        unsafe { PostMessageW(Some(hwnd), WM_BUNSHN_ZOOM_CHANGED, WPARAM(0), LPARAM(0)) }.ok();
         true.into()
     }
     unsafe {

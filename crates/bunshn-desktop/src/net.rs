@@ -1,0 +1,402 @@
+//! Background network loop per environment: connect, resume from `last_seq`, forward updates
+//! to the UI. Transports: the local server (`pairing.json`), a paired QUIC server, or
+//! `ssh host bunshn-server --stdio`.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow};
+use async_channel::{Receiver, Sender};
+use bunshn_client::{ClientRx, ClientTx, Welcome, from_stream, handshake, load_pairing, open_quic};
+use bunshn_protocol::{
+    ClientMsg, EphemeralEvent, Event, Pairing, Request, Response, ServerMsg, Snapshot,
+};
+use futures_lite::{AsyncBufReadExt as _, AsyncReadExt as _, io::BufReader};
+
+use crate::env::{EnvId, Kind};
+
+pub enum Status {
+    Connecting,
+    Connected,
+    Disconnected(String),
+}
+
+// Events dominate the traffic and are handled at once; boxing each would only add allocations.
+#[allow(clippy::large_enum_variant)]
+pub enum NetEvent {
+    Status(Status),
+    /// The server's version, after each handshake.
+    Version(String),
+    Snapshot(Snapshot),
+    Event(Event),
+    Ephemeral(EphemeralEvent),
+}
+
+/// Outcome of a request: the server's response, or an error message.
+pub type Reply = Result<Response, String>;
+
+/// A request from the UI plus where to deliver its reply. If the connection drops first,
+/// `reply` is dropped and the receiver sees a closed channel.
+pub struct Cmd {
+    pub req: Request,
+    pub reply: Sender<Reply>,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Sender<Reply>>>>;
+
+const MIN_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// How long a handshake with the local server may take before it counts as not running.
+const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
+
+/// Runs until the UI drops its receiver or closes `cmds` (the environment was removed).
+pub async fn run(
+    env: EnvId,
+    kind: Kind,
+    data_dir: PathBuf,
+    ui: Sender<(EnvId, NetEvent)>,
+    cmds: Receiver<Cmd>,
+) {
+    let mut last_seq = None;
+    let mut backoff = MIN_BACKOFF;
+    let send = |ev| ui.send((env.clone(), ev));
+    loop {
+        if cmds.is_closed() || send(NetEvent::Status(Status::Connecting)).await.is_err() {
+            return;
+        }
+        let reason = match session(
+            &kind,
+            &data_dir,
+            &mut last_seq,
+            &mut backoff,
+            &env,
+            &ui,
+            &cmds,
+        )
+        .await
+        {
+            Ok(()) => "connection closed".to_owned(),
+            Err(e) => format!("{e:#}"),
+        };
+        if cmds.is_closed()
+            || send(NetEvent::Status(Status::Disconnected(reason)))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        smol::Timer::after(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// An open transport plus, for SSH, the child's stderr (where `ssh` explains failures).
+struct Open {
+    tx: ClientTx,
+    rx: ClientRx,
+    token: String,
+    stderr: Option<smol::process::ChildStderr>,
+}
+
+/// Whether a server holds the data dir's `SERVER_LOCK`. Only a lock that is free for the
+/// taking counts as "not running"; anything unexpected is treated as running.
+fn server_running(data_dir: &Path) -> bool {
+    let path = data_dir.join(bunshn_protocol::SERVER_LOCK);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+    else {
+        return true;
+    };
+    // Dropping the file releases the lock at once.
+    !matches!(file.try_lock(), Ok(()))
+}
+
+/// The `ssh` executable: `BUNSHN_SSH_BIN` or `ssh` on `PATH`.
+fn ssh_bin() -> std::ffi::OsString {
+    std::env::var_os("BUNSHN_SSH_BIN").unwrap_or_else(|| "ssh".into())
+}
+
+async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
+    let quic = |p: Pairing| async move {
+        let (tx, rx) = open_quic(&p).await?;
+        Ok(Open {
+            tx,
+            rx,
+            token: p.token,
+            stderr: None,
+        })
+    };
+    // Re-read each time: the local server may have been (re)started since. A live server on
+    // loopback answers in milliseconds; a `pairing.json` left by a server that has quit would
+    // otherwise hold the handshake until QUIC's 8 s idle timeout.
+    // `check` looks at the server lock first; not while our own server is starting, since
+    // holding the lock for that instant could make it fail.
+    let local = |check: bool| async move {
+        let p = load_pairing(data_dir)?;
+        if check && !server_running(data_dir) {
+            return Err(anyhow!("no local server is running"));
+        }
+        smol::future::or(quic(p), async {
+            smol::Timer::after(LOCAL_HANDSHAKE).await;
+            Err(anyhow!("no local server answered"))
+        })
+        .await
+    };
+    match kind {
+        Kind::Local => match local(true).await {
+            Ok(o) => Ok(o),
+            Err(first) => {
+                // Nothing answers: start the bundled server, then wait for it to come up.
+                let started = std::time::SystemTime::now();
+                if !start_local_server(data_dir)? {
+                    return Err(first);
+                }
+                // The server rewrites `pairing.json` once it listens; dialling the old one
+                // before that would only wait out the handshake timeout. (A server we started
+                // earlier may still be coming up and not rewrite it, hence the 2 s limit.)
+                let fresh = || {
+                    std::fs::metadata(data_dir.join("pairing.json"))
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t >= started)
+                };
+                let mut last = first;
+                for _ in 0..200 {
+                    smol::Timer::after(Duration::from_millis(50)).await;
+                    if !fresh() && started.elapsed().unwrap_or_default() < Duration::from_secs(2) {
+                        continue;
+                    }
+                    match local(false).await {
+                        Ok(o) => return Ok(o),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(last)
+            }
+        },
+        Kind::Quic {
+            addr,
+            cert_sha256,
+            token,
+        } => {
+            quic(Pairing {
+                addr: addr.clone(),
+                cert_sha256: cert_sha256.clone(),
+                token: token.clone(),
+            })
+            .await
+        }
+        Kind::Ssh { host, command } => {
+            let mut cmd = smol::process::Command::new(ssh_bin());
+            // No terminal, so no password prompt: keys or an agent only. Keep-alives find a
+            // dead link within ~15s.
+            cmd.args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                host,
+                command,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                use smol::process::windows::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().context("starting ssh")?;
+            let (out, inp, err) = (
+                child.stdout.take().context("ssh stdout")?,
+                child.stdin.take().context("ssh stdin")?,
+                child.stderr.take(),
+            );
+            let (tx, rx) = from_stream(out, inp, child);
+            Ok(Open {
+                tx,
+                rx,
+                // SSH authenticated us; the remote `--stdio` proxy supplies the token.
+                token: String::new(),
+                stderr: err,
+            })
+        }
+    }
+}
+
+/// The server this desktop started, if any. It runs `--owned`: it holds our stdin pipe and
+/// shuts down when this process exits (Quit in the tray), not when the window hides.
+static LOCAL_SERVER: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// `BUNSHN_SERVER_BIN`, or `bunshn-server` beside this executable.
+fn server_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BUNSHN_SERVER_BIN") {
+        return Some(p.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.with_file_name(format!("bunshn-server{}", std::env::consts::EXE_SUFFIX));
+    bin.is_file().then_some(bin)
+}
+
+/// Start the bundled server unless ours is still running. False when there is none to start.
+fn start_local_server(data_dir: &Path) -> Result<bool> {
+    let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(child) = slot.as_mut()
+        && child.try_wait().ok().flatten().is_none()
+    {
+        return Ok(true);
+    }
+    let Some(bin) = server_bin() else {
+        return Ok(false);
+    };
+    std::fs::create_dir_all(data_dir).ok();
+    let log = std::fs::File::create(data_dir.join("server.log")).context("server.log")?;
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("--owned")
+        .stdin(std::process::Stdio::piped())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200; // Ctrl+C in a terminal leaves it alone
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", bin.display()))?;
+    *slot = Some(child);
+    Ok(true)
+}
+
+/// Last lines of `ssh`'s stderr, read until it closes or a second passes.
+async fn ssh_reason(stderr: Option<smol::process::ChildStderr>) -> Option<String> {
+    let mut err = stderr?;
+    let mut text = String::new();
+    let read = async {
+        let _ = err.read_to_string(&mut text).await;
+    };
+    smol::future::or(read, async {
+        smol::Timer::after(Duration::from_secs(1)).await;
+    })
+    .await;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.lines().rev().take(3).collect::<Vec<_>>().join(" · "))
+}
+
+/// Open, authenticate and read the `Welcome`. SSH failures carry `ssh`'s own message.
+async fn connect(
+    kind: &Kind,
+    data_dir: &Path,
+    last_seq: Option<u64>,
+) -> Result<(
+    ClientTx,
+    ClientRx,
+    Option<smol::process::ChildStderr>,
+    Welcome,
+)> {
+    let Open {
+        mut tx,
+        mut rx,
+        token,
+        stderr,
+    } = open(kind, data_dir).await?;
+    match handshake(&mut tx, &mut rx, &token, last_seq).await {
+        Ok(w) => Ok((tx, rx, stderr, w)),
+        Err(e) => {
+            drop((tx, rx));
+            match ssh_reason(stderr).await {
+                Some(why) => Err(anyhow!("{why}")),
+                None => Err(e),
+            }
+        }
+    }
+}
+
+/// Try a connection without keeping it: the server version and its number of projects.
+pub async fn test(kind: Kind, data_dir: PathBuf) -> Result<(String, usize)> {
+    let (tx, _rx, _err, w) = connect(&kind, &data_dir, None).await?;
+    tx.close();
+    Ok((w.server_version, w.snapshot.map_or(0, |s| s.projects.len())))
+}
+
+async fn session(
+    kind: &Kind,
+    data_dir: &Path,
+    last_seq: &mut Option<u64>,
+    backoff: &mut Duration,
+    env: &EnvId,
+    ui: &Sender<(EnvId, NetEvent)>,
+    cmds: &Receiver<Cmd>,
+) -> Result<()> {
+    let send = |ev| ui.send((env.clone(), ev));
+    let (mut tx, mut rx, stderr, welcome) = connect(kind, data_dir, *last_seq).await?;
+    *backoff = MIN_BACKOFF;
+    send(NetEvent::Version(welcome.server_version)).await?;
+    if let Some(snapshot) = welcome.snapshot {
+        *last_seq = Some(welcome.seq);
+        send(NetEvent::Snapshot(snapshot)).await?;
+    }
+    // Requests issued while disconnected are stale; drop them (closing their reply channels).
+    // Before Connected: the UI sends its start-up requests on Connected, and they must stay.
+    while cmds.try_recv().is_ok() {}
+    send(NetEvent::Status(Status::Connected)).await?;
+    let pending = Pending::default();
+    let writer = async {
+        let mut next_id = 0u64;
+        loop {
+            let Cmd { req, reply } = cmds.recv().await?;
+            next_id += 1;
+            lock(&pending).insert(next_id, reply);
+            tx.send(&ClientMsg::Request { id: next_id, req }).await?;
+        }
+    };
+    let reader = async {
+        loop {
+            match rx.recv().await? {
+                ServerMsg::Event { seq, event } => {
+                    *last_seq = Some(seq);
+                    send(NetEvent::Event(event)).await?;
+                }
+                ServerMsg::Response { id, result } => {
+                    let reply = lock(&pending).remove(&id);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result.map_err(|e| e.message)).await;
+                    }
+                }
+                ServerMsg::Ephemeral(ev) => send(NetEvent::Ephemeral(ev)).await?,
+                ServerMsg::Welcome { .. } => {}
+            }
+        }
+    };
+    // The remote server logs to stderr; drain it so `ssh` never blocks on a full pipe.
+    let drain = async {
+        if let Some(err) = stderr {
+            let mut lines = BufReader::new(err).lines();
+            while let Some(Ok(_)) = futures_lite::StreamExt::next(&mut lines).await {}
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    smol::future::race(smol::future::race(writer, reader), drain).await
+}
+
+fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
+}

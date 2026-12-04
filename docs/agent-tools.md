@@ -1,11 +1,11 @@
-# Agent tools (Tern MCP) and automations
+# Agent tools (Bunshn MCP) and automations
 
-Agents control other threads through an MCP server Tern gives every harness.
+Agents control other threads through an MCP server Bunshn gives every harness.
 
 ## How it is wired
 
-- `tern-server mcp --data-dir DIR` is a stdio MCP shim. Harnesses start it with `TERN_MCP_TOKEN`. It connects to the local server like a desktop does (it reads `pairing.json`) and forwards each JSON-RPC line as `Request::Mcp{token, message}`.
-- The logic lives server-side in `crates/tern-server/src/mcp.rs`. The server answers MCP calls out of band, so a `wait_thread` call doesn't hold up the connection.
+- `bunshn-server mcp --data-dir DIR` is a stdio MCP shim. Harnesses start it with `BUNSHN_MCP_TOKEN`. It connects to the local server like a desktop does (it reads `pairing.json`) and forwards each JSON-RPC line as `Request::Mcp{token, message}`.
+- The logic lives server-side in `crates/bunshn-server/src/mcp.rs`. The server answers MCP calls out of band, so a `wait_thread` call doesn't hold up the connection.
 - Tokens are random, one per thread, and live as long as the server (`Store::mcp_server`). Harness processes don't outlive the server, so tokens never need to persist.
 - How each harness gets the server:
 
@@ -13,7 +13,7 @@ Agents control other threads through an MCP server Tern gives every harness.
   |---|---|
   | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the read-only tools |
   | OpenCode / Grok (ACP) | `mcpServers` in `session/new` and `session/load` |
-  | Codex | `config.mcp_servers.tern` on `thread/start` and `thread/resume` |
+  | Codex | `config.mcp_servers.bunshn` on `thread/start` and `thread/resume` |
 
 - `Config.mcp_bin` picks the shim executable. It defaults to the server's own executable.
 
@@ -31,7 +31,7 @@ Agents control other threads through an MCP server Tern gives every harness.
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
 | `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
 
-Language servers (`lsp.rs`): one per (workspace, language), started on first use, shut down after 10 min idle, at most 4 at once. rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd from `PATH`; `TERN_LSP_<LANG>` overrides one (`TERN_LSP_RUST`), `Config.lsp_bin` all (tests use `fake-lsp`). The MCP instructions tell agents to check changed files with `lsp_diagnostics`. Real smoke: `-- --ignored real_gopls`.
+Language servers (`lsp.rs`): one per (workspace, language), started on first use, shut down after 10 min idle, at most 4 at once. rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd from `PATH`; `BUNSHN_LSP_<LANG>` overrides one (`BUNSHN_LSP_RUST`), `Config.lsp_bin` all (tests use `fake-lsp`). The MCP instructions tell agents to check changed files with `lsp_diagnostics`. Real smoke: `-- --ignored real_gopls`.
 
 | `code_map` | Files ranked by how much of the project uses what they define (PageRank over tree-sitter references), with their signatures; `focus` names or paths boost the ranking, `max_chars` caps the text |
 | `code_outline` | A file's definitions, nested, with lines |
@@ -52,7 +52,7 @@ Approvals follow the thread's permission mode. Claude runs the read-only tools w
 | `Project` | Any thread in its project (the default for the project's default thread) |
 | `All` | Any thread |
 
-Access levels guard against an agent's mistakes, not against a hostile one. The agent runs as the same user as Tern, so an agent that can read files outside its workspace (bypass mode, or Codex's sandbox, which still reads anywhere) can read `pairing.json` from the data dir and connect with the full token, bypassing every level. Treat `Tree` and `Project` as a security boundary only when the harness confines the agent's file reads to its workspace.
+Access levels guard against an agent's mistakes, not against a hostile one. The agent runs as the same user as Bunshn, so an agent that can read files outside its workspace (bypass mode, or Codex's sandbox, which still reads anywhere) can read `pairing.json` from the data dir and connect with the full token, bypassing every level. Treat `Tree` and `Project` as a security boundary only when the harness confines the agent's file reads to its workspace.
 
 Further limits:
 
@@ -83,11 +83,11 @@ Further limits:
 ## Tests
 
 - `agent_tools_spawn_wait_message_and_automate` runs the real shim against the fake Claude.
-- `real_claude_agent_tools`, `real_opencode_agent_tools` and `real_grok_agent_tools` (ignored) have a real agent (haiku, glm-5.3-flash, grok-4.7-build-fast) spawn a child, wait on it and report back. Grok asks approval for every tool call (`use_tool`, summary `tern__<tool>`), read-only ones included.
+- `real_claude_agent_tools`, `real_opencode_agent_tools` and `real_grok_agent_tools` (ignored) have a real agent (haiku, glm-5.3-flash, grok-4.7-build-fast) spawn a child, wait on it and report back. Grok asks approval for every tool call (`use_tool`, summary `bunshn__<tool>`), read-only ones included.
 
 ## Approvals and stalls
 
-- Read-only Tern tools never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."tern_*"` in its inline config).
-- OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.tern.spawn_thread(..)`); the adapter reads the Tern calls out of the code, and ACP approvals for Tern tools are renamed `tern__<tool>`.
-- The desktop shows Tern calls in words (`cards.rs` `tern_call`): "Start a child thread?" with the prompt, "Waiting on “title”" in the work log.
+- Read-only Bunshn tools never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
+- OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
+- The desktop shows Bunshn calls in words (`cards.rs` `bunshn_call`): "Start a child thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

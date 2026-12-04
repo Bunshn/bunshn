@@ -1,0 +1,457 @@
+//! Small local settings file (`desktop.json` in the data dir). Missing or invalid files give defaults.
+
+use std::{collections::HashMap, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Follow the OS light/dark setting.
+    #[default]
+    System,
+    Mocha,
+    Latte,
+}
+
+/// Line spacing of chat messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineHeight {
+    Compact,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+impl LineHeight {
+    pub const ALL: [LineHeight; 3] = [Self::Compact, Self::Normal, Self::Relaxed];
+
+    /// Line height as a multiple of the font size.
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 1.35,
+            Self::Normal => 1.6,
+            Self::Relaxed => 1.85,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Normal",
+            Self::Relaxed => "Relaxed",
+        }
+    }
+}
+
+/// Font of Mermaid and PlantUML diagrams in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagramFont {
+    #[default]
+    Ui,
+    Code,
+}
+
+/// Colour family of the light and dark themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaletteChoice {
+    #[default]
+    Catppuccin,
+    /// Zinc greys with a blue accent.
+    Neutral,
+}
+
+/// Tool tab of the right panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelTab {
+    #[default]
+    Context,
+    Activity,
+    Diff,
+    Files,
+    Automations,
+    Preview,
+    Code,
+}
+
+/// How the sidebar groups threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    #[default]
+    Inbox,
+    Projects,
+    Environment,
+    None,
+}
+
+impl Group {
+    pub const ALL: [Group; 4] = [
+        Group::Inbox,
+        Group::Projects,
+        Group::Environment,
+        Group::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Inbox => "Inbox",
+            Group::Projects => "Projects",
+            Group::Environment => "Environment",
+            Group::None => "None",
+        }
+    }
+}
+
+/// Sidebar row height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+/// Chat column width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatWidth {
+    #[default]
+    Fixed,
+    Wider,
+    Full,
+}
+
+impl ChatWidth {
+    /// Widest the chat column (timeline and composer) gets, in px.
+    pub fn max(self) -> f32 {
+        match self {
+            ChatWidth::Fixed => crate::theme::layout::CHAT_MAX,
+            ChatWidth::Wider => crate::theme::layout::CHAT_WIDE,
+            ChatWidth::Full => f32::INFINITY,
+        }
+    }
+}
+
+/// Which Inbox sections list a thread tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboxMode {
+    /// Only in the most urgent section it has a thread for.
+    #[default]
+    Urgent,
+    /// In every section that has a matching thread.
+    Every,
+}
+
+/// What "New thread" does in a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewOpens {
+    /// Select the project's default thread.
+    Default,
+    /// Open an empty draft (a new thread on first send).
+    #[default]
+    Fresh,
+}
+
+/// What happens to a transcript before it reaches the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationMode {
+    /// The transcript as heard.
+    #[default]
+    Verbatim,
+    Clean,
+    Prompt,
+    Concise,
+    Custom,
+}
+
+impl DictationMode {
+    pub const ALL: [DictationMode; 5] = [
+        DictationMode::Verbatim,
+        DictationMode::Clean,
+        DictationMode::Prompt,
+        DictationMode::Concise,
+        DictationMode::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DictationMode::Verbatim => "Verbatim",
+            DictationMode::Clean => "Clean up",
+            DictationMode::Prompt => "Agent prompt",
+            DictationMode::Concise => "Concise",
+            DictationMode::Custom => "Custom",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            DictationMode::Verbatim => "The transcript as heard, no rewrite.",
+            DictationMode::Clean => "Drop fillers and false starts, fix punctuation.",
+            DictationMode::Prompt => "Restructure into a clear instruction for an agent.",
+            DictationMode::Concise => "Shorten while keeping the meaning.",
+            DictationMode::Custom => "Rewrite with your own instruction.",
+        }
+    }
+
+    /// The rewrite instruction; `None` keeps the transcript as is.
+    pub fn instruction(self, custom: &str) -> Option<String> {
+        Some(match self {
+            DictationMode::Verbatim => return None,
+            DictationMode::Clean => {
+                "Clean up this dictated text: remove filler words, false starts \
+                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
+                Keep the speaker's wording, language and meaning; add nothing."
+                    .to_owned()
+            }
+            DictationMode::Prompt => "Turn this dictated request into a clear instruction for a \
+                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
+                technical terms, and use short paragraphs or a list where it helps. Do not invent \
+                requirements or answer the request."
+                .to_owned(),
+            DictationMode::Concise => "Rewrite this dictated text to be concise and direct, \
+                keeping all of its meaning and the speaker's language."
+                .to_owned(),
+            DictationMode::Custom if custom.trim().is_empty() => return None,
+            DictationMode::Custom => custom.trim().to_owned(),
+        })
+    }
+}
+
+/// Dictation mode and the harness call that rewrites the transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DictationSettings {
+    pub mode: DictationMode,
+    /// Instruction of the Custom mode.
+    pub custom: String,
+    pub provider: bunshn_protocol::Provider,
+    /// `None` is the harness default.
+    pub model: Option<String>,
+    /// `None` is the harness default.
+    pub effort: Option<bunshn_protocol::Effort>,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            mode: DictationMode::default(),
+            custom: String::new(),
+            provider: bunshn_protocol::Provider::ClaudeCode,
+            model: Some("haiku".to_owned()),
+            effort: Some(bunshn_protocol::Effort::Low),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub group: Group,
+    /// Show the pinned global Orchestrator thread (opt-in; needs server support).
+    pub global_thread: bool,
+    pub details_open: bool,
+    pub sidebar_open: bool,
+    /// Base UI font size in px.
+    pub ui_font_size: f32,
+    pub reduce_motion: bool,
+    pub show_timestamps: bool,
+    pub density: Density,
+    pub inbox_mode: InboxMode,
+    /// By project id.
+    pub new_opens: HashMap<String, NewOpens>,
+    /// Harness keys (see `providers::key`) hidden from the composer.
+    pub disabled_harnesses: Vec<String>,
+    /// Default model per harness key; absent means the harness default.
+    pub default_models: HashMap<String, String>,
+    /// Remote environments (Local is implicit).
+    pub environments: Vec<crate::env::EnvConfig>,
+    /// Terminal drawer height in px.
+    pub terminal_height: f32,
+    /// Diff panel shows old and new side by side.
+    pub diff_split: bool,
+    pub palette: PaletteChoice,
+    /// Code font family; empty is the bundled JetBrains Mono.
+    pub code_font: String,
+    /// Syntax theme name from `theme::SYNTAX_THEMES`; empty matches the palette.
+    pub syntax_theme: String,
+    pub panel_tab: PanelTab,
+    /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
+    pub panel_tabs: Vec<PanelTab>,
+    /// Tool panel width in px (the user drags it).
+    pub panel_width: f32,
+    /// Tool panel fills the window up to the sidebar.
+    pub panel_max: bool,
+    pub dictation: DictationSettings,
+    pub chat_width: ChatWidth,
+    /// The window's close button hides it to the tray (Windows) rather than quitting.
+    pub close_to_tray: bool,
+    /// UI and chat font family; empty is the bundled Inter.
+    pub ui_font: String,
+    pub diagram_font: DiagramFont,
+    /// Chat font family; empty follows the UI font.
+    pub chat_font: String,
+    pub chat_font_size: f32,
+    pub chat_line_height: LineHeight,
+    /// Code blocks and tool output in chat, px.
+    pub code_block_size: f32,
+    /// Window zoom factor (Ctrl +/-), 1.0 is 100%.
+    pub zoom: f32,
+    /// Settled threads are archived after this many days; 0 is never.
+    pub auto_archive_days: u32,
+    /// The Files tab's tree sits right of the file viewer.
+    pub files_tree_right: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            group: Group::default(),
+            global_thread: false,
+            details_open: false,
+            sidebar_open: true,
+            ui_font_size: 14.,
+            reduce_motion: false,
+            show_timestamps: true,
+            density: Density::default(),
+            inbox_mode: InboxMode::default(),
+            new_opens: HashMap::new(),
+            disabled_harnesses: Vec::new(),
+            default_models: HashMap::new(),
+            environments: Vec::new(),
+            // Default drawer height, header included (the user can drag it).
+            terminal_height: 300.,
+            diff_split: false,
+            palette: PaletteChoice::default(),
+            code_font: String::new(),
+            syntax_theme: String::new(),
+            panel_tab: PanelTab::default(),
+            panel_tabs: vec![PanelTab::Context],
+            panel_width: 440.,
+            panel_max: false,
+            dictation: DictationSettings::default(),
+            chat_width: ChatWidth::default(),
+            close_to_tray: true,
+            ui_font: String::new(),
+            diagram_font: DiagramFont::default(),
+            chat_font: String::new(),
+            chat_font_size: 14.,
+            chat_line_height: LineHeight::default(),
+            code_block_size: 13.,
+            zoom: 1.,
+            auto_archive_days: 7,
+            files_tree_right: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn new_opens(&self, project_id: &str) -> NewOpens {
+        self.new_opens.get(project_id).copied().unwrap_or_default()
+    }
+
+    pub fn harness_enabled(&self, key: &str) -> bool {
+        !self.disabled_harnesses.iter().any(|k| k == key)
+    }
+
+    fn path(dir: &std::path::Path) -> PathBuf {
+        dir.join("desktop.json")
+    }
+
+    pub fn load(dir: &std::path::Path) -> Self {
+        let path = Self::path(dir);
+        let mut s: Self = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                // Keep it (it may hold remote pairing tokens) rather than overwrite it on save.
+                eprintln!("desktop.json unreadable ({e}); kept as desktop.json.bad");
+                let _ = std::fs::rename(&path, dir.join("desktop.json.bad"));
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        };
+        // Preview needs a page from this session; the selected tab is always in the strip.
+        s.panel_tabs.retain(|&t| t != PanelTab::Preview);
+        s.panel_tabs.dedup();
+        if s.panel_tab == PanelTab::Preview {
+            s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
+        }
+        if !s.panel_tabs.contains(&s.panel_tab) {
+            s.panel_tabs.push(s.panel_tab);
+        }
+        s
+    }
+
+    pub fn save(&self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            // Write a temporary file and rename it over: a crash mid-write never leaves a
+            // truncated desktop.json behind.
+            let tmp = dir.join("desktop.json.tmp");
+            if std::fs::write(&tmp, b).is_err() {
+                return;
+            }
+            // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, Self::path(dir));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn old_files_load_with_defaults_and_round_trip() {
+        let old: Settings =
+            serde_json::from_str(r#"{"theme":"mocha","group":"projects"}"#).unwrap();
+        assert_eq!(old.theme, ThemeChoice::Mocha);
+        assert!(old.show_timestamps && old.sidebar_open);
+        let mut s = Settings::default();
+        s.new_opens.insert("p".into(), NewOpens::Default);
+        s.disabled_harnesses.push("opencode".into());
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.new_opens("p"), NewOpens::Default);
+        assert_eq!(back.new_opens("q"), NewOpens::Fresh);
+        assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn saves_atomically_and_keeps_an_unreadable_file() {
+        let dir = std::env::temp_dir().join(format!("bunshn-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Settings::default();
+        s.disabled_harnesses.push("grok".into());
+        s.save(&dir);
+        assert!(!dir.join("desktop.json.tmp").exists());
+        assert_eq!(
+            Settings::load(&dir).disabled_harnesses,
+            s.disabled_harnesses
+        );
+        // A truncated file is moved aside, not silently replaced by defaults on the next save.
+        std::fs::write(dir.join("desktop.json"), "{\"theme\":").unwrap();
+        assert_eq!(
+            Settings::load(&dir).disabled_harnesses,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
+            "{\"theme\":"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

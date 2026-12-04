@@ -1,0 +1,1056 @@
+//! Git and worktrees in the UI: status cache, the header git menu, the commit, pull request and
+//! remove-worktree dialogs, and the composer's "new worktree" choice.
+
+use bunshn_protocol::{
+    DirtyFile, DirtyStatus, GitStatus, PrState, Request, Response, Role, ThreadId, Workspace,
+};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    input::{Input, InputState, Textarea, TextareaState},
+    menu::PopupMenuItem,
+    notification::Notification,
+    searchable_list::SearchableVec,
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::composer::Opt;
+use crate::net::Reply;
+use crate::sidebar::icon;
+use crate::theme::{Palette, palette};
+
+pub const LOCAL: &str = "Local checkout";
+pub const NEW_WORKTREE: &str = "New worktree";
+pub const WORKTREE: &str = "Worktree";
+
+/// The composer's workspace choice for the thread about to start.
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub struct WsDraft {
+    pub new_worktree: bool,
+    /// Base branch picked by hand; `None` is the repository's current branch.
+    pub base: Option<String>,
+}
+
+/// Colour role of a pull request badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Success,
+    Primary,
+    Muted,
+}
+
+impl Tone {
+    pub fn color(self, pal: &Palette) -> Hsla {
+        match self {
+            Tone::Success => pal.success_fg,
+            Tone::Primary => pal.primary,
+            Tone::Muted => pal.muted_fg,
+        }
+    }
+}
+
+/// Icon and colour of a pull request in the given state.
+pub fn pr_badge(state: PrState) -> (&'static str, Tone) {
+    match state {
+        PrState::Open => ("git-pull-request", Tone::Success),
+        PrState::Merged => ("git-merge", Tone::Primary),
+        PrState::Closed => ("git-pull-request-closed", Tone::Muted),
+    }
+}
+
+/// `paths` for `Request::Commit` from the file checklist: `None` when nothing is checked,
+/// `Some(None)` when everything is (commit all), else the checked paths.
+pub fn commit_paths(files: &[(String, bool)]) -> Option<Option<Vec<String>>> {
+    let picked: Vec<String> = files
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(p, _)| p.clone())
+        .collect();
+    if picked.is_empty() {
+        None
+    } else if picked.len() == files.len() {
+        Some(None)
+    } else {
+        Some(Some(picked))
+    }
+}
+
+/// A pull request body from the agent's last message: trimmed and capped.
+pub fn default_body(last_assistant: Option<&str>) -> String {
+    const MAX: usize = 4000;
+    let text = last_assistant.unwrap_or_default().trim();
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// "2 ahead · 1 behind", or "up to date".
+pub fn sync_label(ahead: u32, behind: u32) -> String {
+    match (ahead, behind) {
+        (0, 0) => "up to date".to_owned(),
+        (a, 0) => format!("{a} ahead"),
+        (0, b) => format!("{b} behind"),
+        (a, b) => format!("{a} ahead · {b} behind"),
+    }
+}
+
+fn status_letter(s: DirtyStatus) -> &'static str {
+    match s {
+        DirtyStatus::Added => "A",
+        DirtyStatus::Modified => "M",
+        DirtyStatus::Deleted => "D",
+        DirtyStatus::Renamed => "R",
+        // New to git: shown like an added file, as in the diff panel.
+        DirtyStatus::Untracked => "A",
+        DirtyStatus::Conflicted => "!",
+    }
+}
+
+/// Git actions reachable from the header menu and the palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitCmd {
+    Commit,
+    Push,
+    PullRequest,
+    NewWorktree,
+    RemoveWorktree,
+}
+
+/// Send `req` from a dialog view; `done` runs on that view with the reply.
+pub(crate) fn ask<V: 'static>(
+    app: &WeakEntity<BunshnApp>,
+    req: Request,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Option<Reply>, &mut Window, &mut Context<V>) + 'static,
+) {
+    let Some(rx) = app.read_with(cx, |a, _| a.dispatch(req)).ok().flatten() else {
+        return;
+    };
+    cx.spawn_in(window, async move |this, cx| {
+        let reply = rx.recv().await.ok();
+        this.update_in(cx, |v, window, cx| done(v, reply, window, cx))
+            .ok();
+    })
+    .detach();
+}
+
+fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+    window.push_notification(Notification::success(text), cx);
+}
+
+fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+    window.push_notification(Notification::error(text), cx);
+}
+
+impl BunshnApp {
+    /// The thread git questions are about: the selected one, or for a draft the default thread
+    /// of its project (same repository).
+    pub(crate) fn git_ctx_thread(&self) -> Option<ThreadId> {
+        if let Some(id) = &self.selected {
+            return Some(id.clone());
+        }
+        let d = self.draft.as_ref()?;
+        self.projects
+            .iter()
+            .find(|p| p.id == d.project_id)
+            .map(|p| p.default_thread_id.clone())
+    }
+
+    pub(crate) fn current_git(&self) -> Option<&GitStatus> {
+        self.git.get(&self.git_ctx_thread()?)
+    }
+
+    /// The branch to show for the selected thread: live status first, else the thread's field.
+    pub(crate) fn branch_of(&self, thread: &bunshn_protocol::Thread) -> Option<String> {
+        self.git
+            .get(&thread.id)
+            .and_then(|g| g.branch.clone())
+            .or_else(|| thread.branch.clone())
+    }
+
+    /// Fetch git status of the context thread (errors, e.g. not a repository, are ignored).
+    pub(crate) fn fetch_git(&self, cx: &mut Context<Self>) {
+        let Some(id) = self.git_ctx_thread() else {
+            return;
+        };
+        self.request(
+            Request::GetGitStatus {
+                thread_id: id.clone(),
+            },
+            cx,
+            move |app, reply, cx| {
+                if let Some(Ok(Response::GitStatus(s))) = reply {
+                    app.git.insert(id, s);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Fetch the branches for the base picker.
+    pub(crate) fn fetch_branches(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.git_ctx_thread() else {
+            return;
+        };
+        self.request_in(
+            Request::ListBranches { thread_id: id },
+            window,
+            cx,
+            |app, reply, window, cx| {
+                match reply {
+                    Some(Ok(Response::Branches(b))) => {
+                        app.branches = b;
+                        app.sync_selects(window, cx);
+                    }
+                    Some(Err(e)) => notify_err(window, cx, e),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// The composer can still move this thread to a new worktree: a draft, or an idle thread
+    /// in the main checkout with no messages.
+    pub(crate) fn can_new_worktree(&self) -> bool {
+        match self.cview() {
+            Some(v) => {
+                let main = self
+                    .selected_thread()
+                    .is_none_or(|t| t.workspace == Workspace::Main);
+                main && !v.started && v.status == bunshn_protocol::ThreadStatus::Idle
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn set_new_worktree(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if on && !self.can_new_worktree() {
+            return;
+        }
+        self.ws = WsDraft {
+            new_worktree: on,
+            base: None,
+        };
+        if on {
+            self.fetch_git(cx);
+            self.fetch_branches(window, cx);
+        }
+        self.sync_selects(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_base(&mut self, name: &str, cx: &mut Context<Self>) {
+        let current = self.current_git().and_then(|g| g.branch.clone());
+        self.ws.base = (current.as_deref() != Some(name)).then(|| name.to_owned());
+        cx.notify();
+    }
+
+    /// The base branch the base picker shows.
+    pub(crate) fn base_label(&self) -> Option<String> {
+        self.ws
+            .base
+            .clone()
+            .or_else(|| self.current_git().and_then(|g| g.branch.clone()))
+    }
+
+    /// Run a git action (header menu or palette).
+    pub(crate) fn run_git(&mut self, cmd: GitCmd, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.selected_thread().cloned() else {
+            if cmd == GitCmd::NewWorktree {
+                self.set_new_worktree(true, window, cx);
+            }
+            return;
+        };
+        match cmd {
+            GitCmd::Commit => self.open_commit(thread.id, window, cx),
+            GitCmd::Push => self.push(thread.id, window, cx),
+            GitCmd::PullRequest => self.open_pr(thread, window, cx),
+            GitCmd::NewWorktree => {
+                if self.can_new_worktree() {
+                    self.set_new_worktree(true, window, cx);
+                    self.input.update(cx, |i, cx| i.focus(window, cx));
+                } else {
+                    notify_err(
+                        window,
+                        cx,
+                        "A worktree can only be created before the first message.",
+                    );
+                }
+            }
+            GitCmd::RemoveWorktree => {
+                if thread.workspace == Workspace::Main {
+                    notify_err(window, cx, "This thread has no worktree.");
+                } else {
+                    self.open_remove(thread.id, window, cx);
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_in(
+            Request::Push { thread_id },
+            window,
+            cx,
+            |_, reply, window, cx| match reply {
+                Some(Ok(_)) => notify_ok(window, cx, "Pushed"),
+                Some(Err(e)) => notify_err(window, cx, e),
+                None => {}
+            },
+        );
+    }
+
+    /// The Git menu (branch, sync state and the git actions), a submenu of the tool panel's
+    /// "+" menu.
+    pub(crate) fn git_menu(
+        app: Entity<Self>,
+        menu: gpui_kit::component::menu::PopupMenu,
+        cx: &App,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let a = app.read(cx);
+        let thread = a.selected_thread().cloned();
+        let st = thread.as_ref().and_then(|t| a.git.get(&t.id)).cloned();
+        let is_worktree = thread
+            .as_ref()
+            .is_some_and(|t| matches!(t.workspace, Workspace::Worktree { .. }));
+        let go = |cmd: GitCmd| {
+            let app = app.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                app.update(cx, |a, cx| a.run_git(cmd, window, cx));
+            }
+        };
+        let mut menu = menu.min_w(px(260.));
+        let Some(st) = st else {
+            return menu.item(PopupMenuItem::label("Not a git repository"));
+        };
+        let branch = st.branch.clone().unwrap_or_else(|| "detached HEAD".into());
+        menu = menu
+            .item(PopupMenuItem::label(format!(
+                "{}{branch}",
+                if is_worktree { "worktree · " } else { "" }
+            )))
+            .item(PopupMenuItem::label(format!(
+                "{} · {} changed file{}",
+                if st.remote_url.is_none() {
+                    "no remote".to_owned()
+                } else if st.upstream.is_none() {
+                    "not pushed".to_owned()
+                } else {
+                    sync_label(st.ahead, st.behind)
+                },
+                st.dirty_files.len(),
+                if st.dirty_files.len() == 1 { "" } else { "s" }
+            )))
+            .separator();
+        let can_push = st.remote_url.is_some()
+            && st.branch.is_some()
+            && (st.ahead > 0 || st.upstream.is_none());
+        menu = menu
+            .item(
+                PopupMenuItem::new("Commit…")
+                    .icon(icon("git-commit-horizontal"))
+                    .disabled(st.dirty_files.is_empty())
+                    .on_click(go(GitCmd::Commit)),
+            )
+            .item(
+                PopupMenuItem::new("Push")
+                    .icon(icon("upload"))
+                    .disabled(!can_push)
+                    .on_click(go(GitCmd::Push)),
+            )
+            .item(
+                PopupMenuItem::new("Create pull request…")
+                    .icon(icon("git-pull-request-create"))
+                    .disabled(st.branch.is_none() || st.remote_url.is_none())
+                    .on_click(go(GitCmd::PullRequest)),
+            );
+        if is_worktree {
+            menu = menu.separator().item(
+                PopupMenuItem::new("Remove worktree…")
+                    .icon(icon("trash-2"))
+                    .danger()
+                    .on_click(go(GitCmd::RemoveWorktree)),
+            );
+        }
+        menu
+    }
+
+    fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.git.get(&thread_id) else {
+            return;
+        };
+        let files: Vec<(DirtyFile, bool)> =
+            st.dirty_files.iter().cloned().map(|f| (f, true)).collect();
+        let can_push = st.remote_url.is_some() && st.branch.is_some();
+        let app = cx.entity().downgrade();
+        let view = cx.new(|cx| CommitView::new(app, thread_id, files, can_push, window, cx));
+        let focus = std::cell::Cell::new(true);
+        let msg = view.read(cx).msg.clone();
+        window.open_dialog(cx, move |d, window, cx| {
+            if focus.replace(false) {
+                msg.update(cx, |i, cx| i.focus(window, cx));
+            }
+            d.title("Commit").w(px(560.)).child(view.clone())
+        });
+    }
+
+    fn open_pr(
+        &mut self,
+        thread: bunshn_protocol::Thread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self
+            .git
+            .get(&thread.id)
+            .and_then(|g| g.default_branch.clone())
+            .unwrap_or_default();
+        let last = self.tl.items.iter().rev().find_map(|i| match i {
+            crate::timeline::Item::Msg {
+                role: Role::Assistant,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        });
+        let body = default_body(last);
+        let app = cx.entity().downgrade();
+        let view = cx.new(|cx| PrView::new(app, thread.id, thread.title, body, base, window, cx));
+        let focus = std::cell::Cell::new(true);
+        let title = view.read(cx).title.clone();
+        window.open_dialog(cx, move |d, window, cx| {
+            if focus.replace(false) {
+                title.update(cx, |i, cx| i.focus(window, cx));
+            }
+            d.title("Create pull request")
+                .w(px(600.))
+                .child(view.clone())
+        });
+    }
+
+    fn open_remove(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        let view = cx.new(|_| RemoveView {
+            app,
+            thread_id,
+            delete_branch: false,
+            force: false,
+            busy: false,
+            error: None,
+        });
+        window.open_dialog(cx, move |d, _, _| {
+            d.title("Remove worktree").w(px(480.)).child(view.clone())
+        });
+    }
+}
+
+// ---- commit dialog --------------------------------------------------------------------------
+
+struct CommitView {
+    app: WeakEntity<BunshnApp>,
+    thread_id: ThreadId,
+    msg: Entity<TextareaState>,
+    files: Vec<(DirtyFile, bool)>,
+    can_push: bool,
+    generating: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl CommitView {
+    fn new(
+        app: WeakEntity<BunshnApp>,
+        thread_id: ThreadId,
+        files: Vec<(DirtyFile, bool)>,
+        can_push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let msg = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 10)
+                .placeholder("Commit message")
+        });
+        Self {
+            app,
+            thread_id,
+            msg,
+            files,
+            can_push,
+            generating: false,
+            busy: false,
+            error: None,
+        }
+    }
+
+    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.generating = true;
+        self.error = None;
+        cx.notify();
+        let req = Request::GenerateCommitMessage {
+            thread_id: self.thread_id.clone(),
+        };
+        ask(
+            &self.app.clone(),
+            req,
+            window,
+            cx,
+            |v, reply, window, cx| {
+                v.generating = false;
+                match reply {
+                    Some(Ok(Response::CommitMessage(m))) => {
+                        v.msg.update(cx, |i, cx| i.set_value(m, window, cx))
+                    }
+                    Some(Err(e)) => v.error = Some(e),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn submit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.msg.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            self.error = Some("Write a commit message first.".into());
+            cx.notify();
+            return;
+        }
+        let checks: Vec<(String, bool)> = self
+            .files
+            .iter()
+            .map(|(f, on)| (f.path.clone(), *on))
+            .collect();
+        let Some(paths) = commit_paths(&checks) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let req = Request::Commit {
+            thread_id: self.thread_id.clone(),
+            message,
+            paths,
+        };
+        let app = self.app.clone();
+        let thread_id = self.thread_id.clone();
+        ask(
+            &app.clone(),
+            req,
+            window,
+            cx,
+            move |v, reply, window, cx| match reply {
+                Some(Ok(_)) if push => {
+                    ask(
+                        &app,
+                        Request::Push { thread_id },
+                        window,
+                        cx,
+                        |v, reply, window, cx| match reply {
+                            Some(Ok(_)) => {
+                                notify_ok(window, cx, "Committed and pushed");
+                                window.close_dialog(cx);
+                            }
+                            Some(Err(e)) => {
+                                // The commit is in; only the push failed.
+                                notify_err(window, cx, format!("Committed, push failed: {e}"));
+                                window.close_dialog(cx);
+                            }
+                            None => v.busy = false,
+                        },
+                    );
+                }
+                Some(Ok(_)) => {
+                    notify_ok(window, cx, "Committed");
+                    window.close_dialog(cx);
+                }
+                Some(Err(e)) => {
+                    v.busy = false;
+                    v.error = Some(e);
+                    cx.notify();
+                }
+                None => {
+                    v.busy = false;
+                    cx.notify();
+                }
+            },
+        );
+    }
+}
+
+impl Render for CommitView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(cx);
+        let picked = self.files.iter().filter(|(_, on)| *on).count();
+        let busy = self.busy;
+        let none = picked == 0;
+        let files = self.files.iter().enumerate().map(|(i, (f, on))| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(24.))
+                .child(
+                    Checkbox::new(("file", i))
+                        .checked(*on)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                            v.files[i].1 = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .text_size(px(crate::theme::text::XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.muted_fg)
+                        .child(status_letter(f.status)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(crate::theme::text::SM))
+                        .child(f.path.clone()),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(Textarea::new(&self.msg).disabled(busy))
+            .child(
+                div().flex().items_center().child(
+                    Button::new("generate")
+                        .small()
+                        .ghost()
+                        .icon(icon("sparkles"))
+                        .label("Generate")
+                        .loading(self.generating)
+                        .disabled(self.generating || busy)
+                        .on_click(cx.listener(|v, _, window, cx| v.generate(window, cx))),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.muted_fg)
+                    .child(format!("{picked} of {} files", self.files.len())),
+            )
+            .child(
+                div()
+                    .id("commit-files")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .px(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .children(files),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("commit-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("commit")
+                            .label("Commit")
+                            .disabled(busy || none)
+                            .on_click(cx.listener(|v, _, window, cx| v.submit(false, window, cx))),
+                    )
+                    .child(
+                        Button::new("commit-push")
+                            .primary()
+                            .label("Commit & push")
+                            .disabled(busy || none || !self.can_push)
+                            .on_click(cx.listener(|v, _, window, cx| v.submit(true, window, cx))),
+                    ),
+            )
+    }
+}
+
+// ---- pull request dialog --------------------------------------------------------------------
+
+struct PrView {
+    app: WeakEntity<BunshnApp>,
+    thread_id: ThreadId,
+    title: Entity<InputState>,
+    body: Entity<TextareaState>,
+    base: Entity<InputState>,
+    draft: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl PrView {
+    fn new(
+        app: WeakEntity<BunshnApp>,
+        thread_id: ThreadId,
+        title: String,
+        body: String,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title_in = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Title");
+            s.set_value(title, window, cx);
+            s
+        });
+        let body_in = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .auto_grow(5, 12)
+                .placeholder("Description");
+            s.set_value(body, window, cx);
+            s
+        });
+        let base_in = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Base branch");
+            s.set_value(base, window, cx);
+            s
+        });
+        Self {
+            app,
+            thread_id,
+            title: title_in,
+            body: body_in,
+            base: base_in,
+            draft: false,
+            busy: false,
+            error: None,
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.title.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            self.error = Some("The title is empty.".into());
+            cx.notify();
+            return;
+        }
+        let base = self.base.read(cx).value().trim().to_owned();
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let req = Request::CreatePullRequest {
+            thread_id: self.thread_id.clone(),
+            title,
+            body: self.body.read(cx).value().trim().to_owned(),
+            base: (!base.is_empty()).then_some(base),
+            draft: self.draft,
+        };
+        ask(
+            &self.app.clone(),
+            req,
+            window,
+            cx,
+            |v, reply, window, cx| match reply {
+                Some(Ok(Response::PullRequest { url, number })) => {
+                    let text = match number {
+                        Some(n) => format!("Pull request #{n} created: {url}"),
+                        None => format!("Open this link to create the pull request: {url}"),
+                    };
+                    let u = url.clone();
+                    window.push_notification(
+                        Notification::success(text).on_click(move |_, _, cx| cx.open_url(&u)),
+                        cx,
+                    );
+                    cx.open_url(&url);
+                    window.close_dialog(cx);
+                }
+                Some(Ok(_)) => window.close_dialog(cx),
+                Some(Err(e)) => {
+                    v.busy = false;
+                    v.error = Some(e);
+                    cx.notify();
+                }
+                None => {
+                    v.busy = false;
+                    cx.notify();
+                }
+            },
+        );
+    }
+}
+
+impl Render for PrView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(cx);
+        let busy = self.busy;
+        let label = |t: &'static str| {
+            div()
+                .text_size(px(crate::theme::text::SM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.muted_fg)
+                .child(t)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(label("Title"))
+            .child(Input::new(&self.title).disabled(busy))
+            .child(label("Description"))
+            .child(Textarea::new(&self.body).disabled(busy))
+            .child(label("Base branch"))
+            .child(Input::new(&self.base).disabled(busy))
+            .child(
+                Switch::new("pr-draft")
+                    .label("Create as draft")
+                    .checked(self.draft)
+                    .on_click(cx.listener(|v, on: &bool, _, cx| {
+                        v.draft = *on;
+                        cx.notify();
+                    })),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("pr-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("pr-create")
+                            .primary()
+                            .label("Create")
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, window, cx| v.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
+// ---- remove worktree dialog -----------------------------------------------------------------
+
+struct RemoveView {
+    app: WeakEntity<BunshnApp>,
+    thread_id: ThreadId,
+    delete_branch: bool,
+    force: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl RemoveView {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let req = Request::RemoveWorktree {
+            thread_id: self.thread_id.clone(),
+            delete_branch: self.delete_branch,
+            force: self.force,
+        };
+        ask(
+            &self.app.clone(),
+            req,
+            window,
+            cx,
+            |v, reply, window, cx| match reply {
+                Some(Ok(_)) => {
+                    notify_ok(window, cx, "Worktree removed");
+                    window.close_dialog(cx);
+                }
+                Some(Err(e)) => {
+                    v.busy = false;
+                    v.error = Some(e);
+                    cx.notify();
+                }
+                None => {
+                    v.busy = false;
+                    cx.notify();
+                }
+            },
+        );
+    }
+}
+
+impl Render for RemoveView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(cx);
+        let busy = self.busy;
+        // The server refuses a dirty tree; that is when forcing is on offer.
+        let dirty = self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("uncommitted"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(crate::theme::text::MD))
+                    .text_color(pal.muted_fg)
+                    .child("The thread returns to the project's main checkout."),
+            )
+            .child(
+                Checkbox::new("rm-branch")
+                    .label("Delete branch")
+                    .checked(self.delete_branch)
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, on: &bool, _, cx| {
+                        v.delete_branch = *on;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Checkbox::new("rm-force")
+                    .label("Force (discard uncommitted changes)")
+                    .checked(self.force)
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, on: &bool, _, cx| {
+                        v.force = *on;
+                        cx.notify();
+                    })),
+            )
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.error_fg)
+                        .child(e),
+                )
+                .when(dirty && !self.force, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(crate::theme::text::SM))
+                            .text_color(pal.muted_fg)
+                            .child("Tick Force to remove it anyway."),
+                    )
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("rm-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("rm-ok")
+                            .danger()
+                            .label("Remove")
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, window, cx| v.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
+/// Items for the base-branch select.
+pub fn branch_opts(branches: &[String], current: Option<&str>) -> SearchableVec<Opt> {
+    let mut names: Vec<String> = branches.to_vec();
+    if let Some(c) = current
+        && !names.iter().any(|n| n == c)
+    {
+        names.insert(0, c.to_owned());
+    }
+    SearchableVec::new(
+        names
+            .iter()
+            .map(|n| Opt::new(n.clone()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Small branch label with its glyph, used in the composer row.
+pub fn branch_glyph(worktree: bool) -> &'static str {
+    if worktree {
+        "folder-git-2"
+    } else {
+        "git-branch"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn pr_badge_maps_state_to_icon_and_tone() {
+        assert_eq!(pr_badge(PrState::Open), ("git-pull-request", Tone::Success));
+        assert_eq!(pr_badge(PrState::Merged), ("git-merge", Tone::Primary));
+        assert_eq!(
+            pr_badge(PrState::Closed),
+            ("git-pull-request-closed", Tone::Muted)
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn commit_paths_sends_none_for_all_and_the_subset_otherwise() {
+        let f = |a: bool, b: bool| vec![("a".to_owned(), a), ("b".to_owned(), b)];
+        assert_eq!(commit_paths(&f(true, true)), Some(None));
+        assert_eq!(
+            commit_paths(&f(true, false)),
+            Some(Some(vec!["a".to_owned()]))
+        );
+        assert_eq!(commit_paths(&f(false, false)), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn pr_body_is_trimmed_and_capped() {
+        assert_eq!(default_body(Some("  done\n\n")), "done");
+        assert_eq!(default_body(None), "");
+        let long = "x".repeat(5000);
+        let b = default_body(Some(&long));
+        assert_eq!(b.chars().count(), 4001);
+        assert!(b.ends_with('…'));
+    }
+
+    #[core::prelude::v1::test]
+    fn sync_label_reads_naturally() {
+        assert_eq!(sync_label(0, 0), "up to date");
+        assert_eq!(sync_label(2, 0), "2 ahead");
+        assert_eq!(sync_label(0, 3), "3 behind");
+        assert_eq!(sync_label(1, 1), "1 ahead · 1 behind");
+    }
+}

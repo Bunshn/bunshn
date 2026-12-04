@@ -13,7 +13,7 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
   Issues labelled `good first issue` or `help wanted` are open for anyone to pick up; say so in
   the issue to avoid two people doing the same work.
 
-## What fits Tern
+## What fits Bunshn
 
 - Native Rust only: no Electron, webview UI, Tauri or JavaScript in the app (HTML previews in
   chat are the one exception).
@@ -30,7 +30,7 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo test --workspace` first; CI runs the same.
 - For UI changes, add a screenshot or a short recording.
-- Tern is maintained in spare time: expect a first response within about a week. A pull
+- Bunshn is maintained in spare time: expect a first response within about a week. A pull
   request may be declined if it does not fit the points above, even if it works.
 
 ## Licence

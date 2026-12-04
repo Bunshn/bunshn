@@ -1,6 +1,6 @@
 # Codex provider via `codex app-server` (verified)
 
-Verified against `codex-cli` 0.172.0 on Windows with a ChatGPT (free) login, model `gpt-6-luna`. Transcripts are in `crates/tern-server/tests/fixtures/codex/` (ids and paths anonymised; MCP start-up, rate-limit and account notifications dropped). Schemas: `codex app-server generate-json-schema --out DIR` (v2 bundle). Code: `crates/tern-server/src/codex.rs`, JSON-RPC client shared with ACP (`acp.rs`).
+Verified against `codex-cli` 0.172.0 on Windows with a ChatGPT (free) login, model `gpt-6-luna`. Transcripts are in `crates/bunshn-server/tests/fixtures/codex/` (ids and paths anonymised; MCP start-up, rate-limit and account notifications dropped). Schemas: `codex app-server generate-json-schema --out DIR` (v2 bundle). Code: `crates/bunshn-server/src/codex.rs`, JSON-RPC client shared with ACP (`acp.rs`).
 
 **Status:** fake-tested; the real smoke (`real_codex_smoke`) is deferred because the ChatGPT subscription lapsed. Open issue from the last real run below.
 
@@ -11,21 +11,21 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 ```
 
 - **One process for every Codex thread** (unlike Claude/OpenCode/Grok). Model, approval policy and sandbox are per-turn parameters, so option changes need no restart, and one process keeps memory low. A Codex thread is opened in the process on its first turn (`thread/start` or `thread/resume`) and stays loaded until the process exits. If the process dies, its running turns fail ("codex exited: <stderr tail>") and the next turn starts a new one and resumes.
-- `TERN_CODEX_BIN` overrides the executable; otherwise `codex(.exe|.cmd|.bat)` on `PATH`.
+- `BUNSHN_CODEX_BIN` overrides the executable; otherwise `codex(.exe|.cmd|.bat)` on `PATH`.
 
 ## Handshake and threads
 
 - `initialize {clientInfo:{name,title,version}}` → `{userAgent, codexHome, platformFamily, platformOs}`, then the `initialized` notification.
-- `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Tern session id.
+- `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Bunshn session id.
 - `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated. A failed resume starts a new thread.
-- **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Tern.
+- **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
 - The user's `~/.codex/config.toml` default model applies when `Thread.model` is `None`; here it was a model the account may not use, so the turn failed with `error {codexErrorInfo:"modelNotFound"}` then `turn/completed status:"failed"` (fixture `model_error`).
 
 ## Turns
 
 `turn/start {threadId, input:[{type:"text",text,text_elements:[]}], cwd, model?, approvalPolicy, approvalsReviewer, sandboxPolicy:{type}}` → `{turn:{id,status:"inProgress"}}`; the turn ends with the `turn/completed {turn:{id,status,error}}` notification (`completed` | `interrupted` | `failed`).
 
-| Tern mode | approvalPolicy | sandbox / sandboxPolicy.type |
+| Bunshn mode | approvalPolicy | sandbox / sandboxPolicy.type |
 |---|---|---|
 | Default | `untrusted` | `read-only` / `readOnly` |
 | Accept edits | `untrusted` | `workspace-write` / `workspaceWrite` |
@@ -34,7 +34,7 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 
 Notifications (all carry `threadId`; the adapter routes by it):
 
-| method | Tern |
+| method | Bunshn |
 |---|---|
 | `item/agentMessage/delta {itemId, delta}` | ephemeral `TextDelta` (message id = item id) |
 | `item/completed` `agentMessage {id, text}` | `MessageAppended` with the full text |
@@ -57,15 +57,15 @@ Server requests (numeric `id` from 0):
 - `item/commandExecution/requestApproval {itemId, command, commandActions, cwd, reason?, availableDecisions}` → `{"decision": "accept" | "acceptForSession" | "decline" | "cancel"}`. `availableDecisions` listed only `accept`, `acceptWithExecpolicyAmendment` and `cancel`, but `decline` and `acceptForSession` are accepted.
 - `item/fileChange/requestApproval {itemId, reason?, grantRoot?}` → same decisions minus the amendment. The paths and diff come from the `fileChange` item already started.
 
-Tern: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). Other server requests (`item/tool/requestUserInput`, `mcpServer/elicitation/request`, `item/permissions/requestApproval`, auth refresh) are answered `-32601`.
+Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). Other server requests (`item/tool/requestUserInput`, `mcpServer/elicitation/request`, `item/permissions/requestApproval`, auth refresh) are answered `-32601`.
 
 ## Interrupt
 
-`turn/interrupt {threadId, turnId}` → `{}`, then `turn/completed status:"interrupted"`. A command running at the time never gets `item/completed`; Tern closes open tools as failed. An interrupt that arrives before `turn/start` has answered is sent once the turn id is known.
+`turn/interrupt {threadId, turnId}` → `{}`, then `turn/completed status:"interrupted"`. A command running at the time never gets `item/completed`; Bunshn closes open tools as failed. An interrupt that arrives before `turn/start` has answered is sent once the turn id is known.
 
 ## Open issue (real run, before deferral)
 
-In `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Tern approved, the item completed ok with empty output, but `tern.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
+In `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
 
 ## Not used
 

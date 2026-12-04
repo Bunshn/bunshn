@@ -1,0 +1,76 @@
+[package]
+name = "bunshn-server"
+version.workspace = true
+license.workspace = true
+publish = false
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+postcard = { version = "1.2.0", features = ["use-std"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "futures-io"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+serde_json = "1.0.154"
+bunshn-client = { path = "../bunshn-client", features = ["tokio"] }
+bunshn-protocol = { path = "../bunshn-protocol" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
+portable-pty = "0.9.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
+# Code map and outlines (code.rs): tree-sitter with tag queries for a handful of grammars
+# (server only; the desktop highlights with syntect). Versions match gpui-kit's optional set.
+tree-sitter = "0.26.13"
+tree-sitter-rust = "0.24.0"
+tree-sitter-python = "0.23.6"
+tree-sitter-go = "0.23.4"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-c = "0.24.1"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-java = "0.23.5"
+
+# Windows: re-read PATH from the registry at start (main.rs `win_path`). Already in the tree via
+# the desktop, so no extra build or memory cost.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_JobObjects", "Win32_Security"] }
+
+# Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.
+[[bin]]
+name = "fake-claude"
+path = "tests/support/fake_claude.rs"
+test = false
+
+# Test double for `opencode acp`: replays tests/fixtures/opencode.
+[[bin]]
+name = "fake-acp"
+path = "tests/support/fake_acp.rs"
+test = false
+
+# Test double for `opencode serve` (the HTTP API).
+[[bin]]
+name = "fake-opencode"
+path = "tests/support/fake_opencode.rs"
+test = false
+
+# Test double for `codex app-server`: replays tests/fixtures/codex.
+[[bin]]
+name = "fake-codex"
+path = "tests/support/fake_codex.rs"
+test = false
+
+# Stand-in for `ssh` (`BUNSHN_SSH_BIN`): runs the remote command locally.
+# Test double for a language server (rust-analyzer and friends). Used through `Config::lsp_bin`.
+[[bin]]
+name = "fake-lsp"
+path = "tests/support/fake_lsp.rs"
+test = false
+
+[[bin]]
+name = "fake-ssh"
+path = "tests/support/fake_ssh.rs"
+test = false
+
+[dev-dependencies]
+futures-lite = "2.6.1"

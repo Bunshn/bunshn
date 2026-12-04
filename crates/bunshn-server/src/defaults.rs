@@ -1,0 +1,321 @@
+//! What each harness runs when no model or effort is picked (`Request::HarnessDefault`), asked
+//! of the harness itself: Claude's `initialize` and `get_settings` control requests, Codex
+//! `config/read` then `model/list`, a short-lived `opencode serve`'s `/api/model/default`,
+//! `grok models` plus Grok's model cache. Cached for a while.
+
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    process::Stdio,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use bunshn_protocol::{ModelInfo, Provider};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP: Duration = Duration::from_secs(600);
+
+/// The default model and effort (the harness's own word).
+pub type Default = (Option<ModelInfo>, Option<String>);
+
+#[derive(std::default::Default)]
+pub struct Defaults(Mutex<HashMap<&'static str, (Instant, Default)>>);
+
+impl Defaults {
+    pub fn cached(&self, p: Provider) -> Option<Default> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(key(p))
+            .filter(|(at, _)| at.elapsed() < KEEP)
+            .map(|(_, d)| d.clone())
+    }
+
+    pub fn store(&self, p: Provider, d: Default) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key(p), (Instant::now(), d));
+    }
+}
+
+pub(crate) fn command(bin: &OsString) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
+/// Claude Code: `get_settings`' `applied` model and effort, named from `initialize`'s models.
+pub async fn claude(bin: &OsString) -> anyhow::Result<Default> {
+    let mut cmd = command(bin);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ])
+    .stdin(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    for (id, subtype) in [("init", "initialize"), ("settings", "get_settings")] {
+        let req = json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": subtype}});
+        stdin.write_all(format!("{req}\n").as_bytes()).await?;
+    }
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let (mut init, mut settings) = (None, None);
+        while let Some(l) = lines.next_line().await? {
+            let Ok(v) = serde_json::from_str::<Value>(&l) else {
+                continue;
+            };
+            if v["type"] != "control_response" {
+                continue;
+            }
+            let r = v["response"]["response"].clone();
+            match v["response"]["request_id"].as_str() {
+                Some("init") => init = Some(r),
+                // Older versions lack get_settings: fall back to initialize alone.
+                _ => settings = Some(r),
+            }
+            if let (Some(i), Some(s)) = (&init, &settings) {
+                return Ok(parse_claude(i, s));
+            }
+        }
+        anyhow::bail!("claude closed before answering")
+    })
+    .await;
+    drop(stdin);
+    let _ = child.kill().await;
+    res?
+}
+
+fn parse_claude(init: &Value, settings: &Value) -> Default {
+    let applied = &settings["applied"];
+    let effort = applied["effort"].as_str().map(str::to_owned);
+    let models = init["models"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let def = models.iter().find(|m| m["value"] == "default");
+    let Some(id) = applied["model"]
+        .as_str()
+        .or_else(|| def?["resolvedModel"].as_str())
+    else {
+        return (None, effort);
+    };
+    let name = models
+        .iter()
+        .find(|m| m["value"] != "default" && m["resolvedModel"] == id)
+        .and_then(|m| m["displayName"].as_str())
+        .unwrap_or(id);
+    let model = ModelInfo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    };
+    (Some(model), effort)
+}
+
+/// Grok Build: `grok models` prints "Default model: <id>"; its effort is in Grok's model cache.
+pub async fn grok(bin: &OsString) -> anyhow::Result<Default> {
+    let mut cmd = command(bin);
+    cmd.arg("models");
+    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await??;
+    let Some(id) = parse_grok(&String::from_utf8_lossy(&out.stdout)) else {
+        return Ok((None, None));
+    };
+    // shortcut: reads ~/.grok/models_cache.json directly; switch if grok ever prints it.
+    let cache = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .and_then(|h| std::fs::read(std::path::Path::new(&h).join(".grok/models_cache.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or_default();
+    let info = &cache["models"][&id]["info"];
+    let name = info["name"].as_str().unwrap_or(&id).to_owned();
+    let effort = info["reasoning_effort"].as_str().map(str::to_owned);
+    Ok((Some(ModelInfo { id, name }), effort))
+}
+
+fn parse_grok(out: &str) -> Option<String> {
+    let id = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Default model:"))?
+        .trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// OpenCode: a private `opencode serve` answers `/api/model/default`, then exits. No effort:
+/// without a variant the provider decides.
+pub async fn opencode(bin: &OsString) -> anyhow::Result<Default> {
+    with_opencode(bin, async |ep| {
+        // Null until its providers have loaded (a few seconds); OpenCode's own clients poll
+        // it the same way.
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let v = ep.request("GET", "/api/model/default", None, &[]).await?;
+            if let Some(m) = parse_opencode(&v) {
+                return Ok((Some(m), None));
+            }
+            if Instant::now() > until {
+                return Ok((None, None));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+}
+
+/// Run `f` against a private `opencode serve` once it listens, then stop it.
+pub(crate) async fn with_opencode<T>(
+    bin: &OsString,
+    f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    let mut cmd = command(bin);
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
+        .arg(port.to_string())
+        .env("OPENCODE_SERVER_PASSWORD", &password);
+    let mut child = cmd.spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let ep = crate::http::Endpoint {
+        port,
+        auth: format!(
+            "Basic {}",
+            crate::http::base64(format!("opencode:{password}").as_bytes())
+        ),
+    };
+    let res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        while let Some(l) = lines.next_line().await? {
+            if l.contains("listening") {
+                return f(&ep).await;
+            }
+        }
+        anyhow::bail!("opencode serve exited before listening")
+    })
+    .await;
+    let _ = child.kill().await;
+    res?
+}
+
+fn parse_opencode(v: &Value) -> Option<ModelInfo> {
+    let m = &v["data"];
+    let (p, id) = (m["providerID"].as_str()?, m["id"].as_str()?);
+    Some(ModelInfo {
+        id: format!("{p}/{id}"),
+        name: m["name"].as_str().unwrap_or(id).to_owned(),
+    })
+}
+
+/// Codex: the configured `model` and `model_reasoning_effort`, else what `model/list` marks as
+/// default (and that model's default effort).
+pub fn parse_codex(config: &Value, list: &Value) -> Default {
+    let config = &config["config"];
+    let models = list["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let id = config["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let d = models.iter().find(|m| m["isDefault"] == true)?;
+            d["id"].as_str().or(d["model"].as_str())
+        });
+    let Some(id) = id else {
+        return (None, None);
+    };
+    let listed = models.iter().find(|m| m["id"] == id || m["model"] == id);
+    let effort = config["model_reasoning_effort"]
+        .as_str()
+        .or_else(|| listed?["defaultReasoningEffort"].as_str())
+        .map(str::to_owned);
+    let name = listed
+        .and_then(|m| m["displayName"].as_str())
+        .unwrap_or(id)
+        .to_owned();
+    let model = ModelInfo {
+        id: id.to_owned(),
+        name,
+    };
+    (Some(model), effort)
+}
+
+pub(crate) fn key(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "claude",
+        Provider::OpenCode => "opencode",
+        Provider::Codex => "codex",
+        Provider::Grok => "grok",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_each_harness() {
+        let init = json!({"models": [
+            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"},
+            {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5"},
+        ]});
+        let settings = json!({"applied": {"model": "claude-haiku-5-5", "effort": "medium"}});
+        let (m, e) = parse_claude(&init, &settings);
+        assert_eq!(m.unwrap().name, "Haiku 5.5");
+        assert_eq!(e.as_deref(), Some("medium"));
+        // Without get_settings: initialize's default.
+        let (m, e) = parse_claude(&init, &Value::Null);
+        assert_eq!(m.unwrap().name, "Opus 5.5");
+        assert_eq!(e, None);
+
+        let g = parse_grok("You are not authenticated.\n\nDefault model: grok-4.7\n");
+        assert_eq!(g.as_deref(), Some("grok-4.7"));
+
+        let o = parse_opencode(&json!({"data": {"id": "m1", "providerID": "p", "name": "M One"}}))
+            .unwrap();
+        assert_eq!((o.id.as_str(), o.name.as_str()), ("p/m1", "M One"));
+        assert!(parse_opencode(&json!({"data": null})).is_none());
+
+        let list = json!({"data": [
+            {"id": "a", "displayName": "A", "isDefault": false, "defaultReasoningEffort": "low"},
+            {"id": "b", "displayName": "B", "isDefault": true, "defaultReasoningEffort": "medium"},
+        ]});
+        let (m, e) = parse_codex(&json!({"config": {}}), &list);
+        assert_eq!(
+            (m.unwrap().name.as_str(), e.as_deref()),
+            ("B", Some("medium"))
+        );
+        let set = json!({"config": {"model": "a", "model_reasoning_effort": "ultra"}});
+        let (m, e) = parse_codex(&set, &list);
+        assert_eq!(
+            (m.unwrap().name.as_str(), e.as_deref()),
+            ("A", Some("ultra"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod real {
+    /// `cargo test -p bunshn-server --lib -- --ignored real_defaults --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_defaults() {
+        println!("claude {:?}", super::claude(&"claude".into()).await);
+        println!("grok {:?}", super::grok(&"grok".into()).await);
+        println!("opencode {:?}", super::opencode(&"opencode".into()).await);
+    }
+}
