@@ -1,16 +1,42 @@
 name: Bug report
 description: Something does not work as expected
-labels: [bug]
+labels: [bug, needs-triage]
 body:
   - type: textarea
-    attributes: { label: What happened, description: "What you did, what you expected, what you saw." }
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw. Screenshots help.
     validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start a Claude Code thread in a git repo
+        2. ...
   - type: input
-    attributes: { label: Tern version, placeholder: "0.2.0" }
+    attributes: { label: Tern version, description: Shown in Settings, or the release you downloaded, placeholder: "0.2.0" }
     validations: { required: true }
   - type: input
     attributes: { label: OS, placeholder: "Windows 11 24H2" }
+    validations: { required: true }
+  - type: dropdown
+    attributes:
+      label: Harness
+      multiple: true
+      options: [Claude Code, Codex, OpenCode, Grok Build, Not harness related]
+    validations: { required: true }
   - type: input
-    attributes: { label: Harness and version, placeholder: "Claude Code 3.1.0" }
+    attributes: { label: Harness version, description: "Output of e.g. `claude --version`", placeholder: "Claude Code 3.1.0" }
+  - type: dropdown
+    attributes:
+      label: Where does the server run?
+      options: [This computer, Another machine over QUIC, Another machine over SSH]
+    validations: { required: true }
   - type: textarea
-    attributes: { label: Logs, description: "Relevant lines from <data dir>/server.log. Remove tokens and private paths.", render: text }
+    attributes:
+      label: Logs
+      description: |
+        Relevant lines from `server.log` in the data folder (`%APPDATA%\tern` on Windows,
+        `~/.local/share/tern` on Linux, `~/Library/Application Support/tern` on macOS).
+        Remove tokens and private paths before posting.
+      render: text

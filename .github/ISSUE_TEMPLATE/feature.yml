@@ -1,9 +1,11 @@
 name: Feature request
 description: Suggest an idea
-labels: [enhancement]
+labels: [enhancement, needs-triage]
 body:
   - type: textarea
     attributes: { label: What problem would this solve? }
     validations: { required: true }
   - type: textarea
     attributes: { label: What would you like to happen? }
+  - type: textarea
+    attributes: { label: Alternatives you have considered }
