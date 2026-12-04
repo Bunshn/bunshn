@@ -1,6 +1,6 @@
 # Tern — Product & Architecture Plan (draft)
 
-Decided: **t3code parity** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
+Decided: **parity with existing agent apps** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
 Constraint: native Rust only, low RAM/CPU. No webview/JS.
 
 ## 1. Concepts
@@ -74,7 +74,7 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 
 | # | Milestone | Done when |
 |---|---|---|
-| D | UI design | t3code UX and layout, Catppuccin theme (Latte/Mocha default); key screens designed, light + dark |
+| D | UI design | familiar agent-app UX and layout, Catppuccin theme (Latte/Mocha default); key screens designed, light + dark |
 | M0 | Foundation | first commit; protocol v1 (projects/threads/events, seq, postcard frames); QUIC transport; SQLite; desktop connects & shows threads |
 | M1 | One provider end-to-end | Claude Code: streamed chat, stop, approvals in UI |
 | M2 | All providers | add OpenCode, then Codex, then Grok Build (xAI); model/effort/permission pickers; mid-thread switch |
@@ -121,18 +121,18 @@ Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Buil
 2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
 3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
 4. ~~Theme/visual direction~~ → decided, see §8.
-5. Keyboard shortcuts: deferred until the harnesses are done (Grok Build is last). Default to t3code's for now.
+5. Keyboard shortcuts: deferred until the harnesses are done (Grok Build is last). Default to common ones for now.
 
-## 8. UI design (decided, DCHALK-12)
+## 8. UI design (decided)
 
 Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `tern.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); the terminal is the only custom widget (`custom:TerminalView`).
 
-- UX and layout: t3code. Visuals: t3code colour roles and sizes on a **Catppuccin** theme (Latte light / Mocha dark, primary = blue); t3code's stock palette is an alternate theme.
+- UX and layout: sidebar, timeline, composer and side panels. Visuals: **Catppuccin** theme (Latte light / Mocha dark, primary = blue); a neutral zinc palette is an alternate theme.
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
 - Layout: sidebar 256 · header 52 · right panel 280 (diff panel ~640) · chat max 736 · status bar 24.
 - Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Settled). Two-line thread rows: status · title · time, then provider · branch/worktree · PR badge. An environment chip on each project (no global env selector).
 
-## 9. Thread nesting (decided, beyond t3code)
+## 9. Thread nesting (decided)
 
 Threads form a tree. A child thread records `parent_id` and an `origin`:
 - **Fork**: created from a message in the parent. It copies history up to that message (via the checkpoint) and can optionally get its own worktree. Needs M3 checkpoints.

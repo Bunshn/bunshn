@@ -1,6 +1,6 @@
 //! Window chrome: no OS title bar. The app's own top rows (sidebar header, thread header, dock
-//! header) are the drag area, and the caption buttons sit at the window's top-right, as in
-//! t3code. On Windows the OS handles dragging, snapping and the buttons through
+//! header) are the drag area, and the caption buttons sit at the window's top-right. On
+//! Windows the OS handles dragging, snapping and the buttons through
 //! `WindowControlArea` hit-testing; elsewhere the rows move the window themselves. macOS keeps
 //! its native traffic lights.
 

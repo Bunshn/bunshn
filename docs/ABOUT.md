@@ -1,0 +1,23 @@
+# About Tern
+
+## Inspiration
+
+Tern draws inspiration from [T3 Code](https://github.com/pingdotgg/t3code),
+[Warp](https://www.warp.dev), Orca and other agent harnesses, including
+[Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex),
+[OpenCode](https://github.com/sst/opencode) and Grok Build.
+
+Tern shares no code with these projects; it is a separate implementation in Rust. Product names
+are trademarks of their owners and are used only to credit them.
+
+## Licence
+
+Tern is licensed under either of [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at
+your option. Bundled fonts (Inter, JetBrains Mono) are under the SIL Open Font License
+(`crates/tern-desktop/assets/fonts/*-OFL.txt`); harness marks are from Lobe Icons (MIT,
+`crates/tern-desktop/assets/harness/NOTICE.txt`); `vendor/gpui-pre-windows` is Apache-2.0,
+patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
+weights (CC-BY-4.0) on first use.
+
+Unless you state otherwise, any contribution you submit for inclusion in Tern is dual licensed
+as above, without any additional terms or conditions.

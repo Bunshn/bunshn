@@ -1,0 +1,16 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    attributes: { label: What happened, description: "What you did, what you expected, what you saw." }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Tern version, placeholder: "0.2.0" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: OS, placeholder: "Windows 11 24H2" }
+  - type: input
+    attributes: { label: Harness and version, placeholder: "Claude Code 3.1.0" }
+  - type: textarea
+    attributes: { label: Logs, description: "Relevant lines from <data dir>/server.log. Remove tokens and private paths.", render: text }

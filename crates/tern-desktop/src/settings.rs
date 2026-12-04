@@ -60,7 +60,7 @@ pub enum DiagramFont {
 pub enum PaletteChoice {
     #[default]
     Catppuccin,
-    /// Zinc greys with a blue accent (t3code's stock look).
+    /// Zinc greys with a blue accent.
     Neutral,
 }
 

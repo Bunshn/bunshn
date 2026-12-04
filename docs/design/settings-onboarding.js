@@ -104,7 +104,7 @@ function settingsWindow(P, name, x, y) {
   themeCard(tr, P, "Catppuccin Latte", "", "latte", false); themeCard(tr, P, "Catppuccin Mocha", "", "mocha", true); themeCard(tr, P, "System", "", "system", false)
   // appearance rows
   const g = settingGroup(col, P, "Display")
-  settingRow(g, P, "Alternate palette", "Catppuccin is the default; T3 stock matches t3code.", r => selectBox(r, P, "Catppuccin (default)", { w: 190, name: "gk:Select(palette)" })); rowDiv(g, P)
+  settingRow(g, P, "Alternate palette", "Catppuccin is the default; Neutral is zinc greys with a blue accent.", r => selectBox(r, P, "Catppuccin (default)", { w: 190, name: "gk:Select(palette)" })); rowDiv(g, P)
   settingRow(g, P, "UI font size", null, r => stepperCtl(r, P, "14 px")); rowDiv(g, P)
   settingRow(g, P, "Code font", null, r => selectBox(r, P, "JetBrains Mono", { w: 190, mono: true, name: "gk:Select(code font)" })); rowDiv(g, P)
   settingRow(g, P, "Reduce motion", null, r => switchCtl(r, P, false, "gk:Switch(reduce motion)")); rowDiv(g, P)

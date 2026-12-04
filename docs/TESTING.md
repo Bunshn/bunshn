@@ -1,7 +1,7 @@
-# Testing Tern by hand, and a brief for the review
+# Testing Tern by hand, and a review guide
 
-Part 1 is a script for the owner: real machines, real harnesses, real git. Part 2 is a
-brief for the Fable review: what changed, where the risk is, what to look at hard.
+Part 1 is a hands-on script: real machines, real harnesses, real git. Part 2 is a review
+guide: where the risk is and what to look at hard.
 Resource figures are in Part 3.
 
 Automated checks (run first; all must pass):
@@ -125,10 +125,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ---
 
-## Part 2 · Brief for the Fable review
-
-Scope: commits from `cab7e27` (M2 Codex/Grok) to `HEAD`, about 25 commits. Earlier
-milestones (M0, M1, M3, M4 server) were reviewed with their own milestones.
+## Part 2 · Review guide
 
 ### What changed, by area
 
@@ -156,7 +153,7 @@ milestones (M0, M1, M3, M4 server) were reviewed with their own milestones.
 
 ### Known gaps (not bugs)
 
-- Thread nesting (DCHALK-20) awaits a decision: `docs/thread-nesting-options.md`.
+- Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
 - Language servers are found on `PATH` only; none is installed by Tern. Mic capture is Windows-only; zoom works on Windows only.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).

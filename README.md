@@ -1,74 +1,48 @@
 # Tern
 
-A native, Rust-only client/server app for coding agents, in the style of t3code. The UI is
-GPUI (no Electron, no HTML UI); the server owns every agent process, so the desktop can drive
-this machine, another one over QUIC, or one over SSH.
+Tern is a desktop app for running coding agents. Start threads with Claude Code, Codex, OpenCode
+or Grok Build, watch them work, approve what they do, and review every change, on this machine
+or on another one over the network.
 
-```
-tern-desktop ──QUIC or SSH stdio, postcard frames──▶ tern-server ──▶ claude / opencode / codex / grok
-```
-
-| Crate | Role |
-|---|---|
-| `tern-protocol` | wire types and `postcard` framing, shared by both sides |
-| `tern-client` | QUIC client: fingerprint-pinned TLS, token hello |
-| `tern-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
-| `tern-desktop` | the GPUI app (gpui-kit) |
-| `tern-dictate` | local speech to text (Parakeet TDT, plain Rust) |
+It is written entirely in Rust with a native GPU-drawn UI: no Electron, no web view for the
+interface, so it starts fast and stays light on memory and CPU.
 
 ## What it does
 
-- **Harnesses:** Claude Code, OpenCode, Codex, Grok Build; streamed text, tool calls, approvals, stop, resume, switching harness or model mid-thread.
-- **Changes:** a checkpoint per turn, unified/split diff, revert a file, rewind a thread.
-- **Git:** worktree per thread, commit (with a generated message), push, pull request.
-- **Threads:** child threads and forks, archive and settle, a global orchestrator thread; agents can spawn, message and wait on threads and set up automations through Tern's MCP tools.
-- **Code:** syntax highlighting (chat and Files), language-server diagnostics and hover, a tree-sitter code map, symbol search and outline; the same tools reach agents over MCP.
-- **Tools panel:** Context, Activity, Diff, Files, Code, Automations; a terminal drawer per thread.
-- **Chat:** Markdown, Mermaid and PlantUML diagrams, SVG; HTML previews use WebView2 (Windows), only while one is shown.
-- **Remote:** pair other machines over QUIC, or reach them over SSH.
-- **Dictation:** local speech to text, optionally tidied by a harness.
+- **Every agent in one place:** Claude Code, Codex, OpenCode and Grok Build side by side, with
+  streamed replies, tool calls, approvals, stop and resume. Switch harness or model mid-thread.
+- **Review every change:** a checkpoint per turn, unified or split diffs, revert a file or
+  rewind a whole thread.
+- **Git built in:** a worktree per thread, commit with a generated message, push, open a pull
+  request.
+- **Threads that work together:** child threads and forks; agents can start, message and wait on
+  other threads and set up automations.
+- **Understands your code:** syntax highlighting, language-server diagnostics and hover, a code
+  map and symbol search, all also available to agents.
+- **Tools beside the chat:** context, activity, diffs, files, code and automations panels, plus a
+  terminal per thread.
+- **Rich chat:** Markdown, Mermaid and PlantUML diagrams, SVG and HTML previews.
+- **Overview:** see every agent's activity, cost and waits on one timeline.
+- **Remote machines:** pair another machine over QUIC, or reach it over SSH.
+- **Dictation:** local speech to text, optionally tidied into a prompt.
 
-## Run
+## Build
 
-```sh
-cargo build --release
-target/release/tern-desktop     # starts tern-server beside it when none is running
-```
+1. Install [Rust](https://rustup.rs) (the pinned toolchain installs itself) and, on Windows,
+   the Visual Studio C++ Build Tools with the Windows SDK, plus CMake.
+2. `cargo build --release`
+3. Run `target/release/tern-desktop`. It starts its own server; you need the agent CLIs you
+   want to use (`claude`, `codex`, `opencode`, `grok`) and `git` on `PATH`.
 
-Or run them apart: `tern-server [--data-dir DIR] [--addr HOST:PORT]`, then `tern-desktop [--data-dir DIR]`. The server writes `pairing.json` (address, certificate SHA-256, token) to its data dir (`%APPDATA%\tern` on Windows); clients pin that certificate. For another machine run `tern-server --addr 0.0.0.0:7878` there and `tern-server pair` to show what to enter.
+Or hand it to a coding agent:
 
-Needs, on the machine that runs the server: the harness CLIs you use (`claude`, `opencode`, `codex`, `grok`), `git`, optionally `gh` for pull requests and language servers on `PATH` (rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd).
+> Build and run Tern from this repository. Follow docs/DEVELOPING.md: install any missing
+> prerequisites, run `cargo build --release`, then start `target/release/tern-desktop`, and
+> tell me which agent CLIs it found.
 
-## Develop
+## More
 
-```sh
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace          # fake harnesses; real smokes are #[ignore]d
-```
+[Developing](docs/DEVELOPING.md) · [Contributing](CONTRIBUTING.md) · [About and acknowledgements](docs/ABOUT.md) ·
+[Security](SECURITY.md)
 
-Toolchain 1.100.1 (pinned). Windows: MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
-
-## Docs
-
-| | |
-|---|---|
-| [`CLAUDE.md`](CLAUDE.md) | rules and the full status, for contributors and agents |
-| [`docs/PLAN.md`](docs/PLAN.md) | product and architecture plan, milestones |
-| [`docs/TESTING.md`](docs/TESTING.md) | hands-on test script, review brief, measured RAM and CPU |
-| [`docs/agent-tools.md`](docs/agent-tools.md) | MCP tools agents get, automations, guardrails |
-| [`docs/providers/`](docs/providers) | the verified protocol of each harness |
-| [`docs/thread-nesting-options.md`](docs/thread-nesting-options.md) | child threads design |
-| [`SECURITY.md`](SECURITY.md) | reporting vulnerabilities |
-
-## Licence
-
-Tern is licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
-option. Bundled fonts (Inter, JetBrains Mono) are under the SIL Open Font License
-(`crates/tern-desktop/assets/fonts/*-OFL.txt`); harness marks are from Lobe Icons (MIT,
-`crates/tern-desktop/assets/harness/NOTICE.txt`); `vendor/gpui-pre-windows` is Apache-2.0,
-patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
-weights (CC-BY-4.0) on first use.
-
-Unless you state otherwise, any contribution you submit for inclusion in Tern is dual licensed
-as above, without any additional terms or conditions.
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

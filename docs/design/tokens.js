@@ -1,11 +1,11 @@
-// Tern design tokens, Catppuccin default, t3code stock alternate. Run: openpencil eval tern.fig --stdin -w < tokens.js
-// Default theme: Catppuccin (Latte = light, Mocha = dark). Roles follow t3code; values from the Catppuccin palette.
+// Tern design tokens, Catppuccin default, Neutral alternate. Run: openpencil eval tern.fig --stdin -w < tokens.js
+// Default theme: Catppuccin (Latte = light, Mocha = dark). Roles follow shadcn-style tokens; values from the Catppuccin palette.
 const LIGHT = {"background":"#EFF1F5","foreground":"#4C4F69","card":"#E6E9EF","popover":"#E6E9EF","primary":"#1E66F5","primary-fg":"#EFF1F5","muted":"#E6E9EF","muted-fg":"#6C6F85","accent":"#CCD0DA","border":"#CCD0DA","input":"#BCC0CC","sidebar":"#E6E9EF","message-surface":"#CCD0DA","code-bg":"#DCE0E8","error":"#D20F39","error-fg":"#D20F39","success":"#40A02B","success-fg":"#40A02B","warning":"#DF8E1D","warning-fg":"#FE640B","info":"#209FB5","info-fg":"#1E66F5","terminal-cursor":"#DC8A78"}
 const DARK = {"background":"#1E1E2E","foreground":"#CDD6F4","card":"#181825","popover":"#181825","primary":"#89B4FA","primary-fg":"#11111B","muted":"#181825","muted-fg":"#A6ADC8","accent":"#313244","border":"#313244","input":"#45475A","sidebar":"#181825","message-surface":"#313244","code-bg":"#11111B","error":"#F38BA8","error-fg":"#F38BA8","success":"#A6E3A1","success-fg":"#A6E3A1","warning":"#F9E2AF","warning-fg":"#FAB387","info":"#74C7EC","info-fg":"#89B4FA","terminal-cursor":"#F5E0DC"}
-// Alternate theme: t3code stock (its dark muted/accent/border/input are white at 3/4/8/11% alpha; hex is composited on #000)
-const T3_LIGHT = {"background":"#FCFCFC","foreground":"#18181B","card":"#FFFFFF","popover":"#FFFFFF","primary":"#1B4ED8","primary-fg":"#FFFFFF","muted":"#FAFAFA","muted-fg":"#71717B","accent":"#F4F4F5","border":"#E4E4E7","input":"#D4D4D8","sidebar":"#FAFAFA","message-surface":"#EBEBED","code-bg":"#FFFFFF","error":"#FB2C36","error-fg":"#C10007","success":"#00BC7D","success-fg":"#007A55","warning":"#FE9A00","warning-fg":"#BB4D00","info":"#2B7FFF","info-fg":"#1447E6","terminal-cursor":"#26384E"}
-const T3_DARK = {"background":"#000000","foreground":"#F5F5F5","card":"#111111","popover":"#111111","primary":"#346BF1","primary-fg":"#FFFFFF","muted":"#080808","muted-fg":"#A1A1A1","accent":"#0A0A0A","border":"#141414","input":"#1C1C1C","sidebar":"#111111","message-surface":"#1E1E1E","code-bg":"#0F0F0F","error":"#FB414A","error-fg":"#FF6467","success":"#00BC7D","success-fg":"#00D492","warning":"#FE9A00","warning-fg":"#FFB900","info":"#2B7FFF","info-fg":"#51A2FF","terminal-cursor":"#B4CBFF"}
-// dark muted/accent/border/input are white at 3/4/8/11% alpha in t3code; hex above is composited on #000
+// Alternate theme: Neutral (dark muted/accent/border/input are white at 3/4/8/11% alpha; hex is composited on #000)
+const NEUTRAL_LIGHT = {"background":"#FCFCFC","foreground":"#18181B","card":"#FFFFFF","popover":"#FFFFFF","primary":"#1B4ED8","primary-fg":"#FFFFFF","muted":"#FAFAFA","muted-fg":"#71717B","accent":"#F4F4F5","border":"#E4E4E7","input":"#D4D4D8","sidebar":"#FAFAFA","message-surface":"#EBEBED","code-bg":"#FFFFFF","error":"#FB2C36","error-fg":"#C10007","success":"#00BC7D","success-fg":"#007A55","warning":"#FE9A00","warning-fg":"#BB4D00","info":"#2B7FFF","info-fg":"#1447E6","terminal-cursor":"#26384E"}
+const NEUTRAL_DARK = {"background":"#000000","foreground":"#F5F5F5","card":"#111111","popover":"#111111","primary":"#346BF1","primary-fg":"#FFFFFF","muted":"#080808","muted-fg":"#A1A1A1","accent":"#0A0A0A","border":"#141414","input":"#1C1C1C","sidebar":"#111111","message-surface":"#1E1E1E","code-bg":"#0F0F0F","error":"#FB414A","error-fg":"#FF6467","success":"#00BC7D","success-fg":"#00D492","warning":"#FE9A00","warning-fg":"#FFB900","info":"#2B7FFF","info-fg":"#51A2FF","terminal-cursor":"#B4CBFF"}
+// dark muted/accent/border/input are white at 3/4/8/11% alpha; hex above is composited on #000
 const ALPHA = {"muted":"#FFFFFF08","accent":"#FFFFFF0A","border":"#FFFFFF14","input":"#FFFFFF1C"}
 const TYPE = [["2xs",11,16,400],["xs",12,16,400],["sm",14,20,400],["sm-medium",14,20,500],["base",16,24,400],["lg",18,28,600],["xl",20,28,600]]
 const SPACE = [2,4,6,8,10,12,16,20,24,32,40]
@@ -24,11 +24,11 @@ for (const c of figma.variables.getLocalVariableCollections()) c.remove()
 
 const col = figma.variables.createVariableCollection("Tern")
 const light = col.modes[0].modeId; col.renameMode(light, "Latte")
-const dark = col.addMode("Mocha"), t3l = col.addMode("T3 Light"), t3d = col.addMode("T3 Dark")
+const dark = col.addMode("Mocha"), t3l = col.addMode("Neutral Light"), t3d = col.addMode("Neutral Dark")
 const vars = {}
 for (const k of Object.keys(LIGHT)) {
   const v = figma.variables.createVariable("color/" + k, col, "COLOR")
-  v.setValueForMode(light, hex(LIGHT[k])); v.setValueForMode(dark, hex(DARK[k])); v.setValueForMode(t3l, hex(T3_LIGHT[k])); v.setValueForMode(t3d, hex(T3_DARK[k])); vars[k] = v
+  v.setValueForMode(light, hex(LIGHT[k])); v.setValueForMode(dark, hex(DARK[k])); v.setValueForMode(t3l, hex(NEUTRAL_LIGHT[k])); v.setValueForMode(t3d, hex(NEUTRAL_DARK[k])); vars[k] = v
 }
 for (const [n, px] of RADIUS) figma.variables.createVariable("radius/" + n, col, "FLOAT").setValueForMode(light, px)
 for (const px of SPACE) figma.variables.createVariable("space/" + px, col, "FLOAT").setValueForMode(light, px)
@@ -52,7 +52,7 @@ function sheet(name, P, modeId, x) {
   s.fills = [{ type: "SOLID", color: hex(P.background) }]
   s.setExplicitVariableModeForCollection(col, modeId)
   text(s, "Tern tokens · " + name, 20, 600, P.foreground)
-  text(s, "Default theme: Catppuccin. Roles follow t3code. Colours are bound to the Tern collection (modes: Latte, Mocha, T3 Light, T3 Dark).", 12, 400, P["muted-fg"])
+  text(s, "Default theme: Catppuccin. Roles follow shadcn-style tokens. Colours are bound to the Tern collection (modes: Latte, Mocha, Neutral Light, Neutral Dark).", 12, 400, P["muted-fg"])
 
   // colours
   text(s, "Colour", 14, 600, P.foreground)
