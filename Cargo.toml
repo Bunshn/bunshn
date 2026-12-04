@@ -5,6 +5,7 @@ members = ["crates/*"]
 # One version for every crate and the release (docs/RELEASING.md).
 [workspace.package]
 version = "0.2.0"
+license = "MIT OR Apache-2.0"
 
 # Speech inference is unusably slow unoptimised.
 [profile.dev.package.tern-dictate]

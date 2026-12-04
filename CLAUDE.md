@@ -43,6 +43,7 @@ cargo release minor --execute   # semver release: bump, commit, tag vX.Y.Z, push
 - Tokio is for the server only. The desktop uses quinn's `runtime-smol` on GPUI's background executor, with no tokio runtime (quinn still compiles `tokio` with only the `sync` feature; nothing else).
 - Prefer gpui-kit components over hand-built `div()` widgets.
 - Keep dependencies minimal and check memory cost before adding one.
+- Tern is `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, `license.workspace` in every crate). New dependencies and bundled assets must be permissive (MIT, Apache-2.0, BSD, OFL for fonts); no GPL, no proprietary parts (free SignPath signing requires it). Never commit personal paths, usernames or hostnames.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK, and CMake on PATH.
 
 ## Status
