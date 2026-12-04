@@ -525,6 +525,10 @@ impl AssetSource for Assets {
         match path {
             "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[0]))),
             "fonts/lilex/Lilex-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[3]))),
+            // The app mark (16-24 px cut), drawn in colour as the sidebar badge.
+            "icons/bunshn.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icon/bunshn-small.svg"
+            )))),
             // Harness marks (assets/harness/NOTICE.txt), drawn as icons like any other.
             "icons/harness-claude.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/harness/claude.svg"
