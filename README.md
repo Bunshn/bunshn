@@ -42,7 +42,7 @@ Or hand it to a coding agent:
 
 ## More
 
-[Developing](docs/DEVELOPING.md) · [Contributing](CONTRIBUTING.md) · [About and acknowledgements](docs/ABOUT.md) ·
+[Developing](docs/DEVELOPING.md) · [Contributing](CONTRIBUTING.md) · [Help](SUPPORT.md) · [About and acknowledgements](docs/ABOUT.md) ·
 [Security](SECURITY.md)
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
