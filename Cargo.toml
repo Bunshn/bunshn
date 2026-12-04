@@ -7,6 +7,14 @@ members = ["crates/*"]
 version = "0.2.0"
 license = "MIT OR Apache-2.0"
 
+# Disk: line tables keep file:line in backtraces at a fraction of full debug info;
+# dependencies carry none (Cargo already builds them non-incrementally).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Speech inference is unusably slow unoptimised.
 [profile.dev.package.bunshn-dictate]
 opt-level = 3
