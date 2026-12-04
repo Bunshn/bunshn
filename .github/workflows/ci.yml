@@ -12,7 +12,7 @@ jobs:
     # shortcut: Windows only; add ubuntu once the workspace is known to build there.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
