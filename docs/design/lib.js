@@ -87,7 +87,7 @@ async function _fsMod() { return await import("node:fs") }
 const _fs = await _fsMod()
 function _findIconDir() {
   if (_iconDir) return _iconDir
-  const root = "C:/Users/user/.cargo/registry/src/"
+  const root = (process.env.CARGO_HOME || (process.env.USERPROFILE || process.env.HOME) + "/.cargo").replace(/\\/g, "/") + "/registry/src/"
   for (const d of _fs.readdirSync(root)) { const p = root + d + "/gpui-kit-assets-0.12.0/assets/icons/"; if (_fs.existsSync(p)) return (_iconDir = p) }
   throw new Error("gpui-kit-assets-0.12.0 icons not found")
 }

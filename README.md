@@ -59,3 +59,16 @@ Toolchain 1.100.1 (pinned). Windows: MSVC, VS C++ Build Tools, the Windows SDK a
 | [`docs/agent-tools.md`](docs/agent-tools.md) | MCP tools agents get, automations, guardrails |
 | [`docs/providers/`](docs/providers) | the verified protocol of each harness |
 | [`docs/thread-nesting-options.md`](docs/thread-nesting-options.md) | child threads design |
+| [`SECURITY.md`](SECURITY.md) | reporting vulnerabilities |
+
+## Licence
+
+Tern is licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
+option. Bundled fonts (Inter, JetBrains Mono) are under the SIL Open Font License
+(`crates/tern-desktop/assets/fonts/*-OFL.txt`); harness marks are from Lobe Icons (MIT,
+`crates/tern-desktop/assets/harness/NOTICE.txt`); `vendor/gpui-pre-windows` is Apache-2.0,
+patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
+weights (CC-BY-4.0) on first use.
+
+Unless you state otherwise, any contribution you submit for inclusion in Tern is dual licensed
+as above, without any additional terms or conditions.
