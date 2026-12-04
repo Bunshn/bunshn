@@ -1,6 +1,6 @@
 # Getting help
 
-Tern uses GitHub issues for everything: bugs, feature ideas and questions.
+Bunshn uses GitHub issues for everything: bugs, feature ideas and questions.
 
 - **Question or "how do I…?"** Open a [question](../../issues/new?template=question.yml).
 - **Something broken?** Open a [bug report](../../issues/new?template=bug.yml).

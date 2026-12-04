@@ -1,0 +1,1168 @@
+//! Git checkpoints: a shadow bare repository per project records the work tree before and after
+//! every turn, without touching the user's own `.git`.
+//!
+//! The shadow lives in `<data>/checkpoints/<project_id>.git`; every git call sets
+//! `GIT_DIR=<shadow>`, `GIT_WORK_TREE=<project>` and a private `GIT_INDEX_FILE`. If the project has
+//! its own repository, its object store is added as an alternate so snapshots share blobs.
+
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use bunshn_protocol::{
+    DiffLine, DiffLineKind, DiffScope, ErrorCode, Event, FileDiff, FileStatus, Hunk, ProtoError,
+    Response, ThreadId, ThreadStatus, TurnId,
+};
+
+use crate::store::{Store, lock};
+
+/// Upper bound for one git command (the first snapshot of a large tree is the slow one).
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Git output kept per command; the rest is discarded.
+const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+const MAX_FILE_LINES: usize = 2000;
+const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+const IDENT: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "Bunshn"),
+    ("GIT_AUTHOR_EMAIL", "bunshn@localhost"),
+    ("GIT_COMMITTER_NAME", "Bunshn"),
+    ("GIT_COMMITTER_EMAIL", "bunshn@localhost"),
+];
+
+/// A thread's snapshot target. The shadow repository is per project, but each thread has its own
+/// work tree (the project, or a git worktree of it) and so its own index file: sharing one index
+/// between work trees would make every snapshot rehash and rewrite the other tree's entries.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub project_id: String,
+    /// Names the private index (`bunshn-index-<thread>`).
+    pub thread_id: String,
+    /// The work tree: the project directory or the thread's worktree.
+    pub path: PathBuf,
+    /// The project directory, whose `.git/objects` is the shadow's alternate (a worktree's own
+    /// `.git` is a file and shares those objects).
+    pub project_path: PathBuf,
+}
+
+pub struct Checkpoints {
+    root: PathBuf,
+    /// One lock per project: the shadow index is shared by all operations on it.
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+pub(crate) struct Output {
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).trim().to_owned()
+    }
+}
+
+struct Repo {
+    git_dir: PathBuf,
+    work_tree: PathBuf,
+    index: PathBuf,
+}
+
+impl Repo {
+    fn git(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
+        run(self.cmd(args), stdin)
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.longpaths=true",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "gc.auto=0",
+        ])
+        .args(args)
+        .current_dir(&self.work_tree)
+        .env("GIT_DIR", &self.git_dir)
+        .env("GIT_WORK_TREE", &self.work_tree)
+        .env("GIT_INDEX_FILE", &self.index)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(IDENT);
+        cmd
+    }
+
+    /// Run git and require success; returns trimmed stdout.
+    fn ok(&self, args: &[&str]) -> Result<String> {
+        let out = self.git(args, None)?;
+        if !out.ok {
+            bail!("git {}: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out.text())
+    }
+
+    /// Stage the whole work tree into the private index and write it as a tree.
+    fn write_tree(&self) -> Result<String> {
+        // A file git cannot read (locked, permissions) must not sink the snapshot.
+        let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
+        if !add.ok {
+            eprintln!("checkpoint: git add: {}", add.stderr.trim());
+        }
+        self.ok(&["write-tree"])
+    }
+
+    fn commit(&self, tree: &str, message: &str) -> Result<String> {
+        let parent = self.git(&["rev-parse", "-q", "--verify", "refs/bunshn/head"], None)?;
+        let mut args = vec!["commit-tree", tree, "-m", message];
+        let parent_id = parent.text();
+        if parent.ok && !parent_id.is_empty() {
+            args.extend(["-p", &parent_id]);
+        }
+        let commit = self.ok(&args)?;
+        self.ok(&["update-ref", "refs/bunshn/head", &commit])?;
+        Ok(commit)
+    }
+}
+
+fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
+    run_with(cmd, stdin, GIT_TIMEOUT)
+}
+
+/// Spawn `cmd`, feed `stdin`, and collect its output, killing it after `timeout`.
+pub(crate) fn run_with(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd.spawn().with_context(|| format!("running {program}"))?;
+    let writer = stdin.map(|data| {
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        })
+    });
+    let mut out = child.stdout.take().expect("piped stdout");
+    let mut err = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut out).take(MAX_OUTPUT as u64).read_to_end(&mut buf);
+        // Keep draining so git never blocks on a full pipe.
+        let _ = std::io::copy(&mut out, &mut std::io::sink());
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut err, &mut std::io::sink());
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    match status {
+        Some(status) => Ok(Output {
+            ok: status.success(),
+            stdout,
+            stderr,
+        }),
+        None => Err(anyhow!("command timed out after {}s", timeout.as_secs())),
+    }
+}
+
+/// A project-relative path that stays inside the project and avoids `.git`.
+pub(crate) fn clean_path(path: &str) -> Result<String> {
+    let p = Path::new(path);
+    let mut parts = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => bail!("path must be relative to the project: {path}"),
+        }
+    }
+    if parts.is_empty() || parts[0].eq_ignore_ascii_case(".git") {
+        bail!("invalid path: {path}");
+    }
+    Ok(parts.join("/"))
+}
+
+fn proto(e: impl std::fmt::Display) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::Internal,
+        message: e.to_string(),
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::BadRequest,
+        message: msg.into(),
+    }
+}
+
+impl Checkpoints {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            root: data_dir.join("checkpoints"),
+            locks: Mutex::default(),
+        }
+    }
+
+    fn lock_for(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|p| p.into_inner());
+        locks.entry(project_id.to_owned()).or_default().clone()
+    }
+
+    /// The project's shadow repository, created on first use.
+    fn repo(&self, target: &Target) -> Result<Repo> {
+        let git_dir = self.root.join(format!("{}.git", target.project_id));
+        let repo = Repo {
+            index: git_dir.join(format!("bunshn-index-{}", target.thread_id)),
+            git_dir,
+            work_tree: target.path.clone(),
+        };
+        if !repo.git_dir.join("HEAD").exists() {
+            std::fs::create_dir_all(&self.root)?;
+            let mut cmd = Command::new("git");
+            cmd.args(["init", "--bare", "-q"]).arg(&repo.git_dir);
+            let out = run(cmd, None)?;
+            if !out.ok {
+                bail!("git init: {}", out.stderr.trim());
+            }
+        }
+        // `.git` without a slash also excludes a worktree's `.git` file.
+        let exclude = repo.git_dir.join("info").join("exclude");
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(".git\n") {
+            std::fs::create_dir_all(exclude.parent().expect("has parent"))?;
+            std::fs::write(&exclude, ".git\n")?;
+        }
+        let objects = target.project_path.join(".git").join("objects");
+        let alternates = repo.git_dir.join("objects").join("info").join("alternates");
+        if objects.is_dir() {
+            let line = format!("{}\n", objects.to_string_lossy().replace('\\', "/"));
+            if std::fs::read_to_string(&alternates).ok().as_deref() != Some(&line) {
+                std::fs::create_dir_all(alternates.parent().expect("has parent"))?;
+                std::fs::write(&alternates, line)?;
+            }
+        }
+        Ok(repo)
+    }
+
+    /// At most once a day per project: copy the objects borrowed from the user's repository into
+    /// the shadow one (after a rebase and the user's own gc, old checkpoints would lose blobs) and
+    /// pack loose objects and the per-turn refs. Slow on a big repository; run after a turn.
+    pub fn maintain(&self, target: &Target) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(repo) = self.repo(target) else { return };
+        let mark = repo.git_dir.join("bunshn-maintained");
+        let recent = std::fs::metadata(&mark)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DAY));
+        if recent {
+            return;
+        }
+        // Without `-l`, `repack` copies objects from the alternates in too.
+        for args in [&["repack", "-a", "-d", "-q"][..], &["pack-refs", "--all"]] {
+            match run_with(repo.cmd(args), None, Duration::from_secs(600)) {
+                Ok(out) if out.ok => {}
+                Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
+                Err(e) => return eprintln!("checkpoint: git {}: {e:#}", args[0]),
+            }
+        }
+        let _ = std::fs::write(&mark, b"");
+    }
+
+    /// Record the work tree as a commit under `refs/bunshn/<thread>/<turn>/<which>`.
+    pub fn snapshot(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        which: &str,
+    ) -> Result<String> {
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let repo = self.repo(target)?;
+        let tree = repo.write_tree()?;
+        let commit = repo.commit(
+            &tree,
+            &format!("bunshn {} {} {which}", thread_id.0, turn_id.0),
+        )?;
+        let reference = format!("refs/bunshn/{}/{}/{which}", thread_id.0, turn_id.0);
+        repo.ok(&["update-ref", &reference, &commit])?;
+        Ok(commit)
+    }
+
+    /// Structured diff between two snapshot commits.
+    pub fn diff(&self, target: &Target, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+        let repo = self.repo(target)?;
+        let names = repo.git(&["diff", "-M", "--name-status", "-z", from, to], None)?;
+        if !names.ok {
+            bail!("git diff: {}", names.stderr.trim());
+        }
+        let patch = repo.git(
+            &[
+                "diff",
+                "-M",
+                "-U3",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                from,
+                to,
+            ],
+            None,
+        )?;
+        if !patch.ok {
+            bail!("git diff: {}", patch.stderr.trim());
+        }
+        Ok(parse_diff(
+            &names.stdout,
+            &String::from_utf8_lossy(&patch.stdout),
+        ))
+    }
+
+    /// Restore `path` to its state in `commit`; delete it if it did not exist there.
+    pub fn revert_file(&self, target: &Target, commit: &str, path: &str) -> Result<()> {
+        let path = clean_path(path)?;
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let repo = self.repo(target)?;
+        let existed = repo
+            .git(&["cat-file", "-e", &format!("{commit}:{path}")], None)?
+            .ok;
+        if existed {
+            repo.ok(&["checkout", commit, "--", &path])?;
+        } else {
+            remove_file(&target.path, &path)?;
+        }
+        Ok(())
+    }
+
+    /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
+    /// changed: they are restored or deleted. Other files, changed by the user or by other
+    /// threads in the same checkout, and ignored files are not touched. The state being
+    /// discarded is kept under `refs/bunshn/<thread>/rewound-<ms>`.
+    pub fn rewind(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        commit: &str,
+        turns: &[(String, Option<String>)],
+    ) -> Result<()> {
+        let lock = self.lock_for(&target.project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let repo = self.repo(target)?;
+        let now_tree = repo.write_tree()?;
+        let saved = repo.commit(&now_tree, &format!("bunshn {} before rewind", thread_id.0))?;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        repo.ok(&[
+            "update-ref",
+            &format!("refs/bunshn/{}/rewound-{ms}", thread_id.0),
+            &saved,
+        ])?;
+        let name_status = |from: &str, to: &str| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let diff = repo.git(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "-z",
+                    "--no-renames",
+                    "--name-status",
+                    from,
+                    to,
+                ],
+                None,
+            )?;
+            if !diff.ok {
+                bail!("git diff-tree: {}", diff.stderr.trim());
+            }
+            let mut tokens = diff.stdout.split(|b| *b == 0).filter(|t| !t.is_empty());
+            let mut out = Vec::new();
+            while let (Some(status), Some(path)) = (tokens.next(), tokens.next()) {
+                out.push((status.to_vec(), path.to_vec()));
+            }
+            Ok(out)
+        };
+        let mut mine = std::collections::HashSet::new();
+        for (before, after) in turns {
+            let after = after.as_deref().unwrap_or(&now_tree);
+            mine.extend(name_status(before, after)?.into_iter().map(|(_, p)| p));
+        }
+        let (mut restore, mut delete) = (Vec::new(), Vec::new());
+        for (status, path) in name_status(&now_tree, commit)? {
+            if !mine.contains(&path) {
+                continue;
+            }
+            // The diff runs now -> target, so `D` means "exists now, not then".
+            if status.starts_with(b"D") {
+                delete.push(path);
+            } else {
+                restore.push(path);
+            }
+        }
+        // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
+        if !restore.is_empty() {
+            let mut stdin = Vec::new();
+            for p in &restore {
+                stdin.extend_from_slice(p);
+                stdin.push(0);
+            }
+            let out = repo.git(
+                &[
+                    "checkout",
+                    commit,
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                Some(&stdin),
+            )?;
+            if !out.ok {
+                bail!("git checkout: {}", out.stderr.trim());
+            }
+        }
+        for path in &delete {
+            remove_file(&target.path, &String::from_utf8_lossy(path))?;
+        }
+        Ok(())
+    }
+}
+
+/// Delete a project file and any directories it leaves empty (never the project root).
+fn remove_file(root: &Path, rel: &str) -> Result<()> {
+    let full = root.join(rel);
+    match std::fs::remove_file(&full) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("deleting {rel}")),
+    }
+    let mut dir = full.parent();
+    while let Some(d) = dir {
+        if d == root || std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+    Ok(())
+}
+
+/// Combine `git diff --name-status -z` with the unified patch of the same range (same order).
+fn parse_diff(name_status: &[u8], patch: &str) -> Vec<FileDiff> {
+    let mut files = Vec::new();
+    let mut tokens = name_status
+        .split(|b| *b == 0)
+        .filter(|t| !t.is_empty())
+        .map(|t| String::from_utf8_lossy(t).into_owned());
+    while let Some(status) = tokens.next() {
+        let (status, old_path, path) = match status.as_bytes()[0] {
+            b'R' | b'C' => {
+                let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
+                    break;
+                };
+                (FileStatus::Renamed, Some(old), new)
+            }
+            c => {
+                let Some(path) = tokens.next() else { break };
+                let status = match c {
+                    b'A' => FileStatus::Added,
+                    b'D' => FileStatus::Deleted,
+                    _ => FileStatus::Modified,
+                };
+                (status, None, path)
+            }
+        };
+        files.push(FileDiff {
+            path,
+            old_path,
+            status,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            truncated: false,
+            hunks: Vec::new(),
+        });
+    }
+
+    let sections = split_sections(patch);
+    if sections.len() != files.len() {
+        eprintln!(
+            "checkpoint: {} files but {} patch sections; dropping hunks",
+            files.len(),
+            sections.len()
+        );
+        return files;
+    }
+    let mut budget = MAX_TOTAL_BYTES;
+    for (file, section) in files.iter_mut().zip(sections) {
+        fill_file(file, section, &mut budget);
+    }
+    files
+}
+
+/// The patch split at its `diff --git` lines (a content line always starts with ` `, `+`, `-`).
+fn split_sections(patch: &str) -> Vec<Vec<&str>> {
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in patch.split('\n') {
+        if line.starts_with("diff --git ") {
+            sections.push(Vec::new());
+        } else if let Some(s) = sections.last_mut() {
+            s.push(line);
+        }
+    }
+    sections
+}
+
+fn fill_file(file: &mut FileDiff, lines: Vec<&str>, budget: &mut usize) {
+    let mut kept = 0;
+    let (mut old_no, mut new_no) = (0u32, 0u32);
+    let mut in_hunk = false;
+    for raw in lines {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            let (old_start, new_start) = parse_hunk_header(rest);
+            (old_no, new_no) = (old_start, new_start);
+            in_hunk = true;
+            if !file.truncated {
+                file.hunks.push(Hunk {
+                    header: line.to_owned(),
+                    old_start,
+                    new_start,
+                    lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if !in_hunk {
+            if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+                file.binary = true;
+            }
+            continue;
+        }
+        let (kind, text) = match line.as_bytes().first() {
+            Some(b'+') => (DiffLineKind::Add, &line[1..]),
+            Some(b'-') => (DiffLineKind::Del, &line[1..]),
+            Some(b' ') => (DiffLineKind::Context, &line[1..]),
+            // "\ No newline at end of file" and the empty tail after the last newline.
+            _ => continue,
+        };
+        let (old_line, new_line) = match kind {
+            DiffLineKind::Add => (None, Some(new_no)),
+            DiffLineKind::Del => (Some(old_no), None),
+            DiffLineKind::Context => (Some(old_no), Some(new_no)),
+        };
+        match kind {
+            DiffLineKind::Add => {
+                file.additions += 1;
+                new_no += 1;
+            }
+            DiffLineKind::Del => {
+                file.deletions += 1;
+                old_no += 1;
+            }
+            DiffLineKind::Context => {
+                old_no += 1;
+                new_no += 1;
+            }
+        }
+        if file.truncated {
+            continue;
+        }
+        let cost = text.len() + 32;
+        if kept >= MAX_FILE_LINES || cost > *budget {
+            file.truncated = true;
+            continue;
+        }
+        *budget -= cost;
+        kept += 1;
+        if let Some(h) = file.hunks.last_mut() {
+            h.lines.push(DiffLine {
+                kind,
+                old_line,
+                new_line,
+                text: text.to_owned(),
+            });
+        }
+    }
+    // Drop a trailing hunk emptied by truncation.
+    while file.hunks.last().is_some_and(|h| h.lines.is_empty()) && file.truncated {
+        file.hunks.pop();
+    }
+}
+
+/// `-a[,b] +c[,d] @@ ...` to (a, c); a missing count is irrelevant here.
+fn parse_hunk_header(rest: &str) -> (u32, u32) {
+    let num = |s: &str| {
+        s.trim_start_matches(['-', '+'])
+            .split(',')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let mut parts = rest.split(' ');
+    let old = parts.next().map_or(0, num);
+    let new = parts.next().map_or(0, num);
+    (old, new)
+}
+
+// ---- store-facing operations (run on a blocking thread) ----
+
+/// Resolve a project's snapshot target and the commits bounding `scope`.
+pub struct Range {
+    pub target: Target,
+    pub from: String,
+    pub to: String,
+}
+
+fn range(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+) -> Result<Range, ProtoError> {
+    lock(store).range(thread_id, scope)
+}
+
+pub fn get_diff(
+    store: &Mutex<Store>,
+    cp: &Checkpoints,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+) -> Result<Response, ProtoError> {
+    let r = range(store, thread_id, scope)?;
+    Ok(Response::Diff(
+        cp.diff(&r.target, &r.from, &r.to).map_err(proto)?,
+    ))
+}
+
+pub fn revert_file(
+    store: &Mutex<Store>,
+    cp: &Checkpoints,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+    path: &str,
+) -> Result<Response, ProtoError> {
+    let r = range(store, thread_id, scope)?;
+    let clean = clean_path(path).map_err(|e| bad(e.to_string()))?;
+    // Not under a running agent, which could be editing the same file.
+    lock(store).hold(thread_id)?;
+    let reverted = cp.revert_file(&r.target, &r.from, &clean).map_err(proto);
+    lock(store).release(thread_id);
+    reverted?;
+    lock(store).emit(
+        thread_id,
+        None,
+        vec![Event::FilesReverted {
+            thread_id: thread_id.clone(),
+            paths: vec![clean],
+        }],
+    )?;
+    Ok(Response::Ok)
+}
+
+pub fn rewind(
+    store: &Mutex<Store>,
+    cp: &Checkpoints,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+) -> Result<Response, ProtoError> {
+    let (target, commit, turns) = {
+        let mut s = lock(store);
+        let found = s.rewind_target(thread_id, turn_id)?;
+        s.hold(thread_id)?;
+        found
+    };
+    let res = cp
+        .rewind(&target, thread_id, &commit, &turns)
+        .map_err(proto)
+        .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
+    lock(store).release(thread_id);
+    res.map(|()| Response::Ok)
+}
+
+/// Persist provider events for a thread. A `TurnCompleted` among them is held back until the
+/// turn's after-snapshot is taken (off the caller's thread), so the thread stays Working until
+/// the checkpoint exists, and `TurnCheckpointed` follows it in the log.
+pub fn emit(
+    store: &Arc<Mutex<Store>>,
+    thread_id: &ThreadId,
+    status: Option<ThreadStatus>,
+    mut events: Vec<Event>,
+) -> Result<(), ProtoError> {
+    let Some(at) = events
+        .iter()
+        .position(|e| matches!(e, Event::TurnCompleted { .. }))
+    else {
+        return lock(store).emit(thread_id, status, events);
+    };
+    let tail = events.split_off(at);
+    if !events.is_empty() {
+        lock(store).emit(thread_id, None, events)?;
+    }
+    let (store, thread_id) = (store.clone(), thread_id.clone());
+    std::thread::spawn(move || finish_turn(&store, &thread_id, status, tail));
+    Ok(())
+}
+
+fn finish_turn(
+    store: &Arc<Mutex<Store>>,
+    thread_id: &ThreadId,
+    status: Option<ThreadStatus>,
+    tail: Vec<Event>,
+) {
+    let Some(Event::TurnCompleted {
+        turn_id, ok, usage, ..
+    }) = tail.first().cloned()
+    else {
+        return;
+    };
+    let (cp, target, before) = {
+        let s = lock(store);
+        let info = s
+            .ctx(thread_id)
+            .ok()
+            .map(|c| c.target())
+            .zip(s.turn_before(&turn_id));
+        match info {
+            Some((target, before)) => (Some(s.checkpoints()), Some(target), before),
+            None => (None, None, None),
+        }
+    };
+    let mut after = None;
+    let mut stats = (0, 0, 0);
+    if let (Some(cp), Some(target), Some(before)) = (&cp, &target, &before) {
+        match cp.snapshot(target, thread_id, &turn_id, "after") {
+            Ok(commit) => {
+                match cp.diff(target, before, &commit) {
+                    Ok(files) => {
+                        stats = (
+                            files.len() as u32,
+                            files.iter().map(|f| f.additions).sum(),
+                            files.iter().map(|f| f.deletions).sum(),
+                        );
+                    }
+                    Err(e) => eprintln!("checkpoint: summarising turn: {e:#}"),
+                }
+                after = Some(commit);
+            }
+            Err(e) => eprintln!("checkpoint: after snapshot failed: {e:#}"),
+        }
+    }
+    let mut s = lock(store);
+    if let Err(e) = s.finish_turn(
+        thread_id,
+        &turn_id,
+        ok,
+        after.as_deref(),
+        stats,
+        usage.as_ref(),
+        status,
+        tail,
+    ) {
+        eprintln!("checkpoint: recording turn: {}", e.message);
+    }
+    s.report_to_parent(thread_id, ok);
+    drop(s);
+    crate::workspace::refresh_quiet(store, thread_id);
+    if let (Some(cp), Some(target)) = (&cp, &target) {
+        cp.maintain(target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bunshn-cp-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn snap(cp: &Checkpoints, t: &Target, which: &str) -> String {
+        cp.snapshot(t, &ThreadId("th".into()), &TurnId(which.into()), which)
+            .unwrap()
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_paths() {
+        assert!(clean_path("a/b.txt").is_ok());
+        for p in ["", "../x", "/abs", ".git/config", "a/../../b", "C:/x"] {
+            assert!(clean_path(p).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn diff_covers_add_modify_delete_rename_binary() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        write(&proj, "mod.txt", "one\ntwo\nthree\n");
+        write(&proj, "del.txt", "gone\n");
+        write(&proj, "old name.txt", "same\ncontent\nhere\nfor\nrename\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, "mod.txt", "one\nTWO\nthree\nfour\n");
+        write(&proj, "new/add.txt", "fresh\n");
+        std::fs::remove_file(proj.join("del.txt")).unwrap();
+        std::fs::rename(proj.join("old name.txt"), proj.join("new name.txt")).unwrap();
+        std::fs::write(proj.join("img.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
+        let b = snap(&cp, &t, "b");
+
+        let files = cp.diff(&t, &a, &b).unwrap();
+        let by = |p: &str| files.iter().find(|f| f.path == p).unwrap();
+        assert_eq!(files.len(), 5, "{files:#?}");
+        let m = by("mod.txt");
+        assert_eq!(
+            (m.status, m.additions, m.deletions),
+            (FileStatus::Modified, 2, 1)
+        );
+        let h = &m.hunks[0];
+        assert_eq!((h.old_start, h.new_start), (1, 1));
+        let kinds: Vec<_> = h
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.old_line, l.new_line))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (DiffLineKind::Context, Some(1), Some(1)),
+                (DiffLineKind::Del, Some(2), None),
+                (DiffLineKind::Add, None, Some(2)),
+                (DiffLineKind::Context, Some(3), Some(3)),
+                (DiffLineKind::Add, None, Some(4)),
+            ]
+        );
+        assert_eq!(by("new/add.txt").status, FileStatus::Added);
+        assert_eq!(by("del.txt").status, FileStatus::Deleted);
+        let r = by("new name.txt");
+        assert_eq!(r.status, FileStatus::Renamed);
+        assert_eq!(r.old_path.as_deref(), Some("old name.txt"));
+        let bin = by("img.bin");
+        assert!(bin.binary && bin.hunks.is_empty());
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=u", "-c", "user.email=u@x"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                if e.path().is_dir() {
+                    count_files(&e.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn maintenance_keeps_checkpoints_readable_without_the_users_objects() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        git(&proj, &["init", "-q"]);
+        write(&proj, "a.txt", "tracked\n");
+        git(&proj, &["add", "."]);
+        git(&proj, &["commit", "-qm", "init"]);
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        let a = snap(&cp, &t, "a");
+        cp.maintain(&t);
+        assert!(data.join("checkpoints/p.git/bunshn-maintained").exists());
+        // The user's objects go (as after a rebase and gc): the checkpoint still reads.
+        std::fs::remove_dir_all(proj.join(".git")).unwrap();
+        let shadow = data.join("checkpoints/p.git");
+        let out = Command::new("git")
+            .args(["cat-file", "-p", &format!("{a}:a.txt")])
+            .env("GIT_DIR", &shadow)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "tracked\n");
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
+    #[test]
+    fn user_repo_is_untouched_and_blobs_are_shared() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        git(&proj, &["init", "-q"]);
+        write(
+            &proj, "a.txt", "tracked
+",
+        );
+        git(&proj, &["add", "."]);
+        git(&proj, &["commit", "-qm", "init"]);
+        write(
+            &proj,
+            ".gitignore",
+            "ignored.log
+",
+        );
+        write(
+            &proj,
+            "staged.txt",
+            "staged
+",
+        );
+        git(&proj, &["add", "staged.txt"]);
+        let state = |p: &Path| {
+            (
+                git(p, &["rev-parse", "HEAD"]),
+                git(p, &["for-each-ref"]),
+                git(p, &["status", "--porcelain"]),
+                std::fs::read(p.join(".git/index")).unwrap(),
+                count_files(&p.join(".git/objects")),
+                std::fs::read_to_string(p.join(".git/HEAD")).unwrap(),
+            )
+        };
+        let before = state(&proj);
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        let a = snap(&cp, &t, "a");
+        write(
+            &proj, "a.txt", "changed
+",
+        );
+        write(
+            &proj,
+            "ignored.log",
+            "noise
+",
+        );
+        let b = snap(&cp, &t, "b");
+        assert_eq!(state(&proj).0, before.0);
+        let files = cp.diff(&t, &a, &b).unwrap();
+        assert_eq!(files.len(), 1, "{files:#?}");
+        assert_eq!(files[0].path, "a.txt");
+        cp.rewind(
+            &t,
+            &ThreadId("th".into()),
+            &a,
+            &[(a.clone(), Some(b.clone()))],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("a.txt")).unwrap(),
+            "tracked
+"
+        );
+        assert!(proj.join("ignored.log").exists());
+        let after = state(&proj);
+        // The work-tree edit shows in status; HEAD, refs, index, objects, HEAD file do not change.
+        assert_eq!(
+            (&before.0, &before.1, &before.3, before.4, &before.5),
+            (&after.0, &after.1, &after.3, after.4, &after.5)
+        );
+        assert_eq!(before.2, after.2);
+        let alt = std::fs::read_to_string(data.join("checkpoints/p.git/objects/info/alternates"))
+            .unwrap();
+        assert!(alt.contains(".git/objects"));
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
+    #[test]
+    fn revert_and_rewind_restore_files() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        let th = ThreadId("th".into());
+        write(
+            &proj,
+            ".gitignore",
+            "*.log
+",
+        );
+        write(
+            &proj, "keep.txt", "v1
+",
+        );
+        write(
+            &proj, "gone.txt", "bye
+",
+        );
+        let a = snap(&cp, &t, "a");
+        write(
+            &proj, "keep.txt", "v2
+",
+        );
+        write(
+            &proj,
+            "deep/er/new.txt",
+            "new
+",
+        );
+        write(
+            &proj, "run.log", "ignored
+",
+        );
+        std::fs::remove_file(proj.join("gone.txt")).unwrap();
+        let b = snap(&cp, &t, "b");
+        write(
+            &proj, "keep.txt", "v3
+",
+        );
+        let c = snap(&cp, &t, "c");
+
+        cp.revert_file(&t, &a, "keep.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
+            "v1
+"
+        );
+        cp.revert_file(&t, &a, "deep/er/new.txt").unwrap();
+        assert!(!proj.join("deep").exists());
+        cp.revert_file(&t, &a, "gone.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("gone.txt")).unwrap(),
+            "bye
+"
+        );
+        assert!(cp.revert_file(&t, &a, "../evil").is_err());
+
+        write(
+            &proj, "keep.txt", "v9
+",
+        );
+        write(
+            &proj,
+            "x/added.txt",
+            "x
+",
+        );
+        std::fs::remove_file(proj.join("gone.txt")).unwrap();
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b.clone())), (b, Some(c))])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
+            "v1
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("gone.txt")).unwrap(),
+            "bye
+"
+        );
+        // Not changed by the thread's turns (the user's or another thread's): kept.
+        assert!(proj.join("x/added.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(proj.join("run.log")).unwrap(),
+            "ignored
+"
+        );
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
+    #[test]
+    fn long_diffs_are_truncated() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        let a = snap(&cp, &t, "a");
+        let big: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        write(&proj, "big.txt", &big);
+        let b = snap(&cp, &t, "b");
+        let files = cp.diff(&t, &a, &b).unwrap();
+        let f = &files[0];
+        assert!(f.truncated);
+        assert_eq!(f.additions, 5000);
+        assert_eq!(
+            f.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
+            MAX_FILE_LINES
+        );
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+}

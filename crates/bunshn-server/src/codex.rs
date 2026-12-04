@@ -1,0 +1,987 @@
+//! Codex through `codex app-server` (JSON-RPC over stdio; verified protocol in
+//! docs/providers/codex.md). Unlike the other harnesses, one app-server process serves every
+//! Codex thread: model, sandbox and approval policy are set per turn, so nothing forces a
+//! restart, and one process keeps memory low. Codex threads are opened (`thread/start` or
+//! `thread/resume`) in the process on their first turn and stay loaded until it exits.
+
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use bunshn_protocol::{
+    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, ModelInfo, PermissionMode,
+    PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+};
+use serde_json::{Value, json};
+use tokio::process::Command;
+
+use crate::{
+    acp::{AcpProcess, Incoming},
+    acp_adapter::{INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_bin, truncate},
+    provider::ProviderAdapter,
+    store::{Store, ThreadCtx, lock},
+};
+
+/// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
+pub fn resolve(bin: Option<OsString>) -> OsString {
+    bin.unwrap_or_else(|| {
+        let names: &[&str] = if cfg!(windows) {
+            &["codex.exe", "codex.cmd", "codex.bat"]
+        } else {
+            &["codex"]
+        };
+        resolve_bin("BUNSHN_CODEX_BIN", names)
+    })
+}
+
+/// `(approvalPolicy, sandbox mode, sandboxPolicy type)` for a Bunshn permission mode.
+fn policy(m: PermissionMode) -> (&'static str, &'static str, &'static str) {
+    match m {
+        PermissionMode::Default => ("untrusted", "read-only", "readOnly"),
+        PermissionMode::AcceptEdits => ("untrusted", "workspace-write", "workspaceWrite"),
+        PermissionMode::Plan => ("never", "read-only", "readOnly"),
+        PermissionMode::BypassPermissions => ("never", "danger-full-access", "dangerFullAccess"),
+    }
+}
+
+struct Proc {
+    rpc: Arc<AcpProcess>,
+    generation: u64,
+    /// Codex threads opened in this process.
+    loaded: Mutex<HashSet<String>>,
+}
+
+struct Tool {
+    finished: bool,
+    /// Card summary and input, reused by a file change's approval.
+    summary: String,
+    input: String,
+}
+
+#[derive(Default)]
+struct Run {
+    /// A turn was accepted but the process or Codex thread is still being set up.
+    starting: bool,
+    interrupt_requested: bool,
+    /// Generation of the process running the current turn.
+    generation: u64,
+    codex_thread: Option<String>,
+    turn: Option<TurnId>,
+    codex_turn: Option<String>,
+    interrupting: bool,
+    /// The assistant message being streamed: `(item id, text so far)`.
+    msg: Option<(String, String)>,
+    tools: HashMap<String, Tool>,
+    /// Open approvals and the JSON-RPC id of the request to answer.
+    pending: HashMap<ApprovalId, Value>,
+    usage: Option<Usage>,
+    error: Option<String>,
+}
+
+struct Inner {
+    store: Arc<Mutex<Store>>,
+    bin: OsString,
+    proc: tokio::sync::Mutex<Option<Arc<Proc>>>,
+    next_generation: AtomicU64,
+    runs: Mutex<HashMap<ThreadId, Run>>,
+    /// Codex thread id -> Bunshn thread.
+    by_codex: Mutex<HashMap<String, ThreadId>>,
+    approvals: Mutex<HashMap<ApprovalId, ThreadId>>,
+}
+
+#[derive(Clone)]
+pub struct CodexAdapter(Arc<Inner>);
+
+fn bad(msg: impl Into<String>) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::BadRequest,
+        message: msg.into(),
+    }
+}
+
+fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl CodexAdapter {
+    pub fn new(store: Arc<Mutex<Store>>, bin: OsString) -> Self {
+        Self(Arc::new(Inner {
+            store,
+            bin,
+            proc: tokio::sync::Mutex::default(),
+            next_generation: 1.into(),
+            runs: Mutex::default(),
+            by_codex: Mutex::default(),
+            approvals: Mutex::default(),
+        }))
+    }
+
+    fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
+        if events.is_empty() && status.is_none() {
+            return;
+        }
+        if let Err(e) = crate::checkpoint::emit(&self.0.store, thread_id, status, events) {
+            eprintln!("codex: failed to record events: {}", e.message);
+        }
+    }
+
+    fn run<R>(&self, id: &ThreadId, f: impl FnOnce(&mut Run) -> R) -> R {
+        f(lock_map(&self.0.runs).entry(id.clone()).or_default())
+    }
+
+    /// The running app-server, started (and initialised) if there is none.
+    async fn ensure_proc(&self) -> anyhow::Result<Arc<Proc>> {
+        let mut slot = self.0.proc.lock().await;
+        if let Some(p) = slot.as_ref().filter(|p| !p.rpc.is_closed()) {
+            return Ok(p.clone());
+        }
+        let generation = self.0.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut cmd = Command::new(&self.0.bin);
+        cmd.arg("app-server");
+        let (this, cell) = (self.clone(), Arc::new(OnceLock::<Arc<AcpProcess>>::new()));
+        let c = cell.clone();
+        let rpc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&c, generation, inc))?;
+        let _ = cell.set(rpc.clone());
+        let init = rpc.request(
+            "initialize",
+            json!({"clientInfo": {"name": "bunshn", "title": "Bunshn", "version": env!("CARGO_PKG_VERSION")}}),
+        );
+        if let Err(e) = init.await {
+            // Its reader holds the process (through `cell`): kill it, or it runs on untracked.
+            rpc.kill();
+            anyhow::bail!("initialize: {e}");
+        }
+        rpc.notify("initialized", Value::Null);
+        let p = Arc::new(Proc {
+            rpc,
+            generation,
+            loaded: Mutex::default(),
+        });
+        *slot = Some(p.clone());
+        Ok(p)
+    }
+
+    /// The models the account may use (`model/list`, hidden ones left out).
+    pub async fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        let proc = self.ensure_proc().await?;
+        let res = proc
+            .rpc
+            .request("model/list", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
+        Ok(parse_model_list(&res))
+    }
+
+    /// Enabled skills for `cwd` with their `SKILL.md` paths (`skills/list`).
+    pub async fn list_skills(
+        &self,
+        cwd: &str,
+    ) -> anyhow::Result<Vec<(bunshn_protocol::CommandInfo, String)>> {
+        let proc = self.ensure_proc().await?;
+        let res = proc
+            .rpc
+            .request("skills/list", json!({"cwds": [cwd]}))
+            .await
+            .map_err(|e| anyhow::anyhow!("skills/list: {e}"))?;
+        Ok(crate::commands::parse_codex(&res))
+    }
+
+    /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.
+    pub async fn default_model(&self) -> anyhow::Result<crate::defaults::Default> {
+        let proc = self.ensure_proc().await?;
+        let config = proc
+            .rpc
+            .request("config/read", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("config/read: {e}"))?;
+        let list = proc
+            .rpc
+            .request("model/list", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
+        Ok(crate::defaults::parse_codex(&config, &list))
+    }
+
+    /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
+    async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
+        let (approval, sandbox, _) = policy(ctx.thread.permission_mode);
+        let mut p = json!({
+            "cwd": ctx.cwd,
+            "approvalPolicy": approval,
+            "approvalsReviewer": "user",
+            "sandbox": sandbox,
+        });
+        if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
+            p["config"] = spec.codex_config();
+        }
+        if let Some(m) = &ctx.thread.model {
+            p["model"] = json!(m);
+        }
+        if let Some(id) = &ctx.session_id {
+            if lock_map(&proc.loaded).contains(id) {
+                return Ok(id.clone());
+            }
+            let mut r = p.clone();
+            r["threadId"] = json!(id);
+            r["excludeTurns"] = json!(true);
+            match proc.rpc.request("thread/resume", r).await {
+                Ok(_) => {
+                    lock_map(&proc.loaded).insert(id.clone());
+                    return Ok(id.clone());
+                }
+                Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
+                // Codex no longer has the thread: start over.
+                Err(e) => eprintln!("codex: resume {id} failed ({e}); starting a new thread"),
+            }
+        }
+        let res = proc
+            .rpc
+            .request("thread/start", p)
+            .await
+            .map_err(|e| anyhow::anyhow!("thread/start: {e}"))?;
+        let id = res["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))?
+            .to_owned();
+        lock_map(&proc.loaded).insert(id.clone());
+        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &id) {
+            eprintln!("codex: failed to store thread id: {e}");
+        }
+        Ok(id)
+    }
+
+    async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
+        let thread_id = ctx.thread.id.clone();
+        let opened = async {
+            let proc = self.ensure_proc().await?;
+            let id = self.open_thread(&proc, &ctx).await?;
+            anyhow::Ok((proc, id))
+        }
+        .await;
+        let (proc, codex_thread) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                self.run(&thread_id, |r| {
+                    r.starting = false;
+                    r.interrupt_requested = false;
+                });
+                self.fail_turn(&thread_id, turn_id, format!("failed to start codex: {e}"));
+                return;
+            }
+        };
+        lock_map(&self.0.by_codex).insert(codex_thread.clone(), thread_id.clone());
+        let interrupted = self.run(&thread_id, |r| {
+            r.starting = false;
+            r.generation = proc.generation;
+            r.codex_thread = Some(codex_thread.clone());
+            r.turn = Some(turn_id.clone());
+            r.codex_turn = None;
+            r.usage = None;
+            r.error = None;
+            r.interrupting = std::mem::take(&mut r.interrupt_requested);
+            r.interrupting
+        });
+        if interrupted {
+            self.finish(&thread_id, "interrupted", None);
+            return;
+        }
+
+        let (approval, _, sandbox) = policy(ctx.thread.permission_mode);
+        let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
+        // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
+        let named = crate::commands::mentions(&text, '$');
+        if !named.is_empty() {
+            let skills = self.list_skills(&ctx.cwd).await.unwrap_or_default();
+            for (_, _, name) in named {
+                if let Some((c, path)) = skills.iter().find(|(c, _)| c.name == name) {
+                    input.push(json!({"type": "skill", "name": c.name, "path": path}));
+                }
+            }
+        }
+        let mut p = json!({
+            "threadId": codex_thread,
+            "input": input,
+            "cwd": ctx.cwd,
+            "approvalPolicy": approval,
+            "approvalsReviewer": "user",
+            "sandboxPolicy": {"type": sandbox},
+        });
+        if let Some(m) = &ctx.thread.model {
+            p["model"] = json!(m);
+        }
+        if let Some(e) = ctx.thread.effort {
+            p["effort"] = json!(crate::polish::effort_word(
+                bunshn_protocol::Provider::Codex,
+                e
+            ));
+        }
+        match proc.rpc.request("turn/start", p).await {
+            Ok(res) => {
+                let id = res["turn"]["id"].as_str().map(str::to_owned);
+                // An interrupt that came in before Codex named the turn is sent now.
+                let late = self.run(&thread_id, |r| {
+                    if r.turn.as_ref() != Some(&turn_id) {
+                        return false;
+                    }
+                    r.codex_turn = id.clone();
+                    r.interrupting
+                });
+                if late && let Some(id) = id {
+                    self.send_interrupt(&proc, &codex_thread, &id);
+                }
+            }
+            // Process exits are reported by `on_exit`.
+            Err(e) if e.code == -1 => {}
+            Err(e) => self.finish(&thread_id, "failed", Some(e.message)),
+        }
+    }
+
+    fn send_interrupt(&self, proc: &Arc<Proc>, thread: &str, turn: &str) {
+        let (rpc, p) = (
+            proc.rpc.clone(),
+            json!({"threadId": thread, "turnId": turn}),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = rpc.request("turn/interrupt", p).await {
+                eprintln!("codex: turn/interrupt failed: {e}");
+            }
+        });
+    }
+
+    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
+        self.emit(
+            thread_id,
+            Some(ThreadStatus::Idle),
+            vec![Event::TurnCompleted {
+                thread_id: thread_id.clone(),
+                turn_id,
+                ok: false,
+                error: Some(error),
+                usage: None,
+            }],
+        );
+    }
+
+    fn deny_all_pending(&self, r: &mut Run, thread_id: &ThreadId) -> Vec<Event> {
+        let mut approvals = lock_map(&self.0.approvals);
+        r.pending
+            .drain()
+            .map(|(id, _)| {
+                approvals.remove(&id);
+                Event::ApprovalResolved {
+                    approval_id: id,
+                    decision: ApprovalDecision::Deny,
+                    thread_id: thread_id.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// End the thread's current turn. `status` is Codex's turn status.
+    fn finish(&self, thread_id: &ThreadId, status: &str, error: Option<String>) {
+        let mut runs = lock_map(&self.0.runs);
+        let Some(r) = runs.get_mut(thread_id) else {
+            return;
+        };
+        let Some(turn_id) = r.turn.take() else {
+            return;
+        };
+        r.codex_turn = None;
+        let interrupting = std::mem::take(&mut r.interrupting);
+        let mut events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
+        // Tools cut off by an interrupt never complete.
+        for (call_id, t) in r.tools.drain() {
+            if !t.finished {
+                events.push(Event::ToolCallFinished {
+                    thread_id: thread_id.clone(),
+                    call_id,
+                    ok: false,
+                    output_excerpt: String::new(),
+                });
+            }
+        }
+        events.extend(self.deny_all_pending(r, thread_id));
+        let (ok, error) = match status {
+            "completed" => (true, None),
+            "interrupted" if interrupting => (false, Some("interrupted".to_owned())),
+            other => (
+                false,
+                Some(
+                    error
+                        .or_else(|| r.error.take())
+                        .unwrap_or_else(|| other.to_owned()),
+                ),
+            ),
+        };
+        events.push(Event::TurnCompleted {
+            thread_id: thread_id.clone(),
+            turn_id,
+            ok,
+            error,
+            usage: r.usage.take(),
+        });
+        drop(runs);
+        self.emit(thread_id, Some(ThreadStatus::Idle), events);
+    }
+
+    /// The app-server exited: every turn it was running fails, and the next turn starts a
+    /// new process (which resumes the Codex threads).
+    fn on_exit(&self, generation: u64, rpc_tail: String) {
+        let threads: Vec<ThreadId> = lock_map(&self.0.runs)
+            .iter()
+            .filter(|(_, r)| r.generation == generation && r.turn.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let tail = rpc_tail.trim();
+        let msg = if tail.is_empty() {
+            "codex exited".to_owned()
+        } else {
+            format!("codex exited: {tail}")
+        };
+        for t in threads {
+            self.finish(&t, "failed", Some(msg.clone()));
+        }
+    }
+
+    fn thread_of(&self, params: &Value) -> Option<ThreadId> {
+        let codex = params["threadId"].as_str()?;
+        lock_map(&self.0.by_codex).get(codex).cloned()
+    }
+
+    fn handle_incoming(&self, rpc: &OnceLock<Arc<AcpProcess>>, generation: u64, inc: Incoming) {
+        match inc {
+            Incoming::Closed => {
+                let tail = rpc.get().map(|r| r.stderr_tail()).unwrap_or_default();
+                self.on_exit(generation, tail);
+            }
+            Incoming::Notification { method, params } => {
+                if let Some(t) = self.thread_of(&params) {
+                    self.handle_notification(&t, &method, &params);
+                }
+            }
+            Incoming::Request { id, method, params } => {
+                let thread = self.thread_of(&params);
+                match (method.as_str(), thread) {
+                    (
+                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+                        Some(t),
+                    ) => self.handle_approval(&t, id, &method, &params),
+                    _ => {
+                        if let Some(r) = rpc.get() {
+                            r.respond_error(&id, -32601, "method not supported by client");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_notification(&self, thread_id: &ThreadId, method: &str, p: &Value) {
+        if method == "turn/completed" {
+            let turn = &p["turn"];
+            let matches = self.run(thread_id, |r| {
+                r.turn.is_some()
+                    && r.codex_turn
+                        .as_deref()
+                        .is_none_or(|t| Some(t) == turn["id"].as_str())
+            });
+            if matches {
+                let error = turn["error"]["message"].as_str().map(str::to_owned);
+                self.finish(
+                    thread_id,
+                    turn["status"].as_str().unwrap_or("completed"),
+                    error,
+                );
+            }
+            return;
+        }
+        let mut runs = lock_map(&self.0.runs);
+        let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
+            return;
+        };
+        let mut events = Vec::new();
+        let mut delta = None;
+        match method {
+            "item/agentMessage/delta" => {
+                let (id, text) = (
+                    p["itemId"].as_str().unwrap_or_default(),
+                    p["delta"].as_str().unwrap_or_default(),
+                );
+                if r.msg.as_ref().is_some_and(|(cur, _)| cur != id) {
+                    events.extend(flush_msg(r, thread_id));
+                }
+                if !text.is_empty() {
+                    r.msg
+                        .get_or_insert_with(|| (id.to_owned(), String::new()))
+                        .1
+                        .push_str(text);
+                    delta = Some(EphemeralEvent::TextDelta {
+                        thread_id: thread_id.clone(),
+                        message_id: id.to_owned(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            "item/started" => {
+                let item = &p["item"];
+                if let Some(t) = describe(item) {
+                    events.extend(flush_msg(r, thread_id));
+                    let call_id = item["id"].as_str().unwrap_or_default().to_owned();
+                    r.tools.insert(
+                        call_id.clone(),
+                        Tool {
+                            finished: false,
+                            summary: t.summary.clone(),
+                            input: t.input.clone(),
+                        },
+                    );
+                    events.push(Event::ToolCallStarted {
+                        thread_id: thread_id.clone(),
+                        call_id,
+                        name: t.name,
+                        input_summary: t.summary,
+                        input_json: t.input,
+                    });
+                }
+            }
+            "item/completed" => {
+                let item = &p["item"];
+                let id = item["id"].as_str().unwrap_or_default();
+                if item["type"] == "agentMessage" {
+                    // The completed item carries the whole text.
+                    let streamed = r.msg.take_if(|(cur, _)| cur == id);
+                    let text = item["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or(streamed.map(|(_, t)| t))
+                        .unwrap_or_default();
+                    events.extend(flush_msg(r, thread_id));
+                    if !text.trim().is_empty() {
+                        events.push(Event::MessageAppended {
+                            thread_id: thread_id.clone(),
+                            role: Role::Assistant,
+                            text,
+                            message_id: Some(id.to_owned()),
+                        });
+                    }
+                } else if let Some(t) = r.tools.get_mut(id)
+                    && !t.finished
+                {
+                    t.finished = true;
+                    let (ok, output) = outcome(item);
+                    events.push(Event::ToolCallFinished {
+                        thread_id: thread_id.clone(),
+                        call_id: id.to_owned(),
+                        ok,
+                        output_excerpt: truncate(&output, OUTPUT_EXCERPT_MAX),
+                    });
+                }
+            }
+            "turn/plan/updated" => {
+                events.extend(flush_msg(r, thread_id));
+                events.push(Event::PlanUpdated {
+                    thread_id: thread_id.clone(),
+                    entries: plan(&p["plan"]),
+                });
+            }
+            "thread/tokenUsage/updated" => {
+                // `last` is one model call; their sum is the turn.
+                let last = &p["tokenUsage"]["last"];
+                let n = |k: &str| last[k].as_u64().unwrap_or(0);
+                let u = r.usage.get_or_insert(Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_usd: 0.0,
+                    context_used: None,
+                    context_window: None,
+                });
+                u.input_tokens += n("inputTokens") + n("cacheWriteInputTokens");
+                u.output_tokens += n("outputTokens");
+                // The last call's total is what the context holds now.
+                u.context_used = last["totalTokens"].as_u64().or(u.context_used);
+                u.context_window = p["tokenUsage"]["modelContextWindow"]
+                    .as_u64()
+                    .or(u.context_window);
+            }
+            "error" if !p["willRetry"].as_bool().unwrap_or(false) => {
+                r.error = p["error"]["message"].as_str().map(str::to_owned);
+            }
+            // The server gave up on a request (the turn ended or was interrupted).
+            "serverRequest/resolved" => {
+                let rpc_id = &p["requestId"];
+                let found = r
+                    .pending
+                    .iter()
+                    .find(|(_, id)| *id == rpc_id)
+                    .map(|(a, _)| a.clone());
+                if let Some(a) = found {
+                    r.pending.remove(&a);
+                    lock_map(&self.0.approvals).remove(&a);
+                    events.push(Event::ApprovalResolved {
+                        approval_id: a,
+                        decision: ApprovalDecision::Deny,
+                        thread_id: thread_id.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        drop(runs);
+        if let Some(d) = delta {
+            lock(&self.0.store).ephemeral(d);
+        }
+        self.emit(thread_id, None, events);
+    }
+
+    fn handle_approval(&self, thread_id: &ThreadId, rpc_id: Value, method: &str, p: &Value) {
+        let call_id = p["itemId"].as_str().unwrap_or_default().to_owned();
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let mut runs = lock_map(&self.0.runs);
+        let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
+            return;
+        };
+        // A file change's approval names only the item; its paths and diff came with
+        // `item/started`.
+        let (tool_name, summary, input) = if method == "item/fileChange/requestApproval" {
+            let (summary, input) = r.tools.get(&call_id).map_or_else(
+                || {
+                    let reason = p["reason"].as_str().unwrap_or("Apply changes");
+                    (
+                        reason.to_owned(),
+                        json!({"reason": p["reason"]}).to_string(),
+                    )
+                },
+                |t| (t.summary.clone(), t.input.clone()),
+            );
+            ("patch", summary, input)
+        } else {
+            let cmd = command_text(p);
+            let input = json!({"command": cmd, "cwd": p["cwd"], "reason": p["reason"]});
+            ("shell", cmd, input.to_string())
+        };
+        let events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
+        r.pending.insert(approval_id.clone(), rpc_id);
+        drop(runs);
+        lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
+        let mut events = events;
+        events.push(Event::ApprovalRequested {
+            thread_id: thread_id.clone(),
+            approval_id,
+            tool_name: tool_name.to_owned(),
+            input_summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_json: truncate(&input, INPUT_JSON_MAX),
+            call_id: Some(call_id),
+        });
+        self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+}
+
+fn parse_model_list(res: &Value) -> Vec<ModelInfo> {
+    res["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["hidden"] != true)
+        .filter_map(|m| {
+            let id = m["id"].as_str().or(m["model"].as_str())?.to_owned();
+            Some(ModelInfo {
+                name: m["displayName"].as_str().unwrap_or(&id).to_owned(),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Finish the streaming assistant message, if any.
+fn flush_msg(r: &mut Run, thread_id: &ThreadId) -> Option<Event> {
+    let (id, text) = r.msg.take()?;
+    (!text.trim().is_empty()).then(|| Event::MessageAppended {
+        thread_id: thread_id.clone(),
+        role: Role::Assistant,
+        text,
+        message_id: (!id.is_empty()).then_some(id),
+    })
+}
+
+/// The command a user would recognise: the parsed action, else the full (shell-wrapped) line.
+fn command_text(v: &Value) -> String {
+    let actions = v["commandActions"].as_array();
+    match actions.map(Vec::as_slice) {
+        Some([one]) if one["command"].is_string() => {
+            one["command"].as_str().unwrap_or_default().to_owned()
+        }
+        _ => v["command"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+struct Described {
+    name: String,
+    summary: String,
+    input: String,
+}
+
+/// A tool card for a Codex item, or `None` for items that are not tool calls.
+fn describe(item: &Value) -> Option<Described> {
+    let (name, summary, input) = match item["type"].as_str()? {
+        "commandExecution" => {
+            let cmd = command_text(item);
+            let input = json!({"command": cmd, "cwd": item["cwd"]});
+            ("shell".to_owned(), cmd, input)
+        }
+        "fileChange" => {
+            let changes = item["changes"].as_array().cloned().unwrap_or_default();
+            let first = changes
+                .first()
+                .and_then(|c| c["path"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let summary = match changes.len() {
+                0 | 1 => first.clone(),
+                n => format!("{first} (+{} more)", n - 1),
+            };
+            let diff = changes
+                .iter()
+                .filter_map(|c| c["diff"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let input = json!({"path": first, "diff": diff, "changes": changes.len()});
+            ("patch".to_owned(), summary, input)
+        }
+        "mcpToolCall" => {
+            let name = format!(
+                "{}.{}",
+                item["server"].as_str().unwrap_or("mcp"),
+                item["tool"].as_str().unwrap_or("tool")
+            );
+            (name.clone(), name, item["arguments"].clone())
+        }
+        "dynamicToolCall" => {
+            let name = item["tool"].as_str().unwrap_or("tool").to_owned();
+            (name.clone(), name, item["arguments"].clone())
+        }
+        "webSearch" => {
+            let q = item["query"].as_str().unwrap_or_default().to_owned();
+            ("websearch".to_owned(), q.clone(), json!({"query": q}))
+        }
+        "imageView" => {
+            let path = item["path"].as_str().unwrap_or_default().to_owned();
+            ("view".to_owned(), path.clone(), json!({"path": path}))
+        }
+        _ => return None,
+    };
+    Some(Described {
+        name,
+        summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
+        input: truncate(&input.to_string(), INPUT_JSON_MAX),
+    })
+}
+
+/// `(ok, output)` of a completed tool item.
+fn outcome(item: &Value) -> (bool, String) {
+    let status = item["status"].as_str().unwrap_or("completed");
+    let ok = status == "completed" && item["error"].is_null() && item["success"] != false;
+    let output = match item["type"].as_str() {
+        Some("commandExecution") => item["aggregatedOutput"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        Some("fileChange") => item["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["diff"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some("mcpToolCall") => match item["error"]["message"].as_str() {
+            Some(e) => e.to_owned(),
+            None => item["result"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        _ => String::new(),
+    };
+    let output = if status == "declined" && output.is_empty() {
+        "declined".to_owned()
+    } else {
+        output
+    };
+    (ok, output)
+}
+
+fn plan(steps: &Value) -> Vec<PlanEntry> {
+    steps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| PlanEntry {
+            content: s["step"].as_str().unwrap_or_default().to_owned(),
+            status: match s["status"].as_str() {
+                Some("completed") => PlanStatus::Completed,
+                Some("inProgress") => PlanStatus::InProgress,
+                _ => PlanStatus::Pending,
+            },
+        })
+        .collect()
+}
+
+impl ProviderAdapter for CodexAdapter {
+    async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
+        // Starting the process and opening the thread takes a while; the request returns now.
+        self.run(&ctx.thread.id, |r| r.starting = true);
+        let this = self.clone();
+        tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
+    }
+
+    async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        let target = self.run(thread_id, |r| {
+            if r.starting {
+                r.interrupt_requested = true;
+                return None;
+            }
+            r.turn.as_ref()?;
+            r.interrupting = true;
+            Some((r.codex_thread.clone()?, r.codex_turn.clone()?))
+        });
+        if let Some((thread, turn)) = target
+            && let Some(p) = self.0.proc.lock().await.clone()
+        {
+            self.send_interrupt(&p, &thread, &turn);
+        }
+        Ok(())
+    }
+
+    async fn answer_approval(
+        &self,
+        approval_id: &ApprovalId,
+        decision: ApprovalDecision,
+        _message: Option<String>,
+    ) -> Result<(), ProtoError> {
+        let thread_id = lock_map(&self.0.approvals)
+            .remove(approval_id)
+            .ok_or_else(|| bad("no such pending approval"))?;
+        let (rpc_id, remaining, generation) = self
+            .run(&thread_id, |r| {
+                let id = r.pending.remove(approval_id)?;
+                Some((id, r.pending.len(), r.generation))
+            })
+            .ok_or_else(|| bad("approval is no longer pending"))?;
+        let proc = self
+            .0
+            .proc
+            .lock()
+            .await
+            .clone()
+            .filter(|p| p.generation == generation)
+            .ok_or_else(|| bad("approval is no longer pending"))?;
+        let answer = match decision {
+            ApprovalDecision::AllowOnce => "accept",
+            ApprovalDecision::AllowAlways => "acceptForSession",
+            ApprovalDecision::Deny => "decline",
+        };
+        proc.rpc.respond(&rpc_id, json!({"decision": answer}));
+        self.emit(
+            &thread_id,
+            Some(if remaining == 0 {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::NeedsYou
+            }),
+            vec![Event::ApprovalResolved {
+                approval_id: approval_id.clone(),
+                decision,
+                thread_id: thread_id.clone(),
+            }],
+        );
+        Ok(())
+    }
+
+    fn has_approval(&self, approval_id: &ApprovalId) -> bool {
+        lock_map(&self.0.approvals).contains_key(approval_id)
+    }
+
+    async fn end_session(&self, thread_id: &ThreadId) {
+        // Forget the Codex thread here; the next turn resumes it with the new cwd.
+        let codex = lock_map(&self.0.runs)
+            .get_mut(thread_id)
+            .and_then(|r| r.codex_thread.take());
+        if let Some(c) = codex {
+            lock_map(&self.0.by_codex).remove(&c);
+            if let Some(p) = self.0.proc.lock().await.as_ref() {
+                lock_map(&p.loaded).remove(&c);
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Some(p) = self.0.proc.lock().await.take() {
+            p.rpc.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_items() {
+        let cmd = json!({"type":"commandExecution","id":"e1","command":"pwsh -Command 'echo bunshn'",
+                         "cwd":"C:\\w","commandActions":[{"type":"unknown","command":"echo bunshn"}]});
+        let d = describe(&cmd).unwrap();
+        assert_eq!(
+            (d.name.as_str(), d.summary.as_str()),
+            ("shell", "echo bunshn")
+        );
+        let patch = json!({"type":"fileChange","id":"p","changes":[
+            {"path":"a.txt","kind":{"type":"update"},"diff":"-a\n+b\n"},
+            {"path":"b.txt","kind":{"type":"add"},"diff":"+c\n"}]});
+        let d = describe(&patch).unwrap();
+        assert_eq!(
+            (d.name.as_str(), d.summary.as_str()),
+            ("patch", "a.txt (+1 more)")
+        );
+        assert!(describe(&json!({"type":"reasoning"})).is_none());
+        assert!(describe(&json!({"type":"agentMessage"})).is_none());
+    }
+
+    #[test]
+    fn outcomes_and_plans() {
+        let done =
+            json!({"type":"commandExecution","status":"completed","aggregatedOutput":"bunshn\r\n"});
+        assert_eq!(outcome(&done), (true, "bunshn\r\n".to_owned()));
+        let declined =
+            json!({"type":"commandExecution","status":"declined","aggregatedOutput":null});
+        assert_eq!(outcome(&declined), (false, "declined".to_owned()));
+        let p = plan(
+            &json!([{"step":"a","status":"completed"},{"step":"b","status":"inProgress"},
+                             {"step":"c","status":"pending"}]),
+        );
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[1].status, PlanStatus::InProgress);
+    }
+
+    #[test]
+    fn model_list() {
+        let res = json!({"data": [
+            {"id": "gpt-6-luna", "displayName": "GPT-6 Luna", "hidden": false},
+            {"id": "secret", "hidden": true}]});
+        let m = parse_model_list(&res);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "GPT-6 Luna");
+    }
+
+    #[test]
+    fn policies() {
+        assert_eq!(policy(PermissionMode::Default).1, "read-only");
+        assert_eq!(policy(PermissionMode::BypassPermissions).0, "never");
+    }
+}

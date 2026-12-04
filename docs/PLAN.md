@@ -1,4 +1,4 @@
-# Tern — Product & Architecture Plan (draft)
+# Bunshn — Product & Architecture Plan (draft)
 
 Decided: **parity with existing agent apps** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
 Constraint: native Rust only, low RAM/CPU. No webview/JS.
@@ -6,7 +6,7 @@ Constraint: native Rust only, low RAM/CPU. No webview/JS.
 ## 1. Concepts
 
 ```
-Environment (one tern-server + its machine)
+Environment (one bunshn-server + its machine)
  └─ Project (a directory)
      └─ Workspace (main checkout | git worktree)
          └─ Thread (persistent conversation, provider + model + permission mode)
@@ -59,14 +59,14 @@ gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView
 | OpenCode | `opencode acp`, Agent Client Protocol (JSON-RPC over stdio) via a generic ACP adapter (verified: [docs/providers/opencode-acp.md](providers/opencode-acp.md)) | One process per thread; approvals via `session/request_permission`, `session/cancel`, `session/load` after restart; model through the `model` config option. `opencode serve` was not needed |
 | Grok Build (xAI) | `grok agent --no-leader stdio`, ACP through the generic adapter (verified: [docs/providers/grok-acp.md](providers/grok-acp.md)) | One process per thread; permission mode forced with `_x.ai/yolo_mode_changed` (else inherits e.g. Claude `defaultMode: auto`); plan approval via `_x.ai/exit_plan_mode`; `session/load` after restart |
 
-Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `tern-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
+Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `bunshn-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
 
 ## 5. Transport & persistence
 
-- **Protocol** (transport-agnostic): length-prefixed frames of `postcard`-encoded `tern-protocol` enums (JSON only as a debug mode). Request/response ids, event sequence numbers, snapshot-on-connect + replay since `seq` for reconnect. Runs over any bidirectional byte stream.
+- **Protocol** (transport-agnostic): length-prefixed frames of `postcard`-encoded `bunshn-protocol` enums (JSON only as a debug mode). Request/response ids, event sequence numbers, snapshot-on-connect + replay since `seq` for reconnect. Runs over any bidirectional byte stream.
 - **Transports:**
-  - **QUIC** (`quinn`, `runtime-smol` on desktop) is the native transport whenever a `tern-server` is running, local or remote. It gives one stream per channel (control, events, terminal) so there's no head-of-line blocking, connection migration across network changes, fast reconnect, and TLS 1.3. Auth: the server's self-signed cert is pinned at pairing, plus a token. Details in M5.
-  - **SSH** lets you work with harnesses on any machine you can `ssh` to, with no deployed server and no open port. The desktop runs `ssh host tern-server --stdio` (same protocol over stdio), and SSH provides encryption and auth.
+  - **QUIC** (`quinn`, `runtime-smol` on desktop) is the native transport whenever a `bunshn-server` is running, local or remote. It gives one stream per channel (control, events, terminal) so there's no head-of-line blocking, connection migration across network changes, fast reconnect, and TLS 1.3. Auth: the server's self-signed cert is pinned at pairing, plus a token. Details in M5.
+  - **SSH** lets you work with harnesses on any machine you can `ssh` to, with no deployed server and no open port. The desktop runs `ssh host bunshn-server --stdio` (same protocol over stdio), and SSH provides encryption and auth.
 - Desktop network I/O: smol on GPUI's `background_executor` (no tokio in the desktop).
 - Server state: SQLite (`rusqlite`). Checkpoints: hidden git refs.
 
@@ -88,27 +88,27 @@ Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Buil
 
 ### M3 checkpoints (server half done)
 
-- A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/tern/<thread>/<turn>/{before,after}`. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`).
-- `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/tern/<thread>/rewound-<ms>`.
+- A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/bunshn/<thread>/<turn>/{before,after}`. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`).
+- `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/bunshn/<thread>/rewound-<ms>`.
 - **Limitation:** the provider conversation cannot be truncated generically, so the provider session is kept. The next prompt after a rewind is prefixed server-side with "Note: the workspace was rewound to before turn N; files changed after that point were reverted." (the timeline shows the original text). The model still remembers the reverted turns. Fork (§9) can later start a fresh provider session from a checkpoint.
 
 ### M4 workspaces and git (server half done)
 
-- A thread runs in the project's main checkout or its own **git worktree** (`<data>/worktrees/<project-slug>/<thread-slug>`, branch `tern/<slug>` from HEAD or a requested base). Decided: `CreateWorktree` only works on an Idle thread with no turns (a provider session is tied to its cwd, so moving later would break resume); `RemoveWorktree` returns the thread to the main checkout with a fresh session and a "Worktree removed" system note.
+- A thread runs in the project's main checkout or its own **git worktree** (`<data>/worktrees/<project-slug>/<thread-slug>`, branch `bunshn/<slug>` from HEAD or a requested base). Decided: `CreateWorktree` only works on an Idle thread with no turns (a provider session is tied to its cwd, so moving later would break resume); `RemoveWorktree` returns the thread to the main checkout with a fresh session and a "Worktree removed" system note.
 - Checkpoints key the shadow repo per project but use one index file per thread, so worktrees of one project never share index state. Only `git worktree add/remove`, the user's explicit commit/push, and read-only status touch the user's repository (status runs with `GIT_OPTIONAL_LOCKS=0`).
 - Commits use the user's own identity. Push and every git call run with no prompts (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`) and timeouts. Pull requests: `gh pr create`, else the GitHub REST API via `curl` with a token from `git credential fill` (kept off argv and never logged), else a compare URL (`number: None`, nothing stored). PR state polling (merged/closed) is not built.
 
 ### M5 remote (done)
 
 - **Environments.** The desktop keeps one connection per environment: **Local** (always; reads the local `pairing.json` each time), paired **QUIC servers** and **SSH hosts**, stored in `desktop.json` (`environments`; owner-only on Unix since it holds tokens). Projects and threads remember their environment. Each request goes to the environment of its thread or project (`Request::thread_id()`), approvals to the current one, project adds to the one picked in the composer's host select. A snapshot replaces only that environment's projects and threads. Sidebar "Environment" grouping heads each environment with its connection dot; the status bar names the current environment and counts others that are offline.
-- **QUIC pairing.** `tern-server pair` prints the address, token and full certificate fingerprint. The Add environment dialog first runs `tern_client::probe` (TLS handshake only, no token sent) and shows the fingerprint; only after "Trust and add" does it connect with that fingerprint pinned and the token. Addresses may be names (`devbox.ts.net:7878`, IPv4 preferred); a bare host gets port 7878. A server bound to `0.0.0.0` writes a loopback address into its own `pairing.json`.
-- **SSH.** The desktop runs `ssh -T -o BatchMode=yes -o ServerAliveInterval=5 … -- HOST tern-server --stdio` (`TERN_SSH_BIN` overrides `ssh`; no console window on Windows). There is no password prompt: keys or an agent only. `tern-server --stdio` reads the hello, swaps in the local token (SSH did the auth) and forwards frames to the server already running on that machine, or starts one in-process on a loopback port for the session. Failures show `ssh`'s own stderr. Tests: `stdio_*` through `fake-ssh` (`tests/support/fake_ssh.rs`), `probe_reports_the_pinned_fingerprint`.
+- **QUIC pairing.** `bunshn-server pair` prints the address, token and full certificate fingerprint. The Add environment dialog first runs `bunshn_client::probe` (TLS handshake only, no token sent) and shows the fingerprint; only after "Trust and add" does it connect with that fingerprint pinned and the token. Addresses may be names (`devbox.ts.net:7878`, IPv4 preferred); a bare host gets port 7878. A server bound to `0.0.0.0` writes a loopback address into its own `pairing.json`.
+- **SSH.** The desktop runs `ssh -T -o BatchMode=yes -o ServerAliveInterval=5 … -- HOST bunshn-server --stdio` (`BUNSHN_SSH_BIN` overrides `ssh`; no console window on Windows). There is no password prompt: keys or an agent only. `bunshn-server --stdio` reads the hello, swaps in the local token (SSH did the auth) and forwards frames to the server already running on that machine, or starts one in-process on a loopback port for the session. Failures show `ssh`'s own stderr. Tests: `stdio_*` through `fake-ssh` (`tests/support/fake_ssh.rs`), `probe_reports_the_pinned_fingerprint`.
 - **Onboarding.** With no projects anywhere, the chat area shows "Connect to an environment" (each environment and its state, Add environment, Add project, steps 1–3). It moves on by itself when a server comes up.
 - Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time); harness detection in Settings > Providers checks this machine only.
 
 ### M6 terminal (done)
 
-- **Server** (`terminal.rs`): one shell per thread on a pseudo-terminal (`portable-pty`: ConPTY on Windows), started in the thread's workspace (worktree or project). Shell: `TERN_SHELL`, else `pwsh` or `powershell` on Windows, `$SHELL` elsewhere; `TERM=xterm-256color`. Requests (append-only, all keyed by `thread_id`): `OpenTerminal{cols,rows}` (start, or attach to the running one) → `Response::Terminal{scrollback,end,fresh}`, `TerminalInput{data}`, `ResizeTerminal`, `CloseTerminal`. Output is live-only: `EphemeralEvent::TerminalOutput{offset,data}` and `TerminalExited{code}`. The last 256 KiB stay as scrollback; every chunk carries its byte offset, so a client joins replay and live output without gaps or repeats. The shell outlives the client (re-attach gets the scrollback); it ends with `CloseTerminal`, when the thread's worktree is created or removed, or at server shutdown.
+- **Server** (`terminal.rs`): one shell per thread on a pseudo-terminal (`portable-pty`: ConPTY on Windows), started in the thread's workspace (worktree or project). Shell: `BUNSHN_SHELL`, else `pwsh` or `powershell` on Windows, `$SHELL` elsewhere; `TERM=xterm-256color`. Requests (append-only, all keyed by `thread_id`): `OpenTerminal{cols,rows}` (start, or attach to the running one) → `Response::Terminal{scrollback,end,fresh}`, `TerminalInput{data}`, `ResizeTerminal`, `CloseTerminal`. Output is live-only: `EphemeralEvent::TerminalOutput{offset,data}` and `TerminalExited{code}`. The last 256 KiB stay as scrollback; every chunk carries its byte offset, so a client joins replay and live output without gaps or repeats. The shell outlives the client (re-attach gets the scrollback); it ends with `CloseTerminal`, when the thread's worktree is created or removed, or at server shutdown.
 - **Desktop** (`terminal.rs`): `alacritty_terminal` parses the bytes (and answers queries such as ConPTY's opening `ESC[6n`); the grid is drawn as GPUI text runs with Catppuccin ANSI colours, a block cursor, bold, italic, underline, inverse and the 256-colour cube. A 300px drawer under the composer (header button, Ctrl+J or Ctrl+`, palette "Toggle terminal"), sized in cells from its laid-out box and kept in step with `ResizeTerminal`; wheel scrolls the 5000-line history, typing returns to the bottom; Ctrl+Shift+V pastes (bracketed when asked). Inside the terminal, Ctrl+N/P/B/K go to the shell (app bindings carry `!Terminal`). Restart and hide in the drawer header; after a shell exits, Enter starts a new one. On reconnect the drawer attaches again for the scrollback.
 - Tests: `terminal_runs_reattaches_and_closes` (real shell; answers ESC[6n on Windows), desktop unit tests for key bytes, offset joining and query answers.
 - Selection: drag selects (alacritty `Selection`), Ctrl+Shift+C copies, and Ctrl+C copies when something is selected (else it interrupts), as Windows Terminal does. The drawer's top edge drags its height (120px to 60% of the window), saved as `terminal_height` in `desktop.json`.
@@ -125,7 +125,7 @@ Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Buil
 
 ## 8. UI design (decided)
 
-Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `tern.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); the terminal is the only custom widget (`custom:TerminalView`).
+Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `bunshn.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); the terminal is the only custom widget (`custom:TerminalView`).
 
 - UX and layout: sidebar, timeline, composer and side panels. Visuals: **Catppuccin** theme (Latte light / Mocha dark, primary = blue); a neutral zinc palette is an alternate theme.
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
@@ -137,7 +137,7 @@ Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpenci
 Threads form a tree. A child thread records `parent_id` and an `origin`:
 - **Fork**: created from a message in the parent. It copies history up to that message (via the checkpoint) and can optionally get its own worktree. Needs M3 checkpoints.
 - **Spawn**: a fresh thread started from inside the parent, sharing no history. M2.
-- **Agent**: a thread an agent starts through a Tern-provided tool (`delegate_task`-style). This pulls the agent-facing tool out of "Deferred". After M2.
+- **Agent**: a thread an agent starts through a Bunshn-provided tool (`delegate_task`-style). This pulls the agent-facing tool out of "Deferred". After M2.
 - Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. They stay tool-call cards.
 
 UI:

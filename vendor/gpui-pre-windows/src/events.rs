@@ -29,8 +29,8 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
-/// Tern patch: `set_zoom` changed the zoom factor.
-pub(crate) const WM_TERN_ZOOM_CHANGED: u32 = WM_USER + 0x7E0;
+/// Bunshn patch: `set_zoom` changed the zoom factor.
+pub(crate) const WM_BUNSHN_ZOOM_CHANGED: u32 = WM_USER + 0x7E0;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -106,7 +106,7 @@ impl WindowsWindowInner {
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-            WM_TERN_ZOOM_CHANGED => self.handle_zoom_changed_msg(handle),
+            WM_BUNSHN_ZOOM_CHANGED => self.handle_zoom_changed_msg(handle),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
@@ -875,7 +875,7 @@ impl WindowsWindowInner {
         }
     }
 
-    /// Tern patch: re-scale this window to the new zoom at its current size, then redraw.
+    /// Bunshn patch: re-scale this window to the new zoom at its current size, then redraw.
     fn handle_zoom_changed_msg(&self, handle: HWND) -> Option<isize> {
         let dpi = unsafe { GetDpiForWindow(handle) } as f32;
         let scale_factor = dpi / USER_DEFAULT_SCREEN_DPI as f32 * crate::zoom();

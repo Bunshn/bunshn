@@ -13,7 +13,7 @@ A fork starts from a message in the parent and should continue "from there".
 | Option | How | For | Against |
 |---|---|---|---|
 | **A. Native fork** | Ask the harness to copy its session: Claude `--resume <id> --fork-session`, Codex `thread/fork`, OpenCode ACP `session/fork` (advertised in `sessionCapabilities`). Workspace restored from the M3 checkpoint into a new worktree. | Exact context; no extra tokens; cheapest per fork. | Per-harness code and testing; Grok Build's support is unknown; native forks copy the *whole* session, so forking from an earlier message needs a rewind the harness may not offer (Claude has no "fork at message N"). |
-| **B. Transcript seed** | New session in the child; Tern sends the parent's transcript up to the fork point (or a summary) as the first prompt, with a note. Workspace as in A. | Uniform across harnesses; can fork at any message; works across harnesses (fork a Claude thread into Codex). | Costs tokens; lossy (tool results trimmed, no hidden reasoning); a long parent may not fit the child model's context. |
+| **B. Transcript seed** | New session in the child; Bunshn sends the parent's transcript up to the fork point (or a summary) as the first prompt, with a note. Workspace as in A. | Uniform across harnesses; can fork at any message; works across harnesses (fork a Claude thread into Codex). | Costs tokens; lossy (tool results trimmed, no hidden reasoning); a long parent may not fit the child model's context. |
 | **C. Workspace-only fork** | Child gets a worktree at the checkpoint and a fresh conversation with a one-line note ("forked from X at turn N"). | Trivial; no context cost; clear semantics. | The agent knows nothing of the parent conversation; closer to "Spawn from a checkpoint" than a fork. |
 
 A and B combine well: native where the harness supports forking at the latest message, a
@@ -21,13 +21,13 @@ transcript seed otherwise.
 
 ## 2. Agent: how does an agent start a thread?
 
-The agent needs a tool ("delegate this task") that reaches the Tern server, which creates
+The agent needs a tool ("delegate this task") that reaches the Bunshn server, which creates
 the child, runs it, and reports back.
 
 | Option | How | For | Against |
 |---|---|---|---|
-| **A. Tern MCP server** | tern-server exposes `delegate_task`, `thread_status`, `thread_wait` (and maybe `thread_message`) over MCP. Injected per session: Claude `--mcp-config`, OpenCode `mcpServers` in `session/new`, Codex MCP config, Grok ACP `mcpServers`. Transport: a stdio shim (`tern-server mcp --thread T`) or loopback HTTP with a per-thread token. | One definition for every harness; typed arguments; approvals can show "Agent wants to start a thread"; results come back as tool output. | Per-harness injection to verify; a per-thread credential to scope what an agent may touch; long waits inside a tool call can hit harness tool timeouts. |
-| **B. CLI shim** | A `tern` command on the agent's PATH (`tern delegate "task" --harness codex`), talking to the local server with the thread's token from an env var. | Works with any harness that can run a shell; no MCP plumbing; easy to test by hand. | Goes through the harness's shell-permission prompt; output parsing; weaker typing; agents need to be told the command exists. |
+| **A. Bunshn MCP server** | bunshn-server exposes `delegate_task`, `thread_status`, `thread_wait` (and maybe `thread_message`) over MCP. Injected per session: Claude `--mcp-config`, OpenCode `mcpServers` in `session/new`, Codex MCP config, Grok ACP `mcpServers`. Transport: a stdio shim (`bunshn-server mcp --thread T`) or loopback HTTP with a per-thread token. | One definition for every harness; typed arguments; approvals can show "Agent wants to start a thread"; results come back as tool output. | Per-harness injection to verify; a per-thread credential to scope what an agent may touch; long waits inside a tool call can hit harness tool timeouts. |
+| **B. CLI shim** | A `bunshn` command on the agent's PATH (`bunshn delegate "task" --harness codex`), talking to the local server with the thread's token from an env var. | Works with any harness that can run a shell; no MCP plumbing; easy to test by hand. | Goes through the harness's shell-permission prompt; output parsing; weaker typing; agents need to be told the command exists. |
 | **C. Intercept native subagents** | Map Claude's Task tool, Codex sub-tasks etc. into child threads. | No new tool for the agent to learn. | PLAN §9 says provider subagents are *not* threads; they share the parent's process and context, so they can't be resumed, switched harness or given a worktree; per-harness and brittle. |
 
 ## 3. Children and the parent: what flows back?
@@ -35,7 +35,7 @@ the child, runs it, and reports back.
 | Option | How | For | Against |
 |---|---|---|---|
 | **A. Fire and forget** | The child runs; the parent sees a "Spawned → X" marker and the sidebar status. | Simplest; the user orchestrates. | The parent agent can't use the child's result without the user copying it. |
-| **B. Result message** | When a child's turn completes, Tern appends a system message to the parent ("X finished: <last assistant message, trimmed>") and, if the parent is idle and opted in, sends it as the next prompt. | Agents can chain work; the default thread works as an orchestrator. | Unrequested prompts cost tokens and can loop; needs a per-thread "auto-continue" switch and a depth/fan-out limit. |
+| **B. Result message** | When a child's turn completes, Bunshn appends a system message to the parent ("X finished: <last assistant message, trimmed>") and, if the parent is idle and opted in, sends it as the next prompt. | Agents can chain work; the default thread works as an orchestrator. | Unrequested prompts cost tokens and can loop; needs a per-thread "auto-continue" switch and a depth/fan-out limit. |
 | **C. Tool-call result** | With option 2A, `thread_wait` blocks until the child finishes and returns its result to the agent. | Natural for agents; no unrequested prompts. | Ties the parent's turn up while the child runs (harness timeouts, a stuck "working" parent); only works for agent-started children. |
 
 ## Limits worth fixing whatever is chosen

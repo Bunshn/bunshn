@@ -1,25 +1,25 @@
-# Developing Tern
+# Developing Bunshn
 
 ```
-tern-desktop ──QUIC or SSH stdio, postcard frames──▶ tern-server ──▶ claude / opencode / codex / grok
+bunshn-desktop ──QUIC or SSH stdio, postcard frames──▶ bunshn-server ──▶ claude / opencode / codex / grok
 ```
 
 | Crate | Role |
 |---|---|
-| `tern-protocol` | wire types and `postcard` framing, shared by both sides |
-| `tern-client` | QUIC client: fingerprint-pinned TLS, token hello |
-| `tern-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
-| `tern-desktop` | the GPUI app (gpui-kit) |
-| `tern-dictate` | local speech to text (Parakeet TDT, plain Rust) |
+| `bunshn-protocol` | wire types and `postcard` framing, shared by both sides |
+| `bunshn-client` | QUIC client: fingerprint-pinned TLS, token hello |
+| `bunshn-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
+| `bunshn-desktop` | the GPUI app (gpui-kit) |
+| `bunshn-dictate` | local speech to text (Parakeet TDT, plain Rust) |
 
 ## Run
 
 ```sh
 cargo build --release
-target/release/tern-desktop     # starts tern-server beside it when none is running
+target/release/bunshn-desktop     # starts bunshn-server beside it when none is running
 ```
 
-Or run them apart: `tern-server [--data-dir DIR] [--addr HOST:PORT]`, then `tern-desktop [--data-dir DIR]`. The server writes `pairing.json` (address, certificate SHA-256, token) to its data dir (`%APPDATA%\tern` on Windows); clients pin that certificate. For another machine run `tern-server --addr 0.0.0.0:7878` there and `tern-server pair` to show what to enter.
+Or run them apart: `bunshn-server [--data-dir DIR] [--addr HOST:PORT]`, then `bunshn-desktop [--data-dir DIR]`. The server writes `pairing.json` (address, certificate SHA-256, token) to its data dir (`%APPDATA%\bunshn` on Windows); clients pin that certificate. For another machine run `bunshn-server --addr 0.0.0.0:7878` there and `bunshn-server pair` to show what to enter.
 
 Needs, on the machine that runs the server: the harness CLIs you use (`claude`, `opencode`, `codex`, `grok`), `git`, optionally `gh` for pull requests and language servers on `PATH` (rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd).
 

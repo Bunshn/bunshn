@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the idea. Tern stays native and light on memory and CPU, so ideas that need a
+        Thanks for the idea. Bunshn stays native and light on memory and CPU, so ideas that need a
         web UI or a heavy runtime are unlikely to fit. Search existing issues first; a 👍 on a
         matching one helps us prioritise.
   - type: textarea
@@ -34,11 +34,11 @@ body:
       label: Harness
       description: Only if it is specific to one or more.
       multiple: true
-      options: [Claude Code, Codex, OpenCode, Grok Build, A harness Tern does not support yet]
+      options: [Claude Code, Codex, OpenCode, Grok Build, A harness Bunshn does not support yet]
   - type: dropdown
     attributes:
       label: How much does this matter to you?
-      options: [Nice to have, Would use it often, Blocks me from using Tern]
+      options: [Nice to have, Would use it often, Blocks me from using Bunshn]
     validations: { required: true }
   - type: checkboxes
     attributes:

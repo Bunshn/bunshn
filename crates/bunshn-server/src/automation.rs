@@ -1,0 +1,623 @@
+//! Automations and prompt delivery: prompts queued for busy threads, scheduled and
+//! event-driven automations, and auto-continue (a child's report becomes its parent's next
+//! prompt).
+//!
+//! Every automatic prompt counts against its thread; after `MAX_AUTO_TURNS` without the user
+//! writing to that thread, further automatic prompts are refused, so agents prompting each
+//! other cannot loop for ever.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bunshn_protocol::{
+    Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
+    ThreadOrigin, ThreadStatus, Trigger,
+};
+use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
+use tokio::sync::{broadcast::error::RecvError, watch};
+
+use crate::{
+    Core,
+    store::{lock, now_ms, provider_name},
+};
+
+/// Automatic prompts a thread takes before the user must write to it again.
+pub const MAX_AUTO_TURNS: u32 = 25;
+const TICK: Duration = Duration::from_secs(20);
+const REPORT_MAX: usize = 8000;
+
+/// Runner state kept on `Core`.
+pub struct Auto {
+    queues: Mutex<HashMap<ThreadId, VecDeque<String>>>,
+    auto_turns: Mutex<HashMap<ThreadId, u32>>,
+    /// Threads an agent is blocked on in `wait_thread`; their reports are not also sent to the
+    /// parent as a prompt.
+    waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
+    stop: watch::Sender<bool>,
+}
+
+/// Held while a `wait_thread` call is waiting.
+pub struct Waiting {
+    waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
+    thread: ThreadId,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut w = self.waits.lock().expect("waits");
+        if let Some(n) = w.get_mut(&self.thread) {
+            *n -= 1;
+            if *n == 0 {
+                w.remove(&self.thread);
+            }
+        }
+    }
+}
+
+impl Default for Auto {
+    fn default() -> Self {
+        Self {
+            queues: Default::default(),
+            auto_turns: Default::default(),
+            waits: Default::default(),
+            stop: watch::channel(false).0,
+        }
+    }
+}
+
+impl Auto {
+    pub fn has_queued(&self, thread: &ThreadId) -> bool {
+        self.queues
+            .lock()
+            .expect("queues")
+            .get(thread)
+            .is_some_and(|q| !q.is_empty())
+    }
+
+    pub fn waiting(&self, thread: &ThreadId) -> Waiting {
+        *self
+            .waits
+            .lock()
+            .expect("waits")
+            .entry(thread.clone())
+            .or_default() += 1;
+        Waiting {
+            waits: self.waits.clone(),
+            thread: thread.clone(),
+        }
+    }
+
+    fn waited_on(&self, thread: &ThreadId) -> bool {
+        self.waits.lock().expect("waits").contains_key(thread)
+    }
+
+    /// The user wrote to `thread`: its automatic-turn budget starts again.
+    pub fn user_wrote(&self, thread: &ThreadId) {
+        self.auto_turns.lock().expect("auto").remove(thread);
+    }
+
+    /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
+    fn charge(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        let mut turns = self.auto_turns.lock().expect("auto");
+        let n = turns.entry(thread.clone()).or_default();
+        if *n >= MAX_AUTO_TURNS {
+            return Err(err(format!(
+                "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
+                 wrote to it; it takes no more until they do"
+            )));
+        }
+        *n += 1;
+        Ok(())
+    }
+
+    /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
+    /// chain of new threads (each one's turn end making the next) still stops.
+    fn carry(&self, from: &ThreadId, to: &ThreadId) {
+        let mut turns = self.auto_turns.lock().expect("auto");
+        if let Some(&n) = turns.get(from) {
+            turns.insert(to.clone(), n);
+        }
+    }
+
+    fn pop(&self, thread: &ThreadId) -> Option<String> {
+        let mut q = self.queues.lock().expect("queues");
+        let next = q.get_mut(thread)?.pop_front();
+        if q.get(thread).is_some_and(VecDeque::is_empty) {
+            q.remove(thread);
+        }
+        next
+    }
+
+    pub fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+}
+
+fn err(message: String) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::BadRequest,
+        message,
+    }
+}
+
+/// The next time (Unix ms) after `after` that `trigger` fires; `None` for event triggers.
+pub fn next_run(trigger: &Trigger, after: i64) -> Option<i64> {
+    match *trigger {
+        Trigger::Every { minutes } => Some(after + i64::from(minutes.max(1)) * 60_000),
+        Trigger::Daily { minute, days } => {
+            let now = Local.timestamp_millis_opt(after).single()?;
+            let at = NaiveTime::from_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)?;
+            (0..=7).find_map(|d| {
+                let date = now.date_naive() + chrono::Days::new(d);
+                let wd = date.weekday().num_days_from_monday();
+                if days != 0 && days & (1 << wd) == 0 {
+                    return None;
+                }
+                let t = Local.from_local_datetime(&date.and_time(at)).earliest()?;
+                (t > now).then(|| t.timestamp_millis())
+            })
+        }
+        Trigger::TurnEnded { .. } | Trigger::NeedsApproval { .. } => None,
+    }
+}
+
+impl Core {
+    /// Send `text` to `thread` now if it is idle, else queue it for when its turn ends.
+    /// `Ok(true)` when sent now.
+    pub(crate) async fn deliver(
+        &self,
+        thread: &ThreadId,
+        text: String,
+    ) -> Result<bool, ProtoError> {
+        self.auto.charge(thread)?;
+        let idle = lock(&self.store).ctx(thread)?.thread.status == ThreadStatus::Idle;
+        if idle && !self.auto.has_queued(thread) {
+            match self.send_prompt(thread.clone(), text.clone()).await {
+                Ok(()) => return Ok(true),
+                // Raced with another turn starting: queue it.
+                Err(e) if e.code == ErrorCode::BadRequest => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.auto
+            .queues
+            .lock()
+            .expect("queues")
+            .entry(thread.clone())
+            .or_default()
+            .push_back(text);
+        Ok(false)
+    }
+
+    /// Validate, schedule and store `a`.
+    pub(crate) async fn save_automation(
+        &self,
+        mut a: Automation,
+    ) -> Result<Automation, ProtoError> {
+        if a.name.trim().is_empty() || a.prompt.trim().is_empty() {
+            return Err(err("an automation needs a name and a prompt".into()));
+        }
+        if let Trigger::Every { minutes } = a.trigger
+            && minutes < 5
+        {
+            return Err(err("the shortest interval is 5 minutes".into()));
+        }
+        a.next_run = a
+            .enabled
+            .then(|| next_run(&a.trigger, a.last_run.unwrap_or(0).max(now_ms())))
+            .flatten();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || lock(&store).put_automation(a))
+            .await
+            .map_err(|e| err(e.to_string()))?
+    }
+
+    /// Run `a` once; `from` is the thread that fired an event trigger.
+    pub(crate) async fn run_automation(&self, a: Automation, from: Option<&Thread>) {
+        let res = self.fire(&a, from).await;
+        let now = now_ms();
+        // Record the run on the row as it is now: it may have been edited, disabled or deleted
+        // while this one fired, and the copy taken before must not bring that back.
+        let mut st = lock(&self.store);
+        let Ok(mut a) = st.automation(&a.id) else {
+            return;
+        };
+        a.last_run = Some(now);
+        a.last_error = res.err().map(|e| e.message);
+        a.next_run = a.enabled.then(|| next_run(&a.trigger, now)).flatten();
+        if let Err(e) = st.put_automation(a) {
+            eprintln!("automation: saving its run: {}", e.message);
+        }
+    }
+
+    async fn fire(&self, a: &Automation, from: Option<&Thread>) -> Result<(), ProtoError> {
+        let mut prompt = a.prompt.clone();
+        if let Some(t) = from {
+            let reply = lock(&self.store).last_reply(&t.id).unwrap_or_default();
+            prompt = prompt
+                .replace("{title}", &t.title)
+                .replace("{thread_id}", &t.id.0)
+                .replace("{result}", &crate::mcp::clip(&reply, REPORT_MAX));
+        }
+        let target = match &a.target {
+            AutomationTarget::Thread(id) => id.clone(),
+            AutomationTarget::NewChild(parent) => {
+                lock(&self.store)
+                    .agent_child(parent, a.name.clone(), None, None, None)?
+                    .id
+            }
+            AutomationTarget::NewThread => {
+                lock(&self.store)
+                    .new_top_thread(&a.project_id, a.name.clone())?
+                    .id
+            }
+        };
+        if let (Some(t), AutomationTarget::NewChild(_) | AutomationTarget::NewThread) =
+            (from, &a.target)
+        {
+            self.auto.carry(&t.id, &target);
+        }
+        self.deliver(&target, prompt).await.map(|_| ())
+    }
+
+    /// A turn of `thread` ended: send its next queued prompt, report to a parent that asked
+    /// for it, and fire matching automations.
+    async fn turn_ended(&self, thread_id: &ThreadId, ok: bool) {
+        if let Some(next) = self.auto.pop(thread_id)
+            && let Err(e) = self.send_prompt(thread_id.clone(), next.clone()).await
+        {
+            // Still busy (a user prompt won the race): keep it at the front.
+            eprintln!("automation: queued prompt not sent yet: {}", e.message);
+            self.auto
+                .queues
+                .lock()
+                .expect("queues")
+                .entry(thread_id.clone())
+                .or_default()
+                .push_front(next);
+        }
+        let (threads, autos) = {
+            let st = lock(&self.store);
+            (
+                st.threads().unwrap_or_default(),
+                st.automations().unwrap_or_default(),
+            )
+        };
+        let Some(t) = threads.iter().find(|t| &t.id == thread_id) else {
+            return;
+        };
+        // Auto-continue: the parent gets the child's report as a prompt, unless it is already
+        // blocked in `wait_thread` on it (it gets the reply there).
+        if let (Some(pid), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
+            (&t.parent_id, t.origin)
+            && threads.iter().any(|p| &p.id == pid && p.auto_continue)
+            && !self.auto.waited_on(thread_id)
+        {
+            let reply = lock(&self.store).last_reply(thread_id);
+            let text = match (ok, reply) {
+                (true, Some(r)) => format!(
+                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished. Its reply:\n\n{}",
+                    t.title,
+                    t.id.0,
+                    crate::mcp::clip(&r, REPORT_MAX)
+                ),
+                (true, None) => format!(
+                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished.",
+                    t.title, t.id.0
+                ),
+                (false, _) => format!(
+                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) stopped without finishing.",
+                    t.title, t.id.0
+                ),
+            };
+            if let Err(e) = self.deliver(pid, text).await {
+                eprintln!("auto-continue: {}", e.message);
+            }
+        }
+        for a in autos.into_iter().filter(|a| a.enabled) {
+            let Trigger::TurnEnded {
+                source,
+                children,
+                ok: want,
+            } = &a.trigger
+            else {
+                continue;
+            };
+            if want.is_some_and(|w| w != ok) || !matches_source(&threads, t, source, *children) {
+                continue;
+            }
+            self.run_automation(a, Some(t)).await;
+        }
+    }
+
+    async fn needs_approval(&self, thread_id: &ThreadId) {
+        let (threads, autos) = {
+            let st = lock(&self.store);
+            (
+                st.threads().unwrap_or_default(),
+                st.automations().unwrap_or_default(),
+            )
+        };
+        let Some(t) = threads.iter().find(|t| &t.id == thread_id) else {
+            return;
+        };
+        for a in autos.into_iter().filter(|a| a.enabled) {
+            if let Trigger::NeedsApproval { source, children } = &a.trigger
+                && matches_source(&threads, t, source, *children)
+            {
+                self.run_automation(a, Some(t)).await;
+            }
+        }
+    }
+
+    async fn tick(&self) {
+        let now = now_ms();
+        if let Err(e) = lock(&self.store).prune_events() {
+            eprintln!("pruning events: {}", e.message);
+        }
+        let archived = lock(&self.store).auto_archive(now);
+        match archived {
+            Ok(0) => {}
+            Ok(_) => self.end_archived_sessions().await,
+            Err(e) => eprintln!("auto-archive: {}", e.message),
+        }
+        let due: Vec<Automation> = lock(&self.store)
+            .automations()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.enabled && a.next_run.is_some_and(|n| n <= now))
+            .collect();
+        for a in due {
+            self.run_automation(a, None).await;
+        }
+    }
+}
+
+fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: bool) -> bool {
+    if &t.id == source {
+        return true;
+    }
+    if !children {
+        return false;
+    }
+    let mut cur = t.parent_id.clone();
+    for _ in 0..16 {
+        let Some(p) = cur else { return false };
+        if &p == source {
+            return true;
+        }
+        cur = threads
+            .iter()
+            .find(|x| x.id == p)
+            .and_then(|x| x.parent_id.clone());
+    }
+    false
+}
+
+/// No sign of life from a working thread's harness for this long (no text, tool or approval
+/// in flight) gets a note on the thread.
+const STALL: Duration = Duration::from_secs(120);
+
+/// Activity of the threads with a turn running, for the stall note.
+#[derive(Default)]
+struct Stalls(HashMap<ThreadId, Live>);
+
+struct Live {
+    last: tokio::time::Instant,
+    /// Tool calls and approvals in flight: waiting on those is not a stall.
+    open: usize,
+    warned: bool,
+}
+
+impl Stalls {
+    fn on_event(&mut self, e: &Event, now: tokio::time::Instant) {
+        let (id, delta): (&ThreadId, isize) = match e {
+            Event::TurnStarted { thread_id, .. } => {
+                self.0.insert(
+                    thread_id.clone(),
+                    Live {
+                        last: now,
+                        open: 0,
+                        warned: false,
+                    },
+                );
+                return;
+            }
+            Event::TurnCompleted { thread_id, .. } => {
+                self.0.remove(thread_id);
+                return;
+            }
+            Event::ToolCallStarted { thread_id, .. }
+            | Event::ApprovalRequested { thread_id, .. } => (thread_id, 1),
+            Event::ToolCallFinished { thread_id, .. }
+            | Event::ApprovalResolved { thread_id, .. } => (thread_id, -1),
+            Event::MessageAppended { thread_id, .. } | Event::PlanUpdated { thread_id, .. } => {
+                (thread_id, 0)
+            }
+            _ => return,
+        };
+        self.touch(id, delta, now);
+    }
+
+    fn touch(&mut self, id: &ThreadId, delta: isize, now: tokio::time::Instant) {
+        if let Some(l) = self.0.get_mut(id) {
+            l.last = now;
+            l.open = l.open.saturating_add_signed(delta);
+        }
+    }
+
+    /// Threads that just went quiet for `STALL`; each is reported once per turn.
+    fn due(&mut self, now: tokio::time::Instant) -> Vec<ThreadId> {
+        self.0
+            .iter_mut()
+            .filter(|(_, l)| !l.warned && l.open == 0 && now.duration_since(l.last) >= STALL)
+            .map(|(id, l)| {
+                l.warned = true;
+                id.clone()
+            })
+            .collect()
+    }
+}
+
+impl Core {
+    fn warn_stalled(&self, thread: &ThreadId) {
+        let mut st = lock(&self.store);
+        let Ok(ctx) = st.ctx(thread) else { return };
+        let name = provider_name(ctx.thread.provider);
+        let text = format!(
+            "No response from {name} for {} minutes. It may be stuck: press Stop, then send \
+             again. If this keeps happening, check {name}'s own logs.",
+            STALL.as_secs() / 60,
+        );
+        if let Err(e) = st.note(thread, text) {
+            eprintln!("stall note: {}", e.message);
+        }
+    }
+}
+
+/// The runner: reacts to turn ends and approvals, runs scheduled automations, and notes
+/// threads whose harness has gone quiet.
+pub async fn run(core: Arc<Core>) {
+    let (mut rx, mut eph) = {
+        let st = lock(&core.store);
+        (st.subscribe(), st.subscribe_ephemeral())
+    };
+    let mut stop = core.auto.stop.subscribe();
+    let mut tick = tokio::time::interval(TICK);
+    let mut stalls = Stalls::default();
+    // Handlers can wait on a prompt's before-snapshot; run them beside the loop, so it keeps
+    // reading events (a lagging receiver drops turn ends). One tick at a time.
+    let ticking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tick.tick() => {
+                if !ticking.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let (core, ticking) = (core.clone(), ticking.clone());
+                    tokio::spawn(async move {
+                        core.tick().await;
+                        ticking.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+                for id in stalls.due(tokio::time::Instant::now()) {
+                    core.warn_stalled(&id);
+                }
+            }
+            ev = eph.recv() => match ev {
+                Ok(EphemeralEvent::TextDelta { thread_id, .. }) => {
+                    stalls.touch(&thread_id, 0, tokio::time::Instant::now());
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            ev = rx.recv() => match ev {
+                Ok((_, e)) => {
+                    stalls.on_event(&e, tokio::time::Instant::now());
+                    let core = core.clone();
+                    match e {
+                        Event::TurnCompleted { thread_id, ok, .. } => {
+                            tokio::spawn(async move { core.turn_ended(&thread_id, ok).await });
+                        }
+                        Event::ApprovalRequested { thread_id, .. } => {
+                            tokio::spawn(async move { core.needs_approval(&thread_id).await });
+                        }
+                        _ => {}
+                    }
+                }
+                Err(RecvError::Lagged(n)) => eprintln!("automation: missed {n} events"),
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Timelike as _;
+
+    #[test]
+    fn a_chain_of_new_threads_spends_one_budget() {
+        let auto = Auto::default();
+        let mut from = ThreadId("start".into());
+        let mut sent = 0;
+        for i in 0..100 {
+            let next = ThreadId(format!("child-{i}"));
+            auto.carry(&from, &next);
+            if auto.charge(&next).is_err() {
+                break;
+            }
+            sent += 1;
+            from = next;
+        }
+        assert_eq!(sent, MAX_AUTO_TURNS);
+    }
+
+    #[test]
+    fn every_adds_minutes() {
+        assert_eq!(
+            next_run(&Trigger::Every { minutes: 5 }, 1_000),
+            Some(301_000)
+        );
+    }
+
+    #[test]
+    fn daily_is_later_today_or_on_an_allowed_day() {
+        let now = Local::now();
+        let ms = now.timestamp_millis();
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        // A minute already past today: tomorrow at the earliest.
+        let t = next_run(&Trigger::Daily { minute, days: 0 }, ms).unwrap();
+        assert!(t > ms && t - ms <= 86_400_000 + 3_600_000);
+        // Only on today's weekday: a week later.
+        let today = 1u8 << now.weekday().num_days_from_monday();
+        let t = next_run(
+            &Trigger::Daily {
+                minute,
+                days: today,
+            },
+            ms,
+        )
+        .unwrap();
+        assert!(t - ms > 6 * 86_400_000);
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use bunshn_protocol::TurnId;
+
+    #[test]
+    fn quiet_turns_are_noted_once_but_not_while_a_tool_runs() {
+        let t = ThreadId("t".into());
+        let start = tokio::time::Instant::now();
+        let mut s = Stalls::default();
+        s.on_event(
+            &Event::TurnStarted {
+                thread_id: t.clone(),
+                turn_id: TurnId("u".into()),
+            },
+            start,
+        );
+        assert!(s.due(start + STALL / 2).is_empty());
+        assert_eq!(s.due(start + STALL), vec![t.clone()]);
+        assert!(s.due(start + STALL * 3).is_empty(), "once per turn");
+
+        // A tool in flight (a long command, wait_thread) is not a stall.
+        s.on_event(
+            &Event::TurnStarted {
+                thread_id: t.clone(),
+                turn_id: TurnId("v".into()),
+            },
+            start,
+        );
+        s.touch(&t, 1, start);
+        assert!(s.due(start + STALL * 3).is_empty());
+        s.touch(&t, -1, start + STALL * 3);
+        assert_eq!(s.due(start + STALL * 4), vec![t.clone()]);
+    }
+}

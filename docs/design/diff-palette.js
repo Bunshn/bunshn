@@ -13,9 +13,9 @@ function shadow(n, a) { n.effects = [{ type: "DROP_SHADOW", color: { r: 0, g: 0,
 
 // ---------- Diff panel ----------
 const FILES = [
-  ["crates/tern-server/src/ws.rs", "M", "+24", "\u22126", 1],
-  ["crates/tern-server/src/reconnect.rs", "M", "+41", "\u22122"],
-  ["crates/tern-server/tests/ws_reconnect.rs", "A", "+58", "\u22120"],
+  ["crates/bunshn-server/src/ws.rs", "M", "+24", "\u22126", 1],
+  ["crates/bunshn-server/src/reconnect.rs", "M", "+41", "\u22122"],
+  ["crates/bunshn-server/tests/ws_reconnect.rs", "A", "+58", "\u22120"],
 ]
 // [old, new, kind(" ", "+", "-"), code]
 const HUNK = [
@@ -67,7 +67,7 @@ function diffPanel(body, P) {
   // diff
   const df = frame(d, "gk:Diff(unified)", "VERTICAL", 0, 0, {}); fill(df, "w"); fill(df, "h")
   const fh = frame(df, "file header", "HORIZONTAL", 8, [0, 16], { h: 36, cross: "CENTER", fill: P.card }); fill(fh, "w")
-  icon(fh, "chevron-down", 14, P["muted-fg"]); mono(fh, "crates/tern-server/src/ws.rs", 12.5, P.foreground, { lh: 16 })
+  icon(fh, "chevron-down", 14, P["muted-fg"]); mono(fh, "crates/bunshn-server/src/ws.rs", 12.5, P.foreground, { lh: 16 })
   badge(fh, P, "M", { tone: "info" }); spacer(fh)
   text(fh, "+24", 12, 500, P["success-fg"]); text(fh, "\u22126", 12, 500, P["error-fg"])
   divider(df, P)
@@ -147,7 +147,7 @@ function palette(P, name, x, y, scrimA) {
     return r
   }
   group("Threads")
-  item("message-square", "Fix WS reconnect race", { sel: 1, sub: "tern", time: "now", enter: 1 })
+  item("message-square", "Fix WS reconnect race", { sel: 1, sub: "bunshn", time: "now", enter: 1 })
   item("message-square", "Prune recent worktrees", { sub: "godot-game", time: "1d" })
   group("Commands")
   item("square-pen", "New thread", { kbd: "Ctrl+N" })
@@ -156,7 +156,7 @@ function palette(P, name, x, y, scrimA) {
   item("sparkles", "Switch model\u2026")
   item("plug", "Connect environment\u2026")
   group("Projects")
-  item("folder-git-2", "tern", { sub: "D:\\Projects\\Tern" })
+  item("folder-git-2", "bunshn", { sub: "D:\\Projects\\Bunshn" })
   item("folder-git-2", "godot-game", { sub: "D:\\GodotProjects\\godot-game" })
   divider(card, P)
   const ft = frame(card, "footer hints", "HORIZONTAL", 16, [0, 16], { h: 36, cross: "CENTER", fill: P.card }); fill(ft, "w")

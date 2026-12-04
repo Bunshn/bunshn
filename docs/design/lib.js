@@ -1,4 +1,4 @@
-// Tern design lib. Prepend to a screen script: cat lib.js screen.js | openpencil eval file.fig --stdin -w
+// Bunshn design lib. Prepend to a screen script: cat lib.js screen.js | openpencil eval file.fig --stdin -w
 // No top-level return. Side effects: font loading + a lazy read of gpui-kit Lucide SVGs (node:fs).
 // Colours are always passed as hex strings taken from a palette P (THEMES.latte / THEMES.mocha). Never hard-code.
 

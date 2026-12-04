@@ -4,7 +4,7 @@ shared-version = true
 consolidate-commits = true
 pre-release-commit-message = "Release {{version}}"
 allow-branch = ["main"]
-# Only tern-desktop tags (crates/tern-desktop/release.toml), so a release gets one vX.Y.Z tag.
+# Only bunshn-desktop tags (crates/bunshn-desktop/release.toml), so a release gets one vX.Y.Z tag.
 tag = false
 tag-name = "v{{version}}"
-tag-message = "Tern {{version}}"
+tag-message = "Bunshn {{version}}"

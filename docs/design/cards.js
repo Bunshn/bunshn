@@ -50,7 +50,7 @@ function approvalCmd(parent, P) {
   const body = frame(c, "body", "VERTICAL", 8, [10, 14, 0, 14], {}); fill(body, "w")
   const cb = codeBlock(body, P, ["$ npm install && cargo build"])
   const cwd = frame(body, "cwd", "HORIZONTAL", 6, 0, { cross: "CENTER", h: 18 })
-  icon(cwd, "folder", 13, P["muted-fg"]); text(cwd, "in", 12, 400, P["muted-fg"]); mono(cwd, "D:\\Projects\\Tern", 12, P["muted-fg"], { lh: 16 })
+  icon(cwd, "folder", 13, P["muted-fg"]); text(cwd, "in", 12, 400, P["muted-fg"]); mono(cwd, "D:\\Projects\\Bunshn", 12, P["muted-fg"], { lh: 16 })
   text(body, "Installs web deps and rebuilds the server so the new reconnect tests can run.", 13, 400, P.foreground, { w: COL - 28, lh: 19, name: "reason" })
   approvalButtons(c, P, "Allow once")
   return c
@@ -67,7 +67,7 @@ function approvalEdit(parent, P) {
   approvalHeader(c, P, "file-pen", "Edit file?")
   const body = frame(c, "body", "VERTICAL", 8, [10, 14, 0, 14], {}); fill(body, "w")
   const fr = frame(body, "file", "HORIZONTAL", 6, 0, { cross: "CENTER", h: 18 })
-  icon(fr, "file-code", 13, P["muted-fg"]); mono(fr, "crates/tern-server/src/ws.rs", 12, P.foreground, { lh: 16 })
+  icon(fr, "file-code", 13, P["muted-fg"]); mono(fr, "crates/bunshn-server/src/ws.rs", 12, P.foreground, { lh: 16 })
   text(fr, "+3", 12, 500, P["success-fg"]); text(fr, "\u22122", 12, 500, P["error-fg"])
   const d = frame(body, "gk:Diff(preview)", "VERTICAL", 0, [6, 0], { fill: P["code-bg"], stroke: P.border, r: RADIUS.lg, clip: true }); fill(d, "w")
   diffLine(d, P, " ", "41", "async fn reconnect(&mut self) -> Result<()> {")
@@ -106,7 +106,7 @@ function toolRow(parent, P, state, label, cmd, dur, expanded) {
 function toolCard(parent, P, state, expanded, name) {
   const c = cardBox(parent, P, name, { stroke: state === "error" ? P["error-fg"] : P.border })
   const label = state === "run" ? "Running" : state === "error" ? "Failed" : "Ran"
-  toolRow(c, P, state, label, "cargo test -p tern-server", state === "run" ? "4.2s" : state === "error" ? "3.8s" : "12.4s", expanded)
+  toolRow(c, P, state, label, "cargo test -p bunshn-server", state === "run" ? "4.2s" : state === "error" ? "3.8s" : "12.4s", expanded)
   return c
 }
 function outBlock(card, P, lines, o = {}) {
@@ -132,9 +132,9 @@ function workLog(parent, P) {
   }
   row("file-text", [["Read "], ["3 files"]])
   row("search", [["Searched "], ["reconnect", 1], [" in "], ["crates/", 1]])
-  row("file-text", [["Read "], ["crates/tern-server/src/ws.rs", 1]])
-  row("file-pen", [["Edited "], ["crates/tern-server/src/ws.rs", 1]], true)
-  row("terminal", [["Ran "], ["cargo test -p tern-server", 1]])
+  row("file-text", [["Read "], ["crates/bunshn-server/src/ws.rs", 1]])
+  row("file-pen", [["Edited "], ["crates/bunshn-server/src/ws.rs", 1]], true)
+  row("terminal", [["Ran "], ["cargo test -p bunshn-server", 1]])
   row("terminal", [["Ran "], ["cargo clippy --workspace", 1]])
   return wl
 }
@@ -191,9 +191,9 @@ function cardsBoard(P, name, x, y) {
   v = V(b, "Expanded, truncated output"); let c = toolCard(v, P, "ok", true, "gk:Collapsible(tool call, open)")
   outBlock(c, P, [["running 14 tests"], ["test ws::reconnect_keeps_first_frame ... ok", P["success-fg"]], ["test ws::queue_flushes_in_order ... ok", P["success-fg"]], ["test ws::sink_installed_before_reader ... ok", P["success-fg"]]], { more: "Show 120 more lines" })
   v = V(b, "Error"); c = toolCard(v, P, "error", true, "gk:Collapsible(tool call, error)")
-  outBlock(c, P, [["error[E0382]: borrow of moved value: `sink`", P["error-fg"]], ["  --> crates/tern-server/src/ws.rs:57:34", P.info], ["   |  let sink = self.install_sink(conn).await;", P["muted-fg"]], ["error: could not compile `tern-server` (lib test)", P["error-fg"]], ["Process exited with code 101", P["muted-fg"]]])
+  outBlock(c, P, [["error[E0382]: borrow of moved value: `sink`", P["error-fg"]], ["  --> crates/bunshn-server/src/ws.rs:57:34", P.info], ["   |  let sink = self.install_sink(conn).await;", P["muted-fg"]], ["error: could not compile `bunshn-server` (lib test)", P["error-fg"]], ["Process exited with code 101", P["muted-fg"]]])
   v = V(b, "Running"); c = toolCard(v, P, "run", true, "gk:Collapsible(tool call, running)")
-  outBlock(c, P, [["   Compiling tern-server v0.1.0"], ["running 14 tests"]])
+  outBlock(c, P, [["   Compiling bunshn-server v0.1.0"], ["running 14 tests"]])
   v = V(b, "Grouped work log"); workLog(v, P)
   gap(36)
   s = sec("Plan"); b = body(s)

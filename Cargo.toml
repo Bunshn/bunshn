@@ -8,7 +8,7 @@ version = "0.2.0"
 license = "MIT OR Apache-2.0"
 
 # Speech inference is unusably slow unoptimised.
-[profile.dev.package.tern-dictate]
+[profile.dev.package.bunshn-dictate]
 opt-level = 3
 
 # Window zoom (Ctrl +/-): GPUI's Windows backend with a zoom factor multiplied into its DPI

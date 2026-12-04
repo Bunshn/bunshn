@@ -1,6 +1,6 @@
 # OpenCode provider via ACP (verified)
 
-Verified against `opencode` 2.4.3 (`opencode acp`, default model overridden to `opencode-go/glm-5.3-flash`). Transcripts are in `crates/tern-server/tests/fixtures/opencode/` (paths and session ids anonymised, `available_commands_update` and the model list trimmed). The adapter is generic ACP (`acp.rs` JSON-RPC client, `acp_adapter.rs` provider, `opencode.rs` the OpenCode spec), so another ACP agent needs only an `AcpSpec` (binary, args, env, mode mapping).
+Verified against `opencode` 2.4.3 (`opencode acp`, default model overridden to `opencode-go/glm-5.3-flash`). Transcripts are in `crates/bunshn-server/tests/fixtures/opencode/` (paths and session ids anonymised, `available_commands_update` and the model list trimmed). The adapter is generic ACP (`acp.rs` JSON-RPC client, `acp_adapter.rs` provider, `opencode.rs` the OpenCode spec), so another ACP agent needs only an `AcpSpec` (binary, args, env, mode mapping).
 
 ## Process
 
@@ -9,16 +9,16 @@ opencode acp          # JSON-RPC 2.0, one JSON object per line, stdin/stdout
 ```
 
 - One process per thread, kept alive across turns (same model as Claude Code). Chosen over one shared process because the permission policy can only be set per process (below), and one thread's kill/restart must not affect others.
-- `TERN_OPENCODE_BIN` overrides the executable; otherwise `opencode(.exe|.cmd|.bat)` on `PATH`.
-- Unlike Claude, nothing blocks on start-up: Tern runs `initialize`, then `session/new` or `session/load`, then the config, then the prompt, inside the turn.
+- `BUNSHN_OPENCODE_BIN` overrides the executable; otherwise `opencode(.exe|.cmd|.bat)` on `PATH`.
+- Unlike Claude, nothing blocks on start-up: Bunshn runs `initialize`, then `session/new` or `session/load`, then the config, then the prompt, inside the turn.
 
 ## Handshake
 
-`initialize` params: `{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{...}}`. Tern advertises no `fs` or `terminal` capabilities, so OpenCode uses its own tools and never calls `fs/*` or `terminal/*`. Unknown agent requests are answered with `-32601`.
+`initialize` params: `{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{...}}`. Bunshn advertises no `fs` or `terminal` capabilities, so OpenCode uses its own tools and never calls `fs/*` or `terminal/*`. Unknown agent requests are answered with `-32601`.
 
 Result `agentCapabilities`: `loadSession: true`, `promptCapabilities {embeddedContext, image}`, `mcpCapabilities {http: true, sse: false}`, `sessionCapabilities {close, delete, fork, list, resume, additionalDirectories}`. `authMethods` lists `opencode-login`; not logged in surfaces as an error on `session/new`.
 
-`session/new` params `{"cwd": <project path>, "mcpServers": []}` (Tern passes none). Result: `sessionId` (`ses_...`) and `configOptions`:
+`session/new` params `{"cwd": <project path>, "mcpServers": []}` (Bunshn passes none). Result: `sessionId` (`ses_...`) and `configOptions`:
 
 | id | category | values (here) |
 |---|---|---|
@@ -29,15 +29,15 @@ Result `agentCapabilities`: `loadSession: true`, `promptCapabilities {embeddedCo
 ## Model and mode selection
 
 - `session/set_config_option {sessionId, configId:"model"|"mode", value}` works and returns the full `configOptions`. `session/set_model` does not exist (`-32601`). `session/set_mode {sessionId, modeId}` also works (`{}`).
-- Tern maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default). An unknown model fails the turn with the agent's message.
-- **Modes are OpenCode agents** (upstream `acp/catalog.ts`: primary, non-hidden agents; `session/set_config_option mode` switches the session's agent). Agents are user-configurable and plugins change them, so Tern never assumes one exists: it reads the `mode` option from `session/new`/`session/load` (`Request::ListAgents`, which starts a session without a prompt if there is none), the user picks one in the composer (`Request::SetThreadAgent`, stored as `Thread.agent`, cleared on a harness switch), and the pick is set on the next session start. Without a pick, Plan mode selects `plan` if offered, and leaving Plan returns to the first other agent; otherwise the session keeps its default agent.
+- Bunshn maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default). An unknown model fails the turn with the agent's message.
+- **Modes are OpenCode agents** (upstream `acp/catalog.ts`: primary, non-hidden agents; `session/set_config_option mode` switches the session's agent). Agents are user-configurable and plugins change them, so Bunshn never assumes one exists: it reads the `mode` option from `session/new`/`session/load` (`Request::ListAgents`, which starts a session without a prompt if there is none), the user picks one in the composer (`Request::SetThreadAgent`, stored as `Thread.agent`, cleared on a harness switch), and the pick is set on the next session start. Without a pick, Plan mode selects `plan` if offered, and leaving Plan returns to the first other agent; otherwise the session keeps its default agent.
 - The model list is not yet fetched from `configOptions`; the desktop offers a short static list.
 
 ## Permissions
 
-By default OpenCode allows edits and shell commands, so no `session/request_permission` ever arrives. Tern therefore sets `OPENCODE_CONFIG_CONTENT` (inline config merged over the user's) when it spawns the process:
+By default OpenCode allows edits and shell commands, so no `session/request_permission` ever arrives. Bunshn therefore sets `OPENCODE_CONFIG_CONTENT` (inline config merged over the user's) when it spawns the process:
 
-| Tern mode | edit | bash |
+| Bunshn mode | edit | bash |
 |---|---|---|
 | Default, Plan | ask | ask |
 | Accept edits | allow | ask |
@@ -49,17 +49,17 @@ Changing the permission mode or model restarts the process on the next turn (the
 
 ```json
 {"id":0,"method":"session/request_permission","params":{"sessionId":"ses_..","toolCall":{
-  "toolCallId":"chatcmpl-tool-..","name":"shell","title":"echo tern","kind":"execute",
-  "status":"pending","rawInput":{"command":"echo tern","cwd":".."},
+  "toolCallId":"chatcmpl-tool-..","name":"shell","title":"echo bunshn","kind":"execute",
+  "status":"pending","rawInput":{"command":"echo bunshn","cwd":".."},
   "content":[{"type":"diff","path":"..","oldText":null,"newText":"x"}]},   // edits only
  "options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},
             {"optionId":"always","kind":"allow_always","name":"Always allow"},
             {"optionId":"reject","kind":"reject_once","name":"Reject"}]}}
 ```
 
-Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Tern picks by `kind`, not id). `always` is remembered by OpenCode for the session. Several requests can be pending at once.
+Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `kind`, not id). `always` is remembered by OpenCode for the session. Several requests can be pending at once.
 
-- **Rejecting ends the turn:** the tool update is `failed` ("The user declined...") and the prompt returns `stopReason: "cancelled"`. Tern reports that turn as completed (`ok`), like Claude's deny.
+- **Rejecting ends the turn:** the tool update is `failed` ("The user declined...") and the prompt returns `stopReason: "cancelled"`. Bunshn reports that turn as completed (`ok`), like Claude's deny.
 - Requests arrive after `tool_call` and an `in_progress` `tool_call_update` for the same `toolCallId`.
 
 ## session/prompt and updates
@@ -69,7 +69,7 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Tern picks by `kin
 
 `session/update` notifications (`params.update.sessionUpdate`):
 
-| kind | Notes | Tern |
+| kind | Notes | Bunshn |
 |---|---|---|
 | `agent_message_chunk` | `messageId` (`msg_..`), `content {type:"text", text}`; one id per assistant message | ephemeral `TextDelta`; a `MessageAppended` when the id changes, a tool/plan starts, or the turn ends |
 | `agent_thought_chunk` | `messageId` `msg_..:reasoning:0` | ignored |
@@ -85,11 +85,11 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Tern picks by `kin
 
 ## Cancel
 
-`session/cancel {sessionId}` (notification) makes the pending prompt return `stopReason:"cancelled"`; the running tool update becomes `failed`. If a permission request is open, OpenCode first sends `$/cancel_request {requestId}`; Tern resolves that approval as denied. The process stays usable: the next prompt works (verified). Tern reports an interrupted turn as `ok:false, error:"interrupted"`.
+`session/cancel {sessionId}` (notification) makes the pending prompt return `stopReason:"cancelled"`; the running tool update becomes `failed`. If a permission request is open, OpenCode first sends `$/cancel_request {requestId}`; Bunshn resolves that approval as denied. The process stays usable: the next prompt works (verified). Bunshn reports an interrupted turn as `ok:false, error:"interrupted"`.
 
 ## Resume
 
-`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Tern ignores all updates while a load is in flight. Tern stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails (agent forgot the session) it starts a new session. Verified end to end against the real agent (it remembered a word across processes).
+`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Bunshn ignores all updates while a load is in flight. Bunshn stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails (agent forgot the session) it starts a new session. Verified end to end against the real agent (it remembered a word across processes).
 
 Switching a thread's harness clears the stored session id and records a "Switched to X" system message; context does not carry over.
 
@@ -103,6 +103,6 @@ Example: OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin, whose config dis
 
 ## Disabled `build` agent (OpenCode 2.0.6)
 
-`opencode acp` starts sessions on `build` and does not load plugin agents (`session/set_mode` to a plugin agent fails with "mode not found"). With `agent.build.disable: true` in the user's config (e.g. oh-my-opencode-slim setups), the session has no agent: OpenCode logs `AgentNotFoundError: Agent not found: "build"` and `session/prompt` never answers. Tern's `OPENCODE_CONFIG_CONTENT` therefore sets `agent.build.disable = false` for its own sessions.
+`opencode acp` starts sessions on `build` and does not load plugin agents (`session/set_mode` to a plugin agent fails with "mode not found"). With `agent.build.disable: true` in the user's config (e.g. oh-my-opencode-slim setups), the session has no agent: OpenCode logs `AgentNotFoundError: Agent not found: "build"` and `session/prompt` never answers. Bunshn's `OPENCODE_CONFIG_CONTENT` therefore sets `agent.build.disable = false` for its own sessions.
 
-MCP tools from `mcpServers` run without a permission request under the `edit`/`bash` policy Tern sets; only those two ask.
+MCP tools from `mcpServers` run without a permission request under the `edit`/`bash` policy Bunshn sets; only those two ask.

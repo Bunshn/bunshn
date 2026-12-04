@@ -1,9 +1,9 @@
 name: Question
-description: Ask how to do something, or about how Tern works
+description: Ask how to do something, or about how Bunshn works
 labels: [question]
 body:
   - type: textarea
     attributes: { label: Your question, description: What you are trying to do and what you have tried. }
     validations: { required: true }
   - type: input
-    attributes: { label: Tern version and OS, placeholder: "0.2.0 on Windows 11" }
+    attributes: { label: Bunshn version and OS, placeholder: "0.2.0 on Windows 11" }

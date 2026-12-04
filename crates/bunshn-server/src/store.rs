@@ -1,0 +1,2784 @@
+//! SQLite state plus the broadcast side of the event log.
+//!
+//! Every mutation commits its rows and event(s) in one transaction, then
+//! broadcasts them while still holding the store lock, so subscribers see events
+//! in seq order with no gaps.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::Result;
+use bunshn_protocol::{
+    AgentAccess, Approval, ApprovalId, Automation, DiffScope, Effort, EphemeralEvent, ErrorCode,
+    Event, GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadActivity,
+    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Wait,
+    Workspace,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use tokio::sync::broadcast;
+
+use crate::checkpoint::{Checkpoints, Range, Target};
+
+pub type SeqEvent = (u64, Event);
+
+/// (turn_id, before commit, after commit, reverted)
+type TurnCommits = (TurnId, Option<String>, Option<String>, bool);
+
+/// A client further behind than this gets a snapshot instead of a replay.
+const MAX_REPLAY: u64 = 5_000;
+/// Events kept for replays (each can hold a whole tool input, such as a file write).
+const KEEP_EVENTS: u64 = 20_000;
+
+pub fn lock(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub struct Store {
+    db: Connection,
+    bus: broadcast::Sender<SeqEvent>,
+    eph: broadcast::Sender<EphemeralEvent>,
+    checkpoints: Arc<Checkpoints>,
+    data_dir: PathBuf,
+    /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
+    mcp: Option<crate::mcp::Launch>,
+    /// MCP token -> the thread whose agent holds it. Tokens live as long as the server.
+    mcp_tokens: std::collections::HashMap<String, ThreadId>,
+    /// Threads whose checkout is being rewound or removed: no turn starts in it meanwhile.
+    held: std::collections::HashSet<ThreadId>,
+}
+
+/// What a provider adapter needs to run a turn.
+#[derive(Debug, Clone)]
+pub struct ThreadCtx {
+    pub thread: Thread,
+    /// The directory the agent runs in: the thread's worktree, else the project directory.
+    pub cwd: String,
+    pub project_path: String,
+    /// The provider's own session id, once the first turn has started.
+    pub session_id: Option<String>,
+    /// Set by `begin_turn` when the workspace was rewound since the last prompt.
+    pub rewind_note: Option<String>,
+}
+
+impl ThreadCtx {
+    /// The checkpoint target for this thread's work tree.
+    pub fn target(&self) -> Target {
+        Target {
+            project_id: self.thread.project_id.0.clone(),
+            thread_id: self.thread.id.0.clone(),
+            path: PathBuf::from(&self.cwd),
+            project_path: PathBuf::from(&self.project_path),
+        }
+    }
+}
+
+/// Everything a new connection needs, captured atomically.
+pub struct Attach {
+    pub head: u64,
+    pub snapshot: Option<Snapshot>,
+    pub replay: Vec<SeqEvent>,
+    pub live: broadcast::Receiver<SeqEvent>,
+    pub ephemeral: broadcast::Receiver<EphemeralEvent>,
+}
+
+/// A thread title from a prompt: its first non-empty line, at most 60 characters.
+pub fn title_from(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Agent thread");
+    match line.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_owned(),
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+fn bad(msg: impl Into<String>) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::BadRequest,
+        message: msg.into(),
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::Internal,
+        message: e.to_string(),
+    }
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS projects(
+    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at INTEGER NOT NULL,
+    default_thread_id TEXT);
+CREATE TABLE IF NOT EXISTS threads(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
+    status INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    provider INTEGER NOT NULL DEFAULT 0, model TEXT, permission_mode INTEGER NOT NULL DEFAULT 0,
+    parent_id TEXT, origin INTEGER, session_id TEXT);
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
+    role INTEGER NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL, message_id TEXT);
+CREATE TABLE IF NOT EXISTS tool_calls(
+    thread_id TEXT NOT NULL REFERENCES threads(id), call_id TEXT NOT NULL, name TEXT NOT NULL,
+    input_summary TEXT NOT NULL, input_json TEXT NOT NULL, ok INTEGER, output_excerpt TEXT,
+    after_message_id INTEGER NOT NULL, PRIMARY KEY(thread_id, call_id));
+CREATE TABLE IF NOT EXISTS approvals(
+    approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), call_id TEXT,
+    tool_name TEXT NOT NULL, input_summary TEXT NOT NULL, input_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plans(thread_id TEXT PRIMARY KEY, entries BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS automations(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turns(
+    turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
+    started_at INTEGER NOT NULL, finished_at INTEGER, before_commit TEXT, after_commit TEXT,
+    ok INTEGER, reverted INTEGER NOT NULL DEFAULT 0, files_changed INTEGER NOT NULL DEFAULT 0,
+    additions INTEGER NOT NULL DEFAULT 0, deletions INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS waits(
+    approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+    ended_at INTEGER);
+CREATE INDEX IF NOT EXISTS waits_ended ON waits(ended_at);
+CREATE INDEX IF NOT EXISTS turns_finished ON turns(finished_at);
+";
+
+/// Columns added after M0, for databases created before them.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("projects", "default_thread_id", "TEXT"),
+    ("threads", "provider", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "model", "TEXT"),
+    ("threads", "permission_mode", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "parent_id", "TEXT"),
+    ("threads", "origin", "INTEGER"),
+    ("threads", "session_id", "TEXT"),
+    ("threads", "rewind_note", "TEXT"),
+    ("messages", "message_id", "TEXT"),
+    ("tool_calls", "started_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("tool_calls", "finished_at", "INTEGER"),
+    ("threads", "workspace_path", "TEXT"),
+    ("threads", "workspace_branch", "TEXT"),
+    ("threads", "branch", "TEXT"),
+    ("threads", "agent", "TEXT"),
+    ("threads", "pr_url", "TEXT"),
+    ("threads", "pr_number", "INTEGER"),
+    ("threads", "pr_state", "INTEGER"),
+    // Where a plan first appeared (the last message id then).
+    ("plans", "after_message_id", "INTEGER"),
+    // The turn's `Usage` as JSON.
+    ("turns", "usage", "TEXT"),
+    // `AgentAccess` as 0..3; NULL is the default for the thread's kind.
+    ("threads", "agent_access", "INTEGER"),
+    ("threads", "auto_continue", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    // Unix ms the thread was settled; NULL while active.
+    ("threads", "settled_at", "INTEGER"),
+    // `Effort` as 0..4; NULL is the harness default.
+    ("threads", "effort", "INTEGER"),
+];
+
+fn permission_to_i(m: PermissionMode) -> i64 {
+    match m {
+        PermissionMode::Default => 0,
+        PermissionMode::AcceptEdits => 1,
+        PermissionMode::Plan => 2,
+        PermissionMode::BypassPermissions => 3,
+    }
+}
+
+fn permission_from_i(i: i64) -> PermissionMode {
+    match i {
+        1 => PermissionMode::AcceptEdits,
+        2 => PermissionMode::Plan,
+        3 => PermissionMode::BypassPermissions,
+        _ => PermissionMode::Default,
+    }
+}
+
+fn effort_to_i(e: Effort) -> i64 {
+    match e {
+        Effort::Low => 0,
+        Effort::Medium => 1,
+        Effort::High => 2,
+        Effort::XHigh => 3,
+        Effort::Max => 4,
+    }
+}
+
+fn effort_from_i(i: i64) -> Option<Effort> {
+    Some(match i {
+        0 => Effort::Low,
+        1 => Effort::Medium,
+        2 => Effort::High,
+        3 => Effort::XHigh,
+        4 => Effort::Max,
+        _ => return None,
+    })
+}
+
+/// Thread levels: a top-level thread, its children and their children.
+const MAX_DEPTH: usize = 3;
+/// Children of one thread that may be working or waiting at once.
+const MAX_BUSY_CHILDREN: usize = 8;
+/// A fork's copy of the conversation is cut to about this many bytes (oldest first)...
+const FORK_SEED_MAX: usize = 60_000;
+/// ...and each message in it to this many.
+const FORK_MESSAGE_MAX: usize = 4_000;
+/// The child's reply quoted in a report to its parent.
+const REPORT_MAX: usize = 1_500;
+/// Days a settled thread waits before it is archived, until a client sets it.
+const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
+
+/// `s` cut to at most `max` bytes at a character boundary, with an ellipsis when cut.
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+pub fn access_to_i(a: AgentAccess) -> i64 {
+    match a {
+        AgentAccess::Off => 0,
+        AgentAccess::Tree => 1,
+        AgentAccess::Project => 2,
+        AgentAccess::All => 3,
+    }
+}
+
+fn access_from_i(i: i64) -> AgentAccess {
+    match i {
+        0 => AgentAccess::Off,
+        2 => AgentAccess::Project,
+        3 => AgentAccess::All,
+        _ => AgentAccess::Tree,
+    }
+}
+
+fn origin_to_i(o: ThreadOrigin) -> i64 {
+    match o {
+        ThreadOrigin::Fork => 0,
+        ThreadOrigin::Spawn => 1,
+        ThreadOrigin::Agent => 2,
+    }
+}
+
+fn origin_from_i(i: i64) -> Option<ThreadOrigin> {
+    match i {
+        0 => Some(ThreadOrigin::Fork),
+        1 => Some(ThreadOrigin::Spawn),
+        2 => Some(ThreadOrigin::Agent),
+        _ => None,
+    }
+}
+
+fn status_to_i(s: ThreadStatus) -> i64 {
+    match s {
+        ThreadStatus::Idle => 0,
+        ThreadStatus::Working => 1,
+        ThreadStatus::NeedsYou => 2,
+    }
+}
+
+fn status_from_i(i: i64) -> ThreadStatus {
+    match i {
+        1 => ThreadStatus::Working,
+        2 => ThreadStatus::NeedsYou,
+        _ => ThreadStatus::Idle,
+    }
+}
+
+fn role_to_i(r: Role) -> i64 {
+    match r {
+        Role::User => 0,
+        Role::Assistant => 1,
+        Role::System => 2,
+    }
+}
+
+fn role_from_i(i: i64) -> Role {
+    match i {
+        0 => Role::User,
+        2 => Role::System,
+        _ => Role::Assistant,
+    }
+}
+
+pub fn provider_name(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "Claude Code",
+        Provider::OpenCode => "OpenCode",
+        Provider::Codex => "Codex",
+        Provider::Grok => "Grok Build",
+    }
+}
+
+fn provider_to_i(p: Provider) -> i64 {
+    match p {
+        Provider::ClaudeCode => 0,
+        Provider::OpenCode => 1,
+        Provider::Codex => 2,
+        Provider::Grok => 3,
+    }
+}
+
+fn provider_from_i(i: i64) -> Provider {
+    match i {
+        1 => Provider::OpenCode,
+        2 => Provider::Codex,
+        3 => Provider::Grok,
+        _ => Provider::ClaudeCode,
+    }
+}
+
+fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: ProjectId(r.get(0)?),
+        path: r.get(1)?,
+        name: r.get(2)?,
+        default_thread_id: ThreadId(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
+    })
+}
+
+fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    Ok(Thread {
+        id: ThreadId(r.get(0)?),
+        project_id: ProjectId(r.get(1)?),
+        title: r.get(2)?,
+        status: status_from_i(r.get(3)?),
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+        provider: provider_from_i(r.get(6)?),
+        model: r.get(7)?,
+        permission_mode: permission_from_i(r.get(8)?),
+        parent_id: r.get::<_, Option<String>>(9)?.map(ThreadId),
+        origin: r.get::<_, Option<i64>>(10)?.and_then(origin_from_i),
+        workspace: match (
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, Option<String>>(12)?,
+        ) {
+            (Some(path), Some(branch)) => Workspace::Worktree { path, branch },
+            _ => Workspace::Main,
+        },
+        branch: r.get(13)?,
+        pr: r.get::<_, Option<String>>(14)?.map(|url| PrInfo {
+            url,
+            number: r.get::<_, Option<i64>>(15).ok().flatten().map(|n| n as u64),
+            state: match r.get::<_, Option<i64>>(16).ok().flatten() {
+                Some(1) => PrState::Merged,
+                Some(2) => PrState::Closed,
+                _ => PrState::Open,
+            },
+        }),
+        agent: r.get(17)?,
+        agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
+        auto_continue: r.get::<_, i64>(19)? != 0,
+        archived: r.get::<_, i64>(20)? != 0,
+        settled_at: r.get(21)?,
+        effort: r.get::<_, Option<i64>>(22)?.and_then(effort_from_i),
+    })
+}
+
+const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
+     permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
+     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort";
+
+fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        thread_id: thread_id.clone(),
+        role: role_from_i(r.get(1)?),
+        text: r.get(2)?,
+        created_at: r.get(3)?,
+        message_id: r.get(4)?,
+    })
+}
+
+fn not_found(what: &str) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::NotFound,
+        message: format!("no such {what}"),
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        db.execute_batch(SCHEMA)?;
+        for (table, col, decl) in ADDED_COLUMNS {
+            let has = db
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+                ))?
+                .exists([col])?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+            }
+        }
+        let (bus, _) = broadcast::channel(1024);
+        let (eph, _) = broadcast::channel(1024);
+        let data_dir = path.parent().unwrap_or(Path::new("."));
+        let checkpoints = Arc::new(Checkpoints::new(data_dir));
+        let mut store = Self {
+            db,
+            bus,
+            eph,
+            checkpoints,
+            data_dir: data_dir.to_path_buf(),
+            mcp: None,
+            mcp_tokens: Default::default(),
+            held: Default::default(),
+        };
+        store.recover()?;
+        Ok(store)
+    }
+
+    /// Agent processes do not survive a server restart: settle their threads, drop pending
+    /// approvals, and give projects from older databases a default thread.
+    fn recover(&mut self) -> Result<()> {
+        let missing: Vec<(String, String)> = self
+            .db
+            .prepare("SELECT id, name FROM projects WHERE default_thread_id IS NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let busy: Vec<String> = self
+            .db
+            .prepare("SELECT id FROM threads WHERE status != 0")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            tx.execute(
+                "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
+                [now_ms()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE turns SET finished_at = ?1, ok = 0 WHERE finished_at IS NULL",
+                [now_ms()],
+            )
+            .map_err(internal)?;
+            for (project_id, name) in missing {
+                let thread = insert_thread(
+                    tx,
+                    events,
+                    ProjectId(project_id.clone()),
+                    name,
+                    Provider::ClaudeCode,
+                    None,
+                    PermissionMode::Default,
+                )?;
+                tx.execute(
+                    "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                    params![project_id, thread.id.0],
+                )
+                .map_err(internal)?;
+            }
+            for id in busy {
+                set_status(tx, events, &ThreadId(id), ThreadStatus::Idle)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    fn head(&self) -> Result<u64> {
+        let head: Option<i64> = self
+            .db
+            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
+        Ok(head.unwrap_or(0) as u64)
+    }
+
+    fn snapshot(&self) -> Result<Snapshot> {
+        let projects = self
+            .db
+            .prepare(
+                "SELECT id, path, name, default_thread_id FROM projects WHERE id != ?1
+                 ORDER BY created_at, id",
+            )?
+            .query_map([ORCHESTRATOR_PROJECT], project_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let threads = self
+            .db
+            .prepare(&format!(
+                "SELECT {THREAD_COLS} FROM threads ORDER BY created_at, id"
+            ))?
+            .query_map([], thread_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let automations = self.automations().map_err(|e| anyhow::anyhow!(e.message))?;
+        Ok(Snapshot {
+            projects,
+            threads,
+            automations,
+        })
+    }
+
+    /// Events after `seq`. Fails if a stored event no longer decodes (older protocol).
+    fn events_after(&self, seq: u64) -> Result<Vec<SeqEvent>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT seq, payload FROM events WHERE seq > ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([seq as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, payload) = row?;
+            out.push((seq as u64, postcard::from_bytes(&payload)?));
+        }
+        Ok(out)
+    }
+
+    /// Live persisted events from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<SeqEvent> {
+        self.bus.subscribe()
+    }
+
+    /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
+    /// Forget all but the newest [`KEEP_EVENTS`] events: the log only serves replays to
+    /// reconnecting clients, and older ones get a snapshot. The newest row stays, so a `seq` is
+    /// never reused.
+    pub fn prune_events(&self) -> Result<usize, ProtoError> {
+        self.db
+            .execute(
+                "DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?1",
+                [KEEP_EVENTS as i64],
+            )
+            .map_err(internal)
+    }
+
+    pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
+        let live = self.bus.subscribe();
+        let ephemeral = self.eph.subscribe();
+        let head = self.head()?;
+        let first: Option<i64> = self
+            .db
+            .query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))?;
+        // The log is replayable if `n` is at most the head, every event after it is still stored,
+        // and there are not so many that a snapshot is cheaper.
+        let replayable =
+            |n: u64| n <= head && head - n <= MAX_REPLAY && first.is_none_or(|f| n + 1 >= f as u64);
+        // An undecodable log (written by an older protocol) falls back to a snapshot.
+        let replay = last_seq
+            .filter(|&n| replayable(n))
+            .and_then(|n| self.events_after(n).ok());
+        match replay {
+            Some(replay) => Ok(Attach {
+                head,
+                snapshot: None,
+                replay,
+                live,
+                ephemeral,
+            }),
+            None => Ok(Attach {
+                head,
+                snapshot: Some(self.snapshot()?),
+                replay: Vec::new(),
+                live,
+                ephemeral,
+            }),
+        }
+    }
+
+    /// Live-only events from now on.
+    pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
+        self.eph.subscribe()
+    }
+
+    /// Append a system note to a thread's timeline.
+    pub fn note(&mut self, thread_id: &ThreadId, text: String) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let note = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::System,
+                text,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
+    /// Broadcast a live-only event (never logged).
+    pub fn ephemeral(&self, event: EphemeralEvent) {
+        let _ = self.eph.send(event);
+    }
+
+    pub fn handle(&mut self, req: Request) -> Result<Response, ProtoError> {
+        match req {
+            Request::ListProjects => Ok(Response::Projects(
+                self.snapshot().map_err(internal)?.projects,
+            )),
+            Request::AddProject { path } => self.add_project(path),
+            Request::CreateThread {
+                project_id,
+                title,
+                provider,
+                model,
+                permission_mode,
+            } => self.create_thread(project_id, title, provider, model, permission_mode),
+            Request::SpawnThread { parent_id, title } => {
+                self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None, None)
+            }
+            Request::ForkThread {
+                thread_id,
+                before_user_message,
+                title,
+            } => {
+                let ctx = self.ctx(&thread_id)?;
+                let seed = self.fork_seed(&ctx.thread, before_user_message)?;
+                let title = if title.trim().is_empty() {
+                    format!("{} (fork)", ctx.thread.title)
+                } else {
+                    title
+                };
+                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed, None)
+            }
+            Request::GetMessages { thread_id } => self.get_messages(thread_id),
+            Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
+            Request::SetThreadOptions {
+                thread_id,
+                model,
+                permission_mode,
+            } => self.set_options(thread_id, model, permission_mode),
+            Request::SetThreadProvider {
+                thread_id,
+                provider,
+                model,
+            } => self.set_provider(thread_id, provider, model),
+            Request::RenameThread { thread_id, title } => self.rename_thread(thread_id, title),
+            Request::SetThreadAgent { thread_id, agent } => self.set_agent(thread_id, agent),
+            Request::SetThreadEffort { thread_id, effort } => self.set_effort(thread_id, effort),
+            Request::SetAgentAccess { thread_id, access } => self.set_thread_flag(
+                &thread_id,
+                "UPDATE threads SET agent_access = ?2 WHERE id = ?1",
+                access.map(access_to_i),
+            ),
+            Request::SetAutoContinue { thread_id, on } => self.set_thread_flag(
+                &thread_id,
+                "UPDATE threads SET auto_continue = ?2 WHERE id = ?1",
+                Some(i64::from(on)),
+            ),
+            Request::ArchiveThread {
+                thread_id,
+                archived,
+            } => self.archive_thread(&thread_id, archived),
+            Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
+            Request::SetAutoArchive { days } => self.set_auto_archive(days),
+            Request::Orchestrator => self.orchestrator().map(Response::Thread),
+            Request::DeleteAutomation { id } => self.delete_automation(&id),
+            Request::GetTurns { thread_id } => self
+                .thread_exists(&thread_id)
+                .and_then(|()| self.turns(&thread_id))
+                .map(Response::Turns),
+            Request::Overview { since } => self.overview(since).map(Response::Overview),
+            Request::SendPrompt { .. }
+            | Request::Interrupt { .. }
+            | Request::AnswerApproval { .. }
+            | Request::GetDiff { .. }
+            | Request::RevertFile { .. }
+            | Request::RewindToTurn { .. }
+            | Request::CreateWorktree { .. }
+            | Request::GetGitStatus { .. }
+            | Request::ListBranches { .. }
+            | Request::Commit { .. }
+            | Request::Push { .. }
+            | Request::CreatePullRequest { .. }
+            | Request::RemoveWorktree { .. }
+            | Request::GenerateCommitMessage { .. }
+            | Request::ListDir { .. }
+            | Request::ReadFile { .. }
+            | Request::ListAgents { .. }
+            | Request::ListModels { .. }
+            | Request::OpenTerminal { .. }
+            | Request::TerminalInput { .. }
+            | Request::ResizeTerminal { .. }
+            | Request::CloseTerminal { .. }
+            | Request::ListHarnesses
+            | Request::HarnessDefault { .. }
+            | Request::ListCommands { .. }
+            | Request::PolishText { .. }
+            | Request::BrowseFolders { .. }
+            | Request::Mcp { .. }
+            | Request::LspDiagnostics { .. }
+            | Request::LspHover { .. }
+            | Request::CodeOutline { .. }
+            | Request::CodeSearch { .. }
+            | Request::CodeMap { .. }
+            | Request::SaveAutomation(_)
+            | Request::RunAutomation { .. } => Err(bad("request needs the server core")),
+        }
+    }
+
+    /// Run `f` in a transaction, then broadcast the events it appended.
+    fn mutate<T>(
+        &mut self,
+        f: impl FnOnce(&Transaction<'_>, &mut Vec<SeqEvent>) -> Result<T, ProtoError>,
+    ) -> Result<T, ProtoError> {
+        let tx = self.db.transaction().map_err(internal)?;
+        let mut events = Vec::new();
+        let out = f(&tx, &mut events)?;
+        tx.commit().map_err(internal)?;
+        for ev in events {
+            // No receivers is fine.
+            let _ = self.bus.send(ev);
+        }
+        Ok(out)
+    }
+
+    fn add_project(&mut self, path: String) -> Result<Response, ProtoError> {
+        let p = Path::new(&path);
+        if !p.is_dir() {
+            return Err(bad(format!("not a directory: {path}")));
+        }
+        let name = p
+            .file_name()
+            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let id = ProjectId(new_id());
+        self.mutate(|tx, events| {
+            let res = tx.execute(
+                "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id.0, path, name, now_ms()],
+            );
+            match res {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(bad("project already added"));
+                }
+                other => other.map_err(internal)?,
+            };
+            let default_thread = insert_thread_row(
+                tx,
+                id.clone(),
+                name.clone(),
+                Provider::ClaudeCode,
+                None,
+                PermissionMode::Default,
+            )?;
+            tx.execute(
+                "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                params![id.0, default_thread.id.0],
+            )
+            .map_err(internal)?;
+            let project = Project {
+                id,
+                path,
+                name,
+                default_thread_id: default_thread.id.clone(),
+            };
+            append(tx, events, Event::ProjectAdded(project.clone()))?;
+            append(tx, events, Event::ThreadCreated(default_thread))?;
+            Ok(Response::Project(project))
+        })
+    }
+
+    /// Levels above a thread: 0 for a top-level one.
+    fn depth(&self, thread_id: &ThreadId) -> Result<usize, ProtoError> {
+        let mut depth = 0;
+        let mut id = self.ctx(thread_id)?.thread.parent_id;
+        while let Some(p) = id {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                break;
+            }
+            id = self.ctx(&p)?.thread.parent_id;
+        }
+        Ok(depth)
+    }
+
+    /// A child of `parent_id` with its settings and workspace; `note` is put before the
+    /// child's first prompt.
+    fn child_thread(
+        &mut self,
+        parent_id: &ThreadId,
+        origin: ThreadOrigin,
+        title: String,
+        note: Option<String>,
+        project: Option<ProjectId>,
+    ) -> Result<Response, ProtoError> {
+        let parent = self.ctx(parent_id)?.thread;
+        // A child in another project works in that project's main checkout.
+        let project = project.unwrap_or_else(|| parent.project_id.clone());
+        let same_project = project == parent.project_id;
+        if !same_project {
+            self.db
+                .query_row("SELECT 1 FROM projects WHERE id = ?1", [&project.0], |_| {
+                    Ok(())
+                })
+                .optional()
+                .map_err(internal)?
+                .ok_or_else(|| not_found("project"))?;
+        }
+        if self.depth(parent_id)? + 1 >= MAX_DEPTH {
+            return Err(bad("threads nest at most 3 levels deep"));
+        }
+        let live = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE parent_id = ?1 AND status != ?2",
+                params![parent_id.0, status_to_i(ThreadStatus::Idle)],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(internal)?;
+        if live as usize >= MAX_BUSY_CHILDREN {
+            return Err(bad("this thread already has 8 child threads running"));
+        }
+        let what = match origin {
+            ThreadOrigin::Fork => "Forked from",
+            _ => "Started from",
+        };
+        let started = format!("{what} \u{201c}{}\u{201d}", parent.title);
+        self.mutate(|tx, events| {
+            let child = insert_thread_row(
+                tx,
+                project,
+                title,
+                parent.provider,
+                parent.model.clone(),
+                parent.permission_mode,
+            )?;
+            let sql = if same_project {
+                "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
+                    (workspace_path, workspace_branch, branch, agent) =
+                    (SELECT workspace_path, workspace_branch, branch, agent
+                     FROM threads WHERE id = ?2)
+                 WHERE id = ?1"
+            } else {
+                "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
+                    agent = (SELECT agent FROM threads WHERE id = ?2)
+                 WHERE id = ?1"
+            };
+            tx.execute(
+                sql,
+                params![child.id.0, parent_id.0, origin_to_i(origin), note],
+            )
+            .map_err(internal)?;
+            let child = thread_by_id(tx, &child.id)?;
+            append(tx, events, Event::ThreadCreated(child.clone()))?;
+            let note = Event::MessageAppended {
+                thread_id: child.id.clone(),
+                role: Role::System,
+                text: started,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            Ok(Response::Thread(child))
+        })
+    }
+
+    /// The conversation of `thread` before its `before`-th user message, as text for a
+    /// fork's first prompt; `None` when there is none. Long messages are cut, and the oldest are dropped past `FORK_SEED_MAX`.
+    fn fork_seed(
+        &self,
+        thread: &Thread,
+        before: Option<u32>,
+    ) -> Result<Option<String>, ProtoError> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut users = 0;
+        for m in self.messages(&thread.id)? {
+            if m.role == Role::User {
+                if before == Some(users) {
+                    break;
+                }
+                users += 1;
+            }
+            let who = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::System => continue,
+            };
+            lines.push(format!("{who}: {}", clip(&m.text, FORK_MESSAGE_MAX)));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let mut size = 0;
+        let keep = lines
+            .iter()
+            .rev()
+            .take_while(|l| {
+                size += l.len() + 2;
+                size <= FORK_SEED_MAX
+            })
+            .count();
+        let dropped = lines.len() - keep;
+        let mut seed = format!(
+            "Context: this conversation is a fork of the thread \u{201c}{}\u{201d}. \
+             The conversation so far{}:\n\n",
+            thread.title,
+            if dropped > 0 {
+                format!(" (the first {dropped} messages left out)")
+            } else {
+                String::new()
+            }
+        );
+        seed.push_str(&lines[dropped..].join("\n\n"));
+        seed.push_str("\n\n(End of the earlier conversation. The new message follows.)");
+        Ok(Some(seed))
+    }
+
+    /// When a turn of a spawned child ends, tell its parent.
+    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
+        let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
+            return;
+        };
+        let (Some(parent), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
+            (child.parent_id.clone(), child.origin)
+        else {
+            return;
+        };
+        let last: Option<String> = self
+            .db
+            .query_row(
+                "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![thread_id.0, role_to_i(Role::Assistant)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let text = match (ok, last) {
+            (true, Some(reply)) => format!(
+                "\u{201c}{}\u{201d} finished:\n\n{}",
+                child.title,
+                clip(&reply, REPORT_MAX)
+            ),
+            (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
+            (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+        };
+        let res = self.mutate(|tx, events| {
+            let note = Event::MessageAppended {
+                thread_id: parent.clone(),
+                role: Role::System,
+                text,
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, &parent)
+        });
+        if let Err(e) = res {
+            eprintln!("reporting to the parent thread: {}", e.message);
+        }
+    }
+
+    fn create_thread(
+        &mut self,
+        project_id: ProjectId,
+        title: String,
+        provider: Provider,
+        model: Option<String>,
+        permission_mode: PermissionMode,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    [&project_id.0],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(internal)?;
+            if exists.is_none() {
+                return Err(not_found("project"));
+            }
+            let thread = insert_thread(
+                tx,
+                events,
+                project_id,
+                title,
+                provider,
+                model,
+                permission_mode,
+            )?;
+            Ok(Response::Thread(thread))
+        })
+    }
+
+    fn thread_exists(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(internal)?
+            .map(|_| ())
+            .ok_or_else(|| not_found("thread"))
+    }
+
+    fn messages(&self, thread_id: &ThreadId) -> Result<Vec<Message>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 ORDER BY id",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| message_row(r, thread_id))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    fn get_messages(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(&thread_id)?;
+        Ok(Response::Messages(self.messages(&thread_id)?))
+    }
+
+    fn get_timeline(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(&thread_id)?;
+        let messages = self.messages(&thread_id)?;
+        let tool_calls = self
+            .db
+            .prepare(
+                "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id,
+                        started_at, finished_at
+                 FROM tool_calls WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok(ToolCall {
+                    thread_id: thread_id.clone(),
+                    call_id: r.get(0)?,
+                    name: r.get(1)?,
+                    input_summary: r.get(2)?,
+                    input_json: r.get(3)?,
+                    ok: r.get::<_, Option<bool>>(4)?,
+                    output_excerpt: r.get(5)?,
+                    after_message_id: r.get(6)?,
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let approvals = self
+            .db
+            .prepare(
+                "SELECT approval_id, call_id, tool_name, input_summary, input_json
+                 FROM approvals WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok(Approval {
+                    approval_id: ApprovalId(r.get(0)?),
+                    thread_id: thread_id.clone(),
+                    call_id: r.get(1)?,
+                    tool_name: r.get(2)?,
+                    input_summary: r.get(3)?,
+                    input_json: r.get(4)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let row = self
+            .db
+            .query_row(
+                "SELECT entries, after_message_id FROM plans WHERE thread_id = ?1",
+                [&thread_id.0],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let plan_after_message_id = row.as_ref().and_then(|r| r.1);
+        let plan = row.and_then(|(b, _)| postcard::from_bytes(&b).ok());
+        Ok(Response::Timeline(Timeline {
+            messages,
+            tool_calls,
+            approvals,
+            plan,
+            plan_after_message_id,
+        }))
+    }
+
+    fn set_options(
+        &mut self,
+        thread_id: ThreadId,
+        model: Option<String>,
+        permission_mode: PermissionMode,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET model = ?2, permission_mode = ?3 WHERE id = ?1",
+                    params![thread_id.0, model, permission_to_i(permission_mode)],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_agent(
+        &mut self,
+        thread_id: ThreadId,
+        agent: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET agent = ?2 WHERE id = ?1",
+                    params![thread_id.0, agent],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_effort(
+        &mut self,
+        thread_id: ThreadId,
+        effort: Option<Effort>,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET effort = ?2 WHERE id = ?1",
+                    params![thread_id.0, effort.map(effort_to_i)],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn rename_thread(
+        &mut self,
+        thread_id: ThreadId,
+        title: String,
+    ) -> Result<Response, ProtoError> {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err(bad("title is empty"));
+        }
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET title = ?2 WHERE id = ?1",
+                    params![thread_id.0, title],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            let thread = thread_by_id(tx, &thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_provider(
+        &mut self,
+        thread_id: ThreadId,
+        provider: Provider,
+        model: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let ctx = self.ctx(&thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if ctx.thread.provider == provider {
+            return self.set_options(thread_id, model, ctx.thread.permission_mode);
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, agent = NULL                  WHERE id = ?1",
+                params![thread_id.0, provider_to_i(provider), model],
+            )
+            .map_err(internal)?;
+            let note = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::System,
+                text: format!("Switched to {}", provider_name(provider)),
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, &thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
+        self.db
+            .query_row(
+                "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
+                        t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
+                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
+                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort, p.path,
+                        t.session_id, t.rewind_note
+                 FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| {
+                    let thread = thread_row(r)?;
+                    let project_path: String = r.get(23)?;
+                    Ok(ThreadCtx {
+                        cwd: match &thread.workspace {
+                            Workspace::Worktree { path, .. } => path.clone(),
+                            Workspace::Main => project_path.clone(),
+                        },
+                        thread,
+                        project_path,
+                        session_id: r.get(24)?,
+                        rewind_note: r.get(25)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or_else(|| not_found("thread"))
+    }
+
+    /// Record the user's prompt and start a turn: the thread becomes Working.
+    pub fn begin_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        text: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is already in progress"));
+        }
+        let me = &ctx.thread;
+        let in_held_checkout = self.held.iter().any(|id| {
+            self.ctx(id).is_ok_and(|h| {
+                h.thread.id == me.id
+                    || (h.thread.project_id == me.project_id && h.thread.workspace == me.workspace)
+            })
+        });
+        if in_held_checkout {
+            return Err(bad("the checkout is being rewound or removed"));
+        }
+        let turn_id = TurnId(new_id());
+        self.mutate(|tx, events| {
+            let user = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::User,
+                text: text.to_owned(),
+                message_id: None,
+            };
+            record(tx, events, user)?;
+            let started = Event::TurnStarted {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+            };
+            record(tx, events, started)?;
+            tx.execute(
+                "INSERT INTO turns(turn_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
+                params![turn_id.0, thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET rewind_note = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+            // New work reopens a settled thread (`set_status` broadcasts the change).
+            tx.execute(
+                "UPDATE threads SET settled_at = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+            set_status(tx, events, thread_id, ThreadStatus::Working)
+        })?;
+        let mut fresh = self.ctx(thread_id)?;
+        fresh.rewind_note = ctx.rewind_note;
+        Ok((fresh, turn_id))
+    }
+
+    /// Persist and broadcast provider events for a thread, optionally changing its status,
+    /// all in one transaction.
+    pub fn emit(
+        &mut self,
+        thread_id: &ThreadId,
+        status: Option<ThreadStatus>,
+        new_events: Vec<Event>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            for ev in new_events {
+                record(tx, events, ev)?;
+            }
+            match status {
+                Some(s) => set_status(tx, events, thread_id, s),
+                None => Ok(()),
+            }
+        })
+    }
+
+    pub fn checkpoints(&self) -> Arc<Checkpoints> {
+        self.checkpoints.clone()
+    }
+
+    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str) {
+        let res = self.db.execute(
+            "UPDATE turns SET before_commit = ?2 WHERE turn_id = ?1",
+            params![turn_id.0, commit],
+        );
+        if let Err(e) = res {
+            eprintln!("checkpoint: recording before snapshot: {e}");
+        }
+    }
+
+    pub fn turn_before(&self, turn_id: &TurnId) -> Option<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT before_commit FROM turns WHERE turn_id = ?1",
+                [&turn_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Settle a turn: its outcome, after snapshot and change summary, then record `tail` (the
+    /// `TurnCompleted` and what follows, with `TurnCheckpointed` put after it) and `status`. One
+    /// transaction, so the thread never stays Working with its turn already settled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        ok: bool,
+        after: Option<&str>,
+        (files, adds, dels): (u32, u32, u32),
+        usage: Option<&Usage>,
+        status: Option<ThreadStatus>,
+        mut tail: Vec<Event>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx.execute(
+                "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
+                                  additions = ?6, deletions = ?7, usage = ?8
+                 WHERE turn_id = ?1",
+                params![
+                    turn_id.0,
+                    now_ms(),
+                    ok,
+                    after,
+                    files,
+                    adds,
+                    dels,
+                    usage.and_then(|u| serde_json::to_string(u).ok())
+                ],
+            )
+            .map_err(internal)?;
+            if changed > 0 {
+                // An approval still open when the turn ends was dropped with it.
+                tx.execute(
+                    "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
+                    params![thread_id.0, now_ms()],
+                )
+                .map_err(internal)?;
+                let turn = tx
+                    .query_row(
+                        "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit,
+                                reverted, files_changed, additions, deletions, usage
+                         FROM turns WHERE turn_id = ?1",
+                        [&turn_id.0],
+                        |r| turn_row(r, thread_id.clone()),
+                    )
+                    .map_err(internal)?;
+                let at = tail.len().min(1);
+                tail.insert(
+                    at,
+                    Event::TurnCheckpointed {
+                        thread_id: thread_id.clone(),
+                        turn,
+                    },
+                );
+            }
+            for ev in tail {
+                record(tx, events, ev)?;
+            }
+            match status {
+                Some(s) => set_status(tx, events, thread_id, s),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
+                        files_changed, additions, deletions, usage
+                 FROM turns WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| turn_row(r, thread_id.clone()))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    /// Turns and approval waits overlapping `since..now`, grouped by thread (threads with
+    /// neither are left out). One query per table.
+    fn overview(&self, since: i64) -> Result<Vec<ThreadActivity>, ProtoError> {
+        let mut out: Vec<ThreadActivity> = Vec::new();
+        let mut at: std::collections::HashMap<String, usize> = Default::default();
+        let mut slot = |id: String| {
+            *at.entry(id.clone()).or_insert_with(|| {
+                out.push(ThreadActivity {
+                    thread_id: ThreadId(id),
+                    turns: Vec::new(),
+                    waits: Vec::new(),
+                });
+                out.len() - 1
+            })
+        };
+        let turns: Vec<TurnInfo> = self
+            .db
+            .prepare(
+                "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
+                        files_changed, additions, deletions, usage, thread_id
+                 FROM turns WHERE finished_at IS NULL OR finished_at >= ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([since], |r| turn_row(r, ThreadId(r.get(11)?)))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let mut placed: Vec<(usize, TurnInfo)> = Vec::with_capacity(turns.len());
+        for t in turns {
+            placed.push((slot(t.thread_id.0.clone()), t));
+        }
+        let waits: Vec<(String, Wait)> = self
+            .db
+            .prepare(
+                "SELECT thread_id, started_at, ended_at FROM waits
+                 WHERE ended_at IS NULL OR ended_at >= ?1 ORDER BY started_at, rowid",
+            )
+            .map_err(internal)?
+            .query_map([since], |r| {
+                Ok((
+                    r.get(0)?,
+                    Wait {
+                        started_at: r.get(1)?,
+                        ended_at: r.get(2)?,
+                    },
+                ))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        let waits: Vec<(usize, Wait)> = waits.into_iter().map(|(id, w)| (slot(id), w)).collect();
+        for (i, t) in placed {
+            out[i].turns.push(t);
+        }
+        for (i, w) in waits {
+            out[i].waits.push(w);
+        }
+        Ok(out)
+    }
+
+    fn target(&self, thread_id: &ThreadId) -> Result<Target, ProtoError> {
+        Ok(self.ctx(thread_id)?.target())
+    }
+
+    /// (turn_id, before, after, reverted) of the thread's turns, oldest first.
+    fn turn_commits(&self, thread_id: &ThreadId) -> Result<Vec<TurnCommits>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT turn_id, before_commit, after_commit, reverted FROM turns
+                 WHERE thread_id = ?1 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map([&thread_id.0], |r| {
+                Ok((TurnId(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    /// The commits bounding a diff scope: a turn's before to after, or for the thread the first
+    /// live turn's before to the latest live turn's after.
+    pub fn range(&self, thread_id: &ThreadId, scope: &DiffScope) -> Result<Range, ProtoError> {
+        let target = self.target(thread_id)?;
+        let turns = self.turn_commits(thread_id)?;
+        let none = || bad("no checkpoint for this turn");
+        let (from, to) = match scope {
+            DiffScope::Turn(id) => {
+                let t = turns
+                    .iter()
+                    .find(|t| t.0 == *id)
+                    .ok_or_else(|| not_found("turn"))?;
+                (t.1.clone().ok_or_else(none)?, t.2.clone().ok_or_else(none)?)
+            }
+            DiffScope::Thread => {
+                let live = || turns.iter().filter(|t| !t.3);
+                let from = live().find_map(|t| t.1.clone());
+                let to = live().rev().find_map(|t| t.2.clone());
+                (
+                    from.ok_or_else(|| bad("no checkpoints in this thread"))?,
+                    to.ok_or_else(|| bad("no checkpoints in this thread"))?,
+                )
+            }
+        };
+        Ok(Range { target, from, to })
+    }
+
+    /// Validate a rewind and return what to restore: the project, the turn's before commit, and
+    /// the (before, after) commits of the live turns from it on, whose files are the ones put back.
+    #[allow(clippy::type_complexity)]
+    pub fn rewind_target(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(Target, String, Vec<(String, Option<String>)>), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        let me = &ctx.thread;
+        let busy_beside = self.threads()?.iter().any(|t| {
+            t.id != me.id
+                && t.project_id == me.project_id
+                && t.workspace == me.workspace
+                && t.status != ThreadStatus::Idle
+        });
+        if busy_beside {
+            return Err(bad("another thread is working in this checkout"));
+        }
+        let turns = self.turn_commits(thread_id)?;
+        let at = turns
+            .iter()
+            .position(|t| t.0 == *turn_id)
+            .ok_or_else(|| not_found("turn"))?;
+        if turns[at].3 {
+            return Err(bad("turn is already reverted"));
+        }
+        let commit = turns[at]
+            .1
+            .clone()
+            .ok_or_else(|| bad("no checkpoint for this turn"))?;
+        let live = turns[at..]
+            .iter()
+            .filter(|t| !t.3)
+            .filter_map(|t| Some((t.1.clone()?, t.2.clone())))
+            .collect();
+        Ok((self.target(thread_id)?, commit, live))
+    }
+
+    /// Keep turns out of an idle thread's checkout until [`Self::release`].
+    pub fn hold(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        if self.ctx(thread_id)?.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if !self.held.insert(thread_id.clone()) {
+            return Err(bad("the checkout is already being changed"));
+        }
+        Ok(())
+    }
+
+    pub fn release(&mut self, thread_id: &ThreadId) {
+        self.held.remove(thread_id);
+    }
+
+    /// After the work tree was restored: mark the turn and all later ones reverted, leave a note
+    /// for the next prompt, and broadcast `ThreadRewound`.
+    pub fn finish_rewind(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), ProtoError> {
+        let n = self
+            .turn_commits(thread_id)?
+            .iter()
+            .position(|t| t.0 == *turn_id)
+            .ok_or_else(|| not_found("turn"))?
+            + 1;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE turns SET reverted = 1 WHERE thread_id = ?1
+                 AND rowid >= (SELECT rowid FROM turns WHERE turn_id = ?2)",
+                params![thread_id.0, turn_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+                params![thread_id.0, format!(
+                    "Note: the workspace was rewound to before turn {n}; files changed after that point were reverted."
+                )],
+            )
+            .map_err(internal)?;
+            record(
+                tx,
+                events,
+                Event::ThreadRewound {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                },
+            )
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn turn_count(&self, thread_id: &ThreadId) -> Result<usize, ProtoError> {
+        Ok(self.turns(thread_id)?.len())
+    }
+
+    /// Move an Idle thread without turns into a worktree (`Some`), or back to the main checkout
+    /// (`None`, which also drops the provider session since it was tied to the old directory).
+    pub fn set_workspace(
+        &mut self,
+        thread_id: &ThreadId,
+        worktree: Option<(&str, &str)>,
+    ) -> Result<Thread, ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is in progress"));
+        }
+        if worktree.is_some() {
+            if ctx.thread.workspace != Workspace::Main {
+                return Err(bad("thread already has a worktree"));
+            }
+            if self.turn_count(thread_id)? > 0 {
+                return Err(bad(
+                    "a worktree can only be created before the thread's first turn",
+                ));
+            }
+        }
+        self.mutate(|tx, events| {
+            let (path, branch) = worktree.unzip();
+            tx.execute(
+                "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
+                                    session_id = NULL WHERE id = ?1",
+                params![thread_id.0, path, branch],
+            )
+            .map_err(internal)?;
+            if worktree.is_none() {
+                let note = Event::MessageAppended {
+                    thread_id: thread_id.clone(),
+                    role: Role::System,
+                    text: "Worktree removed; continuing in the main checkout".to_owned(),
+                    message_id: None,
+                };
+                record(tx, events, note)?;
+            }
+            touch(tx, events, thread_id)?;
+            thread_by_id(tx, thread_id)
+        })
+    }
+
+    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change.
+    pub fn set_branch(
+        &mut self,
+        thread_id: &ThreadId,
+        branch: Option<&str>,
+    ) -> Result<(), ProtoError> {
+        let current = self.ctx(thread_id)?.thread.branch;
+        if current.as_deref() == branch {
+            return Ok(());
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET branch = ?2 WHERE id = ?1",
+                params![thread_id.0, branch],
+            )
+            .map_err(internal)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
+    pub fn record_git_status(&mut self, thread_id: &ThreadId, status: GitStatus) {
+        let ev = Event::GitStatusChanged {
+            thread_id: thread_id.clone(),
+            status,
+        };
+        if let Err(e) = self.emit(thread_id, None, vec![ev]) {
+            eprintln!("git: failed to record status: {}", e.message);
+        }
+    }
+
+    /// Store the thread's pull request and broadcast `PullRequestCreated` then `ThreadUpdated`.
+    pub fn set_pr(
+        &mut self,
+        thread_id: &ThreadId,
+        url: &str,
+        number: Option<u64>,
+    ) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0 WHERE id = ?1",
+                params![thread_id.0, url, number.map(|n| n as i64)],
+            )
+            .map_err(internal)?;
+            let ev = Event::PullRequestCreated {
+                thread_id: thread_id.clone(),
+                url: url.to_owned(),
+                number,
+            };
+            append(tx, events, ev)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
+    pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE threads SET session_id = ?2 WHERE id = ?1",
+            params![thread_id.0, session_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- agent tools and automations ----------------------------------------------------
+
+    pub fn set_mcp_launch(&mut self, launch: crate::mcp::Launch) {
+        self.mcp = Some(launch);
+    }
+
+    /// The Bunshn MCP server to give `thread`'s agent, or `None` when its access is `Off`.
+    pub fn mcp_server(&mut self, thread: &Thread) -> Option<crate::mcp::Spec> {
+        let launch = self.mcp.clone()?;
+        if self.access(thread) == AgentAccess::Off {
+            return None;
+        }
+        let token = match self.mcp_tokens.iter().find(|(_, t)| **t == thread.id) {
+            Some((tok, _)) => tok.clone(),
+            None => {
+                let tok = format!("{}.{}", thread.id.0, uuid::Uuid::new_v4().simple());
+                self.mcp_tokens.insert(tok.clone(), thread.id.clone());
+                tok
+            }
+        };
+        Some(launch.spec(&self.data_dir, token))
+    }
+
+    pub fn mcp_thread(&self, token: &str) -> Option<ThreadId> {
+        self.mcp_tokens.get(token).cloned()
+    }
+
+    fn set_thread_flag(
+        &mut self,
+        thread_id: &ThreadId,
+        sql: &str,
+        value: Option<i64>,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(sql, params![thread_id.0, value])
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("thread"));
+            }
+            touch(tx, events, thread_id)?;
+            Ok(Response::Ok)
+        })
+    }
+
+    /// Every thread, oldest first.
+    pub fn threads(&self) -> Result<Vec<Thread>, ProtoError> {
+        self.db
+            .prepare(&format!(
+                "SELECT {THREAD_COLS} FROM threads ORDER BY created_at, id"
+            ))
+            .and_then(|mut s| s.query_map([], thread_row)?.collect())
+            .map_err(internal)
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>, ProtoError> {
+        Ok(self.snapshot().map_err(internal)?.projects)
+    }
+
+    /// The thread's access level, with the default for its kind filled in.
+    pub fn access(&self, thread: &Thread) -> AgentAccess {
+        thread.agent_access.unwrap_or_else(|| {
+            let is_default = self
+                .db
+                .query_row(
+                    "SELECT 1 FROM projects WHERE default_thread_id = ?1",
+                    [&thread.id.0],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+            if is_default && thread.projectless() {
+                // The orchestrator manages every project.
+                AgentAccess::All
+            } else {
+                AgentAccess::default_for(is_default)
+            }
+        })
+    }
+
+    /// The orchestrator thread, created (with its hidden project, working in
+    /// `<data>/orchestrator`) on first ask.
+    pub fn orchestrator(&mut self) -> Result<Thread, ProtoError> {
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT default_thread_id FROM projects WHERE id = ?1",
+                [ORCHESTRATOR_PROJECT],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .flatten();
+        if let Some(id) = existing {
+            return Ok(self.ctx(&ThreadId(id))?.thread);
+        }
+        let dir = self.data_dir.join("orchestrator");
+        std::fs::create_dir_all(&dir).map_err(internal)?;
+        let path = dir.to_string_lossy().into_owned();
+        self.mutate(|tx, events| {
+            // Not announced: the project is never listed.
+            tx.execute(
+                "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![ORCHESTRATOR_PROJECT, path, "Orchestrator", now_ms()],
+            )
+            .map_err(internal)?;
+            let thread = insert_thread(
+                tx,
+                events,
+                ProjectId(ORCHESTRATOR_PROJECT.to_owned()),
+                "Orchestrator".to_owned(),
+                Provider::ClaudeCode,
+                None,
+                PermissionMode::Default,
+            )?;
+            tx.execute(
+                "UPDATE projects SET default_thread_id = ?2 WHERE id = ?1",
+                params![ORCHESTRATOR_PROJECT, thread.id.0],
+            )
+            .map_err(internal)?;
+            Ok(thread)
+        })
+    }
+
+    /// Archive or restore a thread and everything below it.
+    fn archive_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        archived: bool,
+    ) -> Result<Response, ProtoError> {
+        let thread = self.ctx(thread_id)?.thread;
+        let is_default = self
+            .db
+            .query_row(
+                "SELECT 1 FROM projects WHERE default_thread_id = ?1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(internal)?
+            .is_some();
+        if archived && is_default {
+            return Err(bad("a project's default thread cannot be archived"));
+        }
+        let ids = self.subtree(&thread.id)?;
+        if archived {
+            for id in &ids {
+                if self.ctx(&ThreadId(id.clone()))?.thread.status != ThreadStatus::Idle {
+                    return Err(bad("stop the thread (and its children) before archiving"));
+                }
+            }
+        }
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                tx.execute(
+                    "UPDATE threads SET archived = ?2 WHERE id = ?1",
+                    params![id.0, i64::from(archived)],
+                )
+                .map_err(internal)?;
+                append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+            }
+            Ok(Response::Ok)
+        })
+    }
+
+    /// A thread and all its descendants.
+    fn subtree(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+        self.db
+            .prepare(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id)
+                 SELECT id FROM tree",
+            )
+            .and_then(|mut s| s.query_map([&id.0], |r| r.get(0))?.collect())
+            .map_err(internal)
+    }
+
+    /// Mark a thread and its subtree done (or reopen them). A new turn reopens a thread.
+    fn settle_thread(
+        &mut self,
+        thread_id: &ThreadId,
+        settled: bool,
+    ) -> Result<Response, ProtoError> {
+        let thread = self.ctx(thread_id)?.thread;
+        let ids = self.subtree(&thread.id)?;
+        let now = settled.then(now_ms);
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                // Keep the first settle time, so re-settling a subtree does not delay archiving.
+                let changed = tx
+                    .execute(
+                        "UPDATE threads SET settled_at = ?2 WHERE id = ?1
+                         AND (settled_at IS NULL) != (?2 IS NULL)",
+                        params![id.0, now],
+                    )
+                    .map_err(internal)?;
+                if changed > 0 {
+                    append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                }
+            }
+            Ok(Response::Ok)
+        })
+    }
+
+    /// Days after which settled threads are archived; 0 turns it off.
+    fn set_auto_archive(&mut self, days: u32) -> Result<Response, ProtoError> {
+        self.db
+            .execute(
+                "INSERT INTO config(key, value) VALUES ('auto_archive_days', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [days.to_string()],
+            )
+            .map_err(internal)?;
+        Ok(Response::Ok)
+    }
+
+    fn auto_archive_days(&self) -> u32 {
+        self.db
+            .query_row(
+                "SELECT value FROM config WHERE key = 'auto_archive_days'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_AUTO_ARCHIVE_DAYS)
+    }
+
+    /// Archive idle threads settled more than the configured days before `now` (Unix ms).
+    /// Default threads and the orchestrator's are never archived.
+    pub fn auto_archive(&mut self, now: i64) -> Result<usize, ProtoError> {
+        let days = self.auto_archive_days();
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = now - i64::from(days) * 86_400_000;
+        let ids: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT t.id FROM threads t
+                 WHERE t.archived = 0 AND t.settled_at IS NOT NULL AND t.settled_at <= ?1
+                   AND t.status = ?2 AND t.project_id != ?3
+                   AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.default_thread_id = t.id)",
+            )
+            .and_then(|mut s| {
+                s.query_map(
+                    params![
+                        cutoff,
+                        status_to_i(ThreadStatus::Idle),
+                        ORCHESTRATOR_PROJECT
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect()
+            })
+            .map_err(internal)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let n = ids.len();
+        self.mutate(|tx, events| {
+            for id in ids {
+                let id = ThreadId(id);
+                tx.execute("UPDATE threads SET archived = 1 WHERE id = ?1", [&id.0])
+                    .map_err(internal)?;
+                append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    /// The last `n` messages of a thread.
+    pub fn recent_messages(
+        &self,
+        thread_id: &ThreadId,
+        n: usize,
+    ) -> Result<Vec<Message>, ProtoError> {
+        let mut all = self.messages(thread_id)?;
+        let skip = all.len().saturating_sub(n);
+        Ok(all.split_off(skip))
+    }
+
+    /// The thread's last assistant message.
+    pub fn last_reply(&self, thread_id: &ThreadId) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![thread_id.0, role_to_i(Role::Assistant)],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// A new child of `parent_id` started by its agent, with optional overrides (`project`:
+    /// another project to work in).
+    pub fn agent_child(
+        &mut self,
+        parent_id: &ThreadId,
+        title: String,
+        provider: Option<Provider>,
+        model: Option<String>,
+        project: Option<ProjectId>,
+    ) -> Result<Thread, ProtoError> {
+        let Response::Thread(child) =
+            self.child_thread(parent_id, ThreadOrigin::Agent, title, None, project)?
+        else {
+            return Err(internal("child_thread returned no thread"));
+        };
+        if provider.is_some_and(|p| p != child.provider) {
+            self.set_provider(child.id.clone(), provider.unwrap_or(child.provider), model)?;
+        } else if model.is_some() {
+            self.set_options(child.id.clone(), model, child.permission_mode)?;
+        }
+        Ok(self.ctx(&child.id)?.thread)
+    }
+
+    /// A new top-level thread in `project_id` (for automations).
+    pub fn new_top_thread(
+        &mut self,
+        project_id: &ProjectId,
+        title: String,
+    ) -> Result<Thread, ProtoError> {
+        let default = self
+            .projects()?
+            .into_iter()
+            .find(|p| &p.id == project_id)
+            .ok_or_else(|| not_found("project"))?;
+        let base = self.ctx(&default.default_thread_id)?.thread;
+        match self.create_thread(
+            project_id.clone(),
+            title,
+            base.provider,
+            base.model,
+            base.permission_mode,
+        )? {
+            Response::Thread(t) => Ok(t),
+            _ => Err(internal("create_thread returned no thread")),
+        }
+    }
+
+    pub fn automations(&self) -> Result<Vec<Automation>, ProtoError> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT json FROM automations ORDER BY rowid")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(internal)?;
+        let mut out = Vec::new();
+        for json in rows {
+            let json = json.map_err(internal)?;
+            match serde_json::from_str(&json) {
+                Ok(a) => out.push(a),
+                Err(e) => eprintln!("skipping an automation that no longer reads: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn automation(&self, id: &str) -> Result<Automation, ProtoError> {
+        self.automations()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| not_found("automation"))
+    }
+
+    /// Insert or replace (an empty `id` gets a new one) and broadcast.
+    pub fn put_automation(&mut self, mut a: Automation) -> Result<Automation, ProtoError> {
+        if a.id.is_empty() {
+            a.id = new_id();
+        }
+        let json = serde_json::to_string(&a).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "INSERT INTO automations(id, project_id, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id,
+                     json = excluded.json",
+                params![a.id, a.project_id.0, json],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    not_found("project")
+                }
+                e => internal(e),
+            })?;
+            append(tx, events, Event::AutomationSaved(a.clone()))?;
+            Ok(a.clone())
+        })
+    }
+
+    pub fn delete_automation(&mut self, id: &str) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let n = tx
+                .execute("DELETE FROM automations WHERE id = ?1", [id])
+                .map_err(internal)?;
+            if n == 0 {
+                return Err(not_found("automation"));
+            }
+            append(tx, events, Event::AutomationDeleted { id: id.to_owned() })?;
+            Ok(Response::Ok)
+        })
+    }
+}
+
+fn insert_thread(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: ProjectId,
+    title: String,
+    provider: Provider,
+    model: Option<String>,
+    permission_mode: PermissionMode,
+) -> Result<Thread, ProtoError> {
+    let thread = insert_thread_row(tx, project_id, title, provider, model, permission_mode)?;
+    append(tx, events, Event::ThreadCreated(thread.clone()))?;
+    Ok(thread)
+}
+
+fn insert_thread_row(
+    tx: &Transaction<'_>,
+    project_id: ProjectId,
+    title: String,
+    provider: Provider,
+    model: Option<String>,
+    permission_mode: PermissionMode,
+) -> Result<Thread, ProtoError> {
+    let now = now_ms();
+    let thread = Thread {
+        id: ThreadId(new_id()),
+        project_id,
+        title,
+        created_at: now,
+        updated_at: now,
+        status: ThreadStatus::Idle,
+        provider,
+        model,
+        permission_mode,
+        parent_id: None,
+        origin: None,
+        workspace: Workspace::Main,
+        branch: None,
+        pr: None,
+        agent: None,
+        agent_access: None,
+        auto_continue: false,
+        archived: false,
+        settled_at: None,
+        effort: None,
+    };
+    tx.execute(
+        "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
+                             permission_mode, parent_id, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?8, ?6, ?7, NULL, NULL)",
+        params![
+            thread.id.0,
+            thread.project_id.0,
+            thread.title,
+            status_to_i(thread.status),
+            now,
+            thread.model,
+            permission_to_i(thread.permission_mode),
+            provider_to_i(thread.provider),
+        ],
+    )
+    .map_err(internal)?;
+    Ok(thread)
+}
+
+fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {
+    tx.query_row(
+        &format!("SELECT {THREAD_COLS} FROM threads WHERE id = ?1"),
+        [&id.0],
+        thread_row,
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| not_found("thread"))
+}
+
+/// Bump `updated_at` and broadcast the thread.
+fn touch(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+) -> Result<(), ProtoError> {
+    tx.execute(
+        "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+        params![id.0, now_ms()],
+    )
+    .map_err(internal)?;
+    let thread = thread_by_id(tx, id)?;
+    append(tx, events, Event::ThreadUpdated(thread))
+}
+
+fn set_status(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+    status: ThreadStatus,
+) -> Result<(), ProtoError> {
+    tx.execute(
+        "UPDATE threads SET status = ?2 WHERE id = ?1",
+        params![id.0, status_to_i(status)],
+    )
+    .map_err(internal)?;
+    touch(tx, events, id)
+}
+
+/// A `turns` row selected as `turn_id, started_at, finished_at, ok, before_commit,
+/// after_commit, reverted, files_changed, additions, deletions, usage`.
+fn turn_row(r: &rusqlite::Row<'_>, thread_id: ThreadId) -> rusqlite::Result<TurnInfo> {
+    Ok(TurnInfo {
+        turn_id: TurnId(r.get(0)?),
+        thread_id,
+        started_at: r.get(1)?,
+        finished_at: r.get(2)?,
+        ok: r.get(3)?,
+        has_checkpoint: r.get::<_, Option<String>>(4)?.is_some()
+            && r.get::<_, Option<String>>(5)?.is_some(),
+        reverted: r.get(6)?,
+        files_changed: r.get(7)?,
+        additions: r.get(8)?,
+        deletions: r.get(9)?,
+        usage: r
+            .get::<_, Option<String>>(10)?
+            .and_then(|j| serde_json::from_str(&j).ok()),
+    })
+}
+
+/// Update the tables that mirror `event`, then append it to the log.
+fn record(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    event: Event,
+) -> Result<(), ProtoError> {
+    match &event {
+        Event::MessageAppended {
+            thread_id,
+            role,
+            text,
+            message_id,
+        } => {
+            tx.execute(
+                "INSERT INTO messages(thread_id, role, text, created_at, message_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![thread_id.0, role_to_i(*role), text, now_ms(), message_id],
+            )
+            .map_err(internal)?;
+        }
+        Event::ToolCallStarted {
+            thread_id,
+            call_id,
+            name,
+            input_summary,
+            input_json,
+        } => {
+            tx.execute(
+                "INSERT OR REPLACE INTO tool_calls(thread_id, call_id, name, input_summary, input_json,
+                                                   after_message_id, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
+                         COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0), ?6)",
+                params![thread_id.0, call_id, name, input_summary, input_json, now_ms()],
+            )
+            .map_err(internal)?;
+        }
+        Event::ToolCallFinished {
+            thread_id,
+            call_id,
+            ok,
+            output_excerpt,
+        } => {
+            tx.execute(
+                "UPDATE tool_calls SET ok = ?3, output_excerpt = ?4, finished_at = ?5
+                 WHERE thread_id = ?1 AND call_id = ?2",
+                params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalRequested {
+            thread_id,
+            approval_id,
+            tool_name,
+            input_summary,
+            input_json,
+            call_id,
+        } => {
+            tx.execute(
+                "INSERT INTO approvals(approval_id, thread_id, call_id, tool_name, input_summary, input_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![approval_id.0, thread_id.0, call_id, tool_name, input_summary, input_json],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO waits(approval_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
+                params![approval_id.0, thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
+        }
+        Event::PlanUpdated { thread_id, entries } => {
+            tx.execute(
+                // The plan keeps the position where it first appeared; later updates replace
+                // only its entries.
+                "INSERT INTO plans(thread_id, entries, after_message_id)
+                 VALUES (?1, ?2, COALESCE((SELECT MAX(id) FROM messages WHERE thread_id = ?1), 0))
+                 ON CONFLICT(thread_id) DO UPDATE SET entries = excluded.entries",
+                params![thread_id.0, postcard::to_stdvec(entries).map_err(internal)?],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalResolved { approval_id, .. } => {
+            tx.execute(
+                "DELETE FROM approvals WHERE approval_id = ?1",
+                [&approval_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE waits SET ended_at = ?2 WHERE approval_id = ?1 AND ended_at IS NULL",
+                params![approval_id.0, now_ms()],
+            )
+            .map_err(internal)?;
+        }
+        _ => {}
+    }
+    append(tx, events, event)
+}
+
+fn append(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    event: Event,
+) -> Result<(), ProtoError> {
+    let payload = postcard::to_stdvec(&event).map_err(internal)?;
+    tx.execute("INSERT INTO events(payload) VALUES (?1)", [payload])
+        .map_err(internal)?;
+    events.push((tx.last_insert_rowid() as u64, event));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    #[test]
+    fn old_events_are_pruned_and_far_behind_clients_get_a_snapshot() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let tx = s.db.transaction().unwrap();
+        for _ in 0..KEEP_EVENTS + 10 {
+            tx.execute("INSERT INTO events(payload) VALUES (x'00')", [])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let head = s.head().unwrap();
+        assert_eq!(s.prune_events().unwrap(), 10);
+        assert_eq!(s.head().unwrap(), head, "the newest event stays");
+        let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
+        assert!(a.snapshot.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn no_turn_starts_in_a_held_checkout() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let Response::Thread(other) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "Other".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        s.hold(&t).unwrap();
+        assert!(s.hold(&t).is_err());
+        // Same checkout (the project's main one): neither thread may start a turn.
+        assert!(s.begin_turn(&t, "x").is_err());
+        assert!(s.begin_turn(&other.id, "x").is_err());
+        s.release(&t);
+        assert!(s.begin_turn(&other.id, "x").is_ok());
+        // A busy thread cannot be held.
+        assert!(s.hold(&other.id).is_err());
+    }
+
+    #[test]
+    fn timeline_carries_plan_and_call_times() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let entries = vec![PlanEntry {
+            content: "step".into(),
+            status: PlanStatus::InProgress,
+        }];
+        s.emit(
+            &t,
+            None,
+            vec![
+                Event::ToolCallStarted {
+                    thread_id: t.clone(),
+                    call_id: "c".into(),
+                    name: "Bash".into(),
+                    input_summary: String::new(),
+                    input_json: String::new(),
+                },
+                Event::ToolCallFinished {
+                    thread_id: t.clone(),
+                    call_id: "c".into(),
+                    ok: true,
+                    output_excerpt: String::new(),
+                },
+                Event::PlanUpdated {
+                    thread_id: t.clone(),
+                    entries: entries.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        // A later update replaces the entries but keeps where the plan first appeared.
+        let entries2 = vec![PlanEntry {
+            content: "step".into(),
+            status: PlanStatus::Completed,
+        }];
+        s.emit(
+            &t,
+            None,
+            vec![Event::PlanUpdated {
+                thread_id: t.clone(),
+                entries: entries2.clone(),
+            }],
+        )
+        .unwrap();
+        let Response::Timeline(tl) = s.handle(Request::GetTimeline { thread_id: t }).unwrap()
+        else {
+            panic!("timeline")
+        };
+        assert_eq!(tl.plan, Some(entries2));
+        assert_eq!(tl.plan_after_message_id, Some(0));
+        let _ = entries;
+        let c = &tl.tool_calls[0];
+        assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn overview_lists_turns_and_approval_waits() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let overview = |s: &mut Store, since| match s.handle(Request::Overview { since }).unwrap() {
+            Response::Overview(v) => v,
+            _ => panic!("overview"),
+        };
+        assert!(overview(&mut s, 0).is_empty());
+        let (_, turn) = s.begin_turn(&t, "hi").unwrap();
+        let approval = |id: &str| Event::ApprovalRequested {
+            thread_id: t.clone(),
+            approval_id: ApprovalId(id.into()),
+            tool_name: "Bash".into(),
+            input_summary: String::new(),
+            input_json: String::new(),
+            call_id: None,
+        };
+        s.emit(&t, None, vec![approval("a1"), approval("a2")])
+            .unwrap();
+        s.emit(
+            &t,
+            None,
+            vec![Event::ApprovalResolved {
+                approval_id: ApprovalId("a1".into()),
+                decision: ApprovalDecision::AllowOnce,
+                thread_id: t.clone(),
+            }],
+        )
+        .unwrap();
+        let v = overview(&mut s, 0);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].turns.len(), 1);
+        assert!(v[0].turns[0].finished_at.is_none());
+        assert!(v[0].waits[0].ended_at.is_some());
+        assert!(v[0].waits[1].ended_at.is_none());
+        // Ending the turn closes the approval it dropped.
+        s.finish_turn(&t, &turn, true, None, (0, 0, 0), None, None, Vec::new())
+            .unwrap();
+        let v = overview(&mut s, 0);
+        assert!(v[0].waits.iter().all(|w| w.ended_at.is_some()));
+        assert!(overview(&mut s, now_ms() + 60_000).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rename_thread_updates_title_and_broadcasts() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let mut rx = s.bus.subscribe();
+        let rename = |s: &mut Store, title: &str| {
+            s.handle(Request::RenameThread {
+                thread_id: t.clone(),
+                title: title.into(),
+            })
+        };
+        assert!(matches!(rename(&mut s, "  New name "), Ok(Response::Ok)));
+        let Ok((_, Event::ThreadUpdated(th))) = rx.try_recv() else {
+            panic!("no ThreadUpdated")
+        };
+        assert_eq!(th.title, "New name");
+        assert!(rename(&mut s, "   ").is_err());
+        let missing = s.handle(Request::RenameThread {
+            thread_id: ThreadId("nope".into()),
+            title: "x".into(),
+        });
+        assert!(missing.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn orchestrator_is_projectless_and_reaches_everything() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.join("work").to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(o) = s.handle(Request::Orchestrator).unwrap() else {
+            panic!("thread")
+        };
+        assert!(o.projectless());
+        assert_eq!(s.access(&o), AgentAccess::All);
+        assert!(dir.join("orchestrator").is_dir());
+        let Response::Thread(again) = s.handle(Request::Orchestrator).unwrap() else {
+            panic!("thread")
+        };
+        assert_eq!(again.id, o.id);
+        // Never listed as a project.
+        assert_eq!(s.projects().unwrap(), vec![p.clone()]);
+        // A child in a real project works there, not in the orchestrator's folder.
+        let child = s
+            .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()))
+            .unwrap();
+        assert_eq!(child.project_id, p.id);
+        assert_eq!(s.ctx(&child.id).unwrap().cwd, p.path);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn archive_hides_a_tree_but_not_default_threads() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let archive = |s: &mut Store, t: &ThreadId, archived| {
+            s.handle(Request::ArchiveThread {
+                thread_id: t.clone(),
+                archived,
+            })
+        };
+        assert!(archive(&mut s, &p.default_thread_id, true).is_err());
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "t".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let Response::Thread(c) = s
+            .handle(Request::SpawnThread {
+                parent_id: t.id.clone(),
+                title: "c".into(),
+            })
+            .unwrap()
+        else {
+            panic!("child")
+        };
+        archive(&mut s, &t.id, true).unwrap();
+        assert!(s.ctx(&t.id).unwrap().thread.archived);
+        assert!(s.ctx(&c.id).unwrap().thread.archived);
+        archive(&mut s, &t.id, false).unwrap();
+        assert!(!s.ctx(&c.id).unwrap().thread.archived);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn settle_reopens_on_a_new_turn_and_archives_later() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "t".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let Response::Thread(c) = s
+            .handle(Request::SpawnThread {
+                parent_id: t.id.clone(),
+                title: "c".into(),
+            })
+            .unwrap()
+        else {
+            panic!("child")
+        };
+        let settle = |s: &mut Store, t: &ThreadId, settled| {
+            s.handle(Request::SettleThread {
+                thread_id: t.clone(),
+                settled,
+            })
+            .unwrap();
+        };
+        let settled = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.settled_at;
+        settle(&mut s, &t.id, true);
+        settle(&mut s, &p.default_thread_id, true);
+        let at = settled(&s, &c.id).expect("child settled too");
+        // Re-settling keeps the first time.
+        settle(&mut s, &t.id, true);
+        assert_eq!(settled(&s, &c.id), Some(at));
+        // A new turn reopens only that thread.
+        s.begin_turn(&c.id, "more").unwrap();
+        assert_eq!(settled(&s, &c.id), None);
+        assert!(settled(&s, &t.id).is_some());
+        // Too soon, then old enough; the default thread and the working child stay.
+        let day = 86_400_000;
+        assert_eq!(s.auto_archive(at + day).unwrap(), 0);
+        assert_eq!(s.auto_archive(at + 8 * day).unwrap(), 1);
+        assert!(s.ctx(&t.id).unwrap().thread.archived);
+        assert!(!s.ctx(&c.id).unwrap().thread.archived);
+        assert!(!s.ctx(&p.default_thread_id).unwrap().thread.archived);
+        // Off.
+        settle(&mut s, &t.id, false);
+        settle(&mut s, &t.id, true);
+        s.handle(Request::SetAutoArchive { days: 0 }).unwrap();
+        let t2 = settled(&s, &t.id).unwrap();
+        s.handle(Request::ArchiveThread {
+            thread_id: t.id.clone(),
+            archived: false,
+        })
+        .ok();
+        assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
