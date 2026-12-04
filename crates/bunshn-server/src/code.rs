@@ -192,7 +192,7 @@ fn parse(lang: Lang, src: &str) -> FileSyms {
     while let Some(m) = matches.next() {
         let mut name = None;
         let mut role: Option<(&str, tree_sitter::Node)> = None;
-        for c in m.captures {
+        for c in m.captures() {
             let cap = names[c.index as usize];
             if cap == "name" {
                 name = c.node.utf8_text(src.as_bytes()).ok();
