@@ -597,7 +597,9 @@ impl BunshnApp {
             .h(px(crate::theme::layout::TOPBAR))
             .px_3()
             .pl(px(12. + crate::chrome::reserved_left()))
-            .when(side_w >= 200., |d| d.child(monogram("T", 20., pal.primary)))
+            .when(side_w >= 200., |d| {
+                d.child(img("icons/bunshn.svg").flex_none().size(px(20.)))
+            })
             .when(side_w >= 242., |d| {
                 d.child(
                     div()
