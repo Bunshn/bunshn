@@ -23,7 +23,7 @@ uuid = { version = "1.29.3", features = ["v4", "v7"] }
 # (server only; the desktop highlights with syntect). Versions match gpui-kit's optional set.
 tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24.0"
-tree-sitter-python = "0.23.6"
+tree-sitter-python = "0.25.0"
 tree-sitter-go = "0.25.0"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-typescript = "0.23.2"
