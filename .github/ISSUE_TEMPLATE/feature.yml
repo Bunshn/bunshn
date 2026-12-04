@@ -1,11 +1,47 @@
 name: Feature request
-description: Suggest an idea
+description: Suggest a new feature or a change to an existing one
 labels: [enhancement, needs-triage]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Tern stays native and light on memory and CPU, so ideas that need a
+        web UI or a heavy runtime are unlikely to fit. Search existing issues first; a 👍 on a
+        matching one helps us prioritise.
   - type: textarea
-    attributes: { label: What problem would this solve? }
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today? Describe the situation, not the solution yet.
+      placeholder: When I run several Codex threads at once I can't tell which one is waiting on me…
     validations: { required: true }
   - type: textarea
-    attributes: { label: What would you like to happen? }
+    attributes:
+      label: What you would like
+      description: How should it work? Mock-ups, screenshots or examples from other tools are welcome.
+    validations: { required: true }
   - type: textarea
-    attributes: { label: Alternatives you have considered }
+    attributes:
+      label: Alternatives and workarounds
+      description: Other ways this could be solved, or what you do instead today.
+  - type: dropdown
+    attributes:
+      label: Area
+      multiple: true
+      options: [Chat and threads, Composer and models, Diffs and checkpoints, Git and worktrees, Terminal, Files and code tools, Remote machines, Agent tools and automations, Dictation, Settings and appearance, Other]
+    validations: { required: true }
+  - type: dropdown
+    attributes:
+      label: Harness
+      description: Only if it is specific to one or more.
+      multiple: true
+      options: [Claude Code, Codex, OpenCode, Grok Build, A harness Tern does not support yet]
+  - type: dropdown
+    attributes:
+      label: How much does this matter to you?
+      options: [Nice to have, Would use it often, Blocks me from using Tern]
+    validations: { required: true }
+  - type: checkboxes
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to work on this myself (we'll agree the approach in this issue first)
