@@ -1,0 +1,949 @@
+//! Load and display images linked from chat.
+
+use std::{
+    collections::{HashSet, VecDeque},
+    io::{Cursor, Read as _},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use futures_lite::AsyncReadExt as _;
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    notification::Notification,
+    text::TextView,
+};
+use gpui_kit::*;
+use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReader, Limits};
+use percent_encoding::percent_decode_str;
+use url::Url;
+
+use crate::{BunshnApp, panel::toolbar, sidebar::icon, theme};
+
+const CACHE_SIZE: usize = 18;
+const CACHE_BYTES: usize = 128 * 1024 * 1024;
+const GALLERY_LOADS: usize = 2;
+const FILE_FRESHNESS: Duration = Duration::from_secs(2);
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EDGE: u32 = 8192;
+const MAX_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    Web(Url),
+    File { root: PathBuf, path: PathBuf },
+}
+
+fn supported(format: ImageFormat) -> bool {
+    matches!(
+        format,
+        ImageFormat::Png
+            | ImageFormat::Jpeg
+            | ImageFormat::Gif
+            | ImageFormat::WebP
+            | ImageFormat::Bmp
+            | ImageFormat::Tiff
+            | ImageFormat::Ico
+    )
+}
+
+fn image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(ImageFormat::from_extension)
+        .is_some_and(supported)
+}
+
+impl Source {
+    pub(crate) fn from_link(link: &str, root: Option<&Path>) -> Option<Self> {
+        let uri = Url::parse(link).ok();
+        if let Some(url) = &uri
+            && matches!(url.scheme(), "http" | "https")
+        {
+            let path = percent_decode_str(url.path()).decode_utf8().ok()?;
+            // GitHub image attachments use an ID in place of a filename.
+            let attachment = match url.host_str() {
+                Some("github.com") => path.starts_with("/user-attachments/assets/"),
+                Some("user-images.githubusercontent.com") => true,
+                _ => false,
+            };
+            let image_query = url.query_pairs().any(|(key, value)| {
+                key == "format"
+                    && ImageFormat::from_extension(value.as_ref()).is_some_and(supported)
+            });
+            if url.username().is_empty()
+                && url.password().is_none()
+                && (image_path(Path::new(path.as_ref())) || attachment || image_query)
+            {
+                let mut url = url.clone();
+                url.set_fragment(None);
+                return Some(Self::Web(url));
+            }
+            return None;
+        }
+
+        let root = root?.to_path_buf();
+        let path = match &uri {
+            Some(url) if url.scheme() == "file" => url.to_file_path().ok()?,
+            _ => {
+                let path = link.split(['#', '?']).next()?;
+                let decoded = percent_decode_str(path).decode_utf8().ok()?;
+                let path = decoded.as_ref();
+                // Some harnesses put a leading slash on Markdown links to Windows drives.
+                #[cfg(windows)]
+                let path = match path.as_bytes() {
+                    [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+                        &path[1..]
+                    }
+                    _ => path,
+                };
+                let path = PathBuf::from(path);
+                if uri.is_some() && !path.is_absolute() {
+                    return None;
+                }
+                path
+            }
+        };
+        image_path(&path).then_some(Self::File { root, path })
+    }
+
+    pub(crate) fn requires_click(&self) -> bool {
+        match self {
+            Self::Web(_) => true,
+            Self::File { root, path } => {
+                path.is_absolute() && workspace_relative(root, path).is_none()
+            }
+        }
+    }
+
+    pub(crate) fn location(&self) -> String {
+        match self {
+            Self::Web(url) => url.origin().ascii_serialization(),
+            Self::File { path, .. } => path.display().to_string(),
+        }
+    }
+
+    pub(crate) fn original_action(&self) -> &'static str {
+        match self {
+            Self::Web(_) => "Open original link",
+            Self::File { .. } => "Show in folder",
+        }
+    }
+
+    pub(crate) fn open_original(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Web(url) => cx.open_url(url.as_str()),
+            Self::File { root, path } => {
+                let (root, path) = (root.clone(), path.clone());
+                window
+                    .spawn(cx, async move |cx| {
+                        let result =
+                            smol::unblock(move || local_image_path(&root, &path, true)).await;
+                        let _ = cx.update(|window, cx| match result {
+                            Ok(path) => cx.reveal_path(&path),
+                            Err(error) => window.push_notification(
+                                Notification::error(format!("Could not open image: {error}")),
+                                cx,
+                            ),
+                        });
+                    })
+                    .detach();
+            }
+        }
+    }
+
+    fn filename(&self, format: ImageFormat) -> String {
+        let name = match self {
+            Self::Web(url) => url
+                .path_segments()
+                .and_then(|mut parts| parts.next_back())
+                .and_then(|name| percent_decode_str(name).decode_utf8().ok()),
+            Self::File { path, .. } => path.file_name().map(|name| name.to_string_lossy()),
+        };
+        let name: String = name
+            .as_deref()
+            .unwrap_or("image")
+            .chars()
+            .take(120)
+            .map(|c| match c {
+                c if c.is_control() => '_',
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                c => c,
+            })
+            .collect();
+        let name = name.trim_matches(['.', ' ']);
+        let name = if name.is_empty() { "image" } else { name };
+        if Path::new(name)
+            .extension()
+            .and_then(ImageFormat::from_extension)
+            == Some(format)
+        {
+            name.to_owned()
+        } else {
+            format!("{name}.{}", format.extensions_str()[0])
+        }
+    }
+}
+
+fn workspace_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?
+    } else {
+        path
+    };
+    relative
+        .components()
+        .all(|part| match part {
+            Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
+            Component::CurDir => true,
+            _ => false,
+        })
+        .then_some(relative)
+}
+
+fn local_image_path(root: &Path, path: &Path, clicked: bool) -> Result<PathBuf> {
+    fn outside_git(path: &Path) -> bool {
+        !path.components().any(
+            |part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")),
+        )
+    }
+    if path.is_absolute() && clicked {
+        ensure!(outside_git(path), "Image link points into .git");
+        #[cfg(windows)]
+        ensure!(
+            matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))),
+            "Image link must point to a local drive",
+        );
+        let path = path.canonicalize().context("Image file is unavailable")?;
+        ensure!(outside_git(&path), "Image link points into .git");
+        #[cfg(windows)]
+        ensure!(
+            matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_) | std::path::Prefix::Disk(_))),
+            "Image link must point to a local drive",
+        );
+        return Ok(path);
+    }
+    let relative = workspace_relative(root, path).context("Image link is outside the workspace")?;
+    let root = root
+        .canonicalize()
+        .context("Workspace folder is unavailable")?;
+    let full = root
+        .join(relative)
+        .canonicalize()
+        .context("Image file is unavailable")?;
+    ensure!(
+        workspace_relative(&root, &full).is_some(),
+        "Image link is outside the workspace"
+    );
+    Ok(full)
+}
+
+fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u8>> {
+    let full = local_image_path(root, path, clicked)?;
+    ensure!(full.is_file(), "Image link must point to a file");
+    let mut bytes = Vec::new();
+    std::fs::File::open(full)?
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BYTES, "Image is larger than 16 MiB");
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn curl_path() -> Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut path = vec![0u16; 32768];
+    // SAFETY: the buffer contains the advertised number of writable UTF-16 units.
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    ensure!(
+        length > 0 && length < path.len(),
+        "Could not find the Windows system directory"
+    );
+    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("curl.exe"))
+}
+
+#[cfg(not(windows))]
+fn curl_path() -> Result<PathBuf> {
+    [
+        "/usr/bin/curl",
+        "/bin/curl",
+        "/run/current-system/sw/bin/curl",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .context("Could not find curl in a system directory")
+}
+
+async fn download(url: &Url) -> Result<Vec<u8>> {
+    // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
+    // so the limit also applies when the server sends a response without a content length.
+    let program = curl_path()?;
+    let mut curl = smol::process::Command::new(&program);
+    curl.current_dir(program.parent().expect("system curl directory"));
+    curl.args([
+        "-q",
+        "--globoff",
+        "--fail",
+        "--silent",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "15",
+        "--max-filesize",
+    ])
+    .arg(MAX_BYTES.to_string())
+    .args(["--", url.as_str()])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use smol::process::windows::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        curl.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = curl
+        .spawn()
+        .context("Could not run curl to load the image")?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped curl stdout")
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(bytes.len() <= MAX_BYTES, "Image is larger than 16 MiB");
+    let status = child.status().await?;
+    if status.code() == Some(63) {
+        return Err(anyhow!("Image is larger than 16 MiB"));
+    }
+    ensure!(status.success(), "Could not download the image ({status})");
+    Ok(bytes)
+}
+
+pub(crate) struct LinkedImage {
+    name: String,
+    bytes: Vec<u8>,
+    pub(crate) rendered: Arc<RenderImage>,
+}
+
+impl LinkedImage {
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, &self.bytes)
+    }
+}
+
+fn decode(source: &Source, bytes: Vec<u8>) -> Result<LinkedImage> {
+    ensure!(bytes.len() <= MAX_BYTES, "Image is larger than 16 MiB");
+    let format = image::guess_format(&bytes).context("Link did not return a supported image")?;
+    ensure!(supported(format), "Unsupported image format");
+    let name = source.filename(format);
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().context("Could not read the image")?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        (1..=MAX_EDGE).contains(&width)
+            && (1..=MAX_EDGE).contains(&height)
+            && u64::from(width) * u64::from(height) <= MAX_PIXELS,
+        "Image dimensions are too large"
+    );
+    let orientation = decoder
+        .orientation()
+        .context("Could not read the image orientation")?;
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).context("Could not decode the image")?;
+    image.apply_orientation(orientation);
+    let mut pixels = image.into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // GPUI expects BGRA.
+    }
+    let rendered = Arc::new(RenderImage::new([Frame::new(pixels)]));
+    Ok(LinkedImage {
+        name,
+        bytes,
+        rendered,
+    })
+}
+
+fn clipboard_png(image: &RenderImage) -> Result<Image> {
+    let size = image.size(0);
+    let mut pixels = image.as_bytes(0).context("Image has no pixels")?.to_vec();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2); // The PNG encoder expects RGBA.
+    }
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        &pixels,
+        size.width.0 as u32,
+        size.height.0 as u32,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(Image::from_bytes(gpui_kit::ImageFormat::Png, bytes))
+}
+
+pub(crate) enum State {
+    Loading {
+        _task: Task<()>,
+    },
+    Ready {
+        image: Arc<LinkedImage>,
+        loaded_at: Instant,
+    },
+    Failed(SharedString),
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: VecDeque<(Source, State)>,
+    pinned: Option<Source>,
+    visible: HashSet<Source>,
+}
+
+impl Cache {
+    pub(crate) fn pin(&mut self, source: Option<Source>) {
+        self.pinned = source;
+    }
+
+    pub(crate) fn state(&self, source: &Source) -> Option<&State> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == source)
+            .map(|(_, state)| state)
+    }
+
+    fn has_room(&self) -> bool {
+        let bytes: usize = self
+            .entries
+            .iter()
+            .filter_map(|(_, state)| match state {
+                State::Ready { image, .. } => {
+                    Some(image.bytes.len() + image.rendered.as_bytes(0).map_or(0, <[u8]>::len))
+                }
+                _ => None,
+            })
+            .sum();
+        self.entries.len() < CACHE_SIZE && bytes < CACHE_BYTES
+    }
+
+    fn loading(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(_, state)| matches!(state, State::Loading { .. }))
+            .count()
+    }
+}
+
+pub(crate) fn show_gallery(cache: &Entity<Cache>, sources: Vec<Source>, cx: &mut App) {
+    let before = cache.update(cx, |cache, _| {
+        std::mem::replace(&mut cache.visible, sources.iter().cloned().collect())
+    });
+    for source in sources {
+        if cache.read(cx).loading() >= GALLERY_LOADS {
+            break;
+        }
+        let state = cache.read(cx).state(&source);
+        if state.is_none() || (!before.contains(&source) && needs_load(&source, state, false)) {
+            load_image(cache, source, false, true, cx);
+        }
+    }
+}
+
+fn needs_load(source: &Source, state: Option<&State>, clicked: bool) -> bool {
+    if !clicked && source.requires_click() {
+        return false;
+    }
+    match state {
+        None => true,
+        Some(State::Ready { loaded_at, .. }) => {
+            // Agents often overwrite the same screenshot between messages.
+            matches!(source, Source::File { .. })
+                && (clicked || loaded_at.elapsed() >= FILE_FRESHNESS)
+        }
+        Some(State::Failed(_)) => clicked,
+        Some(State::Loading { .. }) => false,
+    }
+}
+
+pub(crate) fn load(cache: &Entity<Cache>, source: Source, clicked: bool, cx: &mut App) {
+    load_image(cache, source, clicked, false, cx);
+}
+
+fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: bool, cx: &mut App) {
+    if !clicked && source.requires_click() {
+        return;
+    }
+    cache.update(cx, |cache, cx| {
+        if let Some(i) = cache.entries.iter().position(|(key, _)| *key == source) {
+            let entry = cache.entries.remove(i).expect("cached image");
+            if !needs_load(&source, Some(&entry.1), clicked) {
+                cache.entries.push_back(entry);
+                return;
+            }
+        }
+        while !cache.has_room() {
+            let available = cache.entries.iter().position(|(key, _)| {
+                Some(key) != cache.pinned.as_ref() && !cache.visible.contains(key)
+            });
+            let victim = if gallery {
+                available
+            } else {
+                available.or_else(|| {
+                    cache
+                        .entries
+                        .iter()
+                        .position(|(key, _)| Some(key) != cache.pinned.as_ref())
+                })
+            };
+            let Some(victim) = victim else { return };
+            cache.entries.remove(victim);
+        }
+
+        let key = source.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let bytes = match &key {
+                Source::Web(url) => download(url).await,
+                Source::File { root, path } => {
+                    let (root, path) = (root.clone(), path.clone());
+                    smol::unblock(move || read_workspace_image(&root, &path, clicked)).await
+                }
+            };
+            let loaded = match bytes {
+                Ok(bytes) => {
+                    let source = key.clone();
+                    smol::unblock(move || decode(&source, bytes)).await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |cache, cx| {
+                if let Some((_, state)) =
+                    cache.entries.iter_mut().find(|(source, _)| *source == key)
+                {
+                    *state = match loaded {
+                        Ok(image) => State::Ready {
+                            image: Arc::new(image),
+                            loaded_at: Instant::now(),
+                        },
+                        Err(error) => State::Failed(error.to_string().into()),
+                    };
+                    cx.notify();
+                }
+            });
+        });
+        cache
+            .entries
+            .push_back((source, State::Loading { _task: task }));
+        cx.notify();
+    });
+}
+
+struct ImageTooltip {
+    cache: Entity<Cache>,
+    source: Source,
+}
+
+impl Render for ImageTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = theme::palette(cx);
+        if needs_load(&self.source, self.cache.read(cx).state(&self.source), false) {
+            let cache = self.cache.clone();
+            let source = self.source.clone();
+            window.defer(cx, move |_, cx| load(&cache, source, false, cx));
+        }
+        div()
+            .max_w(px(250.))
+            .p(px(8.))
+            .bg(pal.popover)
+            .border_1()
+            .border_color(pal.border)
+            .rounded(px(8.))
+            .shadow_md()
+            .text_size(px(theme::text::SM))
+            .text_color(pal.foreground)
+            .child(match self.cache.read(cx).state(&self.source) {
+                Some(State::Ready { image, .. }) => {
+                    let image = image.rendered.clone();
+                    let size = image.size(0);
+                    let (w, h) = (size.width.0 as f32, size.height.0 as f32);
+                    let scale = (232. / w).min(172. / h).min(1.);
+                    img(ImageSource::Render(image))
+                        .w(px(w * scale))
+                        .h(px(h * scale))
+                        .into_any_element()
+                }
+                Some(State::Failed(error)) => div().child(error.clone()).into_any_element(),
+                None if self.source.requires_click() => div()
+                    .child("Click to load image")
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(pal.muted_fg)
+                            .child(self.source.location()),
+                    )
+                    .into_any_element(),
+                _ => div().child("Loading image…").into_any_element(),
+            })
+    }
+}
+
+struct EmptyTooltip;
+
+impl Render for EmptyTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl BunshnApp {
+    pub(crate) fn image_workspace(&self) -> Option<PathBuf> {
+        let thread = self.selected_thread()?;
+        if !matches!(
+            self.env_of_project(&thread.project_id).cfg.kind,
+            crate::env::Kind::Local
+        ) {
+            return None;
+        }
+        match &thread.workspace {
+            bunshn_protocol::Workspace::Worktree { path, .. } => Some(PathBuf::from(path)),
+            bunshn_protocol::Workspace::Main => self
+                .projects
+                .iter()
+                .find(|project| project.id == thread.project_id)
+                .map(|project| PathBuf::from(&project.path)),
+        }
+    }
+
+    pub(crate) fn chat_markdown(
+        &self,
+        id: &str,
+        text: &str,
+        pal: &theme::Palette,
+        cx: &Context<Self>,
+    ) -> TextView {
+        let app = cx.weak_entity();
+        let root = self.image_workspace();
+        let text = crate::image_gallery::click_to_load_links(text, root.as_deref());
+        let click_root = root.clone();
+        let inline_root = root.clone();
+        let cache = self.linked_images.clone();
+        let inline_cache = cache.clone();
+        // GPUI caches tooltips by URL. A relative path can point to a different file
+        // in another workspace.
+        let scope = hash(&(self.selected.as_ref(), root.as_deref()));
+        let id = ElementId::Name(format!("chat-{scope}-{id}").into());
+        crate::timeline::markdown(id, &text, pal)
+            .image_source(move |uri| {
+                let source = Source::from_link(uri.as_ref(), inline_root.as_deref());
+                let cache = inline_cache.clone();
+                ImageSource::from(move |window: &mut Window, cx: &mut App| {
+                    let source = source.as_ref()?;
+                    let images = cache.read(cx);
+                    match images.state(source) {
+                        Some(State::Ready { image, .. }) => Some(Ok(image.rendered.clone())),
+                        None if !source.requires_click() && images.has_room() => {
+                            let (cache, source) = (cache.clone(), source.clone());
+                            window.defer(cx, move |_, cx| {
+                                let images = cache.read(cx);
+                                if images.loading() < GALLERY_LOADS && images.has_room() {
+                                    load_image(&cache, source, false, true, cx);
+                                }
+                            });
+                            None
+                        }
+                        _ => None,
+                    }
+                })
+            })
+            .on_link_click(move |url, event, window, cx| {
+                let open = match event {
+                    ClickEvent::Mouse(click) => {
+                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                    }
+                    ClickEvent::Keyboard(_) => true,
+                    ClickEvent::Touch(click) => !click.long_press,
+                };
+                if !open {
+                    return;
+                }
+                if let Some(source) = Source::from_link(url, click_root.as_deref()) {
+                    let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
+                } else {
+                    cx.open_url(url);
+                }
+            })
+            .link_tooltip(move |url, _, cx| {
+                let Some(source) = Source::from_link(url, root.as_deref()) else {
+                    return cx.new(|_| EmptyTooltip).into();
+                };
+                let cache = cache.clone();
+                cx.new(|cx: &mut Context<ImageTooltip>| {
+                    cx.observe(&cache, |_, _, cx| cx.notify()).detach();
+                    ImageTooltip { cache, source }
+                })
+                .into()
+            })
+    }
+
+    pub(crate) fn render_image_preview(
+        &self,
+        source: &Source,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = theme::palette(cx);
+        let state = self.linked_images.read(cx).state(source);
+        let Some(State::Ready { image, .. }) = state else {
+            let body = div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .p_4()
+                .text_size(px(theme::text::MD))
+                .text_color(pal.muted_fg);
+            return match state {
+                Some(State::Failed(error)) => {
+                    let source = source.clone();
+                    body.child(error.clone()).child(
+                        Button::new("open-preview-link")
+                            .small()
+                            .ghost()
+                            .label(source.original_action())
+                            .on_click(move |_, window, cx| source.open_original(window, cx)),
+                    )
+                }
+                _ => body.child("Loading image…"),
+            }
+            .into_any_element();
+        };
+
+        let rendered = image.rendered.clone();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(
+                toolbar(&pal)
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(theme::text::SM))
+                            .text_color(pal.muted_fg)
+                            .child(image.name.clone()),
+                    )
+                    .children(image_actions(image, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .child(contained_image(rendered)),
+            )
+            .into_any_element()
+    }
+}
+
+pub(crate) fn contained_image(image: Arc<RenderImage>) -> impl IntoElement + Styled {
+    // Fit the image after layout so its natural size cannot change the size of the tile.
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+            let _ = window.paint_image(bounds, fitted, Corners::default(), image, 0, false);
+        },
+    )
+    .size_full()
+}
+
+pub(crate) fn image_actions(image: &Arc<LinkedImage>, cx: &Context<BunshnApp>) -> [Button; 2] {
+    let copy = image.clone();
+    let save = image.clone();
+    [
+        Button::new("copy-preview-image")
+            .icon(icon("copy"))
+            .small()
+            .ghost()
+            .tooltip("Copy image")
+            .on_click(cx.listener(move |_, _, window, cx| copy_image(copy.clone(), window, cx))),
+        Button::new("download-preview-image")
+            .icon(icon("download"))
+            .small()
+            .ghost()
+            .tooltip("Download image")
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let dir = dirs::download_dir().unwrap_or_else(|| app.data_dir.clone());
+                save_image(save.clone(), &dir, window, cx);
+            })),
+    ]
+}
+
+fn copy_image(image: Arc<LinkedImage>, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { clipboard_png(&image.rendered) })
+                .await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(image) => {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    window.push_notification(Notification::success("Image copied"), cx);
+                }
+                Err(error) => window.push_notification(
+                    Notification::error(format!("Could not copy image: {error}")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+}
+
+fn save_image(image: Arc<LinkedImage>, dir: &Path, window: &mut Window, cx: &mut App) {
+    let picked = cx.prompt_for_new_path(dir, Some(&image.name));
+    window
+        .spawn(cx, async move |cx| {
+            let result = match picked.await {
+                Ok(Ok(Some(path))) => smol::unblock(move || image.save(&path))
+                    .await
+                    .map_err(Into::into),
+                Ok(Err(error)) => Err(error),
+                _ => return,
+            };
+            let _ = cx.update(|window, cx| {
+                let notice = match result {
+                    Ok(()) => Notification::success("Image saved"),
+                    Err(error) => Notification::error(format!("Could not save image: {error}")),
+                };
+                window.push_notification(notice, cx);
+            });
+        })
+        .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn recognizes_image_links_and_preserves_signed_queries() {
+        let Source::Web(url) = Source::from_link(
+            "https://example.com/screens/TEST.PNG?signature=abc#image",
+            None,
+        )
+        .unwrap() else {
+            panic!("expected web image");
+        };
+        assert_eq!(
+            url.as_str(),
+            "https://example.com/screens/TEST.PNG?signature=abc"
+        );
+        for url in [
+            "https://github.com/user-attachments/assets/1234",
+            "https://example.com/thumbnail?width=200&format=webp",
+            "https://example.com/test%2Ejpeg",
+        ] {
+            assert!(matches!(Source::from_link(url, None), Some(Source::Web(_))));
+        }
+        for url in [
+            "https://example.com/docs",
+            "https://example.com/api?file=test.png",
+            "https://user:password@example.com/image.png",
+            "ftp://example.com/image.png",
+        ] {
+            assert!(Source::from_link(url, None).is_none());
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn only_explicit_actions_can_start_or_retry_remote_images() {
+        let remote = Source::from_link("https://example.com/photo.png", None).unwrap();
+        let failed = State::Failed("Image was unavailable".into());
+        assert!(!needs_load(&remote, None, false));
+        assert!(!needs_load(&remote, Some(&failed), false));
+        assert!(needs_load(&remote, None, true));
+        assert!(needs_load(&remote, Some(&failed), true));
+
+        let local = Source::from_link("photo.png", Some(Path::new("workspace"))).unwrap();
+        assert!(needs_load(&local, None, false));
+    }
+
+    #[core::prelude::v1::test]
+    fn accepts_workspace_links_with_spaces_and_rejects_other_schemes() {
+        let root = Path::new("project");
+        assert!(matches!(
+            Source::from_link("images/a%20b.png", Some(root)),
+            Some(Source::File { path, .. }) if path == Path::new("images/a b.png")
+        ));
+        assert!(Source::from_link("images/a.png", None).is_none());
+        assert!(Source::from_link("sandbox:/other/image.png", Some(root)).is_none());
+        assert!(read_workspace_image(root, Path::new("../other.png"), false).is_err());
+        assert!(read_workspace_image(root, Path::new(".git/other.png"), true).is_err());
+    }
+
+    #[core::prelude::v1::test]
+    fn saves_original_bytes_and_preserves_colors_when_copied() {
+        fn png(width: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            let pixels = [11, 22, 198, 255].repeat(width as usize);
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(&pixels, width, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            bytes
+        }
+
+        let source = Source::from_link("https://example.com/photo.png", None).unwrap();
+        let bytes = png(1);
+        let loaded = decode(&source, bytes.clone()).unwrap();
+        assert_eq!(loaded.name, "photo.png");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("bunshn-image-test-{timestamp}.png"));
+        loaded.save(&path).unwrap();
+        let saved = std::fs::read(&path);
+        #[cfg(windows)]
+        let linked = {
+            let link = format!("/{}", path.to_string_lossy().replace('\\', "/"));
+            let source = Source::from_link(&link, Some(Path::new("workspace"))).unwrap();
+            assert!(source.requires_click());
+            assert!(!needs_load(&source, None, false));
+            assert!(needs_load(&source, None, true));
+            let Source::File { root, path } = source else {
+                panic!("expected a Windows file link");
+            };
+            assert!(read_workspace_image(&root, &path, false).is_err());
+            read_workspace_image(&root, &path, true)
+        };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved.unwrap(), bytes);
+        #[cfg(windows)]
+        assert_eq!(linked.unwrap(), bytes);
+        let copied = clipboard_png(&loaded.rendered).unwrap();
+        let copied = image::load_from_memory(&copied.bytes).unwrap().to_rgba8();
+        assert_eq!(copied.as_raw(), &[11, 22, 198, 255]);
+        assert!(decode(&source, b"<!doctype html>".to_vec()).is_err());
+        assert!(decode(&source, png(8193)).is_err());
+    }
+}

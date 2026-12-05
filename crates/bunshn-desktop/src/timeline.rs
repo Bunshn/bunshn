@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::image_gallery::{self, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
@@ -44,9 +45,30 @@ pub struct ApprovalItem {
 }
 
 pub enum Item {
-    Msg { role: Role, text: String, at: i64 },
+    Msg {
+        role: Role,
+        text: String,
+        at: i64,
+        images: Vec<image_gallery::Block>,
+    },
     Tool(ToolItem),
     Approval(ApprovalItem),
+}
+
+impl Item {
+    fn message(role: Role, text: String, at: i64) -> Self {
+        let images = if role == Role::Assistant {
+            image_gallery::blocks(&text)
+        } else {
+            Vec::new()
+        };
+        Self::Msg {
+            role,
+            text,
+            at,
+            images,
+        }
+    }
 }
 
 /// A streaming assistant message that its final `MessageAppended` will replace.
@@ -101,11 +123,8 @@ impl TimelineState {
         }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
-            st.items.push(Item::Msg {
-                role: m.role,
-                text: m.text.clone(),
-                at: m.created_at,
-            });
+            st.items
+                .push(Item::message(m.role, m.text.clone(), m.created_at));
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -180,11 +199,7 @@ impl TimelineState {
                 {
                     self.live = None;
                 }
-                self.items.push(Item::Msg {
-                    role,
-                    text,
-                    at: now_ms(),
-                });
+                self.items.push(Item::message(role, text, now_ms()));
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -314,6 +329,8 @@ pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palett
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size() - 1.));
     TextView::markdown(id, text.to_owned())
+        // Chat overrides this with Bunshn's bounded image loader.
+        .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
         .style(md_style(pal))
         .inline_code_style(inline)
         .code_block_actions(|cb, _, cx| {
@@ -367,6 +384,7 @@ impl BunshnApp {
         let root = self.project_root();
         let items = &self.tl.items;
         let mut children: Vec<AnyElement> = Vec::new();
+        let visible_images = Visibility::default();
         let plan = self.tl.plan.as_ref().filter(|p| !p.is_empty());
         let mut plan_done = false;
         // Turn bookkeeping: the k-th user message belongs to the k-th turn. Children added while
@@ -412,6 +430,7 @@ impl BunshnApp {
                     role: Role::User,
                     text,
                     at,
+                    ..
                 } => self.render_user_msg(ix, (user_n - 1) as u32, text, *at, cur, cx),
                 // A child thread's report: a heading line, then its reply.
                 Item::Msg {
@@ -450,14 +469,23 @@ impl BunshnApp {
                     .text_color(pal.muted_fg)
                     .child(text.clone())
                     .into_any_element(),
-                Item::Msg { text, at, .. } => {
+                Item::Msg {
+                    text, at, images, ..
+                } => {
                     let group = SharedString::from(format!("amsg-{ix}"));
                     div()
                         .group(group.clone())
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(self.rich_text(format!("msg{ix}"), text, &pal, cx))
+                        .child(self.gallery_message(
+                            format!("msg{ix}"),
+                            text,
+                            images,
+                            &visible_images,
+                            &pal,
+                            cx,
+                        ))
                         .when(self.settings.show_timestamps, |d| {
                             d.child(hover_time(*at, group, &pal))
                         })
@@ -470,7 +498,7 @@ impl BunshnApp {
         }
         if let Some(live) = &self.tl.live {
             children.push(
-                markdown("live", &live.text, &pal)
+                self.chat_markdown("live", &live.text, &pal, cx)
                     .stream_fade(!theme::reduce_motion())
                     .into_any_element(),
             );
@@ -556,6 +584,7 @@ impl BunshnApp {
             .overflow_y_scroll()
             .track_scroll(&self.timeline)
             .children(children)
+            .child(visible_images.finish(self.linked_images.clone()))
             .into_any_element()
     }
 

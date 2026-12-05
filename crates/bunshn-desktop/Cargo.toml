@@ -24,6 +24,10 @@ bunshn-dictate = { path = "../bunshn-dictate" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+markdown = "1"
+percent-encoding = "2"
+url = "2"
 # Mermaid and PlantUML fences in chat (diagram.rs): pure Rust SVG renderers.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 plantuml-core = "0.6.0"
@@ -37,6 +41,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -52,10 +57,6 @@ windows = { version = "0.62", features = [
 [build-dependencies]
 # Embeds the app icon on Windows; already in the lock file.
 embed-resource = "3.0.12"
-
-[dev-dependencies]
-# Screenshot test (tests/screens.rs); both are already in the lock file through gpui.
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = [

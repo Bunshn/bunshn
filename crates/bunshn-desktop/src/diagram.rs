@@ -383,16 +383,14 @@ impl BunshnApp {
             .iter()
             .any(|s| matches!(s, Segment::Diagram { .. }))
         {
-            return crate::timeline::markdown(ElementId::Name(id.into()), text, pal)
-                .into_any_element();
+            return self.chat_markdown(&id, text, pal, cx).into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(10.));
         for (i, seg) in segments.into_iter().enumerate() {
             col = col.child(match seg {
-                Segment::Text(t) => {
-                    crate::timeline::markdown(ElementId::Name(format!("{id}-{i}").into()), t, pal)
-                        .into_any_element()
-                }
+                Segment::Text(t) => self
+                    .chat_markdown(&format!("{id}-{i}"), t, pal, cx)
+                    .into_any_element(),
                 Segment::Diagram { kind, lang, src } => {
                     self.render_diagram(format!("{id}-{i}"), kind, lang, src, pal, cx)
                 }
