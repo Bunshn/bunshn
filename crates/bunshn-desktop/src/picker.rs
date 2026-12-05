@@ -4,15 +4,18 @@
 
 use bunshn_protocol::{FolderList, Request, Response};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    Disableable as _, FocusableExt as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::git::ask;
+use crate::env::{self, EnvId};
+use crate::git::wait_for_reply;
+use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::palette;
 
@@ -22,11 +25,10 @@ pub struct FolderPicker {
     /// Index into `list.folders`.
     selected: Option<usize>,
     path: Entity<InputState>,
-    loading: bool,
+    browse: Option<Task<()>>,
     busy: bool,
     error: Option<String>,
-    /// The environment the project is added to.
-    env_name: String,
+    env_id: EnvId,
 }
 
 /// `name` inside `dir`, with the separator the server's paths already use.
@@ -61,7 +63,7 @@ fn place_glyph(name: &str) -> &'static str {
 impl FolderPicker {
     fn new(
         app: WeakEntity<BunshnApp>,
-        env_name: String,
+        env_id: EnvId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -78,37 +80,66 @@ impl FolderPicker {
             list: None,
             selected: None,
             path,
-            loading: false,
+            browse: None,
             busy: false,
             error: None,
-            env_name,
+            env_id,
         }
     }
 
+    fn request(&self, req: Request, cx: &App) -> Option<async_channel::Receiver<Reply>> {
+        self.app
+            .read_with(cx, |app, _| app.env(&self.env_id)?.dispatch(req))
+            .ok()
+            .flatten()
+    }
+
+    fn browse_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let start = self
+            .app
+            .read_with(cx, |app, _| app.project_picker_start(&self.env_id))
+            .ok()
+            .flatten();
+        self.go(start, window, cx);
+    }
+
+    fn switch_machine(&mut self, env_id: EnvId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.env_id == env_id {
+            return;
+        }
+        self.env_id = env_id;
+        self.list = None;
+        self.selected = None;
+        self.path.update(cx, |i, cx| i.set_value("", window, cx));
+        self.browse_start(window, cx);
+    }
+
     fn go(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.loading = true;
+        if self.busy {
+            return;
+        }
+        self.browse = None;
+        let Some(reply) = self.request(Request::BrowseFolders { path }, cx) else {
+            self.error = Some("Could not reach the selected machine".into());
+            cx.notify();
+            return;
+        };
         self.error = None;
-        cx.notify();
-        ask(
-            &self.app.clone(),
-            Request::BrowseFolders { path },
-            window,
-            cx,
-            |v, reply, window, cx| {
-                v.loading = false;
-                match reply {
-                    Some(Ok(Response::Folders(l))) => {
-                        let p = l.path.clone();
-                        v.path.update(cx, |i, cx| i.set_value(p, window, cx));
-                        v.list = Some(l);
-                        v.selected = None;
-                    }
-                    Some(Err(e)) => v.error = Some(e),
-                    _ => v.error = Some("The server did not answer".into()),
+        self.browse = Some(wait_for_reply(reply, window, cx, |v, reply, window, cx| {
+            v.browse = None;
+            match reply {
+                Some(Ok(Response::Folders(l))) => {
+                    let p = l.path.clone();
+                    v.path.update(cx, |i, cx| i.set_value(p, window, cx));
+                    v.list = Some(l);
+                    v.selected = None;
                 }
-                cx.notify();
-            },
-        );
+                Some(Err(e)) => v.error = Some(e),
+                _ => v.error = Some("The server did not answer".into()),
+            }
+            cx.notify();
+        }));
+        cx.notify();
     }
 
     /// The folder "Add" would add: the selected one, else the one shown.
@@ -121,32 +152,123 @@ impl FolderPicker {
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.browse.is_some() {
+            return;
+        }
         let Some(path) = self.target() else { return };
+        let Some(reply) = self.request(Request::AddProject { path }, cx) else {
+            self.error = Some("Could not reach the selected machine".into());
+            cx.notify();
+            return;
+        };
         self.busy = true;
         self.error = None;
         cx.notify();
         let app = self.app.clone();
-        ask(
-            &self.app.clone(),
-            Request::AddProject { path },
-            window,
-            cx,
-            move |v, reply, window, cx| match reply {
-                Some(Ok(Response::Project(p))) => {
-                    window.close_dialog(cx);
-                    app.update(cx, |a, cx| a.project_added(p, window, cx)).ok();
-                }
-                Some(Err(e)) => {
-                    v.busy = false;
-                    v.error = Some(e);
-                    cx.notify();
-                }
-                _ => {
-                    v.busy = false;
-                    cx.notify();
-                }
-            },
-        );
+        let env_id = self.env_id.clone();
+        wait_for_reply(reply, window, cx, move |v, reply, window, cx| match reply {
+            Some(Ok(Response::Project(p))) => {
+                window.close_dialog(cx);
+                app.update(cx, |a, cx| a.project_added(env_id, p, window, cx))
+                    .ok();
+            }
+            Some(Err(e)) => {
+                v.busy = false;
+                v.error = Some(e);
+                cx.notify();
+            }
+            _ => {
+                v.busy = false;
+                v.error = Some("The server did not answer".into());
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    fn machine_picker(&self, picker: WeakEntity<Self>, cx: &App) -> impl IntoElement {
+        let name = |cfg: &env::EnvConfig| {
+            if cfg.id == env::LOCAL {
+                SharedString::from("This computer")
+            } else {
+                SharedString::from(cfg.name.clone())
+            }
+        };
+        let app = self.app.clone();
+        let selected = self.env_id.clone();
+        let label = app
+            .read_with(cx, |app, _| app.env(&selected).map(|env| name(&env.cfg)))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Unavailable".into());
+        let muted = palette(cx).muted_fg;
+        Button::new("pick-machine")
+            .text()
+            .small()
+            .font_weight(FontWeight::NORMAL)
+            .text_color(muted)
+            .label(label.clone())
+            .child(
+                icon("chevron-down")
+                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                    .text_color(muted),
+            )
+            .accessibility_label(format!("Project machine, {label}"))
+            .tooltip("Change machine")
+            .focus_ring(false)
+            .focus_visible(|style| style.underline())
+            .disabled(self.busy)
+            .dropdown_menu(move |menu, _, cx| {
+                let machines = app
+                    .read_with(cx, |app, _| {
+                        app.envs
+                            .iter()
+                            .map(|env| (env.cfg.id.clone(), name(&env.cfg), env.connected()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                machines
+                    .into_iter()
+                    .fold(menu, |menu, (env_id, name, online)| {
+                        let picker = picker.clone();
+                        menu.item(
+                            PopupMenuItem::new(name)
+                                .checked(env_id == selected)
+                                .disabled(!online)
+                                .on_click(move |_, window, cx| {
+                                    picker
+                                        .update(cx, |v, cx| {
+                                            v.switch_machine(env_id.clone(), window, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    })
+            })
+    }
+}
+
+struct FolderPickerTitle {
+    picker: Entity<FolderPicker>,
+}
+
+impl Render for FolderPickerTitle {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let picker = self.picker.read(cx);
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(16.))
+            .pr(px(24.))
+            .pb(px(8.))
+            .child(
+                div()
+                    .id("add-project-title")
+                    .role(Role::Heading)
+                    .whitespace_nowrap()
+                    .child("Add project"),
+            )
+            .child(picker.machine_picker(self.picker.downgrade(), cx))
     }
 }
 
@@ -204,8 +326,12 @@ impl Render for FolderPicker {
             .h_full()
             .overflow_y_scroll()
             .pl(px(8.));
+        let loading = self.browse.is_some();
+        if loading && self.list.is_none() {
+            rows = rows.child(div().p(px(12.)).child("Loading folders…"));
+        }
         if let Some(l) = &self.list {
-            if l.folders.is_empty() && !self.loading {
+            if l.folders.is_empty() && !loading {
                 rows = rows.child(
                     div()
                         .p(px(12.))
@@ -278,7 +404,11 @@ impl Render for FolderPicker {
                                 v.go(parent.clone(), window, cx)
                             })),
                     )
-                    .child(div().flex_1().child(Input::new(&self.path).small())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.path).small().disabled(busy)),
+                    ),
             )
             .child(
                 div()
@@ -295,10 +425,9 @@ impl Render for FolderPicker {
                 div()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
-                    .child(format!(
-                        "Pick the folder that holds your code. Double-click a folder to open it. Folders on {}.",
-                        self.env_name
-                    )),
+                    .child(
+                        "Pick the folder that holds your code. Double-click a folder to open it.",
+                    ),
             )
             .when_some(self.error.clone(), |d, e| {
                 d.child(
@@ -324,7 +453,7 @@ impl Render for FolderPicker {
                             .icon(icon("folder-plus"))
                             .label(add_label)
                             .loading(busy)
-                            .disabled(busy || target.is_none())
+                            .disabled(busy || loading || target.is_none())
                             .on_click(cx.listener(|v, _, window, cx| v.add(window, cx))),
                     ),
             )
@@ -332,33 +461,36 @@ impl Render for FolderPicker {
 }
 
 impl BunshnApp {
-    /// Open the folder browser for adding a project to `add_env`, starting next to the last
-    /// project there (or the home folder).
-    pub(crate) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = crate::View::Chat;
-        let env = self.add_env.clone();
-        let start = self
-            .projects
+    fn project_picker_start(&self, env_id: &str) -> Option<String> {
+        self.projects
             .iter()
             .rev()
-            .find(|p| self.project_env.get(&p.id) == Some(&env))
+            .find(|p| self.project_env.get(&p.id).is_some_and(|id| id == env_id))
             .and_then(|p| {
                 let t = p.path.trim_end_matches(['/', '\\']);
                 t.rfind(['/', '\\']).map(|i| t[..=i].to_owned())
-            });
-        let env_name = self
-            .env(&env)
-            .map_or_else(|| "this computer".to_owned(), |e| e.cfg.name.clone());
+            })
+    }
+
+    pub(crate) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = crate::View::Chat;
+        let env_id = self.add_env.clone();
         let app = cx.entity().downgrade();
-        let view = cx.new(|cx| FolderPicker::new(app, env_name, window, cx));
+        let view = cx.new(|cx| FolderPicker::new(app, env_id, window, cx));
+        let title = cx.new(|cx| {
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            FolderPickerTitle {
+                picker: view.clone(),
+            }
+        });
         // After this update: the first listing reads the app to send its request.
         let first = view.clone();
         window.defer(cx, move |window, cx| {
-            first.update(cx, |v, cx| v.go(start, window, cx));
+            first.update(cx, |v, cx| v.browse_start(window, cx));
         });
         window.open_dialog(cx, move |d, _, _| {
             // Enter belongs to the path box (go there), not the dialog.
-            d.title("Add project")
+            d.title(title.clone())
                 .w(px(720.))
                 .on_ok(|_, _, _| false)
                 .child(view.clone())
@@ -366,13 +498,16 @@ impl BunshnApp {
     }
 
     /// A project was added: list it and open its default thread for a first prompt.
-    pub(crate) fn project_added(
+    fn project_added(
         &mut self,
+        env_id: EnvId,
         p: bunshn_protocol::Project,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let thread = p.default_thread_id.clone();
+        self.add_env = env_id.clone();
+        self.project_env.insert(p.id.clone(), env_id);
         crate::upsert(&mut self.projects, p, |p| &p.id);
         self.select(thread, window, cx);
         cx.notify();

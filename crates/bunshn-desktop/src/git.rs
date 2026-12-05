@@ -133,12 +133,20 @@ pub(crate) fn ask<V: 'static>(
     let Some(rx) = app.read_with(cx, |a, _| a.dispatch(req)).ok().flatten() else {
         return;
     };
+    wait_for_reply(rx, window, cx, done).detach();
+}
+
+pub(crate) fn wait_for_reply<V: 'static>(
+    rx: async_channel::Receiver<Reply>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Option<Reply>, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let reply = rx.recv().await.ok();
         this.update_in(cx, |v, window, cx| done(v, reply, window, cx))
             .ok();
     })
-    .detach();
 }
 
 fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {

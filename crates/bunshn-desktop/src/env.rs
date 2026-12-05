@@ -5,7 +5,7 @@
 use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 
-use crate::net::{Cmd, Status};
+use crate::net::{Cmd, Reply, Status};
 
 pub type EnvId = String;
 
@@ -118,6 +118,15 @@ impl Env {
 impl Env {
     pub fn connected(&self) -> bool {
         matches!(self.status, Status::Connected)
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        req: bunshn_protocol::Request,
+    ) -> Option<async_channel::Receiver<Reply>> {
+        let (reply, rx) = async_channel::bounded(1);
+        self.cmds.try_send(Cmd { req, reply }).ok()?;
+        Some(rx)
     }
 }
 
