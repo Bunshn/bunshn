@@ -7,9 +7,9 @@ use bunshn_protocol::{Project, Thread};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     notification::Notification,
-    tab::TabBar,
+    tab::{self, TabBar},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -396,37 +396,31 @@ impl AddEnvView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = |ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            let i = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-            // Editing what was tested makes the result stale.
-            cx.observe(&i, |v: &mut Self, _, cx| {
-                if !matches!(v.check, Check::Busy) {
-                    v.check = Check::Idle;
-                }
-                cx.notify();
-            })
-            .detach();
-            i
-        };
-        let addr = input("devbox.example.ts.net:7878", window, cx);
+        let addr =
+            cx.new(|cx| InputState::new(window, cx).placeholder("devbox.example.ts.net:7878"));
         let token = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("From `bunshn-server pair` on that machine")
                 .masked(true)
         });
-        cx.observe(&token, |v: &mut Self, _, cx| {
-            if !matches!(v.check, Check::Busy) {
-                v.check = Check::Idle;
-            }
-            cx.notify();
-        })
-        .detach();
-        let host = input("user@host, or a Host from ~/.ssh/config", window, cx);
+        let host = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("user@host, or a Host from ~/.ssh/config")
+        });
         let command = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(env::DEFAULT_SSH_COMMAND);
             s.set_value(env::DEFAULT_SSH_COMMAND, window, cx);
             s
         });
+        // Changes to focus, masking, and the disabled state also notify input observers.
+        for input in [&addr, &token, &host, &command] {
+            cx.subscribe(input, |v, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && !matches!(v.check, Check::Busy) {
+                    v.check = Check::Idle;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name (optional)"));
         Self {
             app,
@@ -654,11 +648,14 @@ impl Render for AddEnvView {
                 Tab::Server => 0,
                 Tab::Ssh => 1,
             })
-            .child("Server")
-            .child("SSH host")
+            .child(tab::Tab::new().label("Server").disabled(busy))
+            .child(tab::Tab::new().label("SSH host").disabled(busy))
             .on_click(cx.listener(|v, ix: &usize, window, cx| {
-                v.tab = if *ix == 0 { Tab::Server } else { Tab::Ssh };
-                v.check = Check::Idle;
+                let tab = if *ix == 0 { Tab::Server } else { Tab::Ssh };
+                if v.tab != tab {
+                    v.tab = tab;
+                    v.check = Check::Idle;
+                }
                 let target = if v.tab == Tab::Server {
                     &v.addr
                 } else {
@@ -770,9 +767,14 @@ impl Render for AddEnvView {
                             .label(h.clone())
                             .xsmall()
                             .ghost()
+                            .disabled(busy)
                             .on_click(cx.listener(move |v, _, window, cx| {
-                                let h = h2.clone();
-                                v.host.update(cx, |i, cx| i.set_value(h, window, cx));
+                                if Self::value(&v.host, cx) != h2 {
+                                    v.host
+                                        .update(cx, |i, cx| i.set_value(h2.clone(), window, cx));
+                                    v.check = Check::Idle;
+                                    cx.notify();
+                                }
                             }))
                     });
                     body = body.child(
