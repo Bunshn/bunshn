@@ -680,6 +680,19 @@ async fn serve_connection(
     });
 
     let (done_tx, mut done_rx) = mpsc::channel::<(u64, Result<Response, ProtoError>)>(8);
+    let (git_tx, mut git_rx) = mpsc::unbounded_channel::<(u64, Request)>();
+    let (git_core, git_done) = (core.clone(), done_tx.clone());
+    tokio::spawn(async move {
+        while let Some((id, req)) = git_rx.recv().await {
+            if git_done
+                .send((id, git_core.handle(req).await))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
     let mut last_sent = attach.head;
@@ -695,7 +708,19 @@ async fn serve_connection(
                 // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
                 // and harness calls (polish, starting an agent to list its models, commands or
                 // defaults, an interrupt) up to minutes: answer them out of band, so events and
-                // other replies keep flowing.
+                // other replies keep flowing. Their events may then arrive after the reply.
+                // Git writes (hooks, network) are slow too but must keep their order, so they
+                // share one queue; worktree changes stay inline, as a prompt may follow at once.
+                if matches!(
+                    req,
+                    Request::Commit { .. }
+                        | Request::Push { .. }
+                        | Request::CreatePullRequest { .. }
+                        | Request::GetGitStatus { .. }
+                ) {
+                    let _ = git_tx.send((id, req));
+                    continue;
+                }
                 if matches!(
                     req,
                     Request::Mcp { .. }

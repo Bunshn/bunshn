@@ -7,7 +7,10 @@
 
 mod frame;
 
-pub use frame::{FrameError, MAX_FRAME, decode, encode, read_frame, write_frame};
+pub use frame::{
+    FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_payload, response_id,
+    write_frame,
+};
 
 use serde::{Deserialize, Serialize};
 
