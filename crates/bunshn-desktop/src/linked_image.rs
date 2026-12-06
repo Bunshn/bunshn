@@ -126,10 +126,13 @@ impl Source {
         }
     }
 
-    pub(crate) fn original_action(&self) -> &'static str {
+    pub(crate) fn original_action(&self) -> Option<&'static str> {
         match self {
-            Self::Web(_) => "Open original link",
-            Self::File { .. } => "Show in folder",
+            Self::Web(_) => Some("Open original link"),
+            Self::File { path, .. } if path.is_absolute() => check_absolute_image_path(path)
+                .is_ok()
+                .then_some("Show in folder"),
+            Self::File { root, path } => workspace_relative(root, path).map(|_| "Show in folder"),
         }
     }
 
@@ -143,7 +146,11 @@ impl Source {
                         let result =
                             smol::unblock(move || local_image_path(&root, &path, true)).await;
                         let _ = cx.update(|window, cx| match result {
-                            Ok(path) => cx.reveal_path(&path),
+                            Ok(path) => {
+                                #[cfg(windows)]
+                                let path = explorer_image_path(path);
+                                cx.reveal_path(&path);
+                            }
                             Err(error) => window.push_notification(
                                 Notification::error(format!("Could not open image: {error}")),
                                 cx,
@@ -204,26 +211,26 @@ fn workspace_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
         .then_some(relative)
 }
 
-fn local_image_path(root: &Path, path: &Path, clicked: bool) -> Result<PathBuf> {
-    fn outside_git(path: &Path) -> bool {
+fn check_absolute_image_path(path: &Path) -> Result<()> {
+    ensure!(
         !path.components().any(
             |part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")),
-        )
-    }
+        ),
+        "Image link points into .git"
+    );
+    #[cfg(windows)]
+    ensure!(
+        matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))),
+        "Image link must point to a local drive",
+    );
+    Ok(())
+}
+
+fn local_image_path(root: &Path, path: &Path, clicked: bool) -> Result<PathBuf> {
     if path.is_absolute() && clicked {
-        ensure!(outside_git(path), "Image link points into .git");
-        #[cfg(windows)]
-        ensure!(
-            matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))),
-            "Image link must point to a local drive",
-        );
+        check_absolute_image_path(path)?;
         let path = path.canonicalize().context("Image file is unavailable")?;
-        ensure!(outside_git(&path), "Image link points into .git");
-        #[cfg(windows)]
-        ensure!(
-            matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_) | std::path::Prefix::Disk(_))),
-            "Image link must point to a local drive",
-        );
+        check_absolute_image_path(&path)?;
         return Ok(path);
     }
     let relative = workspace_relative(root, path).context("Image link is outside the workspace")?;
@@ -239,6 +246,20 @@ fn local_image_path(root: &Path, path: &Path, clicked: bool) -> Result<PathBuf> 
         "Image link is outside the workspace"
     );
     Ok(full)
+}
+
+#[cfg(windows)]
+fn explorer_image_path(path: PathBuf) -> PathBuf {
+    let mut parts = path.components();
+    if let Some(Component::Prefix(prefix)) = parts.next()
+        && let std::path::Prefix::VerbatimDisk(drive) = prefix.kind()
+    {
+        // Explorer's shell parser expects an ordinary drive path.
+        let mut explorer_path = PathBuf::from(format!("{}:", char::from(drive)));
+        explorer_path.push(parts.as_path());
+        return explorer_path;
+    }
+    path
 }
 
 fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u8>> {
@@ -408,6 +429,7 @@ pub(crate) enum State {
     Ready {
         image: Arc<LinkedImage>,
         loaded_at: Instant,
+        refresh: Option<Task<()>>,
     },
     Failed(SharedString),
 }
@@ -448,7 +470,16 @@ impl Cache {
     fn loading(&self) -> usize {
         self.entries
             .iter()
-            .filter(|(_, state)| matches!(state, State::Loading { .. }))
+            .filter(|(_, state)| {
+                matches!(
+                    state,
+                    State::Loading { .. }
+                        | State::Ready {
+                            refresh: Some(_),
+                            ..
+                        }
+                )
+            })
             .count()
     }
 }
@@ -474,9 +505,12 @@ fn needs_load(source: &Source, state: Option<&State>, clicked: bool) -> bool {
     }
     match state {
         None => true,
-        Some(State::Ready { loaded_at, .. }) => {
+        Some(State::Ready {
+            loaded_at, refresh, ..
+        }) => {
             // Agents often overwrite the same screenshot between messages.
-            matches!(source, Source::File { .. })
+            refresh.is_none()
+                && matches!(source, Source::File { .. })
                 && (clicked || loaded_at.elapsed() >= FILE_FRESHNESS)
         }
         Some(State::Failed(_)) => clicked,
@@ -493,14 +527,18 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
         return;
     }
     cache.update(cx, |cache, cx| {
-        if let Some(i) = cache.entries.iter().position(|(key, _)| *key == source) {
+        let previous = if let Some(i) = cache.entries.iter().position(|(key, _)| *key == source) {
             let entry = cache.entries.remove(i).expect("cached image");
             if !needs_load(&source, Some(&entry.1), clicked) {
                 cache.entries.push_back(entry);
                 return;
             }
-        }
-        while !cache.has_room() {
+            Some(entry.1)
+        } else {
+            None
+        };
+        let refreshing = matches!(previous, Some(State::Ready { .. }));
+        while !refreshing && !cache.has_room() {
             let available = cache.entries.iter().position(|(key, _)| {
                 Some(key) != cache.pinned.as_ref() && !cache.visible.contains(key)
             });
@@ -542,6 +580,7 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
                         Ok(image) => State::Ready {
                             image: Arc::new(image),
                             loaded_at: Instant::now(),
+                            refresh: None,
                         },
                         Err(error) => State::Failed(error.to_string().into()),
                     };
@@ -549,10 +588,21 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
                 }
             });
         });
-        cache
-            .entries
-            .push_back((source, State::Loading { _task: task }));
-        cx.notify();
+        let state = match previous {
+            // Keep rendering the current image while its replacement loads.
+            Some(State::Ready {
+                image, loaded_at, ..
+            }) => State::Ready {
+                image,
+                loaded_at,
+                refresh: Some(task),
+            },
+            _ => State::Loading { _task: task },
+        };
+        cache.entries.push_back((source, state));
+        if !refreshing {
+            cx.notify();
+        }
     });
 }
 
@@ -641,7 +691,6 @@ impl BunshnApp {
     ) -> TextView {
         let app = cx.weak_entity();
         let root = self.image_workspace();
-        let text = crate::image_gallery::click_to_load_links(text, root.as_deref());
         let click_root = root.clone();
         let inline_root = root.clone();
         let cache = self.linked_images.clone();
@@ -650,7 +699,7 @@ impl BunshnApp {
         // in another workspace.
         let scope = hash(&(self.selected.as_ref(), root.as_deref()));
         let id = ElementId::Name(format!("chat-{scope}-{id}").into());
-        crate::timeline::markdown(id, &text, pal)
+        crate::timeline::markdown(id, text, pal)
             .image_source(move |uri| {
                 let source = Source::from_link(uri.as_ref(), inline_root.as_deref());
                 let cache = inline_cache.clone();
@@ -721,14 +770,15 @@ impl BunshnApp {
                 .text_color(pal.muted_fg);
             return match state {
                 Some(State::Failed(error)) => {
-                    let source = source.clone();
-                    body.child(error.clone()).child(
+                    let action = source.original_action().map(|label| {
+                        let source = source.clone();
                         Button::new("open-preview-link")
                             .small()
                             .ghost()
-                            .label(source.original_action())
-                            .on_click(move |_, window, cx| source.open_original(window, cx)),
-                    )
+                            .label(label)
+                            .on_click(move |_, window, cx| source.open_original(window, cx))
+                    });
+                    body.child(error.clone()).children(action)
                 }
                 _ => body.child("Loading image…"),
             }
@@ -845,6 +895,7 @@ fn save_image(image: Arc<LinkedImage>, dir: &Path, window: &mut Window, cx: &mut
 mod tests {
     use super::*;
 
+    // These tests only check logic. The full path picks Rust's `test` because GPUI's is also in scope.
     #[core::prelude::v1::test]
     fn recognizes_image_links_and_preserves_signed_queries() {
         let Source::Web(url) = Source::from_link(
@@ -889,6 +940,36 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn refreshing_file_images_count_towards_the_load_limit() {
+        let source = Source::from_link("photo.png", Some(Path::new("workspace"))).unwrap();
+        let image = Arc::new(LinkedImage {
+            name: "photo.png".into(),
+            bytes: Vec::new(),
+            rendered: Arc::new(RenderImage::new([Frame::new(image::RgbaImage::new(1, 1))])),
+        });
+        let loaded_at = Instant::now() - FILE_FRESHNESS;
+        let mut cache = Cache::default();
+        cache.entries.push_back((
+            source.clone(),
+            State::Ready {
+                image,
+                loaded_at,
+                refresh: None,
+            },
+        ));
+        assert!(needs_load(&source, cache.state(&source), false));
+        assert_eq!(cache.loading(), 0);
+
+        let Some((_, State::Ready { refresh, .. })) = cache.entries.front_mut() else {
+            panic!("expected a ready image");
+        };
+        *refresh = Some(Task::ready(()));
+        assert!(!needs_load(&source, cache.state(&source), false));
+        assert!(!needs_load(&source, cache.state(&source), true));
+        assert_eq!(cache.loading(), 1);
+    }
+
+    #[core::prelude::v1::test]
     fn accepts_workspace_links_with_spaces_and_rejects_other_schemes() {
         let root = Path::new("project");
         assert!(matches!(
@@ -899,6 +980,33 @@ mod tests {
         assert!(Source::from_link("sandbox:/other/image.png", Some(root)).is_none());
         assert!(read_workspace_image(root, Path::new("../other.png"), false).is_err());
         assert!(read_workspace_image(root, Path::new(".git/other.png"), true).is_err());
+    }
+
+    #[core::prelude::v1::test]
+    fn denied_file_links_have_no_original_action() {
+        let root = Path::new("workspace");
+        for link in ["../image.png", ".git/image.png"] {
+            let source = Source::from_link(link, Some(root)).unwrap();
+            assert_eq!(source.original_action(), None);
+        }
+        let local = Source::from_link("images/test.png", Some(root)).unwrap();
+        assert_eq!(local.original_action(), Some("Show in folder"));
+        let web = Source::from_link("https://example.com/image.png", None).unwrap();
+        assert_eq!(web.original_action(), Some("Open original link"));
+    }
+
+    #[cfg(windows)]
+    #[core::prelude::v1::test]
+    fn explorer_paths_omit_only_the_verbatim_drive_prefix() {
+        let ordinary = PathBuf::from(r"C:\with spaces\é.png");
+        let verbatim = PathBuf::from(r"\\?\C:\with spaces\é.png");
+        let unc = PathBuf::from(r"\\?\UNC\host\share\image.png");
+        assert_eq!(
+            explorer_image_path(verbatim).as_os_str(),
+            ordinary.as_os_str()
+        );
+        assert_eq!(explorer_image_path(ordinary.clone()), ordinary);
+        assert_eq!(explorer_image_path(unc.clone()), unc);
     }
 
     #[core::prelude::v1::test]

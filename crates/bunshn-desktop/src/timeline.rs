@@ -1,5 +1,7 @@
 //! Timeline model (messages, tool calls, approvals, streaming text) and its rendering.
 
+use std::{path::Path, rc::Rc};
+
 use bunshn_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline, TurnInfo};
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -10,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::image_gallery::{self, Visibility};
+use crate::image_gallery::{MessageCache, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
@@ -49,7 +51,7 @@ pub enum Item {
         role: Role,
         text: String,
         at: i64,
-        images: Vec<image_gallery::Block>,
+        prepared: MessageCache,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
@@ -57,16 +59,11 @@ pub enum Item {
 
 impl Item {
     fn message(role: Role, text: String, at: i64) -> Self {
-        let images = if role == Role::Assistant {
-            image_gallery::blocks(&text)
-        } else {
-            Vec::new()
-        };
         Self::Msg {
             role,
             text,
             at,
-            images,
+            prepared: MessageCache::default(),
         }
     }
 }
@@ -382,6 +379,7 @@ impl BunshnApp {
     pub(crate) fn render_timeline(&self, working: bool, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let root = self.project_root();
+        let image_workspace = self.image_workspace().map(Rc::<Path>::from);
         let items = &self.tl.items;
         let mut children: Vec<AnyElement> = Vec::new();
         let visible_images = Visibility::default();
@@ -436,6 +434,7 @@ impl BunshnApp {
                 Item::Msg {
                     role: Role::System,
                     text,
+                    prepared,
                     ..
                 } if let Some((head, body)) = text.split_once("\n\n") => div()
                     .flex()
@@ -456,7 +455,10 @@ impl BunshnApp {
                             .child(icon("list-tree").with_size(px(13.)))
                             .child(head.to_owned()),
                     )
-                    .child(self.rich_text(format!("note{ix}"), body, &pal, cx))
+                    .child({
+                        let message = prepared.prepare(body, image_workspace.as_ref(), false);
+                        self.rich_text(format!("note{ix}"), message.markdown(body), &pal, cx)
+                    })
                     .into_any_element(),
                 Item::Msg {
                     role: Role::System,
@@ -470,9 +472,10 @@ impl BunshnApp {
                     .child(text.clone())
                     .into_any_element(),
                 Item::Msg {
-                    text, at, images, ..
+                    text, at, prepared, ..
                 } => {
                     let group = SharedString::from(format!("amsg-{ix}"));
+                    let message = prepared.prepare(text, image_workspace.as_ref(), true);
                     div()
                         .group(group.clone())
                         .flex()
@@ -481,7 +484,7 @@ impl BunshnApp {
                         .child(self.gallery_message(
                             format!("msg{ix}"),
                             text,
-                            images,
+                            &message,
                             &visible_images,
                             &pal,
                             cx,
@@ -497,6 +500,7 @@ impl BunshnApp {
             ix += 1;
         }
         if let Some(live) = &self.tl.live {
+            // Image markup is prepared after completion, once the full message is available.
             children.push(
                 self.chat_markdown("live", &live.text, &pal, cx)
                     .stream_fade(!theme::reduce_motion())

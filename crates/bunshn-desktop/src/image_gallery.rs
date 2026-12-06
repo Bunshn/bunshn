@@ -1,6 +1,13 @@
 //! Show standalone image links as a grid in finished chat messages.
 
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, ops::Range, path::Path, rc::Rc};
+use std::{
+    borrow::Cow,
+    cell::{Ref, RefCell},
+    collections::HashMap,
+    ops::Range,
+    path::Path,
+    rc::Rc,
+};
 
 use gpui_kit::component::{
     Sizable as _,
@@ -19,7 +26,7 @@ use crate::{
 
 const TILE_HEIGHT: f32 = 164.;
 
-pub(crate) struct Block {
+struct Block {
     range: Range<usize>,
     links: Vec<Link>,
 }
@@ -30,7 +37,7 @@ struct Link {
 }
 
 /// Find paragraphs and lists made up entirely of links. Leave links inside prose alone.
-pub(crate) fn blocks(text: &str) -> Vec<Block> {
+fn blocks(text: &str) -> Vec<Block> {
     if !text.contains('[') && !text.contains("http") {
         return Vec::new();
     }
@@ -108,7 +115,7 @@ fn paragraph_links(nodes: &[Node], definitions: &HashMap<&str, &str>) -> Option<
 }
 
 /// Give images in prose a clickable label when they require permission to load.
-pub(crate) fn click_to_load_links<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
+fn click_to_load_links<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
     if !text.contains("![") {
         return text.into();
     }
@@ -157,6 +164,108 @@ pub(crate) fn click_to_load_links<'a>(text: &'a str, root: Option<&Path>) -> Cow
     links
 }
 
+/// Prepare the same Markdown segments that rich-text rendering gives to TextView.
+fn prepare_markdown<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
+    let mut markdown = Cow::Borrowed(text);
+    if text.contains("![") {
+        for segment in crate::diagram::split(text).into_iter().rev() {
+            if let crate::diagram::Segment::Text(part) = segment
+                && let Cow::Owned(links) = click_to_load_links(part, root)
+            {
+                let range = text
+                    .substr_range(part)
+                    .expect("text segment is a substring");
+                markdown.to_mut().replace_range(range, &links);
+            }
+        }
+    }
+    markdown
+}
+
+/// Kept with each finished message so scrolling and streaming deltas reuse the parsed content.
+#[derive(Default)]
+pub(crate) struct MessageCache(RefCell<Option<PreparedMessage>>);
+
+impl MessageCache {
+    pub(crate) fn prepare(
+        &self,
+        text: &str,
+        workspace: Option<&Rc<Path>>,
+        gallery: bool,
+    ) -> Ref<'_, PreparedMessage> {
+        let needs_prepare = self
+            .0
+            .borrow()
+            .as_ref()
+            .is_none_or(|message| message.workspace.as_ref() != workspace);
+        if needs_prepare {
+            self.0.replace(Some(PreparedMessage::new(
+                text,
+                workspace.cloned(),
+                gallery,
+            )));
+        }
+        Ref::map(self.0.borrow(), |entry| entry.as_ref().unwrap())
+    }
+}
+
+pub(crate) struct PreparedMessage {
+    workspace: Option<Rc<Path>>,
+    markdown: Option<String>,
+    tiles: Vec<Tile>,
+}
+
+impl PreparedMessage {
+    fn new(text: &str, workspace: Option<Rc<Path>>, gallery: bool) -> Self {
+        let root = workspace.as_deref();
+        let mut body = String::new();
+        let mut tiles = Vec::new();
+        let mut offset = 0;
+        if gallery {
+            for block in blocks(text) {
+                let Some(block_tiles) = block
+                    .links
+                    .into_iter()
+                    .map(|link| {
+                        Source::from_link(&link.url, root).map(|source| Tile {
+                            source,
+                            label: link.label,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                body.push_str(&text[offset..block.range.start]);
+                tiles.extend(block_tiles);
+                offset = block.range.end;
+            }
+        }
+        let body = if tiles.is_empty() {
+            Cow::Borrowed(text)
+        } else {
+            body.push_str(&text[offset..]);
+            Cow::Owned(body)
+        };
+        let markdown = match prepare_markdown(&body, root) {
+            Cow::Owned(markdown) => Some(markdown),
+            Cow::Borrowed(_) => match body {
+                Cow::Owned(body) => Some(body),
+                Cow::Borrowed(_) => None,
+            },
+        };
+        Self {
+            workspace,
+            markdown,
+            tiles,
+        }
+    }
+
+    pub(crate) fn markdown<'a>(&'a self, text: &'a str) -> &'a str {
+        self.markdown.as_deref().unwrap_or(text)
+    }
+}
+
 /// Collect the images inside the timeline's scroll area during layout.
 #[derive(Default)]
 pub(crate) struct Visibility(Rc<RefCell<Vec<Source>>>);
@@ -194,6 +303,7 @@ impl Visibility {
     }
 }
 
+#[derive(Clone)]
 struct Tile {
     source: Source,
     label: String,
@@ -204,55 +314,30 @@ impl BunshnApp {
         &self,
         id: String,
         text: &str,
-        blocks: &[Block],
+        message: &PreparedMessage,
         visibility: &Visibility,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if blocks.is_empty() {
-            return self.rich_text(id, text, pal, cx);
+        let body = message.markdown(text);
+        if message.tiles.is_empty() {
+            return self.rich_text(id, body, pal, cx);
         }
-        let root = self.image_workspace();
-        let mut body = String::new();
-        let mut images = Vec::new();
-        let mut offset = 0;
-        for block in blocks {
-            let Some(tiles) = block
-                .links
-                .iter()
-                .map(|link| {
-                    Source::from_link(&link.url, root.as_deref()).map(|source| Tile {
-                        source,
-                        label: link.label.clone(),
-                    })
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            body.push_str(&text[offset..block.range.start]);
-            images.extend(tiles);
-            offset = block.range.end;
-        }
-        if images.is_empty() {
-            return self.rich_text(id, text, pal, cx);
-        }
-        body.push_str(&text[offset..]);
         div()
             .flex()
             .flex_col()
             .gap_2()
             .when(!body.trim().is_empty(), |d| {
-                d.child(self.rich_text(id.clone(), &body, pal, cx))
+                d.child(self.rich_text(id.clone(), body, pal, cx))
             })
-            .child(self.image_grid(format!("{id}-images"), images, visibility, pal, cx))
+            .child(self.image_grid(format!("{id}-images"), &message.tiles, visibility, pal, cx))
             .into_any_element()
     }
 
     fn image_grid(
         &self,
         id: String,
-        tiles: Vec<Tile>,
+        tiles: &[Tile],
         visibility: &Visibility,
         pal: &Palette,
         cx: &mut Context<Self>,
@@ -272,7 +357,8 @@ impl BunshnApp {
             .when(tiles.len() == 1, |grid| grid.max_w(px(420.)))
             .children(
                 tiles
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .enumerate()
                     .map(|(index, tile)| self.image_tile(index, tile, visibility, pal, cx)),
             )
@@ -332,15 +418,16 @@ impl BunshnApp {
                     .text_color(pal.muted_fg);
                 match state {
                     Some(State::Failed(error)) => {
-                        let source = tile.source.clone();
-                        body.child(error.clone()).child(
+                        let action = tile.source.original_action().map(|tooltip| {
+                            let source = tile.source.clone();
                             Button::new("open-original-image")
                                 .small()
                                 .ghost()
                                 .label(tile.label)
-                                .tooltip(source.original_action())
-                                .on_click(move |_, window, cx| source.open_original(window, cx)),
-                        )
+                                .tooltip(tooltip)
+                                .on_click(move |_, window, cx| source.open_original(window, cx))
+                        });
+                        body.child(error.clone()).children(action)
                     }
                     Some(State::Loading { .. }) => body.child("Loading image…"),
                     None if tile.source.requires_click() => {
@@ -439,5 +526,32 @@ mod tests {
                 "[remote]: https://example.com/c.png"
             ),
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn caches_finished_messages_for_the_current_workspace() {
+        let text = concat!(
+            "See ![first][across] for context.\n\n",
+            "[Local screenshot](local.png)\n\n",
+            "```mermaid\ngraph TD\n```\n\n",
+            "See ![second][within] for more.\n\n",
+            "[across]: https://example.com/across.png\n",
+            "[within]: https://example.com/within.png"
+        );
+        let workspace = Rc::<Path>::from(Path::new("workspace"));
+        let cache = MessageCache::default();
+        {
+            let first = cache.prepare(text, Some(&workspace), true);
+            let second = cache.prepare(text, Some(&workspace), true);
+            assert!(std::ptr::eq(&*first, &*second));
+            assert_eq!(first.tiles.len(), 1);
+            assert!(!first.markdown(text).contains("[Local screenshot]"));
+            // References follow the boundaries of the diagram-split Markdown.
+            assert!(first.markdown(text).contains("![first][across]"));
+            assert!(first.markdown(text).contains("See [second][within]"));
+        }
+        let remote = cache.prepare(text, None, true);
+        assert!(remote.tiles.is_empty());
+        assert!(remote.markdown(text).contains("[Local screenshot]"));
     }
 }
