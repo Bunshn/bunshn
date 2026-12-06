@@ -2,5 +2,5 @@
 
 ## How it was tested
 
-- [ ] `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test --workspace` pass
+- [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass
 - [ ] Protocol changes, if any, are append-only
