@@ -6,7 +6,7 @@ use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::composer::{mode_label, provider_label};
+use crate::composer::mode_label;
 use crate::panel::{section, tip};
 use crate::shell::ellipsize_middle;
 use crate::sidebar::icon;
@@ -121,7 +121,7 @@ impl BunshnApp {
                     .gap(px(4.))
                     .child(lead(
                         crate::providers::glyph(t.provider),
-                        provider_label(t.provider).to_owned(),
+                        crate::providers::label(t.provider).to_owned(),
                     ))
                     .child(sub(format!(
                         "{} · {}",

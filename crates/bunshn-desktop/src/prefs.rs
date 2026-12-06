@@ -1669,50 +1669,42 @@ impl BunshnApp {
     fn page_providers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
-            let wired = h.provider.is_some();
+            let p = h.provider;
             // One entry per environment: where the harness would run.
             let many = self.envs.len() > 1;
-            let status: AnyElement = match h.provider {
-                None => div().child("Coming soon").into_any_element(),
-                Some(p) => div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x(px(12.))
-                    .children(self.envs.iter().map(|e| {
-                        let found = e.harnesses.as_ref().and_then(|l| {
-                            l.iter()
-                                .find(|x| x.provider == p)
-                                .map(|x| x.version.clone())
-                        });
-                        let (glyph, colour, text) = match (found, e.connected()) {
-                            (Some(Some(v)), _) => ("check", pal.success_fg, format!("v{v}")),
-                            (Some(None), _) => {
-                                ("circle-alert", pal.warning_fg, "not found".to_owned())
-                            }
-                            (None, true) => ("loader-circle", pal.muted_fg, "checking…".to_owned()),
-                            (None, false) => ("circle-off", pal.muted_fg, "offline".to_owned()),
-                        };
-                        let label = match (many, text.as_str()) {
-                            (true, t) => format!("{} · {t}", e.cfg.name),
-                            (false, t) if t.starts_with('v') => format!("Installed · {t}"),
-                            (false, "not found") => "Not found".to_owned(),
-                            (false, t) => t.to_owned(),
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_color(colour)
-                            .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::MD))))
-                            .child(label)
-                    }))
-                    .into_any_element(),
-            };
+            let status = div()
+                .flex()
+                .flex_wrap()
+                .gap_x(px(12.))
+                .children(self.envs.iter().map(|e| {
+                    let found = e.harnesses.as_ref().and_then(|l| {
+                        l.iter()
+                            .find(|x| x.provider == p)
+                            .map(|x| x.version.clone())
+                    });
+                    let (glyph, colour, text) = match (found, e.connected()) {
+                        (Some(Some(v)), _) => ("check", pal.success_fg, format!("v{v}")),
+                        (Some(None), _) => ("circle-alert", pal.warning_fg, "not found".to_owned()),
+                        (None, true) => ("loader-circle", pal.muted_fg, "checking…".to_owned()),
+                        (None, false) => ("circle-off", pal.muted_fg, "offline".to_owned()),
+                    };
+                    let label = match (many, text.as_str()) {
+                        (true, t) => format!("{} · {t}", e.cfg.name),
+                        (false, t) if t.starts_with('v') => format!("Installed · {t}"),
+                        (false, "not found") => "Not found".to_owned(),
+                        (false, t) => t.to_owned(),
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_color(colour)
+                        .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::MD))))
+                        .child(label)
+                }));
             let key = h.key;
-            let on = wired && self.settings.harness_enabled(key);
             let switch = Switch::new(("harness", i))
-                .checked(on)
-                .disabled(!wired)
+                .checked(self.settings.harness_enabled(key))
                 .on_click(cx.listener(move |app, v: &bool, window, cx| {
                     app.settings.disabled_harnesses.retain(|k| k != key);
                     if !*v {
@@ -1722,10 +1714,7 @@ impl BunshnApp {
                     app.sync_selects(window, cx);
                     cx.notify();
                 }));
-            let model = match h.provider.filter(|_| wired) {
-                Some(p) => self.render_settings_pick(PickTarget::Default(p), 240., cx),
-                None => div().w(px(240.)).into_any_element(),
-            };
+            let model = self.render_settings_pick(PickTarget::Default(p), 240., cx);
             rows.push(
                 div()
                     .flex()
@@ -1744,7 +1733,7 @@ impl BunshnApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                icon(h.provider.map_or("sparkles", crate::providers::glyph))
+                                icon(crate::providers::glyph(p))
                                     .with_size(Size::Size(px(crate::theme::glyph::MD)))
                                     .text_color(pal.muted_fg),
                             ),
@@ -1769,9 +1758,7 @@ impl BunshnApp {
                                     .child(status),
                             ),
                     )
-                    .when(wired, |d| {
-                        d.child(div().flex().flex_col().items_end().child(model))
-                    })
+                    .child(div().flex().flex_col().items_end().child(model))
                     .child(switch)
                     .into_any_element(),
             );
