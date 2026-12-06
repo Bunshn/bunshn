@@ -5,29 +5,29 @@ use bunshn_protocol::Provider;
 /// One row of the Providers page.
 pub struct Harness {
     pub name: &'static str,
-    pub provider: Option<Provider>,
+    pub provider: Provider,
     pub key: &'static str,
 }
 
 pub static HARNESSES: [Harness; 4] = [
     Harness {
         name: "Claude Code",
-        provider: Some(Provider::ClaudeCode),
+        provider: Provider::ClaudeCode,
         key: "claude",
     },
     Harness {
         name: "OpenCode",
-        provider: Some(Provider::OpenCode),
+        provider: Provider::OpenCode,
         key: "opencode",
     },
     Harness {
         name: "Codex",
-        provider: Some(Provider::Codex),
+        provider: Provider::Codex,
         key: "codex",
     },
     Harness {
         name: "Grok Build",
-        provider: Some(Provider::Grok),
+        provider: Provider::Grok,
         key: "grok",
     },
 ];
@@ -35,7 +35,7 @@ pub static HARNESSES: [Harness; 4] = [
 pub fn label(p: Provider) -> &'static str {
     HARNESSES
         .iter()
-        .find(|h| h.provider == Some(p))
+        .find(|h| h.provider == p)
         .map_or("", |h| h.name)
 }
 
@@ -50,10 +50,8 @@ pub fn glyph(p: Provider) -> &'static str {
 }
 
 pub fn key(p: Provider) -> &'static str {
-    match p {
-        Provider::ClaudeCode => "claude",
-        Provider::OpenCode => "opencode",
-        Provider::Codex => "codex",
-        Provider::Grok => "grok",
-    }
+    HARNESSES
+        .iter()
+        .find(|h| h.provider == p)
+        .map_or("", |h| h.key)
 }

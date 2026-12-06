@@ -691,7 +691,7 @@ impl BunshnApp {
             .flex_col()
             .size_full()
             .bg(pal.sidebar)
-            .text_size(px(crate::theme::size::ROW))
+            .text_size(px(crate::theme::text::MD))
             .child(header)
             .child(controls)
             .child(
@@ -886,7 +886,7 @@ impl BunshnApp {
             pal.foreground
         };
         let status: AnyElement = match t.status {
-            ThreadStatus::Working => spinner(pal, 14.),
+            ThreadStatus::Working => spinner(pal, crate::theme::glyph::MD),
             ThreadStatus::NeedsYou => div()
                 .size(px(8.))
                 .rounded_full()

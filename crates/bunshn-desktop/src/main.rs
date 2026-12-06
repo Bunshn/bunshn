@@ -60,7 +60,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use keymap::Cmd as Key;
-use net::{Cmd, NetEvent, Reply, Status};
+use net::{NetEvent, Reply, Status};
 use settings::{Group, Settings, ThemeChoice};
 use sidebar::Filter;
 use timeline::TimelineState;
@@ -553,16 +553,9 @@ impl BunshnApp {
         let Some(e) = self.env(&env_id) else {
             return;
         };
-        let (reply, rx) = async_channel::bounded(1);
-        if e.cmds
-            .try_send(Cmd {
-                req: Request::ListHarnesses,
-                reply,
-            })
-            .is_err()
-        {
+        let Some(rx) = e.dispatch(Request::ListHarnesses) else {
             return;
-        }
+        };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Response::Harnesses(list))) = rx.recv().await {
                 this.update_in(cx, |app, window, cx| {
@@ -587,17 +580,9 @@ impl BunshnApp {
         if !self.settings.global_thread || !self.envs[0].connected() {
             return;
         }
-        let (reply, rx) = async_channel::bounded(1);
-        if self.envs[0]
-            .cmds
-            .try_send(Cmd {
-                req: Request::Orchestrator,
-                reply,
-            })
-            .is_err()
-        {
+        let Some(rx) = self.envs[0].dispatch(Request::Orchestrator) else {
             return;
-        }
+        };
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Response::Thread(t))) = rx.recv().await {
                 this.update(cx, |app, cx| {
@@ -624,34 +609,22 @@ impl BunshnApp {
 
     /// Archive or restore a thread and its children.
     pub(crate) fn archive(&mut self, id: ThreadId, archived: bool, cx: &mut Context<Self>) {
-        self.request(
+        self.fire(
             Request::ArchiveThread {
                 thread_id: id,
                 archived,
             },
             cx,
-            |app, reply, cx| {
-                if let Some(Err(e)) = reply {
-                    app.error = Some(e);
-                    cx.notify();
-                }
-            },
         );
     }
 
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
-        self.request(
+        self.fire(
             Request::SettleThread {
                 thread_id: id,
                 settled,
             },
             cx,
-            |app, reply, cx| {
-                if let Some(Err(e)) = reply {
-                    app.error = Some(e);
-                    cx.notify();
-                }
-            },
         );
     }
 
@@ -663,13 +636,7 @@ impl BunshnApp {
             .iter()
             .filter(|e| only.is_none_or(|id| &e.cfg.id == id))
         {
-            let (reply, _rx) = async_channel::bounded(1);
-            e.cmds
-                .try_send(Cmd {
-                    req: Request::SetAutoArchive { days },
-                    reply,
-                })
-                .ok();
+            e.dispatch(Request::SetAutoArchive { days });
         }
     }
 
@@ -891,6 +858,11 @@ impl BunshnApp {
         self.start_turn(thread_id, wt, text, window, cx);
     }
 
+    /// Queue a request whose only interesting reply is an error.
+    fn fire(&self, req: Request, cx: &mut Context<Self>) {
+        self.request(req, cx, |app, reply, cx| app.on_reply(reply, cx));
+    }
+
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
         if let Some(Err(e)) = reply {
             self.error = Some(e);
@@ -929,11 +901,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let Some(base) = worktree else {
-            self.request(
-                Request::SendPrompt { thread_id, text },
-                cx,
-                |app, reply, cx| app.on_reply(reply, cx),
-            );
+            self.fire(Request::SendPrompt { thread_id, text }, cx);
             return;
         };
         let req = Request::CreateWorktree {
@@ -944,11 +912,7 @@ impl BunshnApp {
             Some(Ok(Response::Thread(t))) => {
                 upsert(&mut app.threads, t, |t| &t.id);
                 app.sync_selects(window, cx);
-                app.request(
-                    Request::SendPrompt { thread_id, text },
-                    cx,
-                    |app, reply, cx| app.on_reply(reply, cx),
-                );
+                app.fire(Request::SendPrompt { thread_id, text }, cx);
             }
             Some(Err(e)) => {
                 window.push_notification(
@@ -1534,18 +1498,12 @@ impl BunshnApp {
             && !title.is_empty()
             && self.selected_thread().is_some_and(|t| t.title != title)
         {
-            self.request(
+            self.fire(
                 Request::RenameThread {
                     thread_id: id,
                     title,
                 },
                 cx,
-                |app, reply, cx| {
-                    if let Some(Err(e)) = reply {
-                        app.error = Some(e);
-                        cx.notify();
-                    }
-                },
             );
         }
         cx.notify();

@@ -25,17 +25,6 @@ pub const SANS: &str = "Inter";
 /// The bundled code font, used when no other is chosen.
 pub const MONO: &str = "JetBrains Mono";
 
-/// Type scale (px): 2xs, xs, sm, base, lg, xl.
-#[allow(dead_code)]
-pub mod size {
-    pub const XS2: f32 = 11.;
-    pub const XS: f32 = 12.;
-    pub const SM: f32 = 14.;
-    pub const BASE: f32 = 16.;
-    /// Sidebar rows and labels use 13 in the design.
-    pub const ROW: f32 = 13.;
-}
-
 /// Layout scale (px).
 /// Text sizes: every UI text size is one of these (code views and the terminal have their own).
 pub mod text {
@@ -502,7 +491,7 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
     serde_json::from_value(json!({
         "name": name,
         "mode": if dark { "dark" } else { "light" },
-        "font.size": size::SM,
+        "font.size": text::LG,
         "font.family": sans().to_string(),
         "mono_font.family": mono().to_string(),
         "mono_font.size": 13.,

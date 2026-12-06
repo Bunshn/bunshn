@@ -1153,19 +1153,13 @@ impl BunshnApp {
         decision: ApprovalDecision,
         cx: &mut Context<Self>,
     ) {
-        self.request(
+        self.fire(
             Request::AnswerApproval {
                 approval_id,
                 decision,
                 message: None,
             },
             cx,
-            |app, reply, cx| {
-                if let Some(Err(e)) = reply {
-                    app.error = Some(e);
-                    cx.notify();
-                }
-            },
         );
     }
 }
