@@ -5,7 +5,8 @@
 #  3. if target/ + target-ui/ still exceed $CapGB, cargo clean them (target/ first) until under the cap
 param([int]$CapGB = 40, [int]$Days = 7, [switch]$Install)
 $ErrorActionPreference = 'Continue'
-$repo = (Resolve-Path "$PSScriptRoot/..").Path
+# The main checkout even when run from a worktree; else its target dirs count as a worktree's strays.
+$repo = (Resolve-Path (Join-Path (git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir) '..')).Path
 $cargo = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
 
 if ($Install) {

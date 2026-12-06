@@ -45,7 +45,7 @@ use claude::ClaudeAdapter;
 use codex::CodexAdapter;
 use provider::ProviderAdapter;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
-use store::{Store, lock};
+use store::{Store, bad, internal, lock};
 use tokio::sync::{
     broadcast::error::{RecvError, TryRecvError},
     mpsc,
@@ -119,10 +119,7 @@ impl Core {
         let cp = lock(&store).checkpoints();
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
-            .map_err(|e| ProtoError {
-                code: bunshn_protocol::ErrorCode::Internal,
-                message: e.to_string(),
-            })?
+            .map_err(internal)?
     }
 
     /// Snapshot the work tree before the provider sees the prompt. A failure is logged and the
@@ -176,7 +173,7 @@ impl Core {
                     .lsp
                     .diagnostics(&root, &path, Duration::from_secs(15))
                     .await
-                    .map_err(lsp::bad)?;
+                    .map_err(crate::store::bad)?;
                 Ok(Response::Diagnostics {
                     diagnostics: d.list,
                     pending: d.pending,
@@ -190,7 +187,7 @@ impl Core {
             } => {
                 let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
                 let text = self.lsp.hover(&root, &path, line, column).await;
-                text.map(Response::Text).map_err(lsp::bad)
+                text.map(Response::Text).map_err(crate::store::bad)
             }
             req @ (Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
@@ -208,8 +205,8 @@ impl Core {
                     _ => Ok(Response::CodeMap(code.map(&root, &[]))),
                 })
                 .await
-                .map_err(|e| lsp::bad(e.to_string()))?
-                .map_err(lsp::bad)
+                .map_err(|e| crate::store::bad(e.to_string()))?
+                .map_err(crate::store::bad)
             }
             Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
             Request::RunAutomation { id } => {
@@ -253,31 +250,29 @@ impl Core {
             }
             Request::ListAgents { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = |e: anyhow::Error| ProtoError {
-                    code: bunshn_protocol::ErrorCode::Internal,
-                    message: format!("{e:#}"),
-                };
                 let (agents, current) = match ctx.thread.provider {
-                    Provider::OpenCode => {
-                        self.opencode.list_agents(&ctx).await.map_err(internal)?
-                    }
-                    Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal)?,
+                    Provider::OpenCode => self
+                        .opencode
+                        .list_agents(&ctx)
+                        .await
+                        .map_err(internal_err)?,
+                    Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
                     Provider::ClaudeCode | Provider::Codex => (Vec::new(), None),
                 };
                 Ok(Response::Agents { agents, current })
             }
             Request::ListModels { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = |e: anyhow::Error| ProtoError {
-                    code: bunshn_protocol::ErrorCode::Internal,
-                    message: format!("{e:#}"),
-                };
                 let (models, current) = match ctx.thread.provider {
-                    Provider::OpenCode => {
-                        self.opencode.list_models(&ctx).await.map_err(internal)?
+                    Provider::OpenCode => self
+                        .opencode
+                        .list_models(&ctx)
+                        .await
+                        .map_err(internal_err)?,
+                    Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal_err)?,
+                    Provider::Codex => {
+                        (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
-                    Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal)?,
-                    Provider::Codex => (self.codex.list_models().await.map_err(internal)?, None),
                     Provider::ClaudeCode => (Vec::new(), None),
                 };
                 Ok(Response::Models { models, current })
@@ -288,14 +283,7 @@ impl Core {
                 if let Some(d) = self.defaults.cached(provider) {
                     return Ok(reply(d));
                 }
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 let m = match provider {
                     Provider::ClaudeCode => defaults::claude(&bin).await,
                     Provider::OpenCode => defaults::opencode(&bin).await,
@@ -316,14 +304,7 @@ impl Core {
                     .find(|p| p.id == project_id)
                     .map(|p| p.path)
                     .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 // Answer from cache at once; an old list is refreshed in the background.
                 if let Some((c, stale)) = self.commands.cached(provider, &dir) {
                     if stale {
@@ -347,10 +328,7 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
                     .map(Response::Folders)
-                    .map_err(|e| ProtoError {
-                        code: bunshn_protocol::ErrorCode::BadRequest,
-                        message: format!("{e:#}"),
-                    })
+                    .map_err(|e| bad(format!("{e:#}")))
             }
             Request::PolishText {
                 provider,
@@ -359,14 +337,7 @@ impl Core {
                 instruction,
                 text,
             } => {
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || {
                     polish::run(
@@ -468,10 +439,7 @@ impl Core {
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
-                    .map_err(|e| ProtoError {
-                        code: bunshn_protocol::ErrorCode::Internal,
-                        message: e.to_string(),
-                    })?;
+                    .map_err(internal)?;
                 match &res {
                     Ok(Response::Thread(t)) => self.refresh_branch(t.id.clone()).await,
                     Ok(Response::Project(p)) => {
@@ -485,6 +453,15 @@ impl Core {
                 res
             }
         }
+    }
+
+    /// The executable the server runs for `provider`.
+    fn bin(&self, provider: Provider) -> Result<std::ffi::OsString, ProtoError> {
+        self.bins
+            .iter()
+            .find(|(p, _)| *p == provider)
+            .map(|(_, b)| b.clone())
+            .ok_or_else(|| internal(format!("no executable for {provider:?}")))
     }
 
     /// Stop the agent processes of archived threads: each one holds hundreds of MB.
@@ -703,6 +680,19 @@ async fn serve_connection(
     });
 
     let (done_tx, mut done_rx) = mpsc::channel::<(u64, Result<Response, ProtoError>)>(8);
+    let (git_tx, mut git_rx) = mpsc::unbounded_channel::<(u64, Request)>();
+    let (git_core, git_done) = (core.clone(), done_tx.clone());
+    tokio::spawn(async move {
+        while let Some((id, req)) = git_rx.recv().await {
+            if git_done
+                .send((id, git_core.handle(req).await))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
     let mut last_sent = attach.head;
@@ -718,7 +708,19 @@ async fn serve_connection(
                 // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
                 // and harness calls (polish, starting an agent to list its models, commands or
                 // defaults, an interrupt) up to minutes: answer them out of band, so events and
-                // other replies keep flowing.
+                // other replies keep flowing. Their events may then arrive after the reply.
+                // Git writes (hooks, network) are slow too but must keep their order, so they
+                // share one queue; worktree changes stay inline, as a prompt may follow at once.
+                if matches!(
+                    req,
+                    Request::Commit { .. }
+                        | Request::Push { .. }
+                        | Request::CreatePullRequest { .. }
+                        | Request::GetGitStatus { .. }
+                ) {
+                    let _ = git_tx.send((id, req));
+                    continue;
+                }
                 if matches!(
                     req,
                     Request::Mcp { .. }

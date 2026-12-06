@@ -1,0 +1,54 @@
+//! Helpers shared by the fake harness binaries, each of which includes this file with
+//! `#[path = "common.rs"] mod common;`.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+};
+
+use serde_json::Value;
+
+/// The lines of `tests/fixtures/<agent>/<name>.ndjson`.
+pub fn fixture(agent: &str, name: &str) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(agent)
+        .join(format!("{name}.ndjson"));
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Append `line` to the log file at `path`.
+pub fn append(path: impl AsRef<Path>, line: &str) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// Write one JSON line to stdout.
+pub fn send(v: &Value) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}").unwrap();
+    out.flush().unwrap();
+}
+
+/// The next JSON line from `stdin`, skipping lines that do not parse; `None` on EOF.
+pub fn next_msg(stdin: &mut impl BufRead) -> Option<Value> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdin.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            return Some(v);
+        }
+    }
+}

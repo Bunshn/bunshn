@@ -304,8 +304,8 @@ impl BunshnApp {
                 }
             }
             Mode::Harnesses => {
-                for h in HARNESSES.iter().filter(|h| h.provider.is_some()) {
-                    let p = h.provider.unwrap();
+                for h in &HARNESSES {
+                    let p = h.provider;
                     if !self.settings.harness_enabled(h.key)
                         && view.as_ref().is_none_or(|v| v.provider != p)
                     {

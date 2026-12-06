@@ -7,20 +7,15 @@ use bunshn_protocol::PermissionMode;
 use serde_json::{Value, json};
 
 use crate::{
-    acp_adapter::{AcpSpec, resolve_bin},
+    acp_adapter::{AcpSpec, resolve_program},
     store::ThreadCtx,
 };
 
 /// `BUNSHN_GROK_BIN`, else `grok` on `PATH`.
 pub fn spec(bin: Option<OsString>) -> AcpSpec {
-    let names: &[&str] = if cfg!(windows) {
-        &["grok.exe", "grok.cmd", "grok.bat"]
-    } else {
-        &["grok"]
-    };
     AcpSpec {
         name: "grok",
-        bin: bin.unwrap_or_else(|| resolve_bin("BUNSHN_GROK_BIN", names)),
+        bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_GROK_BIN", "grok")),
         // A local agent per thread, never a shared leader process.
         args: vec!["agent".into(), "--no-leader".into(), "stdio".into()],
         env: |_| Vec::new(),

@@ -21,7 +21,7 @@ use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
     Core,
-    store::{lock, now_ms, provider_name},
+    store::{bad, lock, now_ms, provider_name},
 };
 
 /// Automatic prompts a thread takes before the user must write to it again.
@@ -104,7 +104,7 @@ impl Auto {
         let mut turns = self.auto_turns.lock().expect("auto");
         let n = turns.entry(thread.clone()).or_default();
         if *n >= MAX_AUTO_TURNS {
-            return Err(err(format!(
+            return Err(bad(format!(
                 "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
                  wrote to it; it takes no more until they do"
             )));
@@ -133,13 +133,6 @@ impl Auto {
 
     pub fn stop(&self) {
         self.stop.send_replace(true);
-    }
-}
-
-fn err(message: String) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message,
     }
 }
 
@@ -198,12 +191,12 @@ impl Core {
         mut a: Automation,
     ) -> Result<Automation, ProtoError> {
         if a.name.trim().is_empty() || a.prompt.trim().is_empty() {
-            return Err(err("an automation needs a name and a prompt".into()));
+            return Err(bad("an automation needs a name and a prompt"));
         }
         if let Trigger::Every { minutes } = a.trigger
             && minutes < 5
         {
-            return Err(err("the shortest interval is 5 minutes".into()));
+            return Err(bad("the shortest interval is 5 minutes"));
         }
         a.next_run = a
             .enabled
@@ -212,7 +205,7 @@ impl Core {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || lock(&store).put_automation(a))
             .await
-            .map_err(|e| err(e.to_string()))?
+            .map_err(|e| bad(e.to_string()))?
     }
 
     /// Run `a` once; `from` is the thread that fired an event trigger.

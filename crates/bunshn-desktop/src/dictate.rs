@@ -180,16 +180,12 @@ impl BunshnApp {
             instruction,
             text: text.clone(),
         };
-        let (reply, rx) = async_channel::bounded(1);
-        let sent = self
-            .env(crate::env::LOCAL)
-            .is_some_and(|e| e.cmds.try_send(crate::net::Cmd { req, reply }).is_ok());
-        if !sent {
+        let Some(rx) = self.env(crate::env::LOCAL).and_then(|e| e.dispatch(req)) else {
             self.error =
                 Some("Dictation: the local server is not connected; kept the transcript".into());
             self.insert_dictation(&text, window, cx);
             return;
-        }
+        };
         self.dictation.phase = Phase::Polishing;
         cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
@@ -356,7 +352,7 @@ impl BunshnApp {
                 .label(format!("{}…", self.settings.dictation.mode.label()))
                 .tooltip(format!(
                     "Rewriting with {}",
-                    crate::composer::provider_label(self.settings.dictation.provider)
+                    crate::providers::label(self.settings.dictation.provider)
                 ))
                 .disabled(true),
             Phase::Downloading { part, .. } => {

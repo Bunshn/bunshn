@@ -16,11 +16,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
-    DiffLine, DiffLineKind, DiffScope, ErrorCode, Event, FileDiff, FileStatus, Hunk, ProtoError,
-    Response, ThreadId, ThreadStatus, TurnId,
+    DiffLine, DiffLineKind, DiffScope, Event, FileDiff, FileStatus, Hunk, ProtoError, Response,
+    ThreadId, ThreadStatus, TurnId,
 };
 
-use crate::store::{Store, lock};
+use crate::store::{Store, bad, internal, lock};
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -225,20 +225,6 @@ pub(crate) fn clean_path(path: &str) -> Result<String> {
         bail!("invalid path: {path}");
     }
     Ok(parts.join("/"))
-}
-
-fn proto(e: impl std::fmt::Display) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::Internal,
-        message: e.to_string(),
-    }
-}
-
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
 }
 
 impl Checkpoints {
@@ -674,7 +660,7 @@ pub fn get_diff(
 ) -> Result<Response, ProtoError> {
     let r = range(store, thread_id, scope)?;
     Ok(Response::Diff(
-        cp.diff(&r.target, &r.from, &r.to).map_err(proto)?,
+        cp.diff(&r.target, &r.from, &r.to).map_err(internal)?,
     ))
 }
 
@@ -689,7 +675,7 @@ pub fn revert_file(
     let clean = clean_path(path).map_err(|e| bad(e.to_string()))?;
     // Not under a running agent, which could be editing the same file.
     lock(store).hold(thread_id)?;
-    let reverted = cp.revert_file(&r.target, &r.from, &clean).map_err(proto);
+    let reverted = cp.revert_file(&r.target, &r.from, &clean).map_err(internal);
     lock(store).release(thread_id);
     reverted?;
     lock(store).emit(
@@ -717,7 +703,7 @@ pub fn rewind(
     };
     let res = cp
         .rewind(&target, thread_id, &commit, &turns)
-        .map_err(proto)
+        .map_err(internal)
         .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
     lock(store).release(thread_id);
     res.map(|()| Response::Ok)

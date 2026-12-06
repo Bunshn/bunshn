@@ -7,21 +7,16 @@ use bunshn_protocol::{ApprovalDecision, ApprovalId, PermissionMode, ProtoError, 
 use serde_json::json;
 
 use crate::{
-    acp_adapter::{AcpSpec, resolve_bin},
+    acp_adapter::{AcpSpec, resolve_program},
     provider::ProviderAdapter,
     store::ThreadCtx,
 };
 
 /// `BUNSHN_OPENCODE_BIN`, else `opencode` on `PATH`.
 pub fn spec(bin: Option<OsString>) -> AcpSpec {
-    let names: &[&str] = if cfg!(windows) {
-        &["opencode.exe", "opencode.cmd", "opencode.bat"]
-    } else {
-        &["opencode"]
-    };
     AcpSpec {
         name: "opencode",
-        bin: bin.unwrap_or_else(|| resolve_bin("BUNSHN_OPENCODE_BIN", names)),
+        bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_OPENCODE_BIN", "opencode")),
         args: vec!["acp".into()],
         env,
         mode,

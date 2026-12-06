@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, close, read_frame, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, close, write_frame,
 };
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
@@ -247,15 +247,24 @@ impl ClientTx {
 impl ClientRx {
     pub async fn recv(&mut self) -> Result<ServerMsg> {
         loop {
-            match read_frame(&mut self.recv).await {
+            let payload = bunshn_protocol::read_payload(&mut self.recv).await?;
+            match bunshn_protocol::decode_payload(&payload) {
                 Ok(msg) => return Ok(msg),
-                // A newer server's message (an appended variant) this build cannot read. The
-                // frame was read whole, so skip it: failing would reconnect, replay the same
-                // message and fail again for ever.
-                Err(bunshn_protocol::FrameError::Codec(e)) => {
-                    eprintln!("skipped a server message this client cannot read: {e}");
-                }
-                Err(e) => return Err(e.into()),
+                // A newer server's message (an appended variant or field) this build cannot
+                // read. A reply still ends its request; anything else is skipped: failing would
+                // reconnect, replay the same message and fail again for ever.
+                Err(e) => match bunshn_protocol::response_id(&payload) {
+                    Some(id) => {
+                        return Ok(ServerMsg::Response {
+                            id,
+                            result: Err(bunshn_protocol::ProtoError {
+                                code: bunshn_protocol::ErrorCode::Internal,
+                                message: "the server's reply is from a newer Bunshn".into(),
+                            }),
+                        });
+                    }
+                    None => eprintln!("skipped a server message this client cannot read: {e}"),
+                },
             }
         }
     }
