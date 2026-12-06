@@ -14,22 +14,39 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
-    Server::start(Config {
+/// No harnesses (each is looked up on `PATH`), the test MCP shim and the fake language server.
+fn config(data_dir: &Path) -> Config {
+    Config {
         data_dir: data_dir.to_path_buf(),
         addr: "127.0.0.1:0".parse().unwrap(),
+        claude_bin: None,
+        opencode_bin: None,
+        opencode_acp: false,
+        codex_bin: None,
+        grok_bin: None,
+        gh_bin: None,
+        github_api: None,
+        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
+        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+    }
+}
+
+/// Fake OpenCode (over ACP), Codex and Grok; `claude_bin` as given.
+fn fake_config(data_dir: &Path, claude_bin: Option<PathBuf>) -> Config {
+    Config {
         claude_bin,
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         opencode_acp: true,
         codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
         grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
-    })
-    .await
-    .unwrap()
+        ..config(data_dir)
+    }
+}
+
+async fn start_with(data_dir: &Path, claude_bin: Option<PathBuf>) -> Server {
+    Server::start(fake_config(data_dir, claude_bin))
+        .await
+        .unwrap()
 }
 
 async fn start(data_dir: &Path) -> Server {
@@ -1247,17 +1264,10 @@ async fn opencode_failures_complete_the_turn() {
     // Missing executable.
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = Server::start(Config {
-        data_dir: data.clone(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
         opencode_bin: Some(dir.join("no-such-opencode")),
-        opencode_acp: false,
         codex_bin: Some(dir.join("no-such-codex")),
         grok_bin: Some(dir.join("no-such-grok")),
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        ..config(&data)
     })
     .await
     .unwrap();
@@ -1534,17 +1544,8 @@ async fn codex_interrupt_failures_and_resume() {
     // Missing executable.
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = Server::start(Config {
-        data_dir: data.clone(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
-        opencode_bin: None,
-        opencode_acp: false,
         codex_bin: Some(dir.join("no-such-codex")),
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        ..config(&data)
     })
     .await
     .unwrap();
@@ -1729,20 +1730,7 @@ async fn real_grok_smoke() {
 /// A text turn, a command approval (allowed), and a resume after a server restart.
 async fn real_provider_smoke(provider: Provider, model: &str) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let real = |data: &Path| Config {
-        data_dir: data.to_path_buf(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
-        opencode_bin: None,
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
-    };
-    let server = Server::start(real(&data)).await.unwrap();
+    let server = Server::start(config(&data)).await.unwrap();
     let mut rig = provider_rig(server.pairing(), &dir, provider, model).await;
     rig.prompt("Reply with exactly the word: pelican").await;
     let done = rig.wait_idle_after_turn().await;
@@ -1780,7 +1768,7 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
     drop(rig);
     server.shutdown().await;
 
-    let server = Server::start(real(&data)).await.unwrap();
+    let server = Server::start(config(&data)).await.unwrap();
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
     rig.prompt("What was the word I asked you to reply with? Reply with just the word.")
         .await;
@@ -1800,20 +1788,7 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
 #[ignore]
 async fn real_opencode_smoke() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let real = |data: &Path| Config {
-        data_dir: data.to_path_buf(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
-        opencode_bin: None,
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
-    };
-    let server = Server::start(real(&data)).await.unwrap();
+    let server = Server::start(config(&data)).await.unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let r = rig
         .call(Request::SetThreadProvider {
@@ -1851,7 +1826,7 @@ async fn real_opencode_smoke() {
     drop(rig);
     server.shutdown().await;
 
-    let server = Server::start(real(&data)).await.unwrap();
+    let server = Server::start(config(&data)).await.unwrap();
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
     rig.prompt("Which word did I ask you to remember? Reply with that word only.")
         .await;
@@ -2292,17 +2267,9 @@ fn repo_with_origin(dir: &Path) -> PathBuf {
 /// A fake-claude server whose pull requests can only end in the compare URL.
 async fn start_offline(data: &Path) -> Server {
     Server::start(Config {
-        data_dir: data.to_path_buf(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
-        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
-        opencode_acp: true,
-        codex_bin: Some(env!("CARGO_BIN_EXE_fake-codex").into()),
-        grok_bin: Some(env!("CARGO_BIN_EXE_fake-acp").into()),
         gh_bin: Some(data.join("no-such-gh")),
         github_api: Some(String::new()),
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        ..fake_config(data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
     })
     .await
     .unwrap()
@@ -3620,21 +3587,7 @@ async fn real_grok_agent_tools() {
 
 async fn real_agent_tools(provider: Provider, model: &str) {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = Server::start(Config {
-        data_dir: data.clone(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
-        opencode_bin: None,
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
-        lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
-    })
-    .await
-    .unwrap();
+    let server = Server::start(config(&data)).await.unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
     if provider != Provider::ClaudeCode {
         let r = rig
@@ -3850,17 +3803,9 @@ async fn real_gopls() {
     )
     .unwrap();
     let server = Server::start(Config {
-        data_dir: data.clone(),
-        addr: "127.0.0.1:0".parse().unwrap(),
         claude_bin: Some(env!("CARGO_BIN_EXE_fake-claude").into()),
-        opencode_bin: None,
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: None,
+        ..config(&data)
     })
     .await
     .unwrap();
@@ -3984,17 +3929,9 @@ async fn one_server_per_data_dir() {
     let dir = temp_dir("lock");
     let first = start(&dir).await;
     let second = Server::start(Config {
-        data_dir: dir.clone(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
-        opencode_bin: None,
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
         mcp_bin: None,
         lsp_bin: None,
+        ..config(&dir)
     })
     .await;
     let err = second
@@ -4013,17 +3950,9 @@ async fn one_server_per_data_dir() {
 
 async fn start_http(data: &Path) -> Server {
     Server::start(Config {
-        data_dir: data.to_path_buf(),
-        addr: "127.0.0.1:0".parse().unwrap(),
-        claude_bin: None,
         opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
-        opencode_acp: false,
-        codex_bin: None,
-        grok_bin: None,
-        gh_bin: None,
-        github_api: None,
-        mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: None,
+        ..config(data)
     })
     .await
     .unwrap()

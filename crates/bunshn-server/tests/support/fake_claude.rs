@@ -7,31 +7,25 @@
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{BufRead, Write},
-    path::PathBuf,
 };
 
 use serde_json::Value;
 
+#[allow(dead_code)]
+#[path = "common.rs"]
+mod common;
+
 fn fixture(name: &str) -> Vec<String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/claude")
-        .join(format!("{name}.ndjson"));
-    fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    common::fixture("claude", name)
 }
 
 fn log(line: &str) {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(std::env::var_os("FAKE_CLAUDE_LOG").unwrap_or_else(|| "fake-claude.log".into()))
-        .unwrap();
-    writeln!(f, "{line}").unwrap();
+    common::append(
+        std::env::var_os("FAKE_CLAUDE_LOG").unwrap_or_else(|| "fake-claude.log".into()),
+        line,
+    );
 }
 
 struct Fake {
