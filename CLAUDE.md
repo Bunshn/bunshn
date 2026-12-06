@@ -18,7 +18,7 @@ bunshn-desktop ──QUIC (or SSH stdio) / postcard frames──▶ bunshn-serve
 | `crates/bunshn-dictate` | local speech to text (Parakeet in plain Rust) |
 | `crates/bunshn-desktop` | native UI on GPUI via `gpui-kit`; own rules in `crates/bunshn-desktop/CLAUDE.md` |
 
-Data dir: `%APPDATA%\bunshn` on Windows (cert, token, `pairing.json`, `bunshn.db`). Every mutation appends to the `events` table and is broadcast; `Hello { last_seq }` replays missed events, otherwise sends a snapshot.
+Wire: one bidirectional QUIC stream per connection, ALPN `bunshn/1`. Data dir: `%APPDATA%\bunshn` on Windows (cert, token, `pairing.json`, `bunshn.db`). Every mutation appends to the `events` table and is broadcast; `Hello { last_seq }` replays missed events, otherwise sends a snapshot.
 
 ## Commands
 
@@ -29,7 +29,8 @@ cargo test -p bunshn-server                        # fake harnesses; real smokes
 cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
 cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
-CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop
+CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
+cargo release minor --execute                      # release; needs cargo-release (docs/RELEASING.md)
 ```
 
 Headless end to end: `cargo run -p bunshn-client --example drive --features smol -- --data-dir DIR --path PROJECT_DIR [--prompt T]` against a running server.
@@ -46,7 +47,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 - Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, OFL for fonts); no GPL, no proprietary parts. Bunshn is `MIT OR Apache-2.0`.
 - Never commit personal paths, usernames or hostnames.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
-- Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. Worktrees under `~/.t3/worktrees/Bunshn` get the main `target/` from a machine-local `.cargo/config.toml` there; a worktree elsewhere needs `CARGO_TARGET_DIR` set to the main `target/`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.
+- Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. A worktree outside the main checkout needs the main `target/`, through a machine-local `.cargo/config.toml` in a parent folder or `CARGO_TARGET_DIR`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.
 
 ## Done means
 
