@@ -215,9 +215,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if tab == PanelTab::Preview && self.preview.is_some() {
-            self.html.close_preview();
-            self.preview = None;
+        if tab == PanelTab::Preview {
+            self.clear_preview(cx);
         }
         let tabs = &mut self.settings.panel_tabs;
         let Some(i) = tabs.iter().position(|&t| t == tab) else {
@@ -246,7 +245,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        // The Preview tab exists only while a page is open in it.
+        // Show the Preview tab while it has content.
         let tab = match self.settings.panel_tab {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
             t if !self.settings.panel_tabs.contains(&t) => self

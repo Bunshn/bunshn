@@ -17,8 +17,10 @@ mod env;
 mod files;
 mod git;
 mod html;
+mod image_gallery;
 mod keymap;
 mod layout;
+mod linked_image;
 mod modelpick;
 mod net;
 mod overview;
@@ -188,8 +190,9 @@ struct BunshnApp {
     viewer: Option<diagram::Viewer>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
-    /// The HTML source open in the Preview tab.
-    preview: Option<String>,
+    /// The content open in the Preview tab.
+    preview: Option<preview::Preview>,
+    linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
     /// Terminals seen this session, by thread.
@@ -235,6 +238,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let linked_images = cx.new(|_| linked_image::Cache::default());
+        cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -417,6 +422,7 @@ impl BunshnApp {
             viewer: None,
             html: Default::default(),
             preview: None,
+            linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
             term_open: false,

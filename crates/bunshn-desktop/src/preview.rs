@@ -1,6 +1,5 @@
-//! The Preview tab: an HTML fence shown live (scripts on, network off) in a webview placed over
-//! the tab's body. The webview is a native child window, so it floats above GPUI and is hidden
-//! whenever the tab is not fully on screen (settings, palette, dialogs).
+//! The Preview tab shows a linked image or runs an HTML fence in a WebView with network access
+//! disabled. Windows places the WebView above GPUI, so Bunshn hides it when another view covers it.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,10 +12,16 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::html::{Base, PreviewRect, document};
+use crate::linked_image::Source;
 use crate::panel::toolbar;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
+
+pub(crate) enum Preview {
+    Html,
+    Image(Source),
+}
 
 impl BunshnApp {
     /// Opens `src` in the Preview tab, replacing what was there.
@@ -32,7 +37,8 @@ impl BunshnApp {
         if !self.html.open_preview(html, window, &self.data_dir) {
             return;
         }
-        self.preview = Some(src);
+        self.preview = Some(Preview::Html);
+        self.linked_images.update(cx, |cache, _| cache.pin(None));
         // New webview: send its bounds again on the next paint.
         self.preview_rect.set(None);
         self.set_panel_tab(PanelTab::Preview, window, cx);
@@ -42,9 +48,32 @@ impl BunshnApp {
         self.close_panel_tab(PanelTab::Preview, window, cx);
     }
 
+    pub(crate) fn clear_preview(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.preview.take(), Some(Preview::Html)) {
+            self.html.close_preview();
+        }
+        self.linked_images.update(cx, |cache, _| cache.pin(None));
+    }
+
+    pub(crate) fn open_image_preview(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.preview, Some(Preview::Html)) {
+            self.html.close_preview();
+        }
+        self.preview = Some(Preview::Image(source.clone()));
+        self.linked_images
+            .update(cx, |cache, _| cache.pin(Some(source.clone())));
+        crate::linked_image::load(&self.linked_images, source, true, cx);
+        self.set_panel_tab(PanelTab::Preview, window, cx);
+    }
+
     /// Shows the webview only while its tab is what the user sees.
     pub(crate) fn sync_preview(&self, window: &mut Window, cx: &mut App) {
-        let shown = self.preview.is_some()
+        let shown = matches!(self.preview, Some(Preview::Html))
             && self.view == crate::View::Chat
             && self.settings.details_open
             && self.settings.panel_tab == PanelTab::Preview
@@ -56,6 +85,9 @@ impl BunshnApp {
     }
 
     pub(crate) fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(Preview::Image(source)) = &self.preview {
+            return self.render_image_preview(source, cx);
+        }
         let pal = palette(cx);
         let sink = self.html.bounds_sink();
         let last: Rc<Cell<Option<PreviewRect>>> = self.preview_rect.clone();
