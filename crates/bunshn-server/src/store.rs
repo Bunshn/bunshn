@@ -436,6 +436,12 @@ impl Store {
                 db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
             }
         }
+        // After ADDED_COLUMNS: older databases only now have `parent_id`.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
+             CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
+             CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
+        )?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let data_dir = path.parent().unwrap_or(Path::new("."));
@@ -510,15 +516,18 @@ impl Store {
         Ok(head.unwrap_or(0) as u64)
     }
 
-    fn snapshot(&self) -> Result<Snapshot> {
-        let projects = self
-            .db
+    pub fn projects(&self) -> Result<Vec<Project>, ProtoError> {
+        self.db
             .prepare(
                 "SELECT id, path, name, default_thread_id FROM projects WHERE id != ?1
                  ORDER BY created_at, id",
-            )?
-            .query_map([ORCHESTRATOR_PROJECT], project_row)?
-            .collect::<rusqlite::Result<_>>()?;
+            )
+            .and_then(|mut s| s.query_map([ORCHESTRATOR_PROJECT], project_row)?.collect())
+            .map_err(internal)
+    }
+
+    fn snapshot(&self) -> Result<Snapshot> {
+        let projects = self.projects().map_err(|e| anyhow::anyhow!(e.message))?;
         let threads = self
             .db
             .prepare(&format!(
@@ -627,9 +636,7 @@ impl Store {
 
     pub fn handle(&mut self, req: Request) -> Result<Response, ProtoError> {
         match req {
-            Request::ListProjects => Ok(Response::Projects(
-                self.snapshot().map_err(internal)?.projects,
-            )),
+            Request::ListProjects => Ok(Response::Projects(self.projects()?)),
             Request::AddProject { path } => self.add_project(path),
             Request::CreateThread {
                 project_id,
@@ -1653,7 +1660,14 @@ impl Store {
     }
 
     pub fn turn_count(&self, thread_id: &ThreadId) -> Result<usize, ProtoError> {
-        Ok(self.turns(thread_id)?.len())
+        self.db
+            .query_row(
+                "SELECT COUNT(*) FROM turns WHERE thread_id = ?1",
+                [&thread_id.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .map_err(internal)
     }
 
     /// Move an Idle thread without turns into a worktree (`Some`), or back to the main checkout
@@ -1813,10 +1827,6 @@ impl Store {
             ))
             .and_then(|mut s| s.query_map([], thread_row)?.collect())
             .map_err(internal)
-    }
-
-    pub fn projects(&self) -> Result<Vec<Project>, ProtoError> {
-        Ok(self.snapshot().map_err(internal)?.projects)
     }
 
     /// The thread's access level, with the default for its kind filled in.
@@ -2042,9 +2052,21 @@ impl Store {
         thread_id: &ThreadId,
         n: usize,
     ) -> Result<Vec<Message>, ProtoError> {
-        let mut all = self.messages(thread_id)?;
-        let skip = all.len().saturating_sub(n);
-        Ok(all.split_off(skip))
+        let mut last: Vec<Message> = self
+            .db
+            .prepare(
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .and_then(|mut s| {
+                s.query_map(params![thread_id.0, n as i64], |r| {
+                    message_row(r, thread_id)
+                })?
+                .collect()
+            })
+            .map_err(internal)?;
+        last.reverse();
+        Ok(last)
     }
 
     /// The thread's last assistant message.
@@ -2429,6 +2451,40 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn recent_messages_are_the_last_n_in_order() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        for text in ["a", "b", "c"] {
+            s.db.execute(
+                "INSERT INTO messages(thread_id, role, text, created_at) VALUES (?1, 0, ?2, 0)",
+                params![t.0, text],
+            )
+            .unwrap();
+        }
+        let texts = |n| -> Vec<String> {
+            s.recent_messages(&t, n)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text)
+                .collect()
+        };
+        assert_eq!(texts(2), ["b", "c"]);
+        assert_eq!(texts(9), ["a", "b", "c"]);
+        assert_eq!(s.turn_count(&t).unwrap(), 0);
         std::fs::remove_dir_all(dir).ok();
     }
 
