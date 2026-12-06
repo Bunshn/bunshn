@@ -248,7 +248,12 @@ async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool)
         }
     }
     // A language server's claimed length is not trusted with an allocation of any size.
-    let mut body = vec![0; len.filter(|&n| n <= MAX_LSP_MESSAGE)?];
+    let len = len?;
+    if len > MAX_LSP_MESSAGE {
+        eprintln!("json-rpc: message of {len} bytes exceeds {MAX_LSP_MESSAGE}; closing");
+        return None;
+    }
+    let mut body = vec![0; len];
     r.read_exact(&mut body).await.ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
 }

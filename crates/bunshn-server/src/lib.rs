@@ -250,25 +250,29 @@ impl Core {
             }
             Request::ListAgents { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = internal_err;
                 let (agents, current) = match ctx.thread.provider {
-                    Provider::OpenCode => {
-                        self.opencode.list_agents(&ctx).await.map_err(internal)?
-                    }
-                    Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal)?,
+                    Provider::OpenCode => self
+                        .opencode
+                        .list_agents(&ctx)
+                        .await
+                        .map_err(internal_err)?,
+                    Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
                     Provider::ClaudeCode | Provider::Codex => (Vec::new(), None),
                 };
                 Ok(Response::Agents { agents, current })
             }
             Request::ListModels { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = internal_err;
                 let (models, current) = match ctx.thread.provider {
-                    Provider::OpenCode => {
-                        self.opencode.list_models(&ctx).await.map_err(internal)?
+                    Provider::OpenCode => self
+                        .opencode
+                        .list_models(&ctx)
+                        .await
+                        .map_err(internal_err)?,
+                    Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal_err)?,
+                    Provider::Codex => {
+                        (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
-                    Provider::Grok => self.grok.list_models(&ctx).await.map_err(internal)?,
-                    Provider::Codex => (self.codex.list_models().await.map_err(internal)?, None),
                     Provider::ClaudeCode => (Vec::new(), None),
                 };
                 Ok(Response::Models { models, current })

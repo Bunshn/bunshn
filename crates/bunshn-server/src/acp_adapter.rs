@@ -43,8 +43,6 @@ pub struct AcpSpec {
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
 
-/// First match of `names` on `PATH` (the Windows launcher extensions are the caller's job), or
-/// the override in `env_var`.
 /// [`resolve_bin`] for one program, trying the Windows launcher extensions.
 pub fn resolve_program(env_var: &str, program: &str) -> OsString {
     let names: Vec<String> = if cfg!(windows) {
@@ -60,6 +58,8 @@ pub fn resolve_program(env_var: &str, program: &str) -> OsString {
     )
 }
 
+/// First match of `names` on `PATH` (the Windows launcher extensions are the caller's job), or
+/// the override in `env_var`.
 pub fn resolve_bin(env_var: &str, names: &[&str]) -> OsString {
     if let Some(bin) = std::env::var_os(env_var).filter(|b| !b.is_empty()) {
         return bin;
