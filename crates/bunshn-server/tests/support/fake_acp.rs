@@ -9,13 +9,14 @@
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
 //! in the working directory.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::{BufRead, Write},
-    path::PathBuf,
-};
+use std::{fs, path::PathBuf};
 
 use serde_json::{Value, json};
+
+#[allow(dead_code)]
+#[path = "common.rs"]
+mod common;
+use common::{next_msg, send};
 
 fn agent() -> &'static str {
     if std::env::args().any(|a| a == "stdio") {
@@ -25,29 +26,8 @@ fn agent() -> &'static str {
     }
 }
 
-fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(agent())
-        .join(name)
-}
-
-fn fixture(name: &str) -> Vec<String> {
-    let path = fixture_path(&format!("{name}.ndjson"));
-    fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
 fn log(line: &str) {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("fake-acp.log")
-        .unwrap();
-    writeln!(f, "{line}").unwrap();
+    common::append("fake-acp.log", line);
 }
 
 struct Fake {
@@ -57,36 +37,19 @@ struct Fake {
 }
 
 impl Fake {
-    fn send(&self, v: &Value) {
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{v}").unwrap();
-        out.flush().unwrap();
-    }
-
     fn reply(&self, id: &Value, result: Value) {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    }
-
-    fn next_msg(&mut self) -> Option<Value> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if self.stdin.read_line(&mut line).ok()? == 0 {
-                return None;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                return Some(v);
-            }
-        }
+        send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
 
     /// Replay a transcript for the prompt request `prompt_id`.
     fn play(&mut self, name: &str, prompt_id: &Value) {
-        for line in fixture(name) {
+        for line in common::fixture(agent(), name) {
             let (dir, body) = line.split_at(2);
             if dir == "> " {
                 // Wait for the client's answer or cancel.
-                let Some(m) = self.next_msg() else { return };
+                let Some(m) = next_msg(&mut self.stdin) else {
+                    return;
+                };
                 log(&format!("client: {m}"));
                 continue;
             }
@@ -97,7 +60,7 @@ impl Fake {
             {
                 v["id"] = prompt_id.clone();
             }
-            self.send(&v);
+            send(&v);
         }
     }
 }
@@ -110,7 +73,13 @@ fn main() {
         std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default()
     ));
     let handshake: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path("handshake.json")).expect("handshake.json"),
+        &fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(agent())
+                .join("handshake.json"),
+        )
+        .expect("handshake.json"),
     )
     .unwrap();
     let mut fake = Fake {
@@ -118,7 +87,7 @@ fn main() {
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
         handshake,
     };
-    while let Some(m) = fake.next_msg() {
+    while let Some(m) = next_msg(&mut fake.stdin) {
         let method = m["method"].as_str().unwrap_or_default().to_owned();
         let id = m["id"].clone();
         let p = &m["params"];
@@ -138,17 +107,17 @@ fn main() {
                 fake.session_id = p["sessionId"].as_str().unwrap_or_default().to_owned();
                 log(&format!("load {}", fake.session_id));
                 // History comes back as updates before the response.
-                for line in fixture("load_replay") {
+                for line in common::fixture(agent(), "load_replay") {
                     let v: Value =
                         serde_json::from_str(&line[2..].replace("ses_FIXTURE", &fake.session_id))
                             .unwrap();
-                    fake.send(&v);
+                    send(&v);
                 }
                 fake.reply(&id, fake.handshake["session_load"].clone());
             }
             // Grok has no `mode` config option; its modes go through `session/set_mode`.
             "session/set_config_option" if agent() == "grok" && p["configId"] == "mode" => {
-                fake.send(&json!({"jsonrpc": "2.0", "id": id,
+                send(&json!({"jsonrpc": "2.0", "id": id,
                                   "error": {"code": -32602, "message": "Invalid params"}}));
             }
             "session/set_config_option" => {
@@ -175,7 +144,7 @@ fn main() {
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
                     t if t.contains("[plan]") => fake.play("plan_exit", &id),
                     t if t.contains("[hang]") => {
-                        while let Some(m) = fake.next_msg() {
+                        while let Some(m) = next_msg(&mut fake.stdin) {
                             log(&format!("ignored: {m}"));
                         }
                     }
@@ -184,7 +153,7 @@ fn main() {
             }
             "session/cancel" => log("cancel (idle)"),
             _ if !id.is_null() => {
-                fake.send(&json!({"jsonrpc": "2.0", "id": id,
+                send(&json!({"jsonrpc": "2.0", "id": id,
                                   "error": {"code": -32601, "message": "Method not found"}}));
             }
             _ => {}
