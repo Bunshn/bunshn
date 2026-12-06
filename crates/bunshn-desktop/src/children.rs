@@ -72,6 +72,7 @@ impl BunshnApp {
         };
         self.selected = None;
         self.tl = Default::default();
+        self.diagrams.clear(cx);
         self.draft = Some(Draft {
             project_id: parent.project_id,
             provider: parent.provider,

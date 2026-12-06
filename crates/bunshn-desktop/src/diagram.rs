@@ -170,6 +170,19 @@ impl Cache {
         }
     }
 
+    /// Store a finished render, unless a clear dropped its entry while it ran (then nothing
+    /// draws it again).
+    fn finish(&self, k: u64, state: State, cx: &mut App) {
+        match self.map.borrow_mut().get_mut(&k) {
+            Some(slot @ State::Pending) => *slot = state,
+            _ => {
+                if let State::Ready { image, .. } = state {
+                    cx.drop_image(image, None);
+                }
+            }
+        }
+    }
+
     /// Drop every diagram when the palette changed: no key with the old colours comes back.
     fn retheme(&self, colours: &Colours, cx: &mut App) {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
@@ -473,7 +486,7 @@ impl BunshnApp {
                 Err(_) => State::Failed("the webview closed".into()),
             };
             let _ = this.update(cx, |app, cx| {
-                app.diagrams.map.borrow_mut().insert(k, state);
+                app.diagrams.finish(k, state, cx);
                 cx.notify();
             });
         })
@@ -518,7 +531,7 @@ impl BunshnApp {
                         .spawn(async move { render(kind, &src, &colours, &svgs) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
-                        app.diagrams.map.borrow_mut().insert(k, state);
+                        app.diagrams.finish(k, state, cx);
                         cx.notify();
                     });
                 })
