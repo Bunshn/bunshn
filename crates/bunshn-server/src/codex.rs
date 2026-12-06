@@ -317,9 +317,8 @@ impl CodexAdapter {
                     self.send_interrupt(&proc, &codex_thread, &id);
                 }
             }
-            // Process exits are reported by `on_exit`.
-            Err(e) if e.code == -1 => {}
-            Err(e) => self.finish(&thread_id, "failed", Some(e.message)),
+            // Also on a process exit (-1); only this turn, which `on_exit` may already have ended.
+            Err(e) => self.finish_turn(&thread_id, Some(&turn_id), "failed", Some(e.message)),
         }
     }
 
@@ -366,10 +365,24 @@ impl CodexAdapter {
 
     /// End the thread's current turn. `status` is Codex's turn status.
     fn finish(&self, thread_id: &ThreadId, status: &str, error: Option<String>) {
+        self.finish_turn(thread_id, None, status, error);
+    }
+
+    /// [`Self::finish`], but with `only` just while that turn is the current one.
+    fn finish_turn(
+        &self,
+        thread_id: &ThreadId,
+        only: Option<&TurnId>,
+        status: &str,
+        error: Option<String>,
+    ) {
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id) else {
             return;
         };
+        if only.is_some_and(|t| r.turn.as_ref() != Some(t)) {
+            return;
+        }
         let Some(turn_id) = r.turn.take() else {
             return;
         };

@@ -1158,16 +1158,16 @@ impl ProviderAdapter for OpenCodeHttp {
         let s = self
             .thread_state(&thread_id, |t| t.session.clone())
             .ok_or_else(|| bad("approval is no longer pending"))?;
-        let ((sid, req), remaining) = {
+        let deny = decision == ApprovalDecision::Deny;
+        let ((sid, req), remaining, turn) = {
             let mut st = s.state();
             let p = st
                 .pending
                 .remove(approval_id)
                 .ok_or_else(|| bad("approval is no longer pending"))?;
-            if decision == ApprovalDecision::Deny {
-                st.denied = true;
-            }
-            (p, st.pending.len())
+            // Set before the reply: the agent may end the turn before the POST returns.
+            st.denied |= deny;
+            (p, st.pending.len(), st.turn.clone())
         };
         let word = match decision {
             ApprovalDecision::AllowOnce => "once",
@@ -1178,13 +1178,23 @@ impl ProviderAdapter for OpenCodeHttp {
         if let Some(m) = message {
             body["message"] = json!(m);
         }
-        s.call(
-            "POST",
-            &format!("/api/session/{sid}/permission/{req}/reply"),
-            Some(&body),
-        )
-        .await
-        .map_err(|e| internal(format!("{e:#}")))?;
+        if let Err(e) = s
+            .call(
+                "POST",
+                &format!("/api/session/{sid}/permission/{req}/reply"),
+                Some(&body),
+            )
+            .await
+        {
+            // Keep it pending so the user can answer again, unless its turn ended meanwhile.
+            let mut st = s.state();
+            if st.turn.is_some() && st.turn == turn {
+                st.denied &= !deny;
+                st.pending.insert(approval_id.clone(), (sid, req));
+                lock(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            }
+            return Err(internal(format!("{e:#}")));
+        }
         self.emit(
             &thread_id,
             Some(if remaining == 0 {

@@ -15,7 +15,7 @@ use bunshn_protocol::{
 
 use crate::{
     Core,
-    checkpoint::{clean_path, run_with},
+    checkpoint::{clean_path, run_harness},
     git::{self, ApiOutcome, GhOutcome},
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, internal, lock},
@@ -402,7 +402,7 @@ fn generate_commit_message(claude: &OsString, cwd: &Path) -> Result<Response, Pr
     cmd.args(["-p", COMMIT_PROMPT, "--model", "haiku", "--tools", ""])
         .args(["--no-session-persistence", "--output-format", "text"])
         .current_dir(cwd);
-    let out = run_with(cmd, Some(diff.as_bytes()), Duration::from_secs(90)).map_err(|e| {
+    let out = run_harness(cmd, Some(diff.as_bytes()), Duration::from_secs(90)).map_err(|e| {
         let missing = e
             .downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);

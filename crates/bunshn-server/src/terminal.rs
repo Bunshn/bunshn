@@ -216,7 +216,9 @@ impl Terminals {
 
     /// Kill the thread's shell, if any. `TerminalExited` follows.
     pub fn close(&self, thread_id: &ThreadId) {
-        if let Some(t) = lock(&self.map).get(thread_id).cloned() {
+        // Out of the map at once, so an open right after starts a fresh shell.
+        let t = lock(&self.map).remove(thread_id);
+        if let Some(t) = t {
             let _ = lock(&t.killer).kill();
         }
     }

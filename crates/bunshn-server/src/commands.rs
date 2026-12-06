@@ -113,6 +113,7 @@ pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo
         ])
         .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
     let req = json!({"type": "control_request", "request_id": "init",
         "request": {"subtype": "initialize"}});
