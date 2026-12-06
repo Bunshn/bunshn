@@ -151,7 +151,47 @@ pub enum State {
     Failed(String),
 }
 
-pub type Cache = std::cell::RefCell<HashMap<u64, State>>;
+/// Rendered diagrams by [`key`], for the shown thread and palette only: each bitmap is up to
+/// `MAX_BITMAP`, so entries nothing will draw again are dropped (also from the GPU).
+#[derive(Default)]
+pub struct Cache {
+    map: std::cell::RefCell<HashMap<u64, State>>,
+    /// Hash of the colours the entries were drawn with.
+    colours: std::cell::Cell<u64>,
+}
+
+impl Cache {
+    /// Drop every diagram, e.g. on leaving a thread.
+    pub fn clear(&self, cx: &mut App) {
+        for (_, s) in self.map.borrow_mut().drain() {
+            if let State::Ready { image, .. } = s {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+
+    /// Store a finished render, unless a clear dropped its entry while it ran (then nothing
+    /// draws it again).
+    fn finish(&self, k: u64, state: State, cx: &mut App) {
+        match self.map.borrow_mut().get_mut(&k) {
+            Some(slot @ State::Pending) => *slot = state,
+            _ => {
+                if let State::Ready { image, .. } = state {
+                    cx.drop_image(image, None);
+                }
+            }
+        }
+    }
+
+    /// Drop every diagram when the palette changed: no key with the old colours comes back.
+    fn retheme(&self, colours: &Colours, cx: &mut App) {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let tag = BuildHasherDefault::<DefaultHasher>::default().hash_one(colours);
+        if self.colours.replace(tag) != tag {
+            self.clear(cx);
+        }
+    }
+}
 
 fn key(kind: Kind, src: &str, colours: &Colours) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -444,7 +484,7 @@ impl BunshnApp {
                 Err(_) => State::Failed("the webview closed".into()),
             };
             let _ = this.update(cx, |app, cx| {
-                app.diagrams.borrow_mut().insert(k, state);
+                app.diagrams.finish(k, state, cx);
                 cx.notify();
             });
         })
@@ -461,6 +501,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colours = Colours::of(pal, cx.theme().is_dark());
+        self.diagrams.retheme(&colours, cx);
         // Room left for the image inside the card.
         let avail = (self.chat_w - 48.).max(120.);
         // HTML is laid out at the card's width, in 50px steps so resizing rarely redraws.
@@ -469,16 +510,16 @@ impl BunshnApp {
             Kind::Html => key(kind, &format!("{src}\0{html_w}"), &colours),
             _ => key(kind, src, &colours),
         };
-        let state = self.diagrams.borrow().get(&k).cloned();
+        let state = self.diagrams.map.borrow().get(&k).cloned();
         let state = match state {
             Some(s) => s,
             None if kind == Kind::Html => {
-                self.diagrams.borrow_mut().insert(k, State::Pending);
+                self.diagrams.map.borrow_mut().insert(k, State::Pending);
                 self.request_html(k, src, html_w, &colours, cx);
                 State::Pending
             }
             None => {
-                self.diagrams.borrow_mut().insert(k, State::Pending);
+                self.diagrams.map.borrow_mut().insert(k, State::Pending);
                 let src = src.to_owned();
                 let colours = colours.clone();
                 let svgs = cx.svg_renderer();
@@ -488,7 +529,7 @@ impl BunshnApp {
                         .spawn(async move { render(kind, &src, &colours, &svgs) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
-                        app.diagrams.borrow_mut().insert(k, state);
+                        app.diagrams.finish(k, state, cx);
                         cx.notify();
                     });
                 })

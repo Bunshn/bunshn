@@ -781,6 +781,7 @@ impl BunshnApp {
     ) {
         self.selected = None;
         self.tl = Default::default();
+        self.diagrams.clear(cx);
         let provider = self
             .enabled_providers(None)
             .iter()
