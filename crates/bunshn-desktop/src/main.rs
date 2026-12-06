@@ -523,15 +523,10 @@ impl BunshnApp {
         self.current_env().connected()
     }
 
-    /// Where a request goes: the environment of the project or thread it is about. Approval
-    /// answers and project adds have neither; they go to the current environment and the
-    /// one picked for adding.
+    /// Route project and thread requests to their environment. Other requests use the current one.
     fn route(&self, req: &Request) -> &env::Env {
         let project = match req {
             Request::CreateThread { project_id, .. } => Some(project_id.clone()),
-            Request::AddProject { .. } | Request::BrowseFolders { .. } => {
-                return self.env(&self.add_env).unwrap_or(&self.envs[0]);
-            }
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
@@ -550,9 +545,7 @@ impl BunshnApp {
 
     /// Queue a request; returns the reply channel (`None` if the command queue is closed).
     fn dispatch(&self, req: Request) -> Option<async_channel::Receiver<Reply>> {
-        let (reply, rx) = async_channel::bounded(1);
-        self.route(&req).cmds.try_send(Cmd { req, reply }).ok()?;
-        Some(rx)
+        self.route(&req).dispatch(req)
     }
 
     /// Ask one environment which harnesses it has.
