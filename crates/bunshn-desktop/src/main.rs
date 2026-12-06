@@ -713,6 +713,7 @@ impl BunshnApp {
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
+        self.diagrams.clear(cx);
         self.turns.clear();
         self.latest = None;
         self.diff.reset();
