@@ -10,7 +10,7 @@ use std::{
 };
 
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event, ModelInfo,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -19,14 +19,14 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, bad, lock},
 };
 
 pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 pub(crate) const SUMMARY_MAX: usize = 160;
 /// How long an agent may take to end a cancelled turn before its process is killed.
-const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Everything that differs between ACP agents.
 pub struct AcpSpec {
@@ -45,6 +45,21 @@ pub struct AcpSpec {
 
 /// First match of `names` on `PATH` (the Windows launcher extensions are the caller's job), or
 /// the override in `env_var`.
+/// [`resolve_bin`] for one program, trying the Windows launcher extensions.
+pub fn resolve_program(env_var: &str, program: &str) -> OsString {
+    let names: Vec<String> = if cfg!(windows) {
+        ["exe", "cmd", "bat"]
+            .map(|e| format!("{program}.{e}"))
+            .into()
+    } else {
+        vec![program.to_owned()]
+    };
+    resolve_bin(
+        env_var,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+
 pub fn resolve_bin(env_var: &str, names: &[&str]) -> OsString {
     if let Some(bin) = std::env::var_os(env_var).filter(|b| !b.is_empty()) {
         return bin;
@@ -146,17 +161,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct AcpAdapter(Arc<Inner>);
 
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
-}
-
-fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 impl AcpAdapter {
     pub fn new(store: Arc<Mutex<Store>>, spec: AcpSpec) -> Self {
         Self(Arc::new(Inner {
@@ -181,7 +185,7 @@ impl AcpAdapter {
     }
 
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
-        f(lock_map(&self.0.threads).entry(id.clone()).or_default())
+        f(lock(&self.0.threads).entry(id.clone()).or_default())
     }
 
     /// Start the process, handshake, and open or resume the ACP session.
@@ -447,7 +451,7 @@ impl AcpAdapter {
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
-        let mut approvals = lock_map(&self.0.approvals);
+        let mut approvals = lock(&self.0.approvals);
         st.pending
             .drain()
             .map(|(id, _)| {
@@ -596,7 +600,7 @@ impl AcpAdapter {
             .map(|(id, _)| id.clone());
         let Some(id) = found else { return };
         st.pending.remove(&id);
-        lock_map(&self.0.approvals).remove(&id);
+        lock(&self.0.approvals).remove(&id);
         let status = if st.pending.is_empty() {
             ThreadStatus::Working
         } else {
@@ -794,7 +798,7 @@ impl AcpAdapter {
             },
         );
         drop(st);
-        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         events.push(Event::ApprovalRequested {
             thread_id: s.thread_id.clone(),
             approval_id,
@@ -822,7 +826,7 @@ impl AcpAdapter {
             },
         );
         drop(st);
-        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         events.push(Event::ApprovalRequested {
             thread_id: s.thread_id.clone(),
             approval_id,
@@ -1094,7 +1098,7 @@ impl ProviderAdapter for AcpAdapter {
         decision: ApprovalDecision,
         message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock_map(&self.0.approvals)
+        let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
         let session = self
@@ -1153,11 +1157,11 @@ impl ProviderAdapter for AcpAdapter {
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
-        lock_map(&self.0.approvals).contains_key(approval_id)
+        lock(&self.0.approvals).contains_key(approval_id)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {
-        let session = lock_map(&self.0.threads)
+        let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
         if let Some(s) = session {
@@ -1166,7 +1170,7 @@ impl ProviderAdapter for AcpAdapter {
     }
 
     async fn shutdown(&self) {
-        let sessions: Vec<_> = lock_map(&self.0.threads)
+        let sessions: Vec<_> = lock(&self.0.threads)
             .values_mut()
             .filter_map(|t| t.session.take())
             .collect();

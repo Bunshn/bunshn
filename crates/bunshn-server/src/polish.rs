@@ -3,18 +3,12 @@
 
 use std::{ffi::OsString, path::Path, process::Command, time::Duration};
 
-use bunshn_protocol::{Effort, ErrorCode, ProtoError, Provider, Response};
+use bunshn_protocol::{Effort, ProtoError, Provider, Response};
 
 use crate::checkpoint::run_with;
+use crate::store::bad;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
-
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
-}
 
 /// The full prompt: the mode's instruction, then the transcript.
 pub fn prompt(instruction: &str, text: &str) -> String {

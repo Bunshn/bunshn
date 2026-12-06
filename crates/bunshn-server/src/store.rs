@@ -32,8 +32,9 @@ const MAX_REPLAY: u64 = 5_000;
 /// Events kept for replays (each can hold a whole tool input, such as a file write).
 const KEEP_EVENTS: u64 = 20_000;
 
-pub fn lock(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
-    store.lock().unwrap_or_else(|p| p.into_inner())
+/// Lock, carrying on after a panic elsewhere: every guarded value here stays usable.
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 pub struct Store {
@@ -107,14 +108,14 @@ fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-fn bad(msg: impl Into<String>) -> ProtoError {
+pub(crate) fn bad(msg: impl Into<String>) -> ProtoError {
     ProtoError {
         code: ErrorCode::BadRequest,
         message: msg.into(),
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> ProtoError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> ProtoError {
     ProtoError {
         code: ErrorCode::Internal,
         message: e.to_string(),

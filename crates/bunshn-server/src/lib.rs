@@ -45,7 +45,7 @@ use claude::ClaudeAdapter;
 use codex::CodexAdapter;
 use provider::ProviderAdapter;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
-use store::{Store, lock};
+use store::{Store, bad, internal, lock};
 use tokio::sync::{
     broadcast::error::{RecvError, TryRecvError},
     mpsc,
@@ -119,10 +119,7 @@ impl Core {
         let cp = lock(&store).checkpoints();
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
-            .map_err(|e| ProtoError {
-                code: bunshn_protocol::ErrorCode::Internal,
-                message: e.to_string(),
-            })?
+            .map_err(internal)?
     }
 
     /// Snapshot the work tree before the provider sees the prompt. A failure is logged and the
@@ -176,7 +173,7 @@ impl Core {
                     .lsp
                     .diagnostics(&root, &path, Duration::from_secs(15))
                     .await
-                    .map_err(lsp::bad)?;
+                    .map_err(crate::store::bad)?;
                 Ok(Response::Diagnostics {
                     diagnostics: d.list,
                     pending: d.pending,
@@ -190,7 +187,7 @@ impl Core {
             } => {
                 let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
                 let text = self.lsp.hover(&root, &path, line, column).await;
-                text.map(Response::Text).map_err(lsp::bad)
+                text.map(Response::Text).map_err(crate::store::bad)
             }
             req @ (Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
@@ -208,8 +205,8 @@ impl Core {
                     _ => Ok(Response::CodeMap(code.map(&root, &[]))),
                 })
                 .await
-                .map_err(|e| lsp::bad(e.to_string()))?
-                .map_err(lsp::bad)
+                .map_err(|e| crate::store::bad(e.to_string()))?
+                .map_err(crate::store::bad)
             }
             Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
             Request::RunAutomation { id } => {
@@ -253,10 +250,7 @@ impl Core {
             }
             Request::ListAgents { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = |e: anyhow::Error| ProtoError {
-                    code: bunshn_protocol::ErrorCode::Internal,
-                    message: format!("{e:#}"),
-                };
+                let internal = internal_err;
                 let (agents, current) = match ctx.thread.provider {
                     Provider::OpenCode => {
                         self.opencode.list_agents(&ctx).await.map_err(internal)?
@@ -268,10 +262,7 @@ impl Core {
             }
             Request::ListModels { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                let internal = |e: anyhow::Error| ProtoError {
-                    code: bunshn_protocol::ErrorCode::Internal,
-                    message: format!("{e:#}"),
-                };
+                let internal = internal_err;
                 let (models, current) = match ctx.thread.provider {
                     Provider::OpenCode => {
                         self.opencode.list_models(&ctx).await.map_err(internal)?
@@ -288,14 +279,7 @@ impl Core {
                 if let Some(d) = self.defaults.cached(provider) {
                     return Ok(reply(d));
                 }
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 let m = match provider {
                     Provider::ClaudeCode => defaults::claude(&bin).await,
                     Provider::OpenCode => defaults::opencode(&bin).await,
@@ -316,14 +300,7 @@ impl Core {
                     .find(|p| p.id == project_id)
                     .map(|p| p.path)
                     .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 // Answer from cache at once; an old list is refreshed in the background.
                 if let Some((c, stale)) = self.commands.cached(provider, &dir) {
                     if stale {
@@ -347,10 +324,7 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
                     .map(Response::Folders)
-                    .map_err(|e| ProtoError {
-                        code: bunshn_protocol::ErrorCode::BadRequest,
-                        message: format!("{e:#}"),
-                    })
+                    .map_err(|e| bad(format!("{e:#}")))
             }
             Request::PolishText {
                 provider,
@@ -359,14 +333,7 @@ impl Core {
                 instruction,
                 text,
             } => {
-                let bin = self
-                    .bins
-                    .iter()
-                    .find(|(p, _)| *p == provider)
-                    .map(|(_, b)| b.clone())
-                    .ok_or_else(|| {
-                        internal_err(anyhow::anyhow!("no executable for {provider:?}"))
-                    })?;
+                let bin = self.bin(provider)?;
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || {
                     polish::run(
@@ -468,10 +435,7 @@ impl Core {
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
-                    .map_err(|e| ProtoError {
-                        code: bunshn_protocol::ErrorCode::Internal,
-                        message: e.to_string(),
-                    })?;
+                    .map_err(internal)?;
                 match &res {
                     Ok(Response::Thread(t)) => self.refresh_branch(t.id.clone()).await,
                     Ok(Response::Project(p)) => {
@@ -485,6 +449,15 @@ impl Core {
                 res
             }
         }
+    }
+
+    /// The executable the server runs for `provider`.
+    fn bin(&self, provider: Provider) -> Result<std::ffi::OsString, ProtoError> {
+        self.bins
+            .iter()
+            .find(|(p, _)| *p == provider)
+            .map(|(_, b)| b.clone())
+            .ok_or_else(|| internal(format!("no executable for {provider:?}")))
     }
 
     /// Stop the agent processes of archived threads: each one holds hundreds of MB.

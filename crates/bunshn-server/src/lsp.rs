@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::acp::{AcpProcess, Incoming};
+use crate::store::lock;
 
 pub const IDLE: Duration = Duration::from_secs(600);
 const MAX_SERVERS: usize = 4;
@@ -82,13 +83,6 @@ pub const LANGS: [Lang; 5] = [
         args: &[],
     },
 ];
-
-pub fn bad(message: String) -> bunshn_protocol::ProtoError {
-    bunshn_protocol::ProtoError {
-        code: bunshn_protocol::ErrorCode::BadRequest,
-        message,
-    }
-}
 
 fn ext_of(path: &Path) -> String {
     path.extension()
@@ -343,10 +337,6 @@ struct Shared {
     /// Work-done progress tokens that began and have not ended.
     busy: Mutex<HashSet<String>>,
     last_event: Mutex<Option<Instant>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Shared {
