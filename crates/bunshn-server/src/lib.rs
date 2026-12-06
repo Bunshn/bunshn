@@ -717,8 +717,9 @@ async fn serve_connection(
                 };
                 // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
                 // and harness calls (polish, starting an agent to list its models, commands or
-                // defaults, an interrupt) up to minutes: answer them out of band, so events and
-                // other replies keep flowing.
+                // defaults, an interrupt) and git writes (hooks, network) up to minutes: answer
+                // them out of band, so events and other replies keep flowing. Their events may
+                // then arrive after the reply.
                 if matches!(
                     req,
                     Request::Mcp { .. }
@@ -734,6 +735,11 @@ async fn serve_connection(
                         | Request::HarnessDefault { .. }
                         | Request::GenerateCommitMessage { .. }
                         | Request::Interrupt { .. }
+                        | Request::CreateWorktree { .. }
+                        | Request::Commit { .. }
+                        | Request::Push { .. }
+                        | Request::CreatePullRequest { .. }
+                        | Request::RemoveWorktree { .. }
                 ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {

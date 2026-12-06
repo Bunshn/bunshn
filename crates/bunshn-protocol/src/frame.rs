@@ -58,6 +58,16 @@ where
     T: DeserializeOwned,
     R: AsyncRead + Unpin,
 {
+    decode_payload(&read_payload(r).await?)
+}
+
+/// Decode a payload from [`read_payload`].
+pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    Ok(postcard::from_bytes(payload)?)
+}
+
+/// The next frame's undecoded payload.
+pub async fn read_payload<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, FrameError> {
     let mut prefix = [0u8; 4];
     r.read_exact(&mut prefix).await?;
     let len = u32::from_le_bytes(prefix) as usize;
@@ -71,7 +81,17 @@ where
     if payload.len() != len {
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
     }
-    Ok(postcard::from_bytes(&payload)?)
+    Ok(payload)
+}
+
+/// The request id of a `ServerMsg::Response` payload this build cannot decode in full (a newer
+/// server appended a field or variant), so the request can still be answered with an error.
+pub fn response_id(payload: &[u8]) -> Option<u64> {
+    // postcard writes the variant index, then the fields in order: `Response` is variant 1.
+    match postcard::take_from_bytes::<(u32, u64)>(payload) {
+        Ok(((1, id), _)) => Some(id),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +122,22 @@ mod tests {
             frame.len() - 4
         );
         assert_eq!(decode::<ClientMsg>(&frame).unwrap(), sample());
+    }
+
+    #[test]
+    fn unreadable_response_keeps_its_id() {
+        let msg = ServerMsg::Response {
+            id: 300,
+            result: Ok(Response::Ok),
+        };
+        let payload = encode(&msg).unwrap()[4..].to_vec();
+        assert_eq!(response_id(&payload), Some(300));
+        // A result this build cannot read: `Ok` of an unknown (appended) `Response` variant.
+        let payload = [1, 0xac, 0x02, 0, 0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert!(postcard::from_bytes::<ServerMsg>(&payload).is_err());
+        assert_eq!(response_id(&payload), Some(300));
+        // Not a response: Welcome is variant 0.
+        assert_eq!(response_id(&[0, 1, 2]), None);
     }
 
     #[test]
