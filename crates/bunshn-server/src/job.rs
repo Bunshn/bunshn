@@ -16,6 +16,29 @@ unsafe impl Sync for Tree {}
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
+    return new(child.raw_handle());
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        Tree {}
+    }
+}
+
+/// [`contain`] for a `std` child.
+pub fn contain_std(child: &std::process::Child) -> Tree {
+    #[cfg(windows)]
+    return new(Some(std::os::windows::io::AsRawHandle::as_raw_handle(
+        child,
+    )));
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        Tree {}
+    }
+}
+
+#[cfg(windows)]
+fn new(child: Option<std::os::windows::io::RawHandle>) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -36,16 +59,11 @@ pub fn contain(child: &tokio::process::Child) -> Tree {
                 (&raw const info).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
-            if let Some(h) = child.raw_handle() {
+            if let Some(h) = child {
                 AssignProcessToJobObject(job, h);
             }
             Tree { job }
         }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = child;
-        Tree {}
     }
 }
 

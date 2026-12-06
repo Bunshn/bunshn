@@ -487,10 +487,11 @@ impl Core {
         }
     }
 
-    /// Stop the agent processes of archived threads: each one holds hundreds of MB.
+    /// Stop the agent processes and shells of archived threads: each agent holds hundreds of MB.
     async fn end_archived_sessions(&self) {
         let threads = lock(&self.store).threads().unwrap_or_default();
         for t in threads.iter().filter(|t| t.archived) {
+            self.terminals.close(&t.id);
             self.claude.end_session(&t.id).await;
             self.opencode.end_session(&t.id).await;
             self.codex.end_session(&t.id).await;

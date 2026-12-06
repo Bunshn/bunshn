@@ -335,8 +335,8 @@ impl CodexAdapter {
                     self.send_interrupt(&proc, &codex_thread, &id);
                 }
             }
-            // Process exits are reported by `on_exit`.
-            Err(e) if e.code == -1 => {}
+            // Also on a process exit (-1): `on_exit` skips a run whose turn was set after it ran,
+            // and `finish` does nothing once a turn has ended.
             Err(e) => self.finish(&thread_id, "failed", Some(e.message)),
         }
     }

@@ -5,7 +5,7 @@ use std::{ffi::OsString, path::Path, process::Command, time::Duration};
 
 use bunshn_protocol::{Effort, ErrorCode, ProtoError, Provider, Response};
 
-use crate::checkpoint::run_with;
+use crate::checkpoint::run_harness;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -161,7 +161,7 @@ pub fn run(
     cmd.args(args(p, model, effort, &file, &out))
         .current_dir(&dir);
     let stdin = (p != Provider::Grok).then_some(full.as_bytes());
-    let res = run_with(cmd, stdin, TIMEOUT);
+    let res = run_harness(cmd, stdin, TIMEOUT);
     let reply = std::fs::read_to_string(&out).ok();
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(&out);

@@ -1176,9 +1176,6 @@ impl ProviderAdapter for OpenCodeHttp {
                 .pending
                 .remove(approval_id)
                 .ok_or_else(|| bad("approval is no longer pending"))?;
-            if decision == ApprovalDecision::Deny {
-                st.denied = true;
-            }
             (p, st.pending.len())
         };
         let word = match decision {
@@ -1190,16 +1187,25 @@ impl ProviderAdapter for OpenCodeHttp {
         if let Some(m) = message {
             body["message"] = json!(m);
         }
-        s.call(
-            "POST",
-            &format!("/api/session/{sid}/permission/{req}/reply"),
-            Some(&body),
-        )
-        .await
-        .map_err(|e| ProtoError {
-            code: ErrorCode::Internal,
-            message: format!("{e:#}"),
-        })?;
+        if let Err(e) = s
+            .call(
+                "POST",
+                &format!("/api/session/{sid}/permission/{req}/reply"),
+                Some(&body),
+            )
+            .await
+        {
+            // Keep it pending so the user can answer again.
+            s.state().pending.insert(approval_id.clone(), (sid, req));
+            lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            return Err(ProtoError {
+                code: ErrorCode::Internal,
+                message: format!("{e:#}"),
+            });
+        }
+        if decision == ApprovalDecision::Deny {
+            s.state().denied = true;
+        }
         self.emit(
             &thread_id,
             Some(if remaining == 0 {

@@ -66,6 +66,7 @@ pub async fn claude(bin: &OsString) -> anyhow::Result<Default> {
     ])
     .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
     for (id, subtype) in [("init", "initialize"), ("settings", "get_settings")] {
         let req = json!({"type": "control_request", "request_id": id,
@@ -189,6 +190,7 @@ pub(crate) async fn with_opencode<T>(
         .arg(port.to_string())
         .env("OPENCODE_SERVER_PASSWORD", &password);
     let mut child = cmd.spawn()?;
+    let _tree = crate::job::contain(&child);
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
     let ep = crate::http::Endpoint {
         port,

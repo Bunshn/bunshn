@@ -143,10 +143,22 @@ fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
 }
 
 /// Spawn `cmd`, feed `stdin`, and collect its output, killing it after `timeout`.
-pub(crate) fn run_with(
+pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
+    spawn_collect(cmd, stdin, timeout, false)
+}
+
+/// [`run_with`] for a harness: its whole process tree dies with it. An npm harness runs behind
+/// `cmd.exe`, so killing the child alone leaves node holding the pipes and the timeout waits on
+/// them. Not for git: a tree would also end the daemons git leaves behind (fsmonitor).
+pub(crate) fn run_harness(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
+    spawn_collect(cmd, stdin, timeout, true)
+}
+
+fn spawn_collect(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    contain: bool,
 ) -> Result<Output> {
     #[cfg(windows)]
     {
@@ -162,6 +174,7 @@ pub(crate) fn run_with(
     .stderr(Stdio::piped());
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().with_context(|| format!("running {program}"))?;
+    let tree = contain.then(|| crate::job::contain_std(&child));
     let writer = stdin.map(|data| {
         let mut pipe = child.stdin.take().expect("piped stdin");
         let data = data.to_vec();
@@ -190,6 +203,9 @@ pub(crate) fn run_with(
             break Some(status);
         }
         if Instant::now() >= deadline {
+            if let Some(t) = &tree {
+                t.kill();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -831,6 +847,17 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    /// A harness behind `cmd.exe` holds the pipes in a grandchild; the timeout must still end it.
+    #[cfg(windows)]
+    #[test]
+    fn harness_timeout_ends_grandchildren() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "powershell -NoProfile -Command Start-Sleep 30"]); // not ping: job.rs counts pings
+        let start = Instant::now();
+        assert!(run_harness(cmd, None, Duration::from_secs(1)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
