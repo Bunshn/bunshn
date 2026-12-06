@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+use crate::store::lock;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -67,10 +68,6 @@ pub struct AcpProcess {
     child: Mutex<Child>,
     tree: crate::job::Tree,
     stderr_tail: Arc<Mutex<String>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Keep the last 2 KB a child writes to stderr in `tail` (it explains a crash); the task ends
@@ -223,6 +220,8 @@ impl AcpProcess {
     }
 }
 
+const MAX_LSP_MESSAGE: usize = 64 * 1024 * 1024;
+
 /// The next message: a non-empty line, or with `lsp` a `Content-Length` framed body. `None` at
 /// the end of the stream.
 async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool) -> Option<String> {
@@ -248,23 +247,28 @@ async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool)
             len = v.trim().parse::<usize>().ok();
         }
     }
-    let mut body = vec![0; len?];
+    // A language server's claimed length is not trusted with an allocation of any size.
+    let len = len?;
+    if len > MAX_LSP_MESSAGE {
+        eprintln!("json-rpc: message of {len} bytes exceeds {MAX_LSP_MESSAGE}; closing");
+        return None;
+    }
+    let mut body = vec![0; len];
     r.read_exact(&mut body).await.ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn dispatch(v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {
+fn dispatch(mut v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {
     let method = v["method"].as_str().map(str::to_owned);
+    // Moved out, not cloned: every streamed delta passes through here.
+    let params = v.get_mut("params").map(Value::take).unwrap_or_default();
     match (method, v.get("id").filter(|i| !i.is_null())) {
         (Some(method), Some(id)) => handler(Incoming::Request {
             id: id.clone(),
             method,
-            params: v["params"].clone(),
+            params,
         }),
-        (Some(method), None) => handler(Incoming::Notification {
-            method,
-            params: v["params"].clone(),
-        }),
+        (Some(method), None) => handler(Incoming::Notification { method, params }),
         (None, Some(id)) => {
             let Some(tx) = id.as_u64().and_then(|id| lock(pending).remove(&id)) else {
                 return;

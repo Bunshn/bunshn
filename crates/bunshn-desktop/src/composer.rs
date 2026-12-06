@@ -49,6 +49,33 @@ pub(crate) fn model_labels(list: &[ModelInfo]) -> Vec<String> {
         .collect()
 }
 
+/// Model choices as `(label, model id)`: `listed` when the harness gave a list, else the
+/// built-in one. The first entry is the harness default (`None`), labelled `default`.
+pub(crate) fn model_list(
+    p: Provider,
+    listed: Option<&Models>,
+    default: String,
+) -> Vec<(String, Option<String>)> {
+    let first = std::iter::once((default, None));
+    match listed {
+        Some(m) => first
+            .chain(
+                model_labels(&m.list)
+                    .into_iter()
+                    .zip(m.list.iter().map(|x| Some(x.id.clone()))),
+            )
+            .collect(),
+        None => first
+            .chain(
+                models_for(p)
+                    .iter()
+                    .filter(|m| **m != DEFAULT_MODEL)
+                    .map(|m| ((*m).to_owned(), Some((*m).to_owned()))),
+            )
+            .collect(),
+    }
+}
+
 /// Harnesses whose sessions report agents (ACP session modes).
 fn has_agents(p: Provider) -> bool {
     matches!(p, Provider::OpenCode | Provider::Grok)
@@ -58,12 +85,6 @@ pub const MODES: [(&str, PermissionMode); 4] = [
     ("Accept edits", PermissionMode::AcceptEdits),
     ("Plan", PermissionMode::Plan),
     ("Bypass", PermissionMode::BypassPermissions),
-];
-pub const PROVIDERS: [(&str, Provider); 4] = [
-    ("Claude Code", Provider::ClaudeCode),
-    ("OpenCode", Provider::OpenCode),
-    ("Codex", Provider::Codex),
-    ("Grok Build", Provider::Grok),
 ];
 pub const ADD_HOST: &str = "Add environment…";
 
@@ -88,13 +109,6 @@ pub fn models_for(p: Provider) -> &'static [&'static str] {
             "grok-4.5",
         ],
     }
-}
-
-pub fn provider_label(p: Provider) -> &'static str {
-    PROVIDERS
-        .iter()
-        .find(|(_, q)| *q == p)
-        .map_or("Claude Code", |(l, _)| l)
 }
 
 pub fn model_label(model: &Option<String>) -> &str {
@@ -252,29 +266,7 @@ impl BunshnApp {
         let default = self
             .env_of_project(&view.project_id)
             .default_label(view.provider);
-        let choices: Vec<(String, Option<String>)> = match listed {
-            Some(m) => std::iter::once((DEFAULT_MODEL.to_owned(), None))
-                .chain(
-                    model_labels(&m.list)
-                        .into_iter()
-                        .zip(&m.list)
-                        .map(|(l, x)| (l, Some(x.id.clone()))),
-                )
-                .collect(),
-            None => models_for(view.provider)
-                .iter()
-                .map(|m| {
-                    (
-                        (*m).to_owned(),
-                        (*m != DEFAULT_MODEL).then(|| (*m).to_owned()),
-                    )
-                })
-                .collect(),
-        };
-        choices
-            .into_iter()
-            .map(|(l, id)| (if id.is_none() { default.clone() } else { l }, id))
-            .collect()
+        model_list(view.provider, listed, default)
     }
 
     /// The label of the view's model: its listed label, else the id.
@@ -349,12 +341,7 @@ impl BunshnApp {
             thread_id: t.id.clone(),
             agent: Some(id),
         };
-        self.request(req, cx, |app, reply, cx| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        });
+        self.fire(req, cx);
     }
 
     pub(crate) fn cview(&self) -> Option<CView> {
@@ -655,12 +642,7 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
-        self.request(Request::Interrupt { thread_id }, cx, |app, reply, cx| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        });
+        self.fire(Request::Interrupt { thread_id }, cx);
     }
 
     pub(crate) fn set_options(
@@ -688,12 +670,7 @@ impl BunshnApp {
             model: model.unwrap_or_else(|| thread.model.clone()),
             permission_mode: mode.unwrap_or(thread.permission_mode),
         };
-        self.request(req, cx, |app, reply, cx| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        });
+        self.fire(req, cx);
     }
 
     /// Change the harness: of the draft, or of the thread from its next turn on.
@@ -731,12 +708,7 @@ impl BunshnApp {
         };
         self.last_provider = provider;
         self.last_model = None;
-        self.request(req, cx, |app, reply, cx| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        });
+        self.fire(req, cx);
     }
 
     pub(crate) fn set_project(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -763,12 +735,10 @@ impl BunshnApp {
         &self,
         keep: Option<Provider>,
     ) -> Vec<(&'static str, Provider)> {
-        PROVIDERS
+        crate::providers::HARNESSES
             .iter()
-            .filter(|(_, p)| {
-                Some(*p) == keep || self.settings.harness_enabled(crate::providers::key(*p))
-            })
-            .copied()
+            .filter(|h| Some(h.provider) == keep || self.settings.harness_enabled(h.key))
+            .map(|h| (h.name, h.provider))
             .collect()
     }
 

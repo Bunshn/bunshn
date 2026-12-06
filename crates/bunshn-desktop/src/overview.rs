@@ -25,7 +25,6 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::activity::tile;
-use crate::net::Cmd;
 use crate::panel::section;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
@@ -386,11 +385,9 @@ impl BunshnApp {
     pub(crate) fn overview_fetch(&mut self, cx: &mut Context<Self>) {
         let since = self.overview.span.since(now_ms());
         for e in self.envs.iter().filter(|e| e.connected()) {
-            let (reply, rx) = async_channel::bounded(1);
-            let req = Request::Overview { since };
-            if e.cmds.try_send(Cmd { req, reply }).is_err() {
+            let Some(rx) = e.dispatch(Request::Overview { since }) else {
                 continue;
-            }
+            };
             let id = e.cfg.id.clone();
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(Response::Overview(v))) = rx.recv().await {

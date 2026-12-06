@@ -18,7 +18,7 @@ use crate::{
     checkpoint::{clean_path, run_harness},
     git::{self, ApiOutcome, GhOutcome},
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, bad, internal, lock},
 };
 
 /// How `CreatePullRequest` talks to GitHub.
@@ -27,13 +27,6 @@ pub struct PrTools {
     pub gh_bin: OsString,
     /// GitHub REST base URL; empty disables the REST path.
     pub github_api: String,
-}
-
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
 }
 
 fn git_err(e: anyhow::Error) -> ProtoError {
@@ -99,10 +92,7 @@ impl Core {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || f(&store))
             .await
-            .map_err(|e| ProtoError {
-                code: ErrorCode::Internal,
-                message: e.to_string(),
-            })?
+            .map_err(internal)?
     }
 
     /// Git, workspace and file requests.

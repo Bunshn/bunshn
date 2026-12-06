@@ -14,29 +14,22 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, ModelInfo, PermissionMode,
-    PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, ModelInfo, PermissionMode, PlanEntry,
+    PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming},
-    acp_adapter::{INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_bin, truncate},
+    acp_adapter::{INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_program, truncate},
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, bad, lock},
 };
 
 /// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
 pub fn resolve(bin: Option<OsString>) -> OsString {
-    bin.unwrap_or_else(|| {
-        let names: &[&str] = if cfg!(windows) {
-            &["codex.exe", "codex.cmd", "codex.bat"]
-        } else {
-            &["codex"]
-        };
-        resolve_bin("BUNSHN_CODEX_BIN", names)
-    })
+    bin.unwrap_or_else(|| resolve_program("BUNSHN_CODEX_BIN", "codex"))
 }
 
 /// `(approvalPolicy, sandbox mode, sandboxPolicy type)` for a Bunshn permission mode.
@@ -97,17 +90,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct CodexAdapter(Arc<Inner>);
 
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
-}
-
-fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 impl CodexAdapter {
     pub fn new(store: Arc<Mutex<Store>>, bin: OsString) -> Self {
         Self(Arc::new(Inner {
@@ -131,7 +113,7 @@ impl CodexAdapter {
     }
 
     fn run<R>(&self, id: &ThreadId, f: impl FnOnce(&mut Run) -> R) -> R {
-        f(lock_map(&self.0.runs).entry(id.clone()).or_default())
+        f(lock(&self.0.runs).entry(id.clone()).or_default())
     }
 
     /// The running app-server, started (and initialised) if there is none.
@@ -223,7 +205,7 @@ impl CodexAdapter {
             p["model"] = json!(m);
         }
         if let Some(id) = &ctx.session_id {
-            if lock_map(&proc.loaded).contains(id) {
+            if lock(&proc.loaded).contains(id) {
                 return Ok(id.clone());
             }
             let mut r = p.clone();
@@ -231,7 +213,7 @@ impl CodexAdapter {
             r["excludeTurns"] = json!(true);
             match proc.rpc.request("thread/resume", r).await {
                 Ok(_) => {
-                    lock_map(&proc.loaded).insert(id.clone());
+                    lock(&proc.loaded).insert(id.clone());
                     return Ok(id.clone());
                 }
                 Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
@@ -248,7 +230,7 @@ impl CodexAdapter {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("thread/start returned no thread id"))?
             .to_owned();
-        lock_map(&proc.loaded).insert(id.clone());
+        lock(&proc.loaded).insert(id.clone());
         if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &id) {
             eprintln!("codex: failed to store thread id: {e}");
         }
@@ -274,7 +256,7 @@ impl CodexAdapter {
                 return;
             }
         };
-        lock_map(&self.0.by_codex).insert(codex_thread.clone(), thread_id.clone());
+        lock(&self.0.by_codex).insert(codex_thread.clone(), thread_id.clone());
         let interrupted = self.run(&thread_id, |r| {
             r.starting = false;
             r.generation = proc.generation;
@@ -367,7 +349,7 @@ impl CodexAdapter {
     }
 
     fn deny_all_pending(&self, r: &mut Run, thread_id: &ThreadId) -> Vec<Event> {
-        let mut approvals = lock_map(&self.0.approvals);
+        let mut approvals = lock(&self.0.approvals);
         r.pending
             .drain()
             .map(|(id, _)| {
@@ -394,7 +376,7 @@ impl CodexAdapter {
         status: &str,
         error: Option<String>,
     ) {
-        let mut runs = lock_map(&self.0.runs);
+        let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id) else {
             return;
         };
@@ -445,7 +427,7 @@ impl CodexAdapter {
     /// The app-server exited: every turn it was running fails, and the next turn starts a
     /// new process (which resumes the Codex threads).
     fn on_exit(&self, generation: u64, rpc_tail: String) {
-        let threads: Vec<ThreadId> = lock_map(&self.0.runs)
+        let threads: Vec<ThreadId> = lock(&self.0.runs)
             .iter()
             .filter(|(_, r)| r.generation == generation && r.turn.is_some())
             .map(|(id, _)| id.clone())
@@ -463,7 +445,7 @@ impl CodexAdapter {
 
     fn thread_of(&self, params: &Value) -> Option<ThreadId> {
         let codex = params["threadId"].as_str()?;
-        lock_map(&self.0.by_codex).get(codex).cloned()
+        lock(&self.0.by_codex).get(codex).cloned()
     }
 
     fn handle_incoming(&self, rpc: &OnceLock<Arc<AcpProcess>>, generation: u64, inc: Incoming) {
@@ -513,7 +495,7 @@ impl CodexAdapter {
             }
             return;
         }
-        let mut runs = lock_map(&self.0.runs);
+        let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
             return;
         };
@@ -634,7 +616,7 @@ impl CodexAdapter {
                     .map(|(a, _)| a.clone());
                 if let Some(a) = found {
                     r.pending.remove(&a);
-                    lock_map(&self.0.approvals).remove(&a);
+                    lock(&self.0.approvals).remove(&a);
                     events.push(Event::ApprovalResolved {
                         approval_id: a,
                         decision: ApprovalDecision::Deny,
@@ -654,7 +636,7 @@ impl CodexAdapter {
     fn handle_approval(&self, thread_id: &ThreadId, rpc_id: Value, method: &str, p: &Value) {
         let call_id = p["itemId"].as_str().unwrap_or_default().to_owned();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
-        let mut runs = lock_map(&self.0.runs);
+        let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
             return;
         };
@@ -680,7 +662,7 @@ impl CodexAdapter {
         let events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
         drop(runs);
-        lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
+        lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
         let mut events = events;
         events.push(Event::ApprovalRequested {
             thread_id: thread_id.clone(),
@@ -878,7 +860,7 @@ impl ProviderAdapter for CodexAdapter {
         decision: ApprovalDecision,
         _message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock_map(&self.0.approvals)
+        let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
         let (rpc_id, remaining, generation) = self
@@ -918,18 +900,18 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
-        lock_map(&self.0.approvals).contains_key(approval_id)
+        lock(&self.0.approvals).contains_key(approval_id)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {
         // Forget the Codex thread here; the next turn resumes it with the new cwd.
-        let codex = lock_map(&self.0.runs)
+        let codex = lock(&self.0.runs)
             .get_mut(thread_id)
             .and_then(|r| r.codex_thread.take());
         if let Some(c) = codex {
-            lock_map(&self.0.by_codex).remove(&c);
+            lock(&self.0.by_codex).remove(&c);
             if let Some(p) = self.0.proc.lock().await.as_ref() {
-                lock_map(&p.loaded).remove(&c);
+                lock(&p.loaded).remove(&c);
             }
         }
     }

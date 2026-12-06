@@ -11,12 +11,9 @@
 //!
 //! Requests that matter are appended to `fake-opencode.log` in the working directory.
 
-use std::{
-    io::Write,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -26,13 +23,12 @@ use tokio::{
     sync::{Notify, broadcast},
 };
 
+#[allow(dead_code)]
+#[path = "common.rs"]
+mod common;
+
 fn log(line: &str) {
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("fake-opencode.log")
-        .unwrap();
-    writeln!(f, "{line}").unwrap();
+    common::append("fake-opencode.log", line);
 }
 
 struct Fake {

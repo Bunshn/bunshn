@@ -37,7 +37,8 @@ Toolchain 1.100.1 (pinned). Windows: MSVC, VS C++ Build Tools, the Windows SDK a
 
 | | |
 |---|---|
-| [`CLAUDE.md`](../CLAUDE.md) | rules and the full status, for contributors and agents |
+| [`CLAUDE.md`](../CLAUDE.md) | rules, for contributors and agents |
+| [`STATUS.md`](STATUS.md) | what is built, feature by feature |
 | [`PLAN.md`](PLAN.md) | product and architecture plan, milestones |
 | [`TESTING.md`](TESTING.md) | hands-on test script, review brief, measured RAM and CPU |
 | [`agent-tools.md`](agent-tools.md) | MCP tools agents get, automations, guardrails |

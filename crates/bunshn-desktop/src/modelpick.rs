@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::composer::{CView, DEFAULT_MODEL, models_for, provider_label};
+use crate::composer::{CView, DEFAULT_MODEL};
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 
@@ -98,7 +98,7 @@ impl BunshnApp {
                 .and_then(|(_, m, _)| m.as_ref().map(|m| m.name.clone()))
                 .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
         };
-        let mut parts = vec![provider_label(view.provider).to_owned(), model];
+        let mut parts = vec![crate::providers::label(view.provider).to_owned(), model];
         let effort = match self.effort_now() {
             Some(e) => Some(effort_label(Some(e)).to_owned()),
             None => env.default_effort(view.provider),
@@ -126,12 +126,7 @@ impl BunshnApp {
             thread_id: t.id.clone(),
             effort,
         };
-        self.request(req, cx, |app, reply, cx| {
-            if let Some(Err(e)) = reply {
-                app.error = Some(e);
-                cx.notify();
-            }
-        });
+        self.fire(req, cx);
     }
 
     /// Ask the environment what `p` runs by default (after this frame), once per connection.
@@ -152,11 +147,9 @@ impl BunshnApp {
         if e.defaults.iter().any(|(x, ..)| *x == p) {
             return;
         }
-        let (reply, rx) = async_channel::bounded(1);
-        let req = Request::HarnessDefault { provider: p };
-        if e.cmds.try_send(crate::net::Cmd { req, reply }).is_err() {
+        let Some(rx) = e.dispatch(Request::HarnessDefault { provider: p }) else {
             return;
-        }
+        };
         e.defaults.push((p, None, None));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Response::DefaultModel { model, effort })) = rx.recv().await {
@@ -196,12 +189,7 @@ impl BunshnApp {
             };
             self.last_provider = provider;
             self.last_model = model;
-            self.request(req, cx, |app, reply, cx| {
-                if let Some(Err(e)) = reply {
-                    app.error = Some(e);
-                    cx.notify();
-                }
-            });
+            self.fire(req, cx);
         }
     }
 
@@ -255,7 +243,7 @@ impl BunshnApp {
         };
         let mut label = vec![model_label];
         if target == PickTarget::Dictation {
-            label.insert(0, provider_label(p).to_owned());
+            label.insert(0, crate::providers::label(p).to_owned());
             label.push(effort_label(effort).to_owned());
         }
         let trigger = Button::new(SharedString::from(format!("pick-{target:?}")))
@@ -328,26 +316,11 @@ impl BunshnApp {
     /// Models of `p` for the picker: the harness's own list when some thread fetched it, else
     /// the built-in one. `(label, id)`, `None` being the harness default.
     fn models_of(&self, p: Provider, env: &crate::env::Env) -> Vec<(String, Option<String>)> {
-        if let Some(m) = self
+        let listed = self
             .models
             .values()
-            .find(|m| m.provider == p && !m.list.is_empty())
-        {
-            return std::iter::once((env.default_label(p), None))
-                .chain(
-                    crate::composer::model_labels(&m.list)
-                        .into_iter()
-                        .zip(m.list.iter().map(|x| Some(x.id.clone()))),
-                )
-                .collect();
-        }
-        models_for(p)
-            .iter()
-            .map(|m| match *m == DEFAULT_MODEL {
-                true => (env.default_label(p), None),
-                false => ((*m).to_owned(), Some((*m).to_owned())),
-            })
-            .collect()
+            .find(|m| m.provider == p && !m.list.is_empty());
+        crate::composer::model_list(p, listed, env.default_label(p))
     }
 
     /// Apply a model picked in a settings picker.

@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::store::lock;
 use bunshn_protocol::{CodeFile, CodeSymbol};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator as _};
 
@@ -642,10 +643,6 @@ impl CodeIndex {
         files.sort_by(|a, b| b.rank.total_cmp(&a.rank).then(a.path.cmp(&b.path)));
         files
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The map as compact text for an agent: files by rank, each with its definitions' signatures

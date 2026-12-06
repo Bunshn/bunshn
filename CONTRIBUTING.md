@@ -15,8 +15,9 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 
 ## What fits Bunshn
 
-- Native Rust only: no Electron, webview UI, Tauri or JavaScript in the app (HTML previews in
-  chat are the one exception).
+- Native Rust only: no Electron, webview UI, Tauri or JavaScript in the app. A webview is a
+  last resort for content Rust cannot render well (today: HTML previews in chat), loaded
+  lazily and costing nothing when closed.
 - Low memory and CPU: say what a change costs if it adds a dependency, a background task or
   redraws.
 - The server owns all state and agent processes; the desktop stays a thin view.

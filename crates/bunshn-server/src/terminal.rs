@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use bunshn_protocol::{EphemeralEvent, ThreadId};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::store::Store;
+use crate::store::{Store, lock};
 
 /// Output kept for re-attaching clients.
 const SCROLLBACK: usize = 256 * 1024;
@@ -42,10 +42,6 @@ fn gather(rx: &Receiver<Vec<u8>>) -> Option<Vec<u8>> {
         }
     }
     Some(data)
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Scroll {

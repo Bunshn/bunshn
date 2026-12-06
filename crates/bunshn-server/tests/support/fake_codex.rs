@@ -8,33 +8,17 @@
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
 //! concerns.
 
-use std::{
-    collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{BufRead, Write},
-    path::PathBuf,
-};
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use serde_json::{Value, json};
 
-fn fixture(name: &str) -> Vec<String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/codex")
-        .join(format!("{name}.ndjson"));
-    fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
+#[allow(dead_code)]
+#[path = "common.rs"]
+mod common;
+use common::{next_msg, send};
 
 fn log(cwd: &str, line: &str) {
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(PathBuf::from(cwd).join("fake-codex.log"))
-        .unwrap();
-    writeln!(f, "{line}").unwrap();
+    common::append(PathBuf::from(cwd).join("fake-codex.log"), line);
 }
 
 struct Fake {
@@ -45,34 +29,17 @@ struct Fake {
 }
 
 impl Fake {
-    fn send(&self, v: &Value) {
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "{v}").unwrap();
-        out.flush().unwrap();
-    }
-
     fn reply(&self, id: &Value, result: Value) {
-        self.send(&json!({"id": id, "result": result}));
-    }
-
-    fn next_msg(&mut self) -> Option<Value> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if self.stdin.read_line(&mut line).ok()? == 0 {
-                return None;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                return Some(v);
-            }
-        }
+        send(&json!({"id": id, "result": result}));
     }
 
     fn play(&mut self, name: &str, thread: &str, turn: &str, cwd: &str) {
-        for line in fixture(name) {
+        for line in common::fixture("codex", name) {
             let (dir, body) = line.split_at(2);
             if dir == "> " {
-                let Some(m) = self.next_msg() else { return };
+                let Some(m) = next_msg(&mut self.stdin) else {
+                    return;
+                };
                 log(cwd, &format!("client: {m}"));
                 if m["method"].is_string() && !m["id"].is_null() {
                     self.reply(&m["id"], json!({}));
@@ -85,7 +52,7 @@ impl Fake {
                     .replace("TURN_FIXTURE", turn),
             )
             .unwrap();
-            self.send(&v);
+            send(&v);
         }
     }
 
@@ -111,7 +78,7 @@ fn main() {
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
-    while let Some(m) = fake.next_msg() {
+    while let Some(m) = next_msg(&mut fake.stdin) {
         let method = m["method"].as_str().unwrap_or_default().to_owned();
         let id = m["id"].clone();
         let p = &m["params"];
@@ -169,9 +136,7 @@ fn main() {
             }
             "initialized" => {}
             _ if !id.is_null() => {
-                fake.send(
-                    &json!({"id": id, "error": {"code": -32601, "message": "Method not found"}}),
-                );
+                send(&json!({"id": id, "error": {"code": -32601, "message": "Method not found"}}));
             }
             _ => {}
         }

@@ -9,8 +9,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, ErrorCode, Event, PermissionMode, ProtoError,
-    Role, ThreadId, ThreadStatus, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Role,
+    ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -20,23 +20,15 @@ use tokio::{
 };
 
 use crate::{
+    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, truncate},
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, bad, lock},
 };
-
-const OUTPUT_EXCERPT_MAX: usize = 4096;
-const INPUT_JSON_MAX: usize = 32 * 1024;
-const SUMMARY_MAX: usize = 160;
 
 /// Where to find `claude`: `BUNSHN_CLAUDE_BIN`, else the first match on `PATH` (trying the
 /// Windows launcher extensions), else plain `claude`.
 pub fn resolve_bin() -> OsString {
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd", "claude.bat"]
-    } else {
-        &["claude"]
-    };
-    crate::acp_adapter::resolve_bin("BUNSHN_CLAUDE_BIN", names)
+    crate::acp_adapter::resolve_program("BUNSHN_CLAUDE_BIN", "claude")
 }
 
 struct Pending {
@@ -106,17 +98,6 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct ClaudeAdapter(Arc<Inner>);
-
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
-}
-
-fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 impl ClaudeAdapter {
     pub fn new(store: Arc<Mutex<Store>>, bin: Option<OsString>) -> Self {
@@ -260,7 +241,7 @@ impl ClaudeAdapter {
 
     fn deny_all_pending(&self, st: &mut SessionState) -> Vec<Event> {
         let mut out = Vec::new();
-        let mut approvals = lock_map(&self.0.approvals);
+        let mut approvals = lock(&self.0.approvals);
         for (id, p) in st.pending.drain() {
             approvals.remove(&id);
             out.push(Event::ApprovalResolved {
@@ -275,7 +256,7 @@ impl ClaudeAdapter {
     /// The child's stdout closed: it exited, was killed, or crashed.
     fn on_exit(&self, s: &Arc<Session>) {
         {
-            let mut threads = lock_map(&self.0.threads);
+            let mut threads = lock(&self.0.threads);
             if let Some(t) = threads.get_mut(&s.thread_id)
                 && t.session
                     .as_ref()
@@ -407,7 +388,7 @@ impl ClaudeAdapter {
                     .map(|(id, _)| id.clone());
                 if let Some(id) = found {
                     let p = st.pending.remove(&id).expect("found");
-                    lock_map(&self.0.approvals).remove(&id);
+                    lock(&self.0.approvals).remove(&id);
                     let status = if st.pending.is_empty() {
                         ThreadStatus::Working
                     } else {
@@ -441,7 +422,7 @@ impl ClaudeAdapter {
         }
         let tool_name = req["tool_name"].as_str().unwrap_or_default().to_owned();
         let input = req["input"].clone();
-        let always = lock_map(&self.0.threads)
+        let always = lock(&self.0.threads)
             .get(&s.thread_id)
             .is_some_and(|t| t.always.contains(&tool_name));
         if always {
@@ -458,7 +439,7 @@ impl ClaudeAdapter {
                 thread_id: s.thread_id.clone(),
             },
         );
-        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         self.emit(
             &s.thread_id,
             Some(ThreadStatus::NeedsYou),
@@ -552,7 +533,7 @@ impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         // Reuse the live process unless its start-up options are stale.
-        let existing = lock_map(&self.0.threads)
+        let existing = lock(&self.0.threads)
             .entry(thread_id.clone())
             .or_default()
             .session
@@ -568,14 +549,14 @@ impl ProviderAdapter for ClaudeAdapter {
             stale => {
                 if let Some(s) = stale {
                     s.kill();
-                    lock_map(&self.0.threads)
+                    lock(&self.0.threads)
                         .entry(thread_id.clone())
                         .or_default()
                         .session = None;
                 }
                 match self.spawn(&ctx) {
                     Ok(s) => {
-                        lock_map(&self.0.threads)
+                        lock(&self.0.threads)
                             .entry(thread_id.clone())
                             .or_default()
                             .session = Some(s.clone());
@@ -597,7 +578,7 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let session = lock_map(&self.0.threads)
+        let session = lock(&self.0.threads)
             .get(thread_id)
             .and_then(|t| t.session.clone());
         let Some(session) = session else {
@@ -623,10 +604,10 @@ impl ProviderAdapter for ClaudeAdapter {
         decision: ApprovalDecision,
         message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock_map(&self.0.approvals)
+        let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
-        let session = lock_map(&self.0.threads)
+        let session = lock(&self.0.threads)
             .get(&thread_id)
             .and_then(|t| t.session.clone())
             .ok_or_else(|| bad("approval is no longer pending"))?;
@@ -639,7 +620,7 @@ impl ProviderAdapter for ClaudeAdapter {
             (p, st.pending.len())
         };
         if decision == ApprovalDecision::AllowAlways {
-            lock_map(&self.0.threads)
+            lock(&self.0.threads)
                 .entry(thread_id.clone())
                 .or_default()
                 .always
@@ -671,11 +652,11 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
-        lock_map(&self.0.approvals).contains_key(approval_id)
+        lock(&self.0.approvals).contains_key(approval_id)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {
-        let session = lock_map(&self.0.threads)
+        let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
         if let Some(s) = session {
@@ -684,7 +665,7 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     async fn shutdown(&self) {
-        let sessions: Vec<_> = lock_map(&self.0.threads)
+        let sessions: Vec<_> = lock(&self.0.threads)
             .values_mut()
             .filter_map(|t| t.session.take())
             .collect();
@@ -698,22 +679,6 @@ fn allow_response(request_id: &str, input: &Value) -> Value {
     json!({"type": "control_response", "response": {
         "subtype": "success", "request_id": request_id,
         "response": {"behavior": "allow", "updatedInput": input}}})
-}
-
-/// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let end = (0..=max)
-        .rev()
-        .find(|&i| s.is_char_boundary(i))
-        .unwrap_or(0);
-    format!("{}…", &s[..end])
-}
-
-fn input_json(input: &Value) -> String {
-    truncate(&input.to_string(), INPUT_JSON_MAX)
 }
 
 fn tool_result_text(content: &Value) -> String {

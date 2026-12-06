@@ -12,7 +12,7 @@ use std::{
 };
 
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event, ModelInfo,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
@@ -23,17 +23,16 @@ use tokio::{
 };
 
 use crate::{
+    acp_adapter::CANCEL_GRACE,
     acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, pick_mode, summarize, truncate},
     http::{Endpoint, base64},
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, lock},
+    store::{Store, ThreadCtx, bad, internal, lock},
 };
 
 const NAME: &str = "opencode";
 /// How long `opencode serve` may take to listen (it installs plugins on first run).
 const START_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long a cancelled turn may take to end before the process is killed.
-const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Event ids remembered to drop the duplicates the stream sometimes sends.
 const SEEN_MAX: usize = 512;
 
@@ -91,7 +90,7 @@ impl Session {
     }
 
     fn kill(&self) {
-        if let Some(tx) = lock_map(&self.kill).take() {
+        if let Some(tx) = lock(&self.kill).take() {
             let _ = tx.send(());
         }
     }
@@ -127,17 +126,6 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct OpenCodeHttp(Arc<Inner>);
-
-fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn bad(msg: impl Into<String>) -> ProtoError {
-    ProtoError {
-        code: ErrorCode::BadRequest,
-        message: msg.into(),
-    }
-}
 
 /// `provider/model` (Bunshn's id, as `opencode acp` reports it) to OpenCode's model reference.
 fn model_ref(id: &str, variant: Option<&str>) -> Option<Value> {
@@ -332,7 +320,7 @@ impl OpenCodeHttp {
     }
 
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
-        f(lock_map(&self.0.threads).entry(id.clone()).or_default())
+        f(lock(&self.0.threads).entry(id.clone()).or_default())
     }
 
     /// Start `opencode serve`, subscribe to its events, and open or resume the session.
@@ -426,7 +414,7 @@ impl OpenCodeHttp {
             Ok(Ok(())) => {}
             _ => {
                 session.kill();
-                let tail = lock_map(&session.stderr).trim().to_owned();
+                let tail = lock(&session.stderr).trim().to_owned();
                 anyhow::bail!("opencode serve did not start: {tail}");
             }
         }
@@ -733,7 +721,7 @@ impl OpenCodeHttp {
     }
 
     fn deny_all_pending(&self, st: &mut St, thread_id: &ThreadId) -> Vec<Event> {
-        let mut approvals = lock_map(&self.0.approvals);
+        let mut approvals = lock(&self.0.approvals);
         st.pending
             .drain()
             .map(|(id, _)| {
@@ -818,7 +806,7 @@ impl OpenCodeHttp {
         let mut st = s.state();
         let mut events = self.deny_all_pending(&mut st, &s.thread_id);
         if let Some(turn_id) = st.turn.take() {
-            let tail = lock_map(&s.stderr).trim().to_owned();
+            let tail = lock(&s.stderr).trim().to_owned();
             events.push(Event::TurnCompleted {
                 thread_id: s.thread_id.clone(),
                 turn_id,
@@ -1065,7 +1053,7 @@ impl OpenCodeHttp {
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         st.pending
             .insert(approval_id.clone(), (sid.to_owned(), req.to_owned()));
-        lock_map(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         let tool_name = match crate::mcp::bunshn_tool(&action, "") {
             Some(t) => format!("bunshn__{t}"),
             None => action.clone(),
@@ -1164,7 +1152,7 @@ impl ProviderAdapter for OpenCodeHttp {
         decision: ApprovalDecision,
         message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock_map(&self.0.approvals)
+        let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
         let s = self
@@ -1203,12 +1191,9 @@ impl ProviderAdapter for OpenCodeHttp {
             if st.turn.is_some() && st.turn == turn {
                 st.denied &= !deny;
                 st.pending.insert(approval_id.clone(), (sid, req));
-                lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id);
+                lock(&self.0.approvals).insert(approval_id.clone(), thread_id);
             }
-            return Err(ProtoError {
-                code: ErrorCode::Internal,
-                message: format!("{e:#}"),
-            });
+            return Err(internal(format!("{e:#}")));
         }
         self.emit(
             &thread_id,
@@ -1227,11 +1212,11 @@ impl ProviderAdapter for OpenCodeHttp {
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
-        lock_map(&self.0.approvals).contains_key(approval_id)
+        lock(&self.0.approvals).contains_key(approval_id)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {
-        let session = lock_map(&self.0.threads)
+        let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
         if let Some(s) = session {
@@ -1240,7 +1225,7 @@ impl ProviderAdapter for OpenCodeHttp {
     }
 
     async fn shutdown(&self) {
-        let sessions: Vec<_> = lock_map(&self.0.threads)
+        let sessions: Vec<_> = lock(&self.0.threads)
             .values_mut()
             .filter_map(|t| t.session.take())
             .collect();
