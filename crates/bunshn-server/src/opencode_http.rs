@@ -1170,13 +1170,16 @@ impl ProviderAdapter for OpenCodeHttp {
         let s = self
             .thread_state(&thread_id, |t| t.session.clone())
             .ok_or_else(|| bad("approval is no longer pending"))?;
-        let ((sid, req), remaining) = {
+        let deny = decision == ApprovalDecision::Deny;
+        let ((sid, req), remaining, turn) = {
             let mut st = s.state();
             let p = st
                 .pending
                 .remove(approval_id)
                 .ok_or_else(|| bad("approval is no longer pending"))?;
-            (p, st.pending.len())
+            // Set before the reply: the agent may end the turn before the POST returns.
+            st.denied |= deny;
+            (p, st.pending.len(), st.turn.clone())
         };
         let word = match decision {
             ApprovalDecision::AllowOnce => "once",
@@ -1195,16 +1198,17 @@ impl ProviderAdapter for OpenCodeHttp {
             )
             .await
         {
-            // Keep it pending so the user can answer again.
-            s.state().pending.insert(approval_id.clone(), (sid, req));
-            lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            // Keep it pending so the user can answer again, unless its turn ended meanwhile.
+            let mut st = s.state();
+            if st.turn.is_some() && st.turn == turn {
+                st.denied &= !deny;
+                st.pending.insert(approval_id.clone(), (sid, req));
+                lock_map(&self.0.approvals).insert(approval_id.clone(), thread_id);
+            }
             return Err(ProtoError {
                 code: ErrorCode::Internal,
                 message: format!("{e:#}"),
             });
-        }
-        if decision == ApprovalDecision::Deny {
-            s.state().denied = true;
         }
         self.emit(
             &thread_id,
