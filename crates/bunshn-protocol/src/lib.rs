@@ -729,7 +729,16 @@ pub enum Request {
     Transcribe {
         pcm: Vec<i16>,
     },
+    /// Text to speech on the server's machine: at most `MAX_SPEAK_CHARS` of plain English,
+    /// in a Kokoro voice ("bf_emma"). Responds `Audio`.
+    Speak {
+        text: String,
+        voice: String,
+    },
 }
+
+/// Longest `Request::Speak` text. Clients send a reply a few sentences at a time.
+pub const MAX_SPEAK_CHARS: usize = 2_000;
 
 /// Longest `Request::Transcribe` clip: 5 minutes at 16 kHz.
 pub const MAX_TRANSCRIBE_SAMPLES: usize = 5 * 60 * 16_000;
@@ -864,7 +873,8 @@ impl Request {
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
-            | Request::Transcribe { .. } => None,
+            | Request::Transcribe { .. }
+            | Request::Speak { .. } => None,
         }
     }
 }
@@ -929,6 +939,11 @@ pub enum Response {
     },
     Commands(Vec<CommandInfo>),
     Overview(Vec<ThreadActivity>),
+    /// Mono 16-bit samples at `rate` Hz.
+    Audio {
+        rate: u32,
+        pcm: Vec<i16>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
