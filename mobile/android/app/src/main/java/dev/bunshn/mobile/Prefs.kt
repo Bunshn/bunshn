@@ -82,7 +82,7 @@ class Prefs(context: Context) {
     var mic by Saved("mic", "auto")
 
     /** Show tool calls and what the agent writes between them, not only its answers. */
-    var showWork by Saved("showWork", true)
+    var showWork by Saved("showWork", false)
 }
 
 @Composable
