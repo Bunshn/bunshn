@@ -26,6 +26,7 @@ mod provider;
 pub mod stdio;
 mod store;
 mod terminal;
+mod transcribe;
 mod workspace;
 
 use std::{
@@ -352,6 +353,12 @@ impl Core {
                 })
                 .await
                 .map_err(|e| internal_err(e.into()))?
+            }
+            Request::Transcribe { pcm } => {
+                let data = lock(&self.store).data_dir().to_path_buf();
+                tokio::task::spawn_blocking(move || transcribe::run(&data, &pcm))
+                    .await
+                    .map_err(|e| internal_err(e.into()))?
             }
             Request::OpenTerminal {
                 thread_id,
@@ -731,6 +738,7 @@ async fn serve_connection(
                         | Request::CodeSearch { .. }
                         | Request::CodeMap { .. }
                         | Request::PolishText { .. }
+                        | Request::Transcribe { .. }
                         | Request::ListModels { .. }
                         | Request::ListAgents { .. }
                         | Request::ListCommands { .. }
