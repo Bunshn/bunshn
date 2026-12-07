@@ -19,6 +19,11 @@ pub enum ListRow {
 pub enum Row {
     User(String),
     Assistant(String),
+    /// A closed Mermaid or PlantUML fence of a finished reply; `State::diagrams` has the image.
+    Diagram {
+        kind: DiagramKind,
+        src: String,
+    },
     /// A server note or a failed turn.
     Note(String),
     Tool {
@@ -33,6 +38,21 @@ pub enum Row {
         tool: String,
         summary: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DiagramKind {
+    Mermaid,
+    PlantUml,
+}
+
+/// A diagram's image, keyed by its source in `State::diagrams`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Diagram {
+    Pending,
+    /// PNG bytes.
+    Ready(Vec<u8>),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -53,6 +73,8 @@ pub struct State {
     pub rows: Vec<Row>,
     /// Assistant text still streaming: provider message id and the text so far.
     pub live: Option<(String, String)>,
+    /// Diagram images for the open thread, by source.
+    pub diagrams: std::collections::HashMap<String, Diagram>,
 }
 
 impl State {
@@ -249,7 +271,16 @@ impl State {
 fn message(role: Role, text: String) -> Vec<Row> {
     match role {
         Role::User => vec![Row::User(text)],
-        Role::Assistant => blocks(&text).into_iter().map(Row::Assistant).collect(),
+        Role::Assistant => blocks(&text)
+            .into_iter()
+            .map(|b| match diagram(&b) {
+                Some((kind, src)) => Row::Diagram {
+                    kind,
+                    src: src.to_owned(),
+                },
+                None => Row::Assistant(b),
+            })
+            .collect(),
         Role::System => vec![Row::Note(text)],
     }
 }
@@ -267,7 +298,7 @@ pub fn blocks(text: &str) -> Vec<String> {
         }
         if !fenced && line.trim().is_empty() {
             if !block.is_empty() {
-                out.push(std::mem::take(&mut block));
+                out.push(table(&std::mem::take(&mut block)));
             }
             continue;
         }
@@ -284,9 +315,62 @@ pub fn blocks(text: &str) -> Vec<String> {
         }
     }
     if !block.is_empty() {
-        out.push(block);
+        out.push(table(&block));
     }
     out
+}
+
+/// A markdown table as a list, one item per row: "**first cell**: header: cell; …". Makepad
+/// draws no tables, and a phone is too narrow for most of them anyway. Other blocks pass through.
+fn table(block: &str) -> String {
+    let cells = |line: &str| -> Vec<String> {
+        line.trim()
+            .trim_matches('|')
+            .split('|')
+            .map(|c| c.trim().to_owned())
+            .collect()
+    };
+    let lines: Vec<&str> = block.lines().collect();
+    let is_table = lines.len() >= 2
+        && lines.iter().all(|l| l.trim_start().starts_with('|'))
+        && cells(lines[1])
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+    if !is_table {
+        return block.to_owned();
+    }
+    let head = cells(lines[0]);
+    lines[2..]
+        .iter()
+        .map(|line| {
+            let row = cells(line);
+            let rest: Vec<String> = row
+                .iter()
+                .zip(&head)
+                .skip(1)
+                .filter(|(c, _)| !c.is_empty())
+                .map(|(c, h)| format!("{h}: {c}"))
+                .collect();
+            format!(
+                "- **{}**: {}",
+                row.first().map_or("", |c| c),
+                rest.join("; ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The kind and source of a block that is one closed Mermaid or PlantUML fence.
+pub fn diagram(block: &str) -> Option<(DiagramKind, &str)> {
+    let (first, rest) = block.strip_prefix("```")?.split_once('\n')?;
+    let kind = match first.trim() {
+        "mermaid" => DiagramKind::Mermaid,
+        "plantuml" | "puml" | "uml" => DiagramKind::PlantUml,
+        _ => return None,
+    };
+    let src = rest.trim_end().strip_suffix("```")?;
+    Some((kind, src))
 }
 
 pub fn status_word(s: ThreadStatus) -> &'static str {
@@ -297,6 +381,16 @@ pub fn status_word(s: ThreadStatus) -> &'static str {
     }
 }
 
+/// `text` cut to `max` characters, with an ellipsis if anything was cut. Used where a line
+/// must not wrap (Makepad's own ellipsis wrap does nothing at this version).
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        text.chars().take(max).chain(['…']).collect()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// One line for a tool call: a path shows as its file name, a command as its first 60
 /// characters. The approval card keeps the full text; this row is only a trace.
 pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
@@ -304,10 +398,8 @@ pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
     let is_path = !first.contains(' ') && first.contains(['/', '\\']);
     let short: String = if is_path {
         first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()
-    } else if first.chars().count() > 60 {
-        first.chars().take(60).chain(['…']).collect()
     } else {
-        first.to_owned()
+        clip(first, 60)
     };
     let state = match ok {
         None => " …",
@@ -461,6 +553,7 @@ mod tests {
                 Row::User(_) => "user",
                 Row::Assistant(_) => "assistant",
                 Row::Note(_) => "note",
+                Row::Diagram { .. } => "diagram",
                 Row::Tool { summary, .. } => summary,
                 Row::Approval { .. } => "approval",
             })
@@ -532,6 +625,16 @@ mod tests {
             ["One\nstill one", "```\na\n\nb\n```", "2\\. two"]
         );
         assert!(blocks("  \n").is_empty());
+        assert_eq!(
+            blocks("| Name | Size | Note |\n|---|--:|---|\n| a.rs | 3 | |\n| b.rs | 4 | big |"),
+            ["- **a.rs**: Size: 3\n- **b.rs**: Size: 4; Note: big"]
+        );
+        assert_eq!(
+            diagram("```mermaid\ngraph TD\nA-->B\n```"),
+            Some((DiagramKind::Mermaid, "graph TD\nA-->B\n"))
+        );
+        assert_eq!(diagram("```rust\nfn a() {}\n```"), None);
+        assert_eq!(diagram("```mermaid\ngraph TD"), None);
     }
 
     #[test]

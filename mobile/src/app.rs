@@ -16,7 +16,7 @@ use makepad_widgets::{
 };
 
 use crate::{
-    model::{Conn, ListRow, Row, State, status_word, to_pcm16k, tool_line},
+    model::{Conn, Diagram, ListRow, Row, State, clip, status_word, to_pcm16k, tool_line},
     net::{Net, NetMsg},
 };
 
@@ -182,7 +182,29 @@ live_design! {
             AssistantRow = <View> {
                 width: Fill, height: Fit
                 padding: { left: 14, right: 14, top: 6, bottom: 6 }
-                text = <Markdown> { width: Fill, height: Fit, body: "" }
+                text = <Markdown> {
+                    width: Fill, height: Fit, body: ""
+                    font_size: 11, font_color: (TEXT)
+                    paragraph_spacing: 10
+                    heading_base_scale: 1.6
+                    draw_normal: { color: (TEXT), text_style: { font_size: 11 } }
+                    draw_italic: { color: (TEXT), text_style: { font_size: 11 } }
+                    draw_bold: { color: (TEXT), text_style: { font_size: 11 } }
+                    draw_bold_italic: { color: (TEXT), text_style: { font_size: 11 } }
+                    draw_fixed: { color: (TEXT), text_style: { font_size: 10 } }
+                    draw_block: {
+                        line_color: (SUBTEXT)
+                        sep_color: (SURFACE)
+                        quote_bg_color: (SURFACE)
+                        quote_fg_color: (TEXT)
+                        code_color: (MANTLE)
+                    }
+                }
+            }
+            DiagramRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 12, right: 12, top: 6, bottom: 6 }
+                img = <Image> { width: Fill, height: Fit, fit: Horizontal }
             }
             NoteRow = <View> {
                 width: Fill, height: Fit
@@ -290,6 +312,10 @@ live_design! {
 
 app_main!(App);
 
+/// A render thread's result: the diagram's source and its image.
+#[derive(Debug)]
+struct DiagramDone(String, Diagram);
+
 /// How the mic button looks.
 enum Mic {
     Idle,
@@ -333,7 +359,7 @@ impl Widget for ThreadList {
                     Some(ListRow::Thread(i)) => {
                         let t = &state.threads[*i];
                         let item = list.item(cx, id, live_id!(ThreadRow));
-                        item.label(ids!(title)).set_text(cx, &t.title);
+                        item.label(ids!(title)).set_text(cx, &clip(&t.title, 34));
                         let status = item.label(ids!(status));
                         status.set_text(cx, status_word(t.status));
                         let color = status_color(t.status);
@@ -359,6 +385,9 @@ impl Widget for ThreadList {
 pub struct Timeline {
     #[deref]
     view: View,
+    /// Diagram images on the GPU, by source.
+    #[rust]
+    textures: HashMap<String, Texture>,
 }
 
 impl Widget for Timeline {
@@ -389,6 +418,40 @@ impl Widget for Timeline {
                         let item = list.item(cx, id, live_id!(AssistantRow));
                         item.markdown(ids!(text)).set_text(cx, text);
                         item
+                    }
+                    Some(Row::Diagram { src, .. }) => {
+                        let texture = self.textures.get(src).cloned().or_else(|| {
+                            let Some(Diagram::Ready(png)) = state.diagrams.get(src) else {
+                                return None;
+                            };
+                            let t = image_cache::ImageBuffer::from_png(png)
+                                .ok()?
+                                .into_new_texture(cx);
+                            // A thread rarely holds many; start again rather than track use.
+                            if self.textures.len() >= 12 {
+                                self.textures.clear();
+                            }
+                            self.textures.insert(src.clone(), t.clone());
+                            Some(t)
+                        });
+                        match texture {
+                            Some(t) => {
+                                let item = list.item(cx, id, live_id!(DiagramRow));
+                                item.image(ids!(img)).set_texture(cx, Some(t));
+                                item
+                            }
+                            None => {
+                                let note = match state.diagrams.get(src) {
+                                    Some(Diagram::Failed(e)) => {
+                                        format!("Could not draw this diagram: {e}\n\n{src}")
+                                    }
+                                    _ => "Drawing the diagram…".to_owned(),
+                                };
+                                let item = list.item(cx, id, live_id!(NoteRow));
+                                item.label(ids!(text)).set_text(cx, &note);
+                                item
+                            }
+                        }
                     }
                     Some(Row::Note(text)) => {
                         let item = list.item(cx, id, live_id!(NoteRow));
@@ -531,7 +594,9 @@ impl App {
             };
             let working = t.status != ThreadStatus::Idle;
             let title = t.title.clone();
-            self.ui.label(ids!(chat_title)).set_text(cx, &title);
+            self.ui
+                .label(ids!(chat_title))
+                .set_text(cx, &clip(&title, 26));
             let color = status_color(t.status);
             let chat_status = self.ui.label(ids!(chat_status));
             chat_status.set_text(cx, &status);
@@ -545,6 +610,7 @@ impl App {
     fn open_thread(&mut self, cx: &mut Cx, id: ThreadId) {
         self.state.open = Some(id.clone());
         self.state.rows.clear();
+        self.state.diagrams.clear();
         self.state.live = None;
         self.ui.label(ids!(chat_error)).set_text(cx, "");
         self.request(
@@ -655,7 +721,29 @@ impl App {
                 }
             }
         }
+        self.draw_new_diagrams();
         self.refresh(cx);
+    }
+
+    /// Start a render thread for each diagram in the timeline that has no image yet.
+    fn draw_new_diagrams(&mut self) {
+        for row in &self.state.rows {
+            let Row::Diagram { kind, src } = row else {
+                continue;
+            };
+            if self.state.diagrams.contains_key(src) {
+                continue;
+            }
+            self.state.diagrams.insert(src.clone(), Diagram::Pending);
+            let (kind, src) = (*kind, src.clone());
+            std::thread::spawn(move || {
+                let image = match crate::diagram::render(kind, &src) {
+                    Ok(png) => Diagram::Ready(png),
+                    Err(e) => Diagram::Failed(e),
+                };
+                Cx::post_action(DiagramDone(src, image));
+            });
+        }
     }
 
     fn error(&mut self, cx: &mut Cx, message: &str) {
@@ -753,6 +841,13 @@ impl MatchEvent for App {
         for action in actions {
             if let Some(msg) = action.downcast_ref::<NetMsg>() {
                 self.net_msg(cx, msg);
+            }
+            if let Some(DiagramDone(src, image)) = action.downcast_ref() {
+                // Only if it is still wanted: the thread may have been closed meanwhile.
+                if let Some(slot) = self.state.diagrams.get_mut(src) {
+                    *slot = image.clone();
+                    self.ui.redraw(cx);
+                }
             }
         }
 
