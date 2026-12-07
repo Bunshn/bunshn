@@ -378,13 +378,43 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// What to read aloud for the last turn: its reply paragraphs as plain text, one entry per
+/// For each row, whether it is the agent's work rather than its answer: a tool call, or what
+/// the agent wrote before the last tool call of the turn.
+pub fn work(rows: &[Row]) -> Vec<bool> {
+    let mut tool_follows = false;
+    let mut out: Vec<bool> = rows
+        .iter()
+        .rev()
+        .map(|row| match row {
+            Row::User(_) => {
+                tool_follows = false;
+                false
+            }
+            Row::Tool { .. } => {
+                tool_follows = true;
+                true
+            }
+            Row::Assistant(_) | Row::Diagram { .. } => tool_follows,
+            Row::Note(_) | Row::Approval { .. } => false,
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// What to read aloud for the last turn: the paragraphs of its answer (what follows the last
+/// tool call) as plain text, one entry per
 /// request to the server. Code blocks and diagrams are named, not read.
 pub fn speakable(rows: &[Row]) -> Vec<String> {
     let turn = rows
         .iter()
         .rposition(|r| matches!(r, Row::User(_)))
         .map_or(rows, |i| &rows[i + 1..]);
+    let answer = turn
+        .iter()
+        .rposition(|r| matches!(r, Row::Tool { .. }))
+        .map_or(0, |i| i + 1);
+    let turn = &turn[answer..];
     let mut out = Vec::new();
     for row in turn {
         let text = match row {
@@ -446,6 +476,28 @@ pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_is_what_follows_the_last_tool_call() {
+        let tool = || Row::Tool {
+            call_id: "c".into(),
+            name: "Bash".into(),
+            summary: "ls".into(),
+            ok: Some(true),
+        };
+        let say = |t: &str| Row::Assistant(t.into());
+        let rows = [
+            Row::User("a".into()),
+            say("first answer"),
+            Row::User("b".into()),
+            say("I will look."),
+            tool(),
+            say("Found it."),
+            say("It is fine."),
+        ];
+        assert_eq!(work(&rows), [false, false, false, true, true, false, false]);
+        assert_eq!(speakable(&rows), ["Found it.", "It is fine."]);
+    }
     use bunshn_protocol::{
         Approval, Message, PermissionMode, ProjectId, Provider, ThreadStatus, ToolCall, Workspace,
     };

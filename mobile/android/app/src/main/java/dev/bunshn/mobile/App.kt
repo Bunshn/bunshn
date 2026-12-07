@@ -53,7 +53,7 @@ class App : Application(), Listener {
     }
 
     override fun attention(threadId: String, title: String, needsYou: Boolean) {
-        if (visible && core.chat()?.threadId == threadId) return
+        if (visible && core.chat(true)?.threadId == threadId) return
         val note = Notification.Builder(this, ATTENTION)
             .setSmallIcon(R.drawable.mark)
             .setContentTitle(title)

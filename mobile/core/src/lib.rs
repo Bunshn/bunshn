@@ -452,15 +452,19 @@ impl Core {
         lock(&self.inner).state.open = None;
     }
 
-    /// The open thread.
-    pub fn chat(&self) -> Option<Chat> {
+    /// The open thread. Without `show_work`, tool calls and what the agent wrote before the
+    /// last one of a turn are left out: each turn is the prompt and its answer.
+    pub fn chat(&self, show_work: bool) -> Option<Chat> {
         let me = lock(&self.inner);
         let t = me.state.open_thread()?;
+        let work = model::work(&me.state.rows);
         let items = me
             .state
             .rows
             .iter()
-            .map(|row| match row.clone() {
+            .zip(&work)
+            .filter(|(_, work)| show_work || !**work)
+            .map(|(row, _)| match row.clone() {
                 Row::User(text) => Item::User { text },
                 Row::Assistant(text) => Item::Assistant { text },
                 Row::Diagram { src, .. } => Item::Diagram { src },

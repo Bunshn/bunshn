@@ -88,8 +88,13 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
                 prefs.textScale,
             ) { prefs.textScale = it }
 
+            Heading("Chat")
+            Toggle("Show the agent's work", "Tool calls and notes between them; off shows only prompts and answers", prefs.showWork) {
+                prefs.showWork = it
+            }
+
             Heading("Voice")
-            Toggle("Read replies aloud", "Each finished reply is spoken", prefs.readAloud) {
+            Toggle("Read replies aloud", "The answer of each turn is spoken, not the work before it", prefs.readAloud) {
                 prefs.readAloud = it
             }
             Toggle("Start with the mic", "Chats open with the mic; the text box is one tap away", prefs.voiceFirst) {
@@ -98,6 +103,15 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
             Toggle("Send dictation at once", "Without showing the text first", prefs.sendDictation) {
                 prefs.sendDictation = it
             }
+
+            Choice(
+                "Microphone", listOf("auto" to "Auto", "phone" to "Phone", "wired" to "Wired", "bluetooth" to "Bluetooth"),
+                prefs.mic,
+            ) { prefs.mic = it }
+            Text(
+                "Used when it is connected; otherwise the phone picks.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+            )
 
             Heading("Server")
             OutlinedButton({ unpair = true }, Modifier.fillMaxWidth()) { Text("Unpair this phone") }

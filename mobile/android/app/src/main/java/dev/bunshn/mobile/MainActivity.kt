@@ -69,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -134,7 +135,8 @@ private fun pair(app: App, text: String) {
 private fun Root(app: App) {
     val version by app.version.collectAsState()
     val link = remember(version) { app.core.link() }
-    val chat = remember(version) { app.core.chat() }
+    val showWork = app.prefs.showWork
+    val chat = remember(version, showWork) { app.core.chat(showWork) }
     var settings by rememberSaveable { mutableStateOf(false) }
     when {
         settings -> SettingsScreen(app) { settings = false }
@@ -443,6 +445,7 @@ private fun Composer(
     onClip: (ByteArray) -> Unit,
 ) {
     val recorder = remember { Recorder() }
+    val context = LocalContext.current
     var recording by remember { mutableStateOf(false) }
     var typing by rememberSaveable { mutableStateOf(!prefs.voiceFirst) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -450,7 +453,7 @@ private fun Composer(
     LaunchedEffect(draft) { if (draft.isNotBlank()) typing = true }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { allowed ->
         if (allowed) {
-            recorder.start()
+            recorder.start(context, prefs.mic)
             recording = true
             onListening(true)
         }

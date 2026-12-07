@@ -63,6 +63,12 @@ class Prefs(context: Context) {
 
     /** Send what was dictated without showing it first. */
     var sendDictation by Saved("sendDictation", false)
+
+    /** The mic to record with when it is there: "auto", "phone", "wired" or "bluetooth". */
+    var mic by Saved("mic", "auto")
+
+    /** Show tool calls and what the agent writes between them, not only its answers. */
+    var showWork by Saved("showWork", true)
 }
 
 /** Name, colour on the dark theme, colour on the light theme (Bunshn orange, then Catppuccin). */

@@ -1,11 +1,15 @@
 package dev.bunshn.mobile
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
@@ -18,11 +22,32 @@ class Recorder {
     private val clip = ByteArrayOutputStream()
     private var reader: Thread? = null
 
+    private var audio: AudioManager? = null
+
+    /** `prefer`: "phone", "wired" or "bluetooth" records from that mic when it is connected. */
     @SuppressLint("MissingPermission") // The caller asks for RECORD_AUDIO first.
-    fun start() {
+    fun start(context: Context, prefer: String) {
         val format = AudioFormat.ENCODING_PCM_16BIT
         val size = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, format) * 2
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, format, size)
+        val manager = context.getSystemService(AudioManager::class.java)
+        val wanted = when (prefer) {
+            "phone" -> setOf(AudioDeviceInfo.TYPE_BUILTIN_MIC)
+            "wired" -> setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE)
+            "bluetooth" -> setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET)
+            else -> emptySet()
+        }
+        manager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type in wanted }?.let { device ->
+            rec.preferredDevice = device
+            // A Bluetooth mic only carries sound while it is the phone's call device.
+            if (prefer == "bluetooth" && Build.VERSION.SDK_INT >= 31) {
+                manager.availableCommunicationDevices.firstOrNull { it.type in wanted }?.let {
+                    manager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    manager.setCommunicationDevice(it)
+                    audio = manager
+                }
+            }
+        }
         clip.reset()
         rec.startRecording()
         record = rec
@@ -43,6 +68,11 @@ class Recorder {
         reader?.join()
         record?.release()
         record = null
+        if (Build.VERSION.SDK_INT >= 31) {
+            audio?.clearCommunicationDevice()
+            audio?.mode = AudioManager.MODE_NORMAL
+        }
+        audio = null
         return clip.toByteArray()
     }
 
