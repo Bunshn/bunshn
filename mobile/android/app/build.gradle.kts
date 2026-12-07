@@ -13,7 +13,7 @@ android {
         applicationId = "dev.bunshn.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
+        versionCode = 13
         // The one version: the workspace version in Cargo.toml (docs/RELEASING.md).
         versionName = Regex("(?m)^version = \"(.+)\"").find(rootDir.resolve("../Cargo.toml").readText())!!.groupValues[1]
     }
