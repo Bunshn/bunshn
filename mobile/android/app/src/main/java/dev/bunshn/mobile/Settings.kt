@@ -80,9 +80,13 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
                 }
             }
             Choice(
-                "Font", listOf("default" to "Sans", "serif" to "Serif", "mono" to "Mono"),
+                "Text font", listOf("default" to "System", "inter" to "Inter", "serif" to "Serif", "mono" to "Mono"),
                 prefs.font,
             ) { prefs.font = it }
+            Choice(
+                "Code font", listOf("jetbrains" to "JetBrains Mono", "system" to "System mono"),
+                prefs.codeFont,
+            ) { prefs.codeFont = it }
             Choice(
                 "Text size", listOf(0.85f to "Small", 1f to "Normal", 1.15f to "Large", 1.3f to "Huge"),
                 prefs.textScale,

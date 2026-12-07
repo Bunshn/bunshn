@@ -72,13 +72,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownTypography
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Item
@@ -372,10 +372,17 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             Modifier.padding(inner).fillMaxSize().padding(horizontal = 12.dp), state = list,
             reverseLayout = true, verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(chat.live.asReversed()) { Markdown(it) }
+            items(chat.live.asReversed()) { Reply(it) }
             items(chat.items.asReversed()) { ItemRow(app, it, version) }
         }
     }
+}
+
+/** A reply as markdown: text in the text font, code in the code font. */
+@Composable
+private fun Reply(text: String) {
+    val code = MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalCodeFont.current)
+    Markdown(text, typography = markdownTypography(code = code, inlineCode = code))
 }
 
 @Composable
@@ -389,7 +396,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
             ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
         }
 
-        is Item.Assistant -> Markdown(item.text)
+        is Item.Assistant -> Reply(item.text)
 
         is Item.Diagram -> when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
             is Picture.Ready -> {
@@ -408,7 +415,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
         is Item.Tool -> Text(
             item.line + if (item.running) " …" else if (item.failed) " · failed" else "",
             color = if (item.failed) MaterialTheme.colorScheme.error else muted,
-            fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+            fontFamily = LocalCodeFont.current, style = MaterialTheme.typography.bodySmall,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
 
@@ -418,7 +425,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Allow ${item.tool}?", fontWeight = FontWeight.SemiBold)
                 Text(
-                    item.summary, fontFamily = FontFamily.Monospace,
+                    item.summary, fontFamily = LocalCodeFont.current,
                     style = MaterialTheme.typography.bodySmall, maxLines = 14,
                     overflow = TextOverflow.Ellipsis,
                 )

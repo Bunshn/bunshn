@@ -12,9 +12,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import kotlin.reflect.KProperty
 
@@ -49,8 +52,11 @@ class Prefs(context: Context) {
     /** Index into `Accents`. */
     var accent by Saved("accent", 0)
 
-    /** "default", "serif" or "mono". */
+    /** Text: "default" (the phone's), "inter", "serif" or "mono". */
     var font by Saved("font", "default")
+
+    /** Code blocks, tool rows and commands: "jetbrains" or "system". */
+    var codeFont by Saved("codeFont", "jetbrains")
 
     /** Multiplies the phone's own text size. */
     var textScale by Saved("textScale", 1f)
@@ -134,10 +140,25 @@ fun Prefs.colours(): ColorScheme {
     return if (isDark()) mocha(dark) else latte(light)
 }
 
+// Bundled, as on the desktop (OFL; licences in assets/licences).
+private val Inter = FontFamily(
+    Font(R.font.inter_regular, FontWeight.Normal),
+    Font(R.font.inter_medium, FontWeight.Medium),
+    Font(R.font.inter_semibold, FontWeight.SemiBold),
+)
+private val JetBrainsMono = FontFamily(
+    Font(R.font.jetbrainsmono_regular, FontWeight.Normal),
+    Font(R.font.jetbrainsmono_semibold, FontWeight.SemiBold),
+)
+
+/** The font of code: code blocks in replies, tool rows and commands to approve. */
+val LocalCodeFont = staticCompositionLocalOf<FontFamily> { FontFamily.Monospace }
+
 /** The app's look from the settings: colours, font family and text size. */
 @Composable
 fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
     val family = when (prefs.font) {
+        "inter" -> Inter
         "serif" -> FontFamily.Serif
         "mono" -> FontFamily.Monospace
         else -> FontFamily.Default
@@ -155,7 +176,8 @@ fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
     )
     val density = LocalDensity.current
     CompositionLocalProvider(
-        LocalDensity provides Density(density.density, density.fontScale * prefs.textScale)
+        LocalDensity provides Density(density.density, density.fontScale * prefs.textScale),
+        LocalCodeFont provides if (prefs.codeFont == "system") FontFamily.Monospace else JetBrainsMono,
     ) {
         MaterialTheme(colorScheme = prefs.colours(), typography = type, content = content)
     }
