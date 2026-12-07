@@ -5,3 +5,9 @@
 *.jks
 local.properties
 /pairing.json
+# Android: build output, and what scripts/android.sh generates.
+/android/.gradle
+/android/build
+/android/app/build
+/android/app/src/main/jniLibs
+/android/app/src/main/java/uniffi

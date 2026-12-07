@@ -1,6 +1,6 @@
 # Plan
 
-Android first. Rust only, no webview. UI in Makepad, if the spike passes. Version 1 is a companion, not a second desktop.
+Android first. No webview. A Rust core with native screens (Kotlin and Compose on Android) over UniFFI; the first version drew its UI with Makepad, which could not do notifications, deep links or a good keyboard. Version 1 is a companion, not a second desktop.
 
 ## Shape
 
@@ -26,7 +26,7 @@ Out: diffs, files, terminal, git actions, notifications, iOS, QR scanning.
 
 ## Status
 
-MVP built. Checked on Windows and on an Android emulator (x86_64, locally patched Makepad) against a real server: pairing, live thread list, timeline, send, approvals, on-screen keyboard; transcription and speech checked on the server; read aloud checked on Windows only. Not yet run on a real phone.
+Native rewrite built (December 2026): pairing by link, thread list, chat with markdown and diagrams, send and notifications checked on an Android emulator against a real server; camera scan, mic and read aloud not yet checked. The Makepad MVP before it was checked on Windows and on an Android emulator against a real server: pairing, live thread list, timeline, send, approvals, on-screen keyboard; transcription and speech checked on the server; read aloud checked on Windows only. Not yet run on a real phone.
 
 Left: A0 desktop setting to listen beyond loopback, A1 CI and probe/Trust screen, A3 collapsible tool rows, A5 (light theme, signed APK on Releases), optional polish of dictated text.
 

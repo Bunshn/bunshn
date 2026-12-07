@@ -1,0 +1,71 @@
+package dev.bunshn.mobile
+
+import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import kotlinx.coroutines.flow.MutableStateFlow
+import uniffi.bunshn_mobile_core.Core
+import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.Listener
+
+/** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
+class App : Application(), Listener {
+    lateinit var core: Core
+
+    /** Goes up whenever the core has something new to show. */
+    val version = MutableStateFlow(0)
+
+    /** The activity is on screen. */
+    var visible = false
+
+    override fun onCreate() {
+        super.onCreate()
+        val notes = getSystemService(NotificationManager::class.java)
+        notes.createNotificationChannel(
+            NotificationChannel(ATTENTION, "Agents", NotificationManager.IMPORTANCE_HIGH)
+        )
+        notes.createNotificationChannel(
+            NotificationChannel(LINK, "Connection", NotificationManager.IMPORTANCE_MIN)
+        )
+        core = Core(filesDir.path, this)
+        keepLink()
+    }
+
+    /** Run the service that keeps the connection while the app is closed, when paired. */
+    fun keepLink() {
+        val service = Intent(this, LinkService::class.java)
+        if (core.link() == Link.Unpaired) stopService(service) else startForegroundService(service)
+    }
+
+    fun openApp(thread: String? = null): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).putExtra(THREAD, thread)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        return PendingIntent.getActivity(this, thread.hashCode(), intent, flags)
+    }
+
+    override fun changed() {
+        version.value += 1
+    }
+
+    override fun attention(threadId: String, title: String, needsYou: Boolean) {
+        if (visible && core.chat()?.threadId == threadId) return
+        val note = Notification.Builder(this, ATTENTION)
+            .setSmallIcon(R.drawable.mark)
+            .setContentTitle(title)
+            .setContentText(if (needsYou) "Needs your approval" else "Finished")
+            .setContentIntent(openApp(threadId))
+            .setAutoCancel(true)
+            .build()
+        // One notification per thread: a newer state replaces the older.
+        getSystemService(NotificationManager::class.java).notify(threadId.hashCode(), note)
+    }
+
+    companion object {
+        const val ATTENTION = "attention"
+        const val LINK = "link"
+        const val THREAD = "thread"
+    }
+}

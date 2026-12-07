@@ -1,62 +1,58 @@
 # Bunshn mobile
 
-Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer approvals. Rust only, drawn with [Makepad](https://github.com/makepad/makepad); no webview.
+Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer approvals.
 
-Status: MVP for Android. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
+```
+android/  Kotlin + Jetpack Compose screens ──┐
+(ios/     SwiftUI, later)                    ├─ UniFFI ─▶ core/  Rust: pairing, QUIC link, state
+                                             ┘            (bunshn-client, bunshn-protocol)
+```
+
+The Rust core holds everything but the screens, so the wire format has one implementation. No webview and no JS. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
 
 ## What works
 
-- Pair by scanning the QR code that `bunshn-server pair` prints, or by pasting the `bunshn://pair` link (or the contents of `pairing.json`).
+- Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
 - Projects and threads with live status; reconnects by itself and replays missed events.
-- Timeline: messages, streaming text, markdown, tool rows.
+- Timeline: messages, streaming text, markdown, tool rows, Mermaid and PlantUML diagrams.
 - Send, Stop, Allow or Deny approvals, New thread.
+- Notifications when a thread needs approval or finishes, also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records, the server transcribes (`Request::Transcribe`).
-- Read aloud: the speaker button in a chat reads each finished reply (the server speaks with Kokoro, `Request::Speak`; the phone only plays the audio).
+- Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
 
-## Pair
-
-On the machine that runs your agents:
-
-```sh
-bunshn-server --addr 0.0.0.0:7878   # the phone must be able to reach it
-bunshn-server pair                  # prints the bunshn://pair link
-```
-
-Replace `HOST` in the link with that machine's name or IP and paste it into the app. The link holds the access token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
-
-## Run on the desktop (quick UI work)
-
-```sh
-cargo run
-```
+The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
 ## Build for Android
 
-One-time setup:
+One-time setup: JDK 17, an Android SDK with platform 36, build-tools 36.1.0 and an NDK, and
 
 ```sh
-rustup toolchain install nightly
-rustup target add aarch64-linux-android --toolchain nightly
-git clone https://github.com/makepad/makepad && cd makepad
-git checkout 071e385f4fd656e9ab9f32aa6f2352ddbb2178a3   # the commit Cargo.toml pins
-cargo install --path tools/cargo_makepad
-cargo makepad android install-toolchain                  # SDK and NDK into ~/.makepad/android_33_sdk
+rustup target add aarch64-linux-android x86_64-linux-android
+echo "sdk.dir=/path/to/android/sdk" > android/local.properties
+export ANDROID_NDK_HOME=/path/to/android/sdk/ndk/<version> JAVA_HOME=/path/to/jdk17
 ```
 
-Then:
+Then (Git Bash on Windows):
 
 ```sh
-sh scripts/android.sh
-adb install -r target/makepad-android-apk/bunshn-mobile/apk/bunshn.apk
+sh scripts/android.sh release
+adb install -r android/app/build/outputs/apk/release/app-arm64-v8a-release.apk   # x86_64 for the emulator
 ```
 
-On Windows run the script from Git Bash. If `install-toolchain` leaves the NDK's `toolchains/llvm/prebuilt/windows-x86_64/bin` empty, unpack that folder from `android-ndk-r25c-windows.zip` by hand. `MAKEPAD_ANDROID_SDK` overrides the SDK folder.
+The script builds the core for each ABI, writes its Kotlin bindings (`tools/uniffi-bindgen`) and runs Gradle. Both outputs are generated, not committed.
+
+## Work on the core
+
+```sh
+cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
 ## Known limits
 
-- Only `aarch64` (real phones). Makepad at this commit does not build for x86_64 emulators without local patches.
-- The APK is signed with cargo-makepad's debug key.
-- A hardware keyboard types every character twice (Makepad bug); the on-screen keyboard is fine.
-- Makepad is pinned to the last 1.0 commit that builds on Windows; upstream has moved to 2.0.
+- Android only so far. The core builds as a `staticlib` for iOS; there is no SwiftUI app yet.
+- Release APKs are signed with the debug key.
+- The connection service always runs while paired; there is no setting to turn it off.
+- The read-aloud voice is fixed.
 
 Licence: `MIT OR Apache-2.0`.

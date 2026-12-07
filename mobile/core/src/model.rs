@@ -3,7 +3,7 @@
 
 use bunshn_protocol::{
     ApprovalId, EphemeralEvent, Event, MAX_SPEAK_CHARS, Project, Role, Snapshot, Thread, ThreadId,
-    ThreadStatus, Timeline,
+    Timeline,
 };
 
 /// One line of the thread list.
@@ -84,11 +84,6 @@ impl State {
 
     pub fn open_thread(&self) -> Option<&Thread> {
         self.thread(self.open.as_ref()?)
-    }
-
-    /// Timeline items plus the streaming bubble, if any.
-    pub fn row_count(&self) -> usize {
-        self.rows.len() + self.live_rows().len()
     }
 
     /// The streaming reply as rows, drawn after `rows`.
@@ -373,14 +368,6 @@ pub fn diagram(block: &str) -> Option<(DiagramKind, &str)> {
     Some((kind, src))
 }
 
-pub fn status_word(s: ThreadStatus) -> &'static str {
-    match s {
-        ThreadStatus::Idle => "",
-        ThreadStatus::Working => "Working",
-        ThreadStatus::NeedsYou => "Needs you",
-    }
-}
-
 /// `text` cut to `max` characters, with an ellipsis if anything was cut. Used where a line
 /// must not wrap (Makepad's own ellipsis wrap does nothing at this version).
 pub fn clip(text: &str, max: usize) -> String {
@@ -456,30 +443,11 @@ pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
     format!("{name}  {short}{state}")
 }
 
-/// Mic samples at `rate` Hz to the 16 kHz 16-bit mono the server's speech model takes
-/// (linear interpolation; speech does not need better).
-pub fn to_pcm16k(samples: &[f32], rate: f64) -> Vec<i16> {
-    if samples.is_empty() || rate <= 0. {
-        return Vec::new();
-    }
-    let step = rate / 16_000.;
-    let n = (samples.len() as f64 / step) as usize;
-    (0..n)
-        .map(|i| {
-            let pos = i as f64 * step;
-            let a = samples[pos as usize];
-            let b = *samples.get(pos as usize + 1).unwrap_or(&a);
-            let v = a + (b - a) * pos.fract() as f32;
-            (v.clamp(-1., 1.) * 32767.) as i16
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bunshn_protocol::{
-        Approval, Message, PermissionMode, ProjectId, Provider, ToolCall, Workspace,
+        Approval, Message, PermissionMode, ProjectId, Provider, ThreadStatus, ToolCall, Workspace,
     };
 
     fn tid(s: &str) -> ThreadId {
@@ -632,7 +600,7 @@ mod tests {
             });
         }
         assert_eq!(s.live.as_ref().unwrap().1, "Hello");
-        assert_eq!(s.row_count(), 5);
+        assert_eq!(s.rows.len() + s.live_rows().len(), 5);
         s.apply_event(Event::MessageAppended {
             thread_id: tid("t"),
             role: Role::Assistant,
@@ -730,15 +698,5 @@ mod tests {
         );
         let long = tool_line("Bash", &"x".repeat(80), Some(true));
         assert_eq!(long.chars().count(), "Bash  ".len() + 61);
-    }
-
-    #[test]
-    fn resamples_to_16k() {
-        let one_second = vec![0.5f32; 48_000];
-        let pcm = to_pcm16k(&one_second, 48_000.);
-        assert_eq!(pcm.len(), 16_000);
-        assert!(pcm.iter().all(|s| *s == 16_383));
-        assert_eq!(to_pcm16k(&[2.0, -2.0], 16_000.), [32767, -32767]);
-        assert!(to_pcm16k(&[], 48_000.).is_empty());
     }
 }

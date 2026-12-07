@@ -9,10 +9,9 @@ use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
     ServerMsg, Snapshot,
 };
-use makepad_widgets::Cx;
 use smol::channel::{Receiver, Sender, unbounded};
 
-/// Posted to the UI thread with `Cx::post_action`.
+/// What the network thread tells the app, through the sink given to `Net::start`.
 #[derive(Debug)]
 pub enum NetMsg {
     /// Connected. A snapshot replaces what the app holds; `None` means the missed events
@@ -38,9 +37,9 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn start(pairing: Pairing) -> Self {
+    pub fn start(pairing: Pairing, sink: impl Fn(NetMsg) + Send + 'static) -> Self {
         let (tx, rx) = unbounded();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx)));
+        std::thread::spawn(move || smol::block_on(run(pairing, rx, &sink)));
         Net { tx, next_id: 1 }
     }
 
@@ -53,19 +52,19 @@ impl Net {
     }
 }
 
-async fn run(mut pairing: Pairing, requests: Receiver<(u64, Request)>) {
+async fn run(mut pairing: Pairing, requests: Receiver<(u64, Request)>, sink: &dyn Fn(NetMsg)) {
     let mut last_seq = None;
     loop {
-        let why = match session(&mut pairing, &requests, &mut last_seq).await {
+        let why = match session(&mut pairing, &requests, &mut last_seq, sink).await {
             // The UI dropped its handle.
             Ok(()) => return,
             Err(e) => format!("{e:#}"),
         };
         // A code works once: trying it again cannot succeed.
         if pairing.token.starts_with(PAIR_CODE_PREFIX) {
-            return Cx::post_action(NetMsg::PairFailed(why));
+            return sink(NetMsg::PairFailed(why));
         }
-        Cx::post_action(NetMsg::Offline(why));
+        sink(NetMsg::Offline(why));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
         smol::Timer::after(Duration::from_secs(2)).await;
@@ -80,10 +79,11 @@ async fn session(
     pairing: &mut Pairing,
     requests: &Receiver<(u64, Request)>,
     last_seq: &mut Option<u64>,
+    sink: &dyn Fn(NetMsg),
 ) -> anyhow::Result<()> {
     let (mut tx, mut rx, welcome) = connect(pairing, *last_seq).await?;
     *last_seq = Some(welcome.seq);
-    Cx::post_action(NetMsg::Online(welcome.snapshot));
+    sink(NetMsg::Online(welcome.snapshot));
     // Tokens expire and the server swaps them while they are in use: ask at every connect,
     // before anything else. The first time this turns the pairing code into our token.
     let req = Request::PairToken;
@@ -100,9 +100,9 @@ async fn session(
             match rx.recv().await? {
                 ServerMsg::Event { seq, event } => {
                     *last_seq = Some(seq);
-                    Cx::post_action(NetMsg::Event(event));
+                    sink(NetMsg::Event(event));
                 }
-                ServerMsg::Ephemeral(e) => Cx::post_action(NetMsg::Ephemeral(e)),
+                ServerMsg::Ephemeral(e) => sink(NetMsg::Ephemeral(e)),
                 ServerMsg::Response {
                     id: PAIR_ID,
                     result,
@@ -110,11 +110,11 @@ async fn session(
                     Ok(Response::Text(token)) if token == pairing.token => {}
                     Ok(Response::Text(token)) => {
                         pairing.token = token;
-                        Cx::post_action(NetMsg::Paired(pairing.clone()));
+                        sink(NetMsg::Paired(pairing.clone()));
                     }
                     other => anyhow::bail!("the server did not give its token: {other:?}"),
                 },
-                ServerMsg::Response { id, result } => Cx::post_action(NetMsg::Response(id, result)),
+                ServerMsg::Response { id, result } => sink(NetMsg::Response(id, result)),
                 ServerMsg::Welcome { .. } => {}
             }
         }
