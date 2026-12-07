@@ -14,6 +14,7 @@ import uniffi.bunshn_mobile_core.Listener
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
 class App : Application(), Listener {
     lateinit var core: Core
+    lateinit var prefs: Prefs
 
     /** Goes up whenever the core has something new to show. */
     val version = MutableStateFlow(0)
@@ -30,6 +31,7 @@ class App : Application(), Listener {
         notes.createNotificationChannel(
             NotificationChannel(LINK, "Connection", NotificationManager.IMPORTANCE_MIN)
         )
+        prefs = Prefs(this)
         core = Core(filesDir.path, this)
         keepLink()
     }
