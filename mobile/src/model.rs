@@ -66,7 +66,14 @@ impl State {
 
     /// Timeline items plus the streaming bubble, if any.
     pub fn row_count(&self) -> usize {
-        self.rows.len() + usize::from(self.live.is_some())
+        self.rows.len() + self.live_rows().len()
+    }
+
+    /// The streaming reply as rows, drawn after `rows`.
+    pub fn live_rows(&self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map_or(Vec::new(), |(_, text)| blocks(text))
     }
 
     pub fn apply_snapshot(&mut self, s: Snapshot) {
@@ -119,7 +126,7 @@ impl State {
         };
         tools(&mut self.rows, 0);
         for m in &t.messages {
-            self.rows.push(message(m.role, m.text.clone()));
+            self.rows.extend(message(m.role, m.text.clone()));
             tools(&mut self.rows, m.id);
         }
         for a in &t.approvals {
@@ -155,7 +162,7 @@ impl State {
                 if self.live.as_ref().map(|(id, _)| id) == message_id.as_ref() {
                     self.live = None;
                 }
-                self.rows.push(message(role, text));
+                self.rows.extend(message(role, text));
             }
             Event::ToolCallStarted {
                 thread_id,
@@ -239,12 +246,47 @@ impl State {
     }
 }
 
-fn message(role: Role, text: String) -> Row {
+fn message(role: Role, text: String) -> Vec<Row> {
     match role {
-        Role::User => Row::User(text),
-        Role::Assistant => Row::Assistant(text),
-        Role::System => Row::Note(text),
+        Role::User => vec![Row::User(text)],
+        Role::Assistant => blocks(&text).into_iter().map(Row::Assistant).collect(),
+        Role::System => vec![Row::Note(text)],
     }
+}
+
+/// A reply as one row per paragraph (split at blank lines outside code fences). The list can
+/// only follow its end row by row, so one tall row would hide the newest text.
+/// Numbered items lose their list syntax ("1\."): Makepad draws a list number on its own line.
+pub fn blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut block = String::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if !fenced && line.trim().is_empty() {
+            if !block.is_empty() {
+                out.push(std::mem::take(&mut block));
+            }
+            continue;
+        }
+        if !block.is_empty() {
+            block.push('\n');
+        }
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if !fenced && digits > 0 && line[digits..].starts_with(". ") {
+            block.push_str(&line[..digits]);
+            block.push('\\');
+            block.push_str(&line[digits..]);
+        } else {
+            block.push_str(line);
+        }
+    }
+    if !block.is_empty() {
+        out.push(block);
+    }
+    out
 }
 
 pub fn status_word(s: ThreadStatus) -> &'static str {
@@ -253,6 +295,26 @@ pub fn status_word(s: ThreadStatus) -> &'static str {
         ThreadStatus::Working => "Working",
         ThreadStatus::NeedsYou => "Needs you",
     }
+}
+
+/// One line for a tool call: a path shows as its file name, a command as its first 60
+/// characters. The approval card keeps the full text; this row is only a trace.
+pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
+    let first = summary.lines().next().unwrap_or("");
+    let is_path = !first.contains(' ') && first.contains(['/', '\\']);
+    let short: String = if is_path {
+        first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()
+    } else if first.chars().count() > 60 {
+        first.chars().take(60).chain(['…']).collect()
+    } else {
+        first.to_owned()
+    };
+    let state = match ok {
+        None => " …",
+        Some(true) => "",
+        Some(false) => " · failed",
+    };
+    format!("{name}  {short}{state}")
 }
 
 /// Mic samples at `rate` Hz to the 16 kHz 16-bit mono the server's speech model takes
@@ -460,6 +522,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn replies_split_into_paragraph_rows() {
+        let text = "One\nstill one\n\n```\na\n\nb\n```\n\n2. two\n";
+        assert_eq!(
+            blocks(text),
+            ["One\nstill one", "```\na\n\nb\n```", "2\\. two"]
+        );
+        assert!(blocks("  \n").is_empty());
+    }
+
+    #[test]
+    fn tool_lines_are_short() {
+        assert_eq!(
+            tool_line("Write", "C:\\a\\b\\notes.txt", Some(true)),
+            "Write  notes.txt"
+        );
+        assert_eq!(
+            tool_line("Read", "/a/b.rs", Some(false)),
+            "Read  b.rs · failed"
+        );
+        assert_eq!(
+            tool_line("Bash", "ls -la /tmp\nmore", None),
+            "Bash  ls -la /tmp …"
+        );
+        let long = tool_line("Bash", &"x".repeat(80), Some(true));
+        assert_eq!(long.chars().count(), "Bash  ".len() + 61);
     }
 
     #[test]

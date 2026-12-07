@@ -16,7 +16,7 @@ use makepad_widgets::{
 };
 
 use crate::{
-    model::{Conn, ListRow, Row, State, status_word, to_pcm16k},
+    model::{Conn, ListRow, Row, State, status_word, to_pcm16k, tool_line},
     net::{Net, NetMsg},
 };
 
@@ -96,7 +96,7 @@ live_design! {
                     sdf.line_to(c.x, c.y + 9.5);
                     sdf.stroke(self.ink, 1.6);
                 } else if self.icon < 2.5 {
-                    sdf.box(c.x - 6.0, c.y - 6.0, 12.0, 12.0, 2.5);
+                    sdf.rect(c.x - 5.5, c.y - 5.5, 11.0, 11.0);
                     sdf.fill(self.ink);
                 } else {
                     sdf.move_to(c.x + 3.0, c.y - 7.0);
@@ -109,6 +109,43 @@ live_design! {
         }
     }
 
+    // A text button: a flat rounded pill. `Primary` is the one action a screen wants.
+    Pill = <Button> {
+        height: 34
+        padding: { left: 14, right: 14 }
+        draw_text: {
+            color: (TEXT), color_hover: (TEXT), color_down: (TEXT), color_focus: (TEXT)
+            text_style: { font_size: 10 }
+        }
+        draw_bg: {
+            instance fill: #45475a
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0);
+                sdf.fill(mix(self.fill, #fff, self.down * 0.2));
+                return sdf.result;
+            }
+        }
+    }
+    Primary = <Pill> {
+        draw_text: { color: (BASE), color_hover: (BASE), color_down: (BASE), color_focus: (BASE) }
+        draw_bg: { fill: (BLUE) }
+    }
+    // A text field without Makepad's bevel; it sits on a card.
+    Field = <TextInput> {
+        width: Fill
+        draw_bg: {
+            fn pixel(self) -> vec4 {
+                return vec4(0.0, 0.0, 0.0, 0.0);
+            }
+        }
+        draw_text: {
+            color: (TEXT), color_hover: (TEXT), color_focus: (TEXT)
+            color_empty: (SUBTEXT), color_empty_hover: (SUBTEXT), color_empty_focus: (SUBTEXT)
+            text_style: { font_size: 11 }
+        }
+    }
+
     ThreadList = {{ThreadList}} {
         width: Fill, height: Fill
         list = <PortalList> {
@@ -118,7 +155,7 @@ live_design! {
                 padding: { left: 16, right: 12, top: 18, bottom: 6 }
                 align: { y: 0.5 }
                 name = <Small> { text: "" }
-                new_thread = <Button> { text: "New" }
+                new_thread = <Pill> { height: 28, padding: { left: 12, right: 12 }, text: "New" }
             }
             ThreadRow = <View> {
                 width: Fill, height: Fit
@@ -165,8 +202,8 @@ live_design! {
                     summary = <Small> { text: "" }
                     <View> {
                         width: Fill, height: Fit, spacing: 10
-                        allow = <Button> { text: "Allow" }
-                        deny = <Button> { text: "Deny" }
+                        allow = <Primary> { text: "Allow" }
+                        deny = <Pill> { text: "Deny" }
                     }
                 }
             }
@@ -190,8 +227,11 @@ live_design! {
                     <Small> {
                         text: "On the machine that runs your agents:\n\n  bunshn-server pair\n\nPaste the bunshn://pair link it prints, with HOST replaced by that machine's name or IP. The server must listen beyond loopback (--addr 0.0.0.0:7878)."
                     }
-                    pair_input = <TextInput> { width: Fill, empty_text: "bunshn://pair?addr=..." }
-                    pair_button = <Button> { text: "Connect" }
+                    <Card> {
+                        padding: { left: 6, right: 6, top: 4, bottom: 4 }
+                        pair_input = <Field> { empty_text: "bunshn://pair?addr=..." }
+                    }
+                    pair_button = <Primary> { width: Fill, height: 44, text: "Connect" }
                     pair_error = <Body> { text: "", draw_text: { color: (RED) } }
                 }
 
@@ -202,7 +242,7 @@ live_design! {
                     <Header> {
                         <Heading> { text: "Bunshn" }
                         list_conn = <Small> { text: "Connecting" }
-                        unpair = <Button> { text: "Unpair" }
+                        unpair = <Pill> { text: "Unpair" }
                     }
                     thread_list = <ThreadList> {}
                 }
@@ -213,12 +253,8 @@ live_design! {
                     flow: Down
                     <Header> {
                         back = <IconBtn> { draw_bg: { icon: 3.0, fill: (SURFACE) } }
-                        <View> {
-                            width: Fill, height: Fit
-                            flow: Down, spacing: 2
-                            chat_title = <Body> { text: "" }
-                            chat_status = <Small> { text: "" }
-                        }
+                        chat_title = <Body> { text: "" }
+                        chat_status = <Small> { width: Fit, margin: { right: 4 }, text: "" }
                     }
                     timeline = <Timeline> {}
                     chat_error = <Body> {
@@ -236,21 +272,10 @@ live_design! {
                             spacing: 6
                             align: { y: 1.0 }
                             draw_bg: { color: (SURFACE), border_radius: 13.0 }
-                            composer = <TextInput> {
-                                width: Fill
+                            composer = <Field> {
                                 margin: { bottom: 4 }
                                 empty_text: "Message"
                                 is_multiline: true
-                                draw_bg: {
-                                    fn pixel(self) -> vec4 {
-                                        return vec4(0.0, 0.0, 0.0, 0.0);
-                                    }
-                                }
-                                draw_text: {
-                                    color: (TEXT), color_hover: (TEXT), color_focus: (TEXT)
-                                    color_empty: (SUBTEXT), color_empty_hover: (SUBTEXT), color_empty_focus: (SUBTEXT)
-                                    text_style: { font_size: 11 }
-                                }
                             }
                             mic = <IconBtn> { draw_bg: { icon: 1.0 } }
                             send = <IconBtn> { draw_bg: { fill: (BLUE), ink: (BASE) } }
@@ -270,6 +295,14 @@ enum Mic {
     Idle,
     Recording,
     Busy,
+}
+
+/// "Needs you" in peach, anything else in blue.
+fn status_color(status: ThreadStatus) -> Vec4 {
+    match status {
+        ThreadStatus::NeedsYou => vec4(0.980, 0.702, 0.529, 1.0),
+        _ => vec4(0.537, 0.706, 0.980, 1.0),
+    }
 }
 
 /// Draws `State::list`.
@@ -303,10 +336,7 @@ impl Widget for ThreadList {
                         item.label(ids!(title)).set_text(cx, &t.title);
                         let status = item.label(ids!(status));
                         status.set_text(cx, status_word(t.status));
-                        let color = match t.status {
-                            ThreadStatus::NeedsYou => vec4(0.980, 0.702, 0.529, 1.0), // peach
-                            _ => vec4(0.537, 0.706, 0.980, 1.0),                      // blue
-                        };
+                        let color = status_color(t.status);
                         status.apply_over(cx, live! { draw_text: { color: (color) } });
                         item
                     }
@@ -341,7 +371,13 @@ impl Widget for Timeline {
             let Some(state) = scope.data.get::<State>() else {
                 continue;
             };
-            list.set_item_range(cx, 0, state.row_count());
+            // The list only snaps to its end when the row count changes, so a last row that
+            // grows (streaming text) would run off the bottom. Changing the count and back
+            // makes it snap again; it does nothing once the user has scrolled away.
+            let live = state.live_rows();
+            let count = state.rows.len() + live.len();
+            list.set_item_range(cx, 0, count + 1);
+            list.set_item_range(cx, 0, count);
             while let Some(id) = list.next_visible_item(cx) {
                 let item = match state.rows.get(id) {
                     Some(Row::User(text)) => {
@@ -362,14 +398,9 @@ impl Widget for Timeline {
                     Some(Row::Tool {
                         name, summary, ok, ..
                     }) => {
-                        let mark = match ok {
-                            None => "...",
-                            Some(true) => "ok",
-                            Some(false) => "failed",
-                        };
                         let item = list.item(cx, id, live_id!(ToolRow));
                         item.label(ids!(text))
-                            .set_text(cx, &format!("{name}  {summary}  ({mark})"));
+                            .set_text(cx, &tool_line(name, summary, *ok));
                         item
                     }
                     Some(Row::Approval { tool, summary, .. }) => {
@@ -379,13 +410,13 @@ impl Widget for Timeline {
                         item.label(ids!(summary)).set_text(cx, summary);
                         item
                     }
-                    None => match &state.live {
-                        Some((_, text)) if id == state.rows.len() => {
+                    None => match live.get(id - state.rows.len()) {
+                        Some(text) => {
                             let item = list.item(cx, id, live_id!(AssistantRow));
                             item.markdown(ids!(text)).set_text(cx, text);
                             item
                         }
-                        _ => continue,
+                        None => continue,
                     },
                 };
                 item.draw_all(cx, &mut Scope::empty());
@@ -501,7 +532,10 @@ impl App {
             let working = t.status != ThreadStatus::Idle;
             let title = t.title.clone();
             self.ui.label(ids!(chat_title)).set_text(cx, &title);
-            self.ui.label(ids!(chat_status)).set_text(cx, &status);
+            let color = status_color(t.status);
+            let chat_status = self.ui.label(ids!(chat_status));
+            chat_status.set_text(cx, &status);
+            chat_status.apply_over(cx, live! { draw_text: { color: (color) } });
             self.ui.button(ids!(stop)).set_visible(cx, working);
             self.ui.button(ids!(send)).set_visible(cx, !working);
         }
