@@ -61,6 +61,54 @@ live_design! {
         draw_bg: { color: (SURFACE), border_radius: 8.0 }
     }
 
+    // A round button whose icon is drawn in the shader: 0 send arrow, 1 mic, 2 stop square, 3 back.
+    IconBtn = <Button> {
+        width: 40, height: 40
+        margin: 0, padding: 0
+        text: ""
+        draw_bg: {
+            instance icon: 0.0
+            instance fill: #45475a
+            instance ink: #cdd6f4
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let c = self.rect_size * 0.5;
+                sdf.circle(c.x, c.y, min(c.x, c.y) - 1.0);
+                sdf.fill(mix(self.fill, #fff, self.down * 0.25));
+                if self.icon < 0.5 {
+                    sdf.move_to(c.x, c.y + 7.0);
+                    sdf.line_to(c.x, c.y - 7.0);
+                    sdf.move_to(c.x - 6.0, c.y - 1.0);
+                    sdf.line_to(c.x, c.y - 7.0);
+                    sdf.line_to(c.x + 6.0, c.y - 1.0);
+                    sdf.stroke(self.ink, 2.0);
+                } else if self.icon < 1.5 {
+                    sdf.box(c.x - 3.5, c.y - 10.0, 7.0, 12.0, 3.5);
+                    sdf.fill(self.ink);
+                    sdf.move_to(c.x - 6.5, c.y - 2.0);
+                    sdf.line_to(c.x - 6.5, c.y);
+                    sdf.line_to(c.x - 4.5, c.y + 4.0);
+                    sdf.line_to(c.x, c.y + 5.5);
+                    sdf.line_to(c.x + 4.5, c.y + 4.0);
+                    sdf.line_to(c.x + 6.5, c.y);
+                    sdf.line_to(c.x + 6.5, c.y - 2.0);
+                    sdf.move_to(c.x, c.y + 5.5);
+                    sdf.line_to(c.x, c.y + 9.5);
+                    sdf.stroke(self.ink, 1.6);
+                } else if self.icon < 2.5 {
+                    sdf.box(c.x - 6.0, c.y - 6.0, 12.0, 12.0, 2.5);
+                    sdf.fill(self.ink);
+                } else {
+                    sdf.move_to(c.x + 3.0, c.y - 7.0);
+                    sdf.line_to(c.x - 4.0, c.y);
+                    sdf.line_to(c.x + 3.0, c.y + 7.0);
+                    sdf.stroke(self.ink, 2.0);
+                }
+                return sdf.result;
+            }
+        }
+    }
+
     ThreadList = {{ThreadList}} {
         width: Fill, height: Fill
         list = <PortalList> {
@@ -164,7 +212,7 @@ live_design! {
                     width: Fill, height: Fill
                     flow: Down
                     <Header> {
-                        back = <Button> { text: "Back" }
+                        back = <IconBtn> { draw_bg: { icon: 3.0, fill: (SURFACE) } }
                         <View> {
                             width: Fill, height: Fit
                             flow: Down, spacing: 2
@@ -180,14 +228,34 @@ live_design! {
                     }
                     <View> {
                         width: Fill, height: Fit
-                        padding: 10, spacing: 8
-                        align: { y: 1.0 }
-                        show_bg: true
-                        draw_bg: { color: (MANTLE) }
-                        composer = <TextInput> { width: Fill, empty_text: "Message", is_multiline: true }
-                        mic = <Button> { text: "Mic" }
-                        send = <Button> { text: "Send" }
-                        stop = <Button> { visible: false, text: "Stop" }
+                        padding: { left: 10, right: 10, top: 6, bottom: 10 }
+                        // One rounded card: the text grows upwards, the buttons stay at the bottom.
+                        <RoundedView> {
+                            width: Fill, height: Fit
+                            padding: { left: 12, right: 6, top: 6, bottom: 6 }
+                            spacing: 6
+                            align: { y: 1.0 }
+                            draw_bg: { color: (SURFACE), border_radius: 13.0 }
+                            composer = <TextInput> {
+                                width: Fill
+                                margin: { bottom: 4 }
+                                empty_text: "Message"
+                                is_multiline: true
+                                draw_bg: {
+                                    fn pixel(self) -> vec4 {
+                                        return vec4(0.0, 0.0, 0.0, 0.0);
+                                    }
+                                }
+                                draw_text: {
+                                    color: (TEXT), color_hover: (TEXT), color_focus: (TEXT)
+                                    color_empty: (SUBTEXT), color_empty_hover: (SUBTEXT), color_empty_focus: (SUBTEXT)
+                                    text_style: { font_size: 11 }
+                                }
+                            }
+                            mic = <IconBtn> { draw_bg: { icon: 1.0 } }
+                            send = <IconBtn> { draw_bg: { fill: (BLUE), ink: (BASE) } }
+                            stop = <IconBtn> { visible: false, draw_bg: { icon: 2.0, fill: (RED), ink: (BASE) } }
+                        }
                     }
                 }
             }
@@ -196,6 +264,13 @@ live_design! {
 }
 
 app_main!(App);
+
+/// How the mic button looks.
+enum Mic {
+    Idle,
+    Recording,
+    Busy,
+}
 
 /// Draws `State::list`.
 #[derive(Live, LiveHook, Widget)]
@@ -525,7 +600,7 @@ impl App {
                         self.open_thread(cx, t.id.clone());
                     }
                     (Pending::Transcribe, result) => {
-                        self.ui.button(ids!(mic)).set_text(cx, "Mic");
+                        self.mic_look(cx, Mic::Idle);
                         match result {
                             Ok(Response::Text(text)) => {
                                 let input = self.ui.text_input(ids!(composer));
@@ -554,6 +629,23 @@ impl App {
     }
 
     /// Mic button: start recording, or stop and send the clip to the server for its text.
+    fn mic_look(&mut self, cx: &mut Cx, look: Mic) {
+        // (icon, fill, ink): the Mocha surface1/text, red/base and surface0/overlay0.
+        let (icon, fill, ink) = match look {
+            Mic::Idle => (1.0, 0x45475a, 0xcdd6f4),
+            Mic::Recording => (2.0, 0xf38ba8, 0x1e1e2e),
+            // Transcribing: dimmed until the text arrives.
+            Mic::Busy => (1.0, 0x313244, 0x6c7086),
+        };
+        let rgb = |c: u32| {
+            let ch = |s: u32| ((c >> s) & 0xff) as f32 / 255.0;
+            vec4(ch(16), ch(8), ch(0), 1.0)
+        };
+        let (fill, ink) = (rgb(fill), rgb(ink));
+        let over = live! { draw_bg: { icon: (icon), fill: (fill), ink: (ink) } };
+        self.ui.button(ids!(mic)).apply_over(cx, over);
+    }
+
     fn toggle_mic(&mut self, cx: &mut Cx) {
         let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         if !rec.on {
@@ -569,10 +661,10 @@ impl App {
         cx.use_audio_inputs(&[]);
         // Under a quarter of a second is a slip of the thumb, not speech.
         if pcm.len() < 4_000 {
-            self.ui.button(ids!(mic)).set_text(cx, "Mic");
+            self.mic_look(cx, Mic::Idle);
             return;
         }
-        self.ui.button(ids!(mic)).set_text(cx, "...");
+        self.mic_look(cx, Mic::Busy);
         self.request(Request::Transcribe { pcm }, Pending::Transcribe);
     }
 
@@ -597,7 +689,7 @@ impl App {
             rec.samples.clear();
         }
         cx.use_audio_inputs(&self.mic_inputs);
-        self.ui.button(ids!(mic)).set_text(cx, "Stop mic");
+        self.mic_look(cx, Mic::Recording);
         self.ui.redraw(cx);
     }
 }
