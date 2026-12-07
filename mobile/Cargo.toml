@@ -1,0 +1,19 @@
+[package]
+name = "bunshn-mobile"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Bunshn phone companion"
+publish = false
+
+[dependencies]
+anyhow = "1"
+# Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
+# protocol gains something the app needs.
+bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "e3906cc84c2882cfaf8a089bbf26e47526096fac", features = ["smol"] }
+bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "e3906cc84c2882cfaf8a089bbf26e47526096fac" }
+# Makepad 1.0 widgets with Android keyboard (IME) support: the last commit before the 2.0
+# rewrite broke them.
+makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "071e385f4fd656e9ab9f32aa6f2352ddbb2178a3" }
+serde_json = "1"
+smol = "2"

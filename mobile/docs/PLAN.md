@@ -24,6 +24,12 @@ In: pair with a server, list projects and threads, read the timeline, send promp
 
 Out: diffs, files, terminal, git actions, notifications, iOS, QR scanning.
 
+## Status
+
+MVP built. Checked on Windows and on an Android emulator (x86_64, locally patched Makepad) against a real server: pairing, live thread list, timeline, send, approvals, on-screen keyboard; transcription checked on the server. Not yet run on a real phone.
+
+Left: A0 desktop setting to listen beyond loopback, A1 CI and probe/Trust screen, A3 collapsible tool rows, A5 (light theme, signed APK on Releases), optional polish of dictated text.
+
 ## Steps
 
 | # | Step | Done when |

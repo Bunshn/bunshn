@@ -1,0 +1,745 @@
+//! The whole UI: pairing, the thread list and one thread's chat. State lives in
+//! `model::State`; this file draws it and turns taps into requests.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use bunshn_protocol::{
+    ApprovalDecision, MAX_TRANSCRIBE_SAMPLES, Pairing, Request, Response, ThreadId, ThreadStatus,
+};
+use makepad_widgets::{
+    permission::{Permission, PermissionStatus},
+    *,
+};
+
+use crate::{
+    model::{Conn, ListRow, Row, State, status_word, to_pcm16k},
+    net::{Net, NetMsg},
+};
+
+live_design! {
+    use link::theme::*;
+    use link::shaders::*;
+    use link::widgets::*;
+
+    // Catppuccin Mocha, as in the desktop app (source of truth: the Bunshn brand repo).
+    BASE = #1e1e2e
+    MANTLE = #181825
+    SURFACE = #313244
+    TEXT = #cdd6f4
+    SUBTEXT = #a6adc8
+    BLUE = #89b4fa
+    RED = #f38ba8
+    GREEN = #a6e3a1
+    PEACH = #fab387
+
+    Body = <Label> {
+        width: Fill
+        draw_text: { color: (TEXT), wrap: Word, text_style: { font_size: 11 } }
+    }
+    Small = <Body> {
+        draw_text: { color: (SUBTEXT), text_style: { font_size: 9 } }
+    }
+    Heading = <Label> {
+        draw_text: { color: (TEXT), text_style: <THEME_FONT_BOLD> { font_size: 13 } }
+    }
+    Header = <View> {
+        width: Fill, height: Fit
+        padding: { left: 12, right: 12, top: 10, bottom: 10 }
+        spacing: 10
+        align: { y: 0.5 }
+        show_bg: true
+        draw_bg: { color: (MANTLE) }
+    }
+    Card = <RoundedView> {
+        width: Fill, height: Fit
+        flow: Down, spacing: 6
+        padding: 12
+        draw_bg: { color: (SURFACE), border_radius: 8.0 }
+    }
+
+    ThreadList = {{ThreadList}} {
+        width: Fill, height: Fill
+        list = <PortalList> {
+            width: Fill, height: Fill
+            ProjectRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 16, right: 12, top: 18, bottom: 6 }
+                align: { y: 0.5 }
+                name = <Small> { text: "" }
+                new_thread = <Button> { text: "New" }
+            }
+            ThreadRow = <View> {
+                width: Fill, height: Fit
+                cursor: Hand
+                spacing: 10
+                align: { y: 0.5 }
+                padding: { left: 16, right: 16, top: 13, bottom: 13 }
+                title = <Body> { text: "" }
+                status = <Small> { width: Fit, text: "" }
+            }
+        }
+    }
+
+    Timeline = {{Timeline}} {
+        width: Fill, height: Fill
+        list = <PortalList> {
+            width: Fill, height: Fill
+            auto_tail: true
+            UserRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 48, right: 12, top: 6, bottom: 6 }
+                <Card> { text = <Body> { text: "" } }
+            }
+            AssistantRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 14, right: 14, top: 6, bottom: 6 }
+                text = <Markdown> { width: Fill, height: Fit, body: "" }
+            }
+            NoteRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 14, right: 14, top: 4, bottom: 4 }
+                text = <Small> { text: "" }
+            }
+            ToolRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 14, right: 14, top: 2, bottom: 2 }
+                text = <Small> { text: "" }
+            }
+            ApprovalRow = <View> {
+                width: Fill, height: Fit
+                padding: { left: 12, right: 12, top: 6, bottom: 6 }
+                <Card> {
+                    title = <Body> { text: "", draw_text: { color: (PEACH) } }
+                    summary = <Small> { text: "" }
+                    <View> {
+                        width: Fill, height: Fit, spacing: 10
+                        allow = <Button> { text: "Allow" }
+                        deny = <Button> { text: "Deny" }
+                    }
+                }
+            }
+        }
+    }
+
+    App = {{App}} {
+        ui: <Window> {
+            window: { inner_size: vec2(400, 800), title: "Bunshn" }
+            caption_bar = { caption_label = { label = { text: "Bunshn" } } }
+            pass: { clear_color: (BASE) }
+            body = {
+                flow: Down
+
+                pair_page = <View> {
+                    visible: false
+                    width: Fill, height: Fill
+                    flow: Down, spacing: 12
+                    padding: 20
+                    <Heading> { text: "Pair with a Bunshn server" }
+                    <Small> {
+                        text: "On the machine that runs your agents:\n\n  bunshn-server pair\n\nPaste the bunshn://pair link it prints, with HOST replaced by that machine's name or IP. The server must listen beyond loopback (--addr 0.0.0.0:7878)."
+                    }
+                    pair_input = <TextInput> { width: Fill, empty_text: "bunshn://pair?addr=..." }
+                    pair_button = <Button> { text: "Connect" }
+                    pair_error = <Body> { text: "", draw_text: { color: (RED) } }
+                }
+
+                list_page = <View> {
+                    visible: false
+                    width: Fill, height: Fill
+                    flow: Down
+                    <Header> {
+                        <Heading> { text: "Bunshn" }
+                        list_conn = <Small> { text: "Connecting" }
+                        unpair = <Button> { text: "Unpair" }
+                    }
+                    thread_list = <ThreadList> {}
+                }
+
+                chat_page = <View> {
+                    visible: false
+                    width: Fill, height: Fill
+                    flow: Down
+                    <Header> {
+                        back = <Button> { text: "Back" }
+                        <View> {
+                            width: Fill, height: Fit
+                            flow: Down, spacing: 2
+                            chat_title = <Body> { text: "" }
+                            chat_status = <Small> { text: "" }
+                        }
+                    }
+                    timeline = <Timeline> {}
+                    chat_error = <Body> {
+                        width: Fill
+                        margin: { left: 14, right: 14 }
+                        text: "", draw_text: { color: (RED) }
+                    }
+                    <View> {
+                        width: Fill, height: Fit
+                        padding: 10, spacing: 8
+                        align: { y: 1.0 }
+                        show_bg: true
+                        draw_bg: { color: (MANTLE) }
+                        composer = <TextInput> { width: Fill, empty_text: "Message", is_multiline: true }
+                        mic = <Button> { text: "Mic" }
+                        send = <Button> { text: "Send" }
+                        stop = <Button> { visible: false, text: "Stop" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+app_main!(App);
+
+/// Draws `State::list`.
+#[derive(Live, LiveHook, Widget)]
+pub struct ThreadList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for ThreadList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
+            let list_ref = item.as_portal_list();
+            let Some(mut list) = list_ref.borrow_mut() else {
+                continue;
+            };
+            let Some(state) = scope.data.get::<State>() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, state.list.len());
+            while let Some(id) = list.next_visible_item(cx) {
+                let item = match state.list.get(id) {
+                    Some(ListRow::Project(name)) => {
+                        let item = list.item(cx, id, live_id!(ProjectRow));
+                        item.label(ids!(name)).set_text(cx, &name.to_uppercase());
+                        item
+                    }
+                    Some(ListRow::Thread(i)) => {
+                        let t = &state.threads[*i];
+                        let item = list.item(cx, id, live_id!(ThreadRow));
+                        item.label(ids!(title)).set_text(cx, &t.title);
+                        let status = item.label(ids!(status));
+                        status.set_text(cx, status_word(t.status));
+                        let color = match t.status {
+                            ThreadStatus::NeedsYou => vec4(0.980, 0.702, 0.529, 1.0), // peach
+                            _ => vec4(0.537, 0.706, 0.980, 1.0),                      // blue
+                        };
+                        status.apply_over(cx, live! { draw_text: { color: (color) } });
+                        item
+                    }
+                    // Past the end: drawing nothing is what stops the list asking for more.
+                    None => continue,
+                };
+                item.draw_all(cx, &mut Scope::empty());
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope)
+    }
+}
+
+/// Draws `State::rows` and the streaming bubble after them.
+#[derive(Live, LiveHook, Widget)]
+pub struct Timeline {
+    #[deref]
+    view: View,
+}
+
+impl Widget for Timeline {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        while let Some(item) = self.view.draw_walk(cx, scope, walk).step() {
+            let list_ref = item.as_portal_list();
+            let Some(mut list) = list_ref.borrow_mut() else {
+                continue;
+            };
+            let Some(state) = scope.data.get::<State>() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, state.row_count());
+            while let Some(id) = list.next_visible_item(cx) {
+                let item = match state.rows.get(id) {
+                    Some(Row::User(text)) => {
+                        let item = list.item(cx, id, live_id!(UserRow));
+                        item.label(ids!(text)).set_text(cx, text);
+                        item
+                    }
+                    Some(Row::Assistant(text)) => {
+                        let item = list.item(cx, id, live_id!(AssistantRow));
+                        item.markdown(ids!(text)).set_text(cx, text);
+                        item
+                    }
+                    Some(Row::Note(text)) => {
+                        let item = list.item(cx, id, live_id!(NoteRow));
+                        item.label(ids!(text)).set_text(cx, text);
+                        item
+                    }
+                    Some(Row::Tool {
+                        name, summary, ok, ..
+                    }) => {
+                        let mark = match ok {
+                            None => "...",
+                            Some(true) => "ok",
+                            Some(false) => "failed",
+                        };
+                        let item = list.item(cx, id, live_id!(ToolRow));
+                        item.label(ids!(text))
+                            .set_text(cx, &format!("{name}  {summary}  ({mark})"));
+                        item
+                    }
+                    Some(Row::Approval { tool, summary, .. }) => {
+                        let item = list.item(cx, id, live_id!(ApprovalRow));
+                        item.label(ids!(title))
+                            .set_text(cx, &format!("Allow {tool}?"));
+                        item.label(ids!(summary)).set_text(cx, summary);
+                        item
+                    }
+                    None => match &state.live {
+                        Some((_, text)) if id == state.rows.len() => {
+                            let item = list.item(cx, id, live_id!(AssistantRow));
+                            item.markdown(ids!(text)).set_text(cx, text);
+                            item
+                        }
+                        _ => continue,
+                    },
+                };
+                item.draw_all(cx, &mut Scope::empty());
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Pair,
+    List,
+    Chat,
+}
+
+/// What a request was for, so its answer can be placed.
+enum Pending {
+    Timeline(ThreadId),
+    NewThread,
+    Transcribe,
+    /// Only a failure needs showing.
+    Other,
+}
+
+/// Mic samples gathered by the audio thread.
+#[derive(Default)]
+struct Recording {
+    on: bool,
+    rate: f64,
+    samples: Vec<f32>,
+}
+
+#[derive(Live, LiveHook)]
+pub struct App {
+    #[live]
+    ui: WidgetRef,
+    #[rust]
+    state: State,
+    #[rust]
+    net: Option<Net>,
+    #[rust]
+    pending: HashMap<u64, Pending>,
+    #[rust]
+    recording: Arc<Mutex<Recording>>,
+    #[rust]
+    mic_inputs: Vec<AudioDeviceId>,
+    /// The audio callback is registered (once, on the first recording).
+    #[rust]
+    mic_started: bool,
+}
+
+impl LiveRegister for App {
+    fn live_register(cx: &mut Cx) {
+        makepad_widgets::live_design(cx);
+    }
+}
+
+/// Where the pairing is kept: the app's private folder on a phone, the working folder on a
+/// desktop (development).
+fn pairing_file(cx: &Cx) -> PathBuf {
+    PathBuf::from(cx.get_data_dir().unwrap_or_else(|| ".".into())).join("pairing.json")
+}
+
+/// A pasted pairing: the `bunshn://pair` link, or the contents of a `pairing.json`.
+fn parse_pairing(text: &str) -> Option<Pairing> {
+    bunshn_client::parse_pair_link(text).or_else(|| serde_json::from_str(text.trim()).ok())
+}
+
+impl App {
+    fn show(&mut self, cx: &mut Cx, page: Page) {
+        for (id, p) in [
+            (ids!(pair_page), Page::Pair),
+            (ids!(list_page), Page::List),
+            (ids!(chat_page), Page::Chat),
+        ] {
+            self.ui.view(id).set_visible(cx, p == page);
+        }
+        self.ui.redraw(cx);
+    }
+
+    fn connect(&mut self, cx: &mut Cx, pairing: Pairing) {
+        self.state = State::default();
+        self.net = Some(Net::start(pairing));
+        self.show(cx, Page::List);
+        self.refresh(cx);
+    }
+
+    fn request(&mut self, req: Request, what: Pending) {
+        if let Some(net) = &mut self.net {
+            let id = net.send(req);
+            self.pending.insert(id, what);
+        }
+    }
+
+    /// Copy the parts of the state that live in plain widgets (the lists read it themselves).
+    fn refresh(&mut self, cx: &mut Cx) {
+        let conn = match &self.state.conn {
+            Conn::Connecting => "Connecting".to_owned(),
+            Conn::Online => "Connected".to_owned(),
+            Conn::Offline(why) => format!("Offline: {why}"),
+        };
+        self.ui.label(ids!(list_conn)).set_text(cx, &conn);
+        if let Some(t) = self.state.open_thread() {
+            let status = match (&self.state.conn, t.status) {
+                (Conn::Online, s) => status_word(s).to_owned(),
+                _ => conn,
+            };
+            let working = t.status != ThreadStatus::Idle;
+            let title = t.title.clone();
+            self.ui.label(ids!(chat_title)).set_text(cx, &title);
+            self.ui.label(ids!(chat_status)).set_text(cx, &status);
+            self.ui.button(ids!(stop)).set_visible(cx, working);
+            self.ui.button(ids!(send)).set_visible(cx, !working);
+        }
+        self.ui.redraw(cx);
+    }
+
+    fn open_thread(&mut self, cx: &mut Cx, id: ThreadId) {
+        self.state.open = Some(id.clone());
+        self.state.rows.clear();
+        self.state.live = None;
+        self.ui.label(ids!(chat_error)).set_text(cx, "");
+        self.request(
+            Request::GetTimeline {
+                thread_id: id.clone(),
+            },
+            Pending::Timeline(id),
+        );
+        self.show(cx, Page::Chat);
+        self.refresh(cx);
+    }
+
+    fn close_thread(&mut self, cx: &mut Cx) {
+        self.state.open = None;
+        self.show(cx, Page::List);
+    }
+
+    fn send_prompt(&mut self, cx: &mut Cx) {
+        let input = self.ui.text_input(ids!(composer));
+        let text = input.text().trim().to_owned();
+        let Some(thread_id) = self.state.open.clone() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        // A thread made with "New" takes its title from the first prompt, as on the desktop.
+        if self.state.rows.is_empty()
+            && self
+                .state
+                .open_thread()
+                .is_some_and(|t| t.title == NEW_TITLE)
+        {
+            let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+            self.request(
+                Request::RenameThread {
+                    thread_id: thread_id.clone(),
+                    title,
+                },
+                Pending::Other,
+            );
+        }
+        self.request(Request::SendPrompt { thread_id, text }, Pending::Other);
+        input.set_text(cx, "");
+        self.ui
+            .portal_list(ids!(timeline.list))
+            .set_tail_range(true);
+    }
+
+    fn net_msg(&mut self, cx: &mut Cx, msg: &NetMsg) {
+        match msg {
+            NetMsg::Online(snapshot) => {
+                self.state.conn = Conn::Online;
+                if let Some(s) = snapshot {
+                    self.state.apply_snapshot(s.clone());
+                }
+                // Streaming text is not replayed, so read the open thread again.
+                if let Some(id) = self.state.open.clone() {
+                    self.request(
+                        Request::GetTimeline {
+                            thread_id: id.clone(),
+                        },
+                        Pending::Timeline(id),
+                    );
+                }
+            }
+            NetMsg::Offline(why) => {
+                self.state.conn = Conn::Offline(why.clone());
+                self.pending.clear();
+            }
+            NetMsg::Event(e) => self.state.apply_event(e.clone()),
+            NetMsg::Ephemeral(e) => self.state.apply_ephemeral(e.clone()),
+            NetMsg::Response(id, result) => {
+                let what = self.pending.remove(id).unwrap_or(Pending::Other);
+                match (what, result) {
+                    (Pending::Timeline(thread), Ok(Response::Timeline(t)))
+                        if self.state.open.as_ref() == Some(&thread) =>
+                    {
+                        self.state.set_timeline(t.clone());
+                        self.ui
+                            .portal_list(ids!(timeline.list))
+                            .set_tail_range(true);
+                    }
+                    (Pending::NewThread, Ok(Response::Thread(t))) => {
+                        self.state
+                            .apply_event(bunshn_protocol::Event::ThreadCreated(t.clone()));
+                        self.open_thread(cx, t.id.clone());
+                    }
+                    (Pending::Transcribe, result) => {
+                        self.ui.button(ids!(mic)).set_text(cx, "Mic");
+                        match result {
+                            Ok(Response::Text(text)) => {
+                                let input = self.ui.text_input(ids!(composer));
+                                let before = input.text();
+                                let gap = if before.is_empty() || before.ends_with(' ') {
+                                    ""
+                                } else {
+                                    " "
+                                };
+                                input.set_text(cx, &format!("{before}{gap}{text}"));
+                            }
+                            Ok(_) => {}
+                            Err(e) => self.error(cx, &e.message),
+                        }
+                    }
+                    (_, Err(e)) => self.error(cx, &e.message),
+                    _ => {}
+                }
+            }
+        }
+        self.refresh(cx);
+    }
+
+    fn error(&mut self, cx: &mut Cx, message: &str) {
+        self.ui.label(ids!(chat_error)).set_text(cx, message);
+    }
+
+    /// Mic button: start recording, or stop and send the clip to the server for its text.
+    fn toggle_mic(&mut self, cx: &mut Cx) {
+        let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        if !rec.on {
+            drop(rec);
+            // The answer (`PermissionResult`) starts the recording.
+            cx.request_permission(Permission::AudioInput);
+            return;
+        }
+        rec.on = false;
+        let pcm = to_pcm16k(&rec.samples, rec.rate);
+        rec.samples = Vec::new();
+        drop(rec);
+        cx.use_audio_inputs(&[]);
+        // Under a quarter of a second is a slip of the thumb, not speech.
+        if pcm.len() < 4_000 {
+            self.ui.button(ids!(mic)).set_text(cx, "Mic");
+            return;
+        }
+        self.ui.button(ids!(mic)).set_text(cx, "...");
+        self.request(Request::Transcribe { pcm }, Pending::Transcribe);
+    }
+
+    fn start_recording(&mut self, cx: &mut Cx) {
+        if !self.mic_started {
+            self.mic_started = true;
+            let recording = self.recording.clone();
+            cx.audio_input(0, move |info, buffer| {
+                let mut rec = recording.lock().unwrap_or_else(|e| e.into_inner());
+                // Stop gathering at the server's limit; the user still has to press stop.
+                let full = rec.samples.len() as f64
+                    >= info.sample_rate / 16_000. * MAX_TRANSCRIBE_SAMPLES as f64;
+                if rec.on && !full && buffer.channel_count() > 0 {
+                    rec.rate = info.sample_rate;
+                    rec.samples.extend_from_slice(buffer.channel(0));
+                }
+            });
+        }
+        {
+            let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+            rec.on = true;
+            rec.samples.clear();
+        }
+        cx.use_audio_inputs(&self.mic_inputs);
+        self.ui.button(ids!(mic)).set_text(cx, "Stop mic");
+        self.ui.redraw(cx);
+    }
+}
+
+const NEW_TITLE: &str = "New thread";
+
+impl MatchEvent for App {
+    fn handle_startup(&mut self, cx: &mut Cx) {
+        let saved = std::fs::read_to_string(pairing_file(cx))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Pairing>(&s).ok());
+        match saved {
+            Some(p) => self.connect(cx, p),
+            None => self.show(cx, Page::Pair),
+        }
+    }
+
+    fn handle_audio_devices(&mut self, cx: &mut Cx, devices: &AudioDevicesEvent) {
+        self.mic_inputs = devices.default_input();
+        // The device list can arrive after the first press of the mic button.
+        if self.recording.lock().unwrap_or_else(|e| e.into_inner()).on {
+            cx.use_audio_inputs(&self.mic_inputs);
+        }
+    }
+
+    fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        for action in actions {
+            if let Some(msg) = action.downcast_ref::<NetMsg>() {
+                self.net_msg(cx, msg);
+            }
+        }
+
+        if self.ui.button(ids!(pair_button)).clicked(actions) {
+            let text = self.ui.text_input(ids!(pair_input)).text();
+            match parse_pairing(&text) {
+                Some(p) => {
+                    let saved = serde_json::to_string(&p)
+                        .map_err(std::io::Error::other)
+                        .and_then(|s| std::fs::write(pairing_file(cx), s));
+                    let note = match saved {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("Could not save the pairing: {e}"),
+                    };
+                    self.ui.label(ids!(pair_error)).set_text(cx, &note);
+                    self.connect(cx, p);
+                }
+                None => self
+                    .ui
+                    .label(ids!(pair_error))
+                    .set_text(cx, "That is not a bunshn://pair link."),
+            }
+        }
+        if self.ui.button(ids!(unpair)).clicked(actions) {
+            let _ = std::fs::remove_file(pairing_file(cx));
+            self.net = None;
+            self.pending.clear();
+            self.show(cx, Page::Pair);
+        }
+
+        let list = self.ui.portal_list(ids!(thread_list.list));
+        for (id, item) in list.items_with_actions(actions) {
+            match self.state.list.get(id) {
+                Some(ListRow::Thread(i))
+                    if item
+                        .as_view()
+                        .finger_up(actions)
+                        .is_some_and(|f| f.was_tap()) =>
+                {
+                    let thread = self.state.threads[*i].id.clone();
+                    self.open_thread(cx, thread);
+                }
+                Some(ListRow::Project(_)) if item.button(ids!(new_thread)).clicked(actions) => {
+                    // The next row is this project's newest thread: start the new one like it.
+                    if let Some(ListRow::Thread(i)) = self.state.list.get(id + 1) {
+                        let like = &self.state.threads[*i];
+                        let req = Request::CreateThread {
+                            project_id: like.project_id.clone(),
+                            title: NEW_TITLE.to_owned(),
+                            provider: like.provider,
+                            model: like.model.clone(),
+                            permission_mode: like.permission_mode,
+                        };
+                        self.request(req, Pending::NewThread);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.ui.button(ids!(back)).clicked(actions) {
+            self.close_thread(cx);
+        }
+        if self.ui.button(ids!(send)).clicked(actions) {
+            self.send_prompt(cx);
+        }
+        if self.ui.button(ids!(stop)).clicked(actions)
+            && let Some(thread_id) = self.state.open.clone()
+        {
+            self.request(Request::Interrupt { thread_id }, Pending::Other);
+        }
+        if self.ui.button(ids!(mic)).clicked(actions) {
+            self.toggle_mic(cx);
+        }
+
+        let timeline = self.ui.portal_list(ids!(timeline.list));
+        for (id, item) in timeline.items_with_actions(actions) {
+            let Some(Row::Approval { id: approval, .. }) = self.state.rows.get(id) else {
+                continue;
+            };
+            let decision = if item.button(ids!(allow)).clicked(actions) {
+                ApprovalDecision::AllowOnce
+            } else if item.button(ids!(deny)).clicked(actions) {
+                ApprovalDecision::Deny
+            } else {
+                continue;
+            };
+            let req = Request::AnswerApproval {
+                approval_id: approval.clone(),
+                decision,
+                message: None,
+            };
+            self.request(req, Pending::Other);
+        }
+    }
+}
+
+impl AppMain for App {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        // Back (Android's button or gesture) leaves the chat before it leaves the app.
+        if self.state.open.is_some() && event.back_pressed() {
+            self.close_thread(cx);
+        }
+        if let Event::PermissionResult(r) = event
+            && r.permission == Permission::AudioInput
+        {
+            match r.status {
+                PermissionStatus::Granted => self.start_recording(cx),
+                _ => self.error(cx, "Bunshn needs the microphone permission to dictate."),
+            }
+        }
+        self.match_event(cx, event);
+        self.ui
+            .handle_event(cx, event, &mut Scope::with_data(&mut self.state));
+    }
+}

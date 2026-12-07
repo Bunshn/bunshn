@@ -4,3 +4,4 @@
 *.keystore
 *.jks
 local.properties
+/pairing.json

@@ -1,0 +1,474 @@
+//! What the app shows, built from the server's snapshot, timeline and events. No UI or network
+//! code here, so it is tested on its own.
+
+use bunshn_protocol::{
+    ApprovalId, EphemeralEvent, Event, Project, Role, Snapshot, Thread, ThreadId, ThreadStatus,
+    Timeline,
+};
+
+/// One line of the thread list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListRow {
+    Project(String),
+    /// Index into `State::threads`.
+    Thread(usize),
+}
+
+/// One item of the open thread's timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    User(String),
+    Assistant(String),
+    /// A server note or a failed turn.
+    Note(String),
+    Tool {
+        call_id: String,
+        name: String,
+        summary: String,
+        /// `None` while running.
+        ok: Option<bool>,
+    },
+    Approval {
+        id: ApprovalId,
+        tool: String,
+        summary: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Conn {
+    #[default]
+    Connecting,
+    Online,
+    Offline(String),
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub conn: Conn,
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub list: Vec<ListRow>,
+    pub open: Option<ThreadId>,
+    pub rows: Vec<Row>,
+    /// Assistant text still streaming: provider message id and the text so far.
+    pub live: Option<(String, String)>,
+}
+
+impl State {
+    pub fn thread(&self, id: &ThreadId) -> Option<&Thread> {
+        self.threads.iter().find(|t| &t.id == id)
+    }
+
+    pub fn open_thread(&self) -> Option<&Thread> {
+        self.thread(self.open.as_ref()?)
+    }
+
+    /// Timeline items plus the streaming bubble, if any.
+    pub fn row_count(&self) -> usize {
+        self.rows.len() + usize::from(self.live.is_some())
+    }
+
+    pub fn apply_snapshot(&mut self, s: Snapshot) {
+        self.projects = s.projects;
+        self.threads = s.threads;
+        self.rebuild_list();
+    }
+
+    /// Projects, the one with the latest activity first, each followed by its threads, newest
+    /// first. Archived threads and projects without threads are left out.
+    fn rebuild_list(&mut self) {
+        let mut groups: Vec<(&str, Vec<usize>)> = self
+            .projects
+            .iter()
+            .map(|p| (p.name.as_str(), p.id.0.as_str()))
+            .chain([("Orchestrator", bunshn_protocol::ORCHESTRATOR_PROJECT)])
+            .map(|(name, id)| {
+                let mut ts: Vec<usize> = (0..self.threads.len())
+                    .filter(|&i| self.threads[i].project_id.0 == id && !self.threads[i].archived)
+                    .collect();
+                ts.sort_by_key(|&i| std::cmp::Reverse(self.threads[i].updated_at));
+                (name, ts)
+            })
+            .filter(|(_, ts)| !ts.is_empty())
+            .collect();
+        groups.sort_by_key(|(_, ts)| std::cmp::Reverse(self.threads[ts[0]].updated_at));
+        self.list = groups
+            .into_iter()
+            .flat_map(|(name, ts)| {
+                std::iter::once(ListRow::Project(name.to_owned()))
+                    .chain(ts.into_iter().map(ListRow::Thread))
+            })
+            .collect();
+    }
+
+    /// Messages in order, each followed by the tool calls made after it, then the approvals
+    /// still waiting.
+    pub fn set_timeline(&mut self, t: Timeline) {
+        self.live = None;
+        self.rows.clear();
+        let tools = |rows: &mut Vec<Row>, after: i64| {
+            for c in t.tool_calls.iter().filter(|c| c.after_message_id == after) {
+                rows.push(Row::Tool {
+                    call_id: c.call_id.clone(),
+                    name: c.name.clone(),
+                    summary: c.input_summary.clone(),
+                    ok: c.ok,
+                });
+            }
+        };
+        tools(&mut self.rows, 0);
+        for m in &t.messages {
+            self.rows.push(message(m.role, m.text.clone()));
+            tools(&mut self.rows, m.id);
+        }
+        for a in &t.approvals {
+            self.rows.push(Row::Approval {
+                id: a.approval_id.clone(),
+                tool: a.tool_name.clone(),
+                summary: a.input_summary.clone(),
+            });
+        }
+    }
+
+    /// Apply a logged event. Thread and project changes always apply; timeline changes only
+    /// for the open thread.
+    pub fn apply_event(&mut self, e: Event) {
+        match e {
+            Event::ProjectAdded(p) => {
+                self.projects.push(p);
+                self.rebuild_list();
+            }
+            Event::ThreadCreated(t) | Event::ThreadUpdated(t) => {
+                match self.threads.iter_mut().find(|x| x.id == t.id) {
+                    Some(x) => *x = t,
+                    None => self.threads.push(t),
+                }
+                self.rebuild_list();
+            }
+            Event::MessageAppended {
+                thread_id,
+                role,
+                text,
+                message_id,
+            } if self.is_open(&thread_id) => {
+                if self.live.as_ref().map(|(id, _)| id) == message_id.as_ref() {
+                    self.live = None;
+                }
+                self.rows.push(message(role, text));
+            }
+            Event::ToolCallStarted {
+                thread_id,
+                call_id,
+                name,
+                input_summary,
+                ..
+            } if self.is_open(&thread_id) => self.rows.push(Row::Tool {
+                call_id,
+                name,
+                summary: input_summary,
+                ok: None,
+            }),
+            Event::ToolCallFinished {
+                thread_id,
+                call_id,
+                ok,
+                ..
+            } if self.is_open(&thread_id) => {
+                for r in self.rows.iter_mut().rev() {
+                    if let Row::Tool {
+                        call_id: id,
+                        ok: state,
+                        ..
+                    } = r
+                        && *id == call_id
+                    {
+                        *state = Some(ok);
+                        break;
+                    }
+                }
+            }
+            Event::ApprovalRequested {
+                thread_id,
+                approval_id,
+                tool_name,
+                input_summary,
+                ..
+            } if self.is_open(&thread_id) => self.rows.push(Row::Approval {
+                id: approval_id,
+                tool: tool_name,
+                summary: input_summary,
+            }),
+            Event::ApprovalResolved {
+                thread_id,
+                approval_id,
+                ..
+            } if self.is_open(&thread_id) => {
+                self.rows
+                    .retain(|r| !matches!(r, Row::Approval { id, .. } if *id == approval_id));
+            }
+            Event::TurnCompleted {
+                thread_id, error, ..
+            } if self.is_open(&thread_id) => {
+                self.live = None;
+                if let Some(e) = error {
+                    self.rows.push(Row::Note(e));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn apply_ephemeral(&mut self, e: EphemeralEvent) {
+        if let EphemeralEvent::TextDelta {
+            thread_id,
+            message_id,
+            text,
+        } = e
+            && self.is_open(&thread_id)
+        {
+            match &mut self.live {
+                Some((id, so_far)) if *id == message_id => so_far.push_str(&text),
+                _ => self.live = Some((message_id, text)),
+            }
+        }
+    }
+
+    fn is_open(&self, id: &ThreadId) -> bool {
+        self.open.as_ref() == Some(id)
+    }
+}
+
+fn message(role: Role, text: String) -> Row {
+    match role {
+        Role::User => Row::User(text),
+        Role::Assistant => Row::Assistant(text),
+        Role::System => Row::Note(text),
+    }
+}
+
+pub fn status_word(s: ThreadStatus) -> &'static str {
+    match s {
+        ThreadStatus::Idle => "",
+        ThreadStatus::Working => "Working",
+        ThreadStatus::NeedsYou => "Needs you",
+    }
+}
+
+/// Mic samples at `rate` Hz to the 16 kHz 16-bit mono the server's speech model takes
+/// (linear interpolation; speech does not need better).
+pub fn to_pcm16k(samples: &[f32], rate: f64) -> Vec<i16> {
+    if samples.is_empty() || rate <= 0. {
+        return Vec::new();
+    }
+    let step = rate / 16_000.;
+    let n = (samples.len() as f64 / step) as usize;
+    (0..n)
+        .map(|i| {
+            let pos = i as f64 * step;
+            let a = samples[pos as usize];
+            let b = *samples.get(pos as usize + 1).unwrap_or(&a);
+            let v = a + (b - a) * pos.fract() as f32;
+            (v.clamp(-1., 1.) * 32767.) as i16
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::{
+        Approval, Message, PermissionMode, ProjectId, Provider, ToolCall, Workspace,
+    };
+
+    fn tid(s: &str) -> ThreadId {
+        ThreadId(s.into())
+    }
+
+    fn thread(id: &str, project: &str, updated_at: i64) -> Thread {
+        Thread {
+            id: tid(id),
+            project_id: ProjectId(project.into()),
+            title: id.into(),
+            created_at: 0,
+            updated_at,
+            status: ThreadStatus::Idle,
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            parent_id: None,
+            origin: None,
+            workspace: Workspace::Main,
+            branch: None,
+            pr: None,
+            agent: None,
+            agent_access: None,
+            auto_continue: false,
+            archived: false,
+            settled_at: None,
+            effort: None,
+        }
+    }
+
+    fn project(id: &str, name: &str) -> Project {
+        Project {
+            id: ProjectId(id.into()),
+            path: format!("/{name}"),
+            name: name.into(),
+            default_thread_id: tid("d"),
+        }
+    }
+
+    fn msg(id: i64, role: Role, text: &str) -> Message {
+        Message {
+            id,
+            thread_id: tid("t"),
+            role,
+            text: text.into(),
+            created_at: 0,
+            message_id: None,
+        }
+    }
+
+    #[test]
+    fn list_puts_the_busiest_project_and_newest_threads_first_without_archived() {
+        let mut s = State::default();
+        let mut gone = thread("gone", "p1", 9);
+        gone.archived = true;
+        s.apply_snapshot(Snapshot {
+            projects: vec![
+                project("p2", "zeta"),
+                project("p1", "Alpha"),
+                project("p3", "empty"),
+            ],
+            threads: vec![
+                thread("old", "p1", 1),
+                thread("new", "p1", 2),
+                gone,
+                thread("z", "p2", 3),
+            ],
+            automations: vec![],
+        });
+        let names: Vec<String> = s
+            .list
+            .iter()
+            .map(|r| match r {
+                ListRow::Project(n) => format!("[{n}]"),
+                ListRow::Thread(i) => s.threads[*i].title.clone(),
+            })
+            .collect();
+        assert_eq!(names, ["[zeta]", "z", "[Alpha]", "new", "old"]);
+    }
+
+    #[test]
+    fn timeline_orders_tools_after_their_message_and_events_extend_it() {
+        let mut s = State {
+            open: Some(tid("t")),
+            ..Default::default()
+        };
+        let call = |id: &str, after| ToolCall {
+            thread_id: tid("t"),
+            call_id: id.into(),
+            name: "Bash".into(),
+            input_summary: id.into(),
+            input_json: String::new(),
+            ok: Some(true),
+            output_excerpt: None,
+            after_message_id: after,
+            started_at: 0,
+            finished_at: None,
+        };
+        s.set_timeline(Timeline {
+            messages: vec![msg(1, Role::User, "hi"), msg(2, Role::Assistant, "done")],
+            tool_calls: vec![call("b", 1), call("a", 0)],
+            approvals: vec![Approval {
+                approval_id: ApprovalId("ap".into()),
+                thread_id: tid("t"),
+                call_id: None,
+                tool_name: "Write".into(),
+                input_summary: "f.txt".into(),
+                input_json: String::new(),
+            }],
+            plan: None,
+            plan_after_message_id: None,
+        });
+        let kinds: Vec<&str> = s
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::User(_) => "user",
+                Row::Assistant(_) => "assistant",
+                Row::Note(_) => "note",
+                Row::Tool { summary, .. } => summary,
+                Row::Approval { .. } => "approval",
+            })
+            .collect();
+        assert_eq!(kinds, ["a", "user", "b", "assistant", "approval"]);
+
+        // Another thread's events leave the open timeline alone.
+        s.apply_event(Event::MessageAppended {
+            thread_id: tid("other"),
+            role: Role::User,
+            text: "x".into(),
+            message_id: None,
+        });
+        assert_eq!(s.rows.len(), 5);
+
+        s.apply_event(Event::ApprovalResolved {
+            approval_id: ApprovalId("ap".into()),
+            decision: bunshn_protocol::ApprovalDecision::AllowOnce,
+            thread_id: tid("t"),
+        });
+        assert_eq!(s.rows.len(), 4);
+
+        // Streaming text shows as one extra row until its message lands.
+        for part in ["Hel", "lo"] {
+            s.apply_ephemeral(EphemeralEvent::TextDelta {
+                thread_id: tid("t"),
+                message_id: "m1".into(),
+                text: part.into(),
+            });
+        }
+        assert_eq!(s.live.as_ref().unwrap().1, "Hello");
+        assert_eq!(s.row_count(), 5);
+        s.apply_event(Event::MessageAppended {
+            thread_id: tid("t"),
+            role: Role::Assistant,
+            text: "Hello".into(),
+            message_id: Some("m1".into()),
+        });
+        assert_eq!(s.live, None);
+        assert_eq!(s.rows.last(), Some(&Row::Assistant("Hello".into())));
+
+        s.apply_event(Event::ToolCallStarted {
+            thread_id: tid("t"),
+            call_id: "c".into(),
+            name: "Bash".into(),
+            input_summary: "ls".into(),
+            input_json: String::new(),
+        });
+        s.apply_event(Event::ToolCallFinished {
+            thread_id: tid("t"),
+            call_id: "c".into(),
+            ok: false,
+            output_excerpt: String::new(),
+        });
+        assert!(matches!(
+            s.rows.last(),
+            Some(Row::Tool {
+                ok: Some(false),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn resamples_to_16k() {
+        let one_second = vec![0.5f32; 48_000];
+        let pcm = to_pcm16k(&one_second, 48_000.);
+        assert_eq!(pcm.len(), 16_000);
+        assert!(pcm.iter().all(|s| *s == 16_383));
+        assert_eq!(to_pcm16k(&[2.0, -2.0], 16_000.), [32767, -32767]);
+        assert!(to_pcm16k(&[], 48_000.).is_empty());
+    }
+}
