@@ -814,7 +814,15 @@ pub enum Request {
         approval_id: ApprovalId,
         answers: Vec<Vec<String>>,
     },
+    /// Speech to text on the server's machine (for clients too small to run the model): mono
+    /// 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES`. Responds `Text`.
+    Transcribe {
+        pcm: Vec<i16>,
+    },
 }
+
+/// Longest `Request::Transcribe` clip: 5 minutes at 16 kHz.
+pub const MAX_TRANSCRIBE_SAMPLES: usize = 5 * 60 * 16_000;
 
 /// What one thread did over a period (`Response::Overview`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -951,7 +959,8 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
-            | Request::AnswerQuestion { .. } => None,
+            | Request::AnswerQuestion { .. }
+            | Request::Transcribe { .. } => None,
         }
     }
 }
