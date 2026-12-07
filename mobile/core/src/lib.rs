@@ -16,8 +16,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
-    ThreadId, ThreadStatus,
+    ApprovalDecision, ApprovalId, Effort, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
+    Request, Response, ThreadId, ThreadStatus,
 };
 use model::{Conn, Diagram, ListRow, Row, State};
 use net::{Net, NetMsg};
@@ -121,6 +121,43 @@ pub enum Picture {
     Pending,
     Ready { png: Vec<u8> },
     Failed { why: String },
+}
+
+/// What happens to dictated text before it reaches the composer.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum Polish {
+    /// The transcript as heard.
+    Verbatim,
+    Clean,
+    /// Restructured into an instruction for an agent.
+    Prompt,
+    Concise,
+    /// The user's own instruction.
+    Custom,
+}
+
+impl Polish {
+    /// The rewrite instruction; `None` keeps the transcript as is.
+    // The desktop's wording (`bunshn-desktop` `settings.rs`): keep the two the same.
+    fn instruction(self, custom: &str) -> Option<String> {
+        Some(match self {
+            Polish::Verbatim => return None,
+            Polish::Clean => "Clean up this dictated text: remove filler words, false starts \
+                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
+                Keep the speaker's wording, language and meaning; add nothing."
+                .to_owned(),
+            Polish::Prompt => "Turn this dictated request into a clear instruction for a \
+                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
+                technical terms, and use short paragraphs or a list where it helps. Do not invent \
+                requirements or answer the request."
+                .to_owned(),
+            Polish::Concise => "Rewrite this dictated text to be concise and direct, \
+                keeping all of its meaning and the speaker's language."
+                .to_owned(),
+            Polish::Custom if custom.trim().is_empty() => return None,
+            Polish::Custom => custom.trim().to_owned(),
+        })
+    }
 }
 
 /// Speech: mono 16-bit little-endian samples.
@@ -565,8 +602,14 @@ impl Core {
         model::speakable(&lock(&self.inner).state.rows)
     }
 
-    /// Speech to text on the server. `pcm`: mono 16 kHz 16-bit little-endian samples.
-    pub async fn transcribe(&self, pcm: Vec<u8>) -> Result<String, CoreError> {
+    /// Speech to text on the server, then the rewrite `polish` asks for (one tool-less call
+    /// to the open thread's harness). `pcm`: mono 16 kHz 16-bit little-endian samples.
+    pub async fn transcribe(
+        &self,
+        pcm: Vec<u8>,
+        polish: Polish,
+        custom: String,
+    ) -> Result<String, CoreError> {
         let pcm = pcm
             .as_chunks::<2>()
             .0
@@ -574,10 +617,32 @@ impl Core {
             .map(|b| i16::from_le_bytes(*b))
             .take(bunshn_protocol::MAX_TRANSCRIBE_SAMPLES)
             .collect();
-        match self.ask(Request::Transcribe { pcm }).await? {
-            Response::Text(text) => Ok(text),
-            _ => Err(failed("Unexpected answer")),
-        }
+        let Response::Text(text) = self.ask(Request::Transcribe { pcm }).await? else {
+            return Err(failed("Unexpected answer"));
+        };
+        let Some(instruction) = polish
+            .instruction(&custom)
+            .filter(|_| !text.trim().is_empty())
+        else {
+            return Ok(text);
+        };
+        let provider = lock(&self.inner)
+            .state
+            .open_thread()
+            .map_or(Provider::ClaudeCode, |t| t.provider);
+        let req = Request::PolishText {
+            provider,
+            model: None,
+            // The user is waiting to send.
+            effort: Some(Effort::Low),
+            instruction,
+            text: text.clone(),
+        };
+        // A failed rewrite keeps the transcript as heard.
+        Ok(match self.ask(req).await {
+            Ok(Response::Text(tidy)) if !tidy.trim().is_empty() => tidy,
+            _ => text,
+        })
     }
 
     /// Text to speech on the server.

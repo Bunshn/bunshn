@@ -75,8 +75,14 @@ class Prefs(context: Context) {
     /** A chat opens with the mic, not the text box. */
     var voiceFirst by Saved("voiceFirst", true)
 
+    /** How dictated text is rewritten: "verbatim", "clean", "prompt", "concise" or "custom". */
+    var polish by Saved("polish", "clean")
+
+    /** The instruction of the "custom" rewrite. */
+    var polishCustom by Saved("polishCustom", "")
+
     /** Send what was dictated without showing it first. */
-    var sendDictation by Saved("sendDictation", false)
+    var sendDictation by Saved("sendDictation", true)
 
     /** The mic to record with when it is there: "auto", "phone", "wired" or "bluetooth". */
     var mic by Saved("mic", "auto")

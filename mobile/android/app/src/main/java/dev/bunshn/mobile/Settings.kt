@@ -18,6 +18,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -93,9 +95,42 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
             Toggle("Start with the mic", "Chats open with the mic; the text box is one tap away", prefs.voiceFirst) {
                 prefs.voiceFirst = it
             }
-            Toggle("Send dictation at once", "Without showing the text first", prefs.sendDictation) {
+            Toggle("Send dictation at once", "Off shows the text for a check first", prefs.sendDictation) {
                 prefs.sendDictation = it
             }
+
+            Label("Tidy dictation")
+            listOf(
+                Triple("verbatim", "Off", "The transcript as heard"),
+                Triple("clean", "Clean up", "Drop fillers and false starts, fix punctuation"),
+                Triple("prompt", "Agent prompt", "Restructure into a clear instruction for an agent"),
+                Triple("concise", "Concise", "Shorten while keeping the meaning"),
+                Triple("custom", "Custom", "Rewrite with your own instruction"),
+            ).forEach { (mode, name, hint) ->
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.RadioButton) { prefs.polish = mode },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(prefs.polish == mode, null, Modifier.padding(end = 12.dp))
+                    Column {
+                        Text(name)
+                        Text(
+                            hint, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+            if (prefs.polish == "custom") {
+                OutlinedTextField(
+                    prefs.polishCustom, { prefs.polishCustom = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Instruction") }, minLines = 2,
+                )
+            }
+            Text(
+                "A rewrite is one quick call to the thread's harness on your computer.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+            )
 
             Choice(
                 "Microphone", listOf("auto" to "Auto", "phone" to "Phone", "wired" to "Wired", "bluetooth" to "Bluetooth"),

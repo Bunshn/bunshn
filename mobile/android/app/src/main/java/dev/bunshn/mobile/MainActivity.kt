@@ -86,6 +86,7 @@ import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.ListItem
 import uniffi.bunshn_mobile_core.Picture
+import uniffi.bunshn_mobile_core.Polish
 import uniffi.bunshn_mobile_core.Status
 
 class MainActivity : ComponentActivity() {
@@ -284,6 +285,8 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     val speakOn = prefs.readAloud
     // The mic is live: speech would be heard as dictation.
     var listening by remember { mutableStateOf(false) }
+    // Dictation is on its way to text.
+    var busy by remember { mutableStateOf(false) }
     BackHandler {
         core.leave()
         app.changed()
@@ -341,7 +344,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         },
         bottomBar = {
             Composer(
-                prefs, draft, { draft = it }, chat.status != Status.IDLE,
+                prefs, draft, { draft = it }, chat.status != Status.IDLE, busy,
                 error.ifEmpty { chat.error },
                 onListening = { listening = it },
                 onSend = {
@@ -353,7 +356,15 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 onClip = { pcm ->
                     scope.launch {
                         try {
-                            val text = core.transcribe(pcm)
+                            busy = true
+                            val mode = when (prefs.polish) {
+                                "verbatim" -> Polish.VERBATIM
+                                "prompt" -> Polish.PROMPT
+                                "concise" -> Polish.CONCISE
+                                "custom" -> Polish.CUSTOM
+                                else -> Polish.CLEAN
+                            }
+                            val text = core.transcribe(pcm, mode, prefs.polishCustom)
                             error = ""
                             if (prefs.sendDictation && draft.isBlank()) {
                                 core.send(text)
@@ -364,6 +375,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                         } catch (e: uniffi.bunshn_mobile_core.CoreException.Failed) {
                             error = e.why
                         }
+                        busy = false
                     }
                 },
             )
@@ -450,6 +462,7 @@ private fun Composer(
     draft: String,
     onDraft: (String) -> Unit,
     working: Boolean,
+    busy: Boolean,
     error: String,
     onListening: (Boolean) -> Unit,
     onSend: () -> Unit,
@@ -501,7 +514,7 @@ private fun Composer(
         if (typing) {
             OutlinedTextField(
                 draft, onDraft, Modifier.fillMaxWidth(),
-                placeholder = { Text(if (recording) "Listening… tap the mic to finish" else "Message") },
+                placeholder = { Text(if (recording) "Listening… tap the mic to finish" else if (busy) "Writing it down…" else "Message") },
                 minLines = 3, maxLines = 10, shape = MaterialTheme.shapes.extraLarge,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -536,7 +549,7 @@ private fun Composer(
                 if (working) stop() else Spacer(Modifier.size(48.dp))
             }
             Text(
-                if (recording) "Listening… tap to finish" else "Tap to speak",
+                if (recording) "Listening… tap to finish" else if (busy) "Writing it down…" else "Tap to speak",
                 Modifier.fillMaxWidth(), color = muted, textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.bodySmall,
             )
