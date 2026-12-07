@@ -10,8 +10,8 @@ publish = false
 anyhow = "1"
 # Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
 # protocol gains something the app needs.
-bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "e3906cc84c2882cfaf8a089bbf26e47526096fac", features = ["smol"] }
-bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "e3906cc84c2882cfaf8a089bbf26e47526096fac" }
+bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "80f9d2805fc87646f8cde6c11dbafdc8418481da", features = ["smol"] }
+bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "80f9d2805fc87646f8cde6c11dbafdc8418481da" }
 # Makepad 1.0 widgets with Android keyboard (IME) support: the last commit before the 2.0
 # rewrite broke them.
 makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "071e385f4fd656e9ab9f32aa6f2352ddbb2178a3" }

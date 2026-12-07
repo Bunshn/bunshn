@@ -2,7 +2,7 @@
 //! `model::State`; this file draws it and turns taps into requests.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -61,7 +61,7 @@ live_design! {
         draw_bg: { color: (SURFACE), border_radius: 8.0 }
     }
 
-    // A round button whose icon is drawn in the shader: 0 send arrow, 1 mic, 2 stop square, 3 back.
+    // A round button whose icon is drawn in the shader: 0 send arrow, 1 mic, 2 stop square, 3 back, 4 loudspeaker.
     IconBtn = <Button> {
         width: 40, height: 40
         margin: 0, padding: 0
@@ -98,6 +98,20 @@ live_design! {
                 } else if self.icon < 2.5 {
                     sdf.rect(c.x - 5.5, c.y - 5.5, 11.0, 11.0);
                     sdf.fill(self.ink);
+                } else if self.icon > 3.5 {
+                    // A loudspeaker with one sound wave.
+                    sdf.move_to(c.x - 8.0, c.y - 3.0);
+                    sdf.line_to(c.x - 4.0, c.y - 3.0);
+                    sdf.line_to(c.x + 1.0, c.y - 7.5);
+                    sdf.line_to(c.x + 1.0, c.y + 7.5);
+                    sdf.line_to(c.x - 4.0, c.y + 3.0);
+                    sdf.line_to(c.x - 8.0, c.y + 3.0);
+                    sdf.close_path();
+                    sdf.fill(self.ink);
+                    sdf.move_to(c.x + 4.5, c.y - 5.0);
+                    sdf.line_to(c.x + 7.0, c.y);
+                    sdf.line_to(c.x + 4.5, c.y + 5.0);
+                    sdf.stroke(self.ink, 1.6);
                 } else {
                     sdf.move_to(c.x + 3.0, c.y - 7.0);
                     sdf.line_to(c.x - 4.0, c.y);
@@ -277,6 +291,7 @@ live_design! {
                         back = <IconBtn> { draw_bg: { icon: 3.0, fill: (SURFACE) } }
                         chat_title = <Body> { text: "" }
                         chat_status = <Small> { width: Fit, margin: { right: 4 }, text: "" }
+                        speak = <IconBtn> { draw_bg: { icon: 4.0, fill: (SURFACE), ink: (SUBTEXT) } }
                     }
                     timeline = <Timeline> {}
                     chat_error = <Body> {
@@ -505,9 +520,22 @@ enum Pending {
     Timeline(ThreadId),
     NewThread,
     Transcribe,
+    /// Speech for the reply being read, with the read-aloud run it belongs to.
+    Speak(u64),
     /// Only a failure needs showing.
     Other,
 }
+
+/// Speech waiting to be played: 24 kHz mono from the server, read by the audio thread.
+#[derive(Default)]
+struct Playback {
+    samples: VecDeque<f32>,
+    /// Position between two samples, for resampling to the device's rate.
+    frac: f64,
+}
+
+/// The server voice. shortcut: one fixed voice, add a setting when there is a settings page.
+const VOICE: &str = "bf_emma";
 
 /// Mic samples gathered by the audio thread.
 #[derive(Default)]
@@ -534,6 +562,22 @@ pub struct App {
     /// The audio callback is registered (once, on the first recording).
     #[rust]
     mic_started: bool,
+    /// Read finished replies aloud (the loudspeaker button).
+    #[rust]
+    speak_on: bool,
+    /// Paragraphs still to fetch as speech, in order; one request is out at a time.
+    #[rust]
+    speech: VecDeque<String>,
+    /// Counts read-aloud runs, so speech that arrives after a stop is dropped.
+    #[rust]
+    speech_run: u64,
+    #[rust]
+    playback: Arc<Mutex<Playback>>,
+    #[rust]
+    speaker_outputs: Vec<AudioDeviceId>,
+    /// The playback callback is registered (once, on the first speech).
+    #[rust]
+    speaker_started: bool,
 }
 
 impl LiveRegister for App {
@@ -681,7 +725,17 @@ impl App {
                 self.state.conn = Conn::Offline(why.clone());
                 self.pending.clear();
             }
-            NetMsg::Event(e) => self.state.apply_event(e.clone()),
+            NetMsg::Event(e) => {
+                self.state.apply_event(e.clone());
+                if let bunshn_protocol::Event::TurnCompleted { thread_id, .. } = e
+                    && self.speak_on
+                    && self.state.open.as_ref() == Some(thread_id)
+                {
+                    self.stop_speech(cx);
+                    self.speech = crate::model::speakable(&self.state.rows).into();
+                    self.next_speech();
+                }
+            }
             NetMsg::Ephemeral(e) => self.state.apply_ephemeral(e.clone()),
             NetMsg::Response(id, result) => {
                 let what = self.pending.remove(id).unwrap_or(Pending::Other);
@@ -699,6 +753,17 @@ impl App {
                             .apply_event(bunshn_protocol::Event::ThreadCreated(t.clone()));
                         self.open_thread(cx, t.id.clone());
                     }
+                    (Pending::Speak(run), Ok(Response::Audio { pcm, .. }))
+                        if run == self.speech_run =>
+                    {
+                        self.play(cx, pcm);
+                        self.next_speech();
+                    }
+                    (Pending::Speak(run), Err(e)) if run == self.speech_run => {
+                        self.speech.clear();
+                        self.error(cx, &e.message);
+                    }
+                    (Pending::Speak(_), _) => {}
                     (Pending::Transcribe, result) => {
                         self.mic_look(cx, Mic::Idle);
                         match result {
@@ -768,7 +833,79 @@ impl App {
         self.ui.button(ids!(mic)).apply_over(cx, over);
     }
 
+    /// Ask the server for the next paragraph's speech.
+    fn next_speech(&mut self) {
+        if let Some(text) = self.speech.pop_front() {
+            let voice = VOICE.to_owned();
+            self.request(
+                Request::Speak { text, voice },
+                Pending::Speak(self.speech_run),
+            );
+        }
+    }
+
+    /// Queue speech for the audio thread, opening the output on first use.
+    fn play(&mut self, cx: &mut Cx, pcm: &[i16]) {
+        if !self.speaker_started {
+            self.speaker_started = true;
+            let playback = self.playback.clone();
+            cx.audio_output(0, move |info, buffer| {
+                let mut p = playback.lock().unwrap_or_else(|e| e.into_inner());
+                // Server samples per device sample; linear interpolation between them.
+                let step = 24_000. / info.sample_rate;
+                for i in 0..buffer.frame_count() {
+                    let a = p.samples.front().copied().unwrap_or(0.);
+                    let b = p.samples.get(1).copied().unwrap_or(a);
+                    let v = a + (b - a) * p.frac as f32;
+                    for c in 0..buffer.channel_count() {
+                        buffer.channel_mut(c)[i] = v;
+                    }
+                    p.frac += step;
+                    while p.frac >= 1. {
+                        p.frac -= 1.;
+                        p.samples.pop_front();
+                    }
+                }
+            });
+        }
+        cx.use_audio_outputs(&self.speaker_outputs);
+        let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+        p.samples.extend(pcm.iter().map(|s| f32::from(*s) / 32768.));
+    }
+
+    /// Stop reading: drop what is queued, playing, or still on its way.
+    fn stop_speech(&mut self, _cx: &mut Cx) {
+        self.speech.clear();
+        self.speech_run += 1;
+        let mut p = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+        p.samples.clear();
+    }
+
+    fn toggle_speak(&mut self, cx: &mut Cx) {
+        self.speak_on = !self.speak_on;
+        if !self.speak_on {
+            self.stop_speech(cx);
+        }
+        let (fill, ink) = if self.speak_on {
+            (
+                vec4(0.537, 0.706, 0.980, 1.0),
+                vec4(0.118, 0.118, 0.180, 1.0),
+            )
+        } else {
+            (
+                vec4(0.192, 0.196, 0.267, 1.0),
+                vec4(0.651, 0.678, 0.784, 1.0),
+            )
+        };
+        self.ui
+            .button(ids!(speak))
+            .apply_over(cx, live! { draw_bg: { fill: (fill), ink: (ink) } });
+        self.ui.redraw(cx);
+    }
+
     fn toggle_mic(&mut self, cx: &mut Cx) {
+        // Do not record the app's own voice.
+        self.stop_speech(cx);
         let mut rec = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         if !rec.on {
             drop(rec);
@@ -831,6 +968,10 @@ impl MatchEvent for App {
 
     fn handle_audio_devices(&mut self, cx: &mut Cx, devices: &AudioDevicesEvent) {
         self.mic_inputs = devices.default_input();
+        self.speaker_outputs = devices.default_output();
+        if self.speaker_started {
+            cx.use_audio_outputs(&self.speaker_outputs);
+        }
         // The device list can arrive after the first press of the mic button.
         if self.recording.lock().unwrap_or_else(|e| e.into_inner()).on {
             cx.use_audio_inputs(&self.mic_inputs);
@@ -908,7 +1049,11 @@ impl MatchEvent for App {
             }
         }
 
+        if self.ui.button(ids!(speak)).clicked(actions) {
+            self.toggle_speak(cx);
+        }
         if self.ui.button(ids!(back)).clicked(actions) {
+            self.stop_speech(cx);
             self.close_thread(cx);
         }
         if self.ui.button(ids!(send)).clicked(actions) {

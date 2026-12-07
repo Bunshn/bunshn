@@ -11,6 +11,7 @@ Status: MVP for Android. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
 - Timeline: messages, streaming text, markdown, tool rows.
 - Send, Stop, Allow or Deny approvals, New thread.
 - Mic: the phone records, the server transcribes (`Request::Transcribe`).
+- Read aloud: the speaker button in a chat reads each finished reply (the server speaks with Kokoro, `Request::Speak`; the phone only plays the audio).
 
 ## Pair
 

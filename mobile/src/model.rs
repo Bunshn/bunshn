@@ -2,8 +2,8 @@
 //! code here, so it is tested on its own.
 
 use bunshn_protocol::{
-    ApprovalId, EphemeralEvent, Event, Project, Role, Snapshot, Thread, ThreadId, ThreadStatus,
-    Timeline,
+    ApprovalId, EphemeralEvent, Event, MAX_SPEAK_CHARS, Project, Role, Snapshot, Thread, ThreadId,
+    ThreadStatus, Timeline,
 };
 
 /// One line of the thread list.
@@ -391,6 +391,53 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// What to read aloud for the last turn: its reply paragraphs as plain text, one entry per
+/// request to the server. Code blocks and diagrams are named, not read.
+pub fn speakable(rows: &[Row]) -> Vec<String> {
+    let turn = rows
+        .iter()
+        .rposition(|r| matches!(r, Row::User(_)))
+        .map_or(rows, |i| &rows[i + 1..]);
+    let mut out = Vec::new();
+    for row in turn {
+        let text = match row {
+            Row::Diagram { .. } => "There is a diagram here.".to_owned(),
+            Row::Assistant(t) if t.starts_with("```") => "There is a code block here.".to_owned(),
+            Row::Assistant(t) => plain(t),
+            _ => continue,
+        };
+        // Two skipped blocks in a row say so once.
+        if !text.trim().is_empty() && out.last() != Some(&text) {
+            out.push(text.chars().take(MAX_SPEAK_CHARS).collect());
+        }
+    }
+    out
+}
+
+/// Markdown without its marks: emphasis, code ticks, heading and quote prefixes, bullets,
+/// and links (the label stays, the address goes).
+fn plain(markdown: &str) -> String {
+    let mut out = String::new();
+    for line in markdown.lines() {
+        let line = line.trim_start().trim_start_matches(['#', '>', ' ']);
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '*' | '`' | '\\' | '[' => {}
+                // "](address)" ends a link.
+                ']' if rest.starts_with('(') => {
+                    rest = rest.find(')').map_or("", |i| &rest[i + 1..]);
+                }
+                _ => out.push(c),
+            }
+        }
+        out.push('\n');
+    }
+    out.trim().to_owned()
+}
+
 /// One line for a tool call: a path shows as its file name, a command as its first 60
 /// characters. The approval card keeps the full text; this row is only a trace.
 pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
@@ -635,6 +682,36 @@ mod tests {
         );
         assert_eq!(diagram("```rust\nfn a() {}\n```"), None);
         assert_eq!(diagram("```mermaid\ngraph TD"), None);
+    }
+
+    #[test]
+    fn only_the_last_reply_is_read_and_without_markdown() {
+        let rows = vec![
+            Row::Assistant("old".into()),
+            Row::User("go".into()),
+            Row::Tool {
+                call_id: "c".into(),
+                name: "Bash".into(),
+                summary: "ls".into(),
+                ok: Some(true),
+            },
+            Row::Assistant("## Done\n- **Two** tests in `a.rs`, see [the log](http://x/y).".into()),
+            Row::Assistant("```rust\nfn a() {}\n```".into()),
+            Row::Diagram {
+                kind: DiagramKind::Mermaid,
+                src: "graph TD".into(),
+            },
+            Row::Assistant("1\\. Next".into()),
+        ];
+        assert_eq!(
+            speakable(&rows),
+            [
+                "Done\nTwo tests in a.rs, see the log.",
+                "There is a code block here.",
+                "There is a diagram here.",
+                "1. Next"
+            ]
+        );
     }
 
     #[test]
