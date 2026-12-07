@@ -812,6 +812,8 @@ impl MatchEvent for App {
                 message: None,
             };
             self.request(req, Pending::Other);
+            // The tap stopped the list following its end; follow again to show what comes next.
+            timeline.set_tail_range(true);
         }
     }
 }
