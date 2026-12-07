@@ -598,3 +598,22 @@ impl Core {
 pub fn decode_qr(luma: Vec<u8>, width: u32, height: u32) -> Option<String> {
     scan::decode(&luma, width as usize, height as usize)
 }
+
+/// A palette of the Bunshn brand (github.com/Bunshn/brand) as role to 0xRRGGBB, plus "brand",
+/// the brand orange. `neutral`: the zinc greys, otherwise Catppuccin.
+#[uniffi::export]
+pub fn brand_palette(neutral: bool, dark: bool) -> HashMap<String, u32> {
+    use bunshn_brand::{BRAND, LATTE, MOCHA, NEUTRAL_DARK, NEUTRAL_LIGHT};
+    let roles = match (neutral, dark) {
+        (false, false) => LATTE,
+        (false, true) => MOCHA,
+        (true, false) => NEUTRAL_LIGHT,
+        (true, true) => NEUTRAL_DARK,
+    };
+    let brand = if dark { BRAND.1 } else { BRAND.0 };
+    roles
+        .iter()
+        .map(|(role, colour)| (role.to_string(), *colour))
+        .chain([("brand".to_owned(), brand)])
+        .collect()
+}

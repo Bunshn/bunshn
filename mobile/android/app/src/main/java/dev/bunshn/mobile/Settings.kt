@@ -1,19 +1,14 @@
 package dev.bunshn.mobile
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -38,7 +33,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 
@@ -66,21 +60,16 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
                 "Theme", listOf("system" to "System", "dark" to "Dark", "light" to "Light"),
                 prefs.theme,
             ) { prefs.theme = it }
-            Label("Colour")
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                val dark = prefs.isDark()
-                Accents.forEachIndexed { i, (name, onDark, onLight) ->
-                    val ring = if (i == prefs.accent) MaterialTheme.colorScheme.onSurface
-                    else MaterialTheme.colorScheme.surface
-                    Box(
-                        Modifier.size(40.dp).border(2.dp, ring, CircleShape).padding(5.dp)
-                            .clip(CircleShape).background(if (dark) onDark else onLight)
-                            .clickable(onClickLabel = name, role = Role.RadioButton) { prefs.accent = i }
-                    )
-                }
-            }
             Choice(
-                "Text font", listOf("default" to "System", "inter" to "Inter", "serif" to "Serif", "mono" to "Mono"),
+                "Palette", listOf("catppuccin" to "Catppuccin", "neutral" to "Neutral"),
+                prefs.palette,
+            ) { prefs.palette = it }
+            Choice(
+                "Accent", listOf("palette" to "Blue", "brand" to "Bunshn orange"),
+                prefs.accent,
+            ) { prefs.accent = it }
+            Choice(
+                "Text font", listOf("inter" to "Inter", "default" to "System", "serif" to "Serif", "mono" to "Mono"),
                 prefs.font,
             ) { prefs.font = it }
             Choice(

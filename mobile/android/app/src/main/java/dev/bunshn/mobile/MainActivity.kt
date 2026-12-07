@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Chat
@@ -184,7 +185,7 @@ private fun PairScreen(app: App, version: Int) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (scanning) {
-                Scanner(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(16.dp))) {
+                Scanner(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.extraLarge)) {
                     scanning = false
                     pair(app, it)
                 }
@@ -382,7 +383,11 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 @Composable
 private fun Reply(text: String) {
     val code = MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalCodeFont.current)
-    Markdown(text, typography = markdownTypography(code = code, inlineCode = code))
+    val back = MaterialTheme.colorScheme.surfaceContainerLowest
+    Markdown(
+        text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+        typography = markdownTypography(code = code, inlineCode = code),
+    )
 }
 
 @Composable
@@ -391,7 +396,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
     when (item) {
         is Item.User -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             Surface(
-                Modifier.padding(start = 48.dp), shape = RoundedCornerShape(16.dp),
+                Modifier.padding(start = 48.dp), shape = MaterialTheme.shapes.extraLarge,
                 color = MaterialTheme.colorScheme.surfaceVariant,
             ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
         }
@@ -420,7 +425,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
         )
 
         is Item.Approval -> Surface(
-            shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceVariant,
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Allow ${item.tool}?", fontWeight = FontWeight.SemiBold)
@@ -497,7 +502,7 @@ private fun Composer(
             OutlinedTextField(
                 draft, onDraft, Modifier.fillMaxWidth(),
                 placeholder = { Text(if (recording) "Listening… tap the mic to finish" else "Message") },
-                minLines = 3, maxLines = 10, shape = RoundedCornerShape(20.dp),
+                minLines = 3, maxLines = 10, shape = MaterialTheme.shapes.extraLarge,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton({

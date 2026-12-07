@@ -3,7 +3,9 @@ package dev.bunshn.mobile
 import android.content.Context
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -11,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
@@ -19,6 +22,8 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import uniffi.bunshn_mobile_core.brandPalette
 import kotlin.reflect.KProperty
 
 /** The user's settings: Compose state that is also kept on the phone. */
@@ -49,11 +54,14 @@ class Prefs(context: Context) {
     /** "system", "dark" or "light". */
     var theme by Saved("theme", "system")
 
-    /** Index into `Accents`. */
-    var accent by Saved("accent", 0)
+    /** "catppuccin" or "neutral": the brand's two palettes, as on the desktop. */
+    var palette by Saved("palette", "catppuccin")
 
-    /** Text: "default" (the phone's), "inter", "serif" or "mono". */
-    var font by Saved("font", "default")
+    /** Buttons and highlights: "palette" (its blue) or "brand" (the Bunshn orange). */
+    var accent by Saved("accentColour", "palette")
+
+    /** Text: "inter" (the brand's), "default" (the phone's), "serif" or "mono". */
+    var font by Saved("font", "inter")
 
     /** Code blocks, tool rows and commands: "jetbrains" or "system". */
     var codeFont by Saved("codeFont", "jetbrains")
@@ -77,56 +85,6 @@ class Prefs(context: Context) {
     var showWork by Saved("showWork", true)
 }
 
-/** Name, colour on the dark theme, colour on the light theme (Bunshn orange, then Catppuccin). */
-val Accents = listOf(
-    Triple("Orange", Color(0xFFFF5F3A), Color(0xFFE64A25)),
-    Triple("Blue", Color(0xFF89B4FA), Color(0xFF1E66F5)),
-    Triple("Green", Color(0xFFA6E3A1), Color(0xFF40A02B)),
-    Triple("Mauve", Color(0xFFCBA6F7), Color(0xFF8839EF)),
-    Triple("Pink", Color(0xFFF5C2E7), Color(0xFFEA76CB)),
-    Triple("Teal", Color(0xFF94E2D5), Color(0xFF179299)),
-)
-
-// Catppuccin Mocha and Latte, as on the desktop.
-private fun mocha(accent: Color) = darkColorScheme(
-    primary = accent,
-    onPrimary = Color(0xFF11111B),
-    background = Color(0xFF1E1E2E),
-    onBackground = Color(0xFFCDD6F4),
-    surface = Color(0xFF1E1E2E),
-    onSurface = Color(0xFFCDD6F4),
-    surfaceVariant = Color(0xFF313244),
-    onSurfaceVariant = Color(0xFFA6ADC8),
-    surfaceContainer = Color(0xFF181825),
-    surfaceContainerHigh = Color(0xFF313244),
-    secondaryContainer = Color(0xFF45475A),
-    onSecondaryContainer = Color(0xFFCDD6F4),
-    outline = Color(0xFF45475A),
-    error = Color(0xFFF38BA8),
-    // "Working" and "connected".
-    tertiary = Color(0xFFF9E2AF),
-    secondary = Color(0xFFA6E3A1),
-)
-
-private fun latte(accent: Color) = lightColorScheme(
-    primary = accent,
-    onPrimary = Color(0xFFEFF1F5),
-    background = Color(0xFFEFF1F5),
-    onBackground = Color(0xFF4C4F69),
-    surface = Color(0xFFEFF1F5),
-    onSurface = Color(0xFF4C4F69),
-    surfaceVariant = Color(0xFFDCE0E8),
-    onSurfaceVariant = Color(0xFF6C6F85),
-    surfaceContainer = Color(0xFFE6E9EF),
-    surfaceContainerHigh = Color(0xFFDCE0E8),
-    secondaryContainer = Color(0xFFCCD0DA),
-    onSecondaryContainer = Color(0xFF4C4F69),
-    outline = Color(0xFFBCC0CC),
-    error = Color(0xFFD20F39),
-    tertiary = Color(0xFFDF8E1D),
-    secondary = Color(0xFF40A02B),
-)
-
 @Composable
 fun Prefs.isDark() = when (theme) {
     "dark" -> true
@@ -134,10 +92,40 @@ fun Prefs.isDark() = when (theme) {
     else -> isSystemInDarkTheme()
 }
 
+/** The brand palette picked in the settings, on Material's roles. */
 @Composable
 fun Prefs.colours(): ColorScheme {
-    val (_, dark, light) = Accents[accent.coerceIn(Accents.indices)]
-    return if (isDark()) mocha(dark) else latte(light)
+    val dark = isDark()
+    val neutral = palette == "neutral"
+    val orange = accent == "brand"
+    return remember(dark, neutral, orange) {
+        val roles = brandPalette(neutral, dark)
+        fun c(role: String) = Color(0xFF000000 or roles.getValue(role).toLong())
+        (if (dark) darkColorScheme() else lightColorScheme()).copy(
+            primary = if (orange) c("brand") else c("primary"),
+            // The dark orange is bright: it takes dark text on every palette.
+            onPrimary = if (orange && dark) c("background") else c("primary-fg"),
+            background = c("background"),
+            onBackground = c("foreground"),
+            surface = c("background"),
+            onSurface = c("foreground"),
+            surfaceVariant = c("message-surface"),
+            onSurfaceVariant = c("muted-fg"),
+            surfaceContainerLowest = c("code-bg"),
+            surfaceContainerLow = c("card"),
+            surfaceContainer = c("card"),
+            surfaceContainerHigh = c("accent"),
+            surfaceContainerHighest = c("accent"),
+            secondaryContainer = c("accent"),
+            onSecondaryContainer = c("foreground"),
+            outline = c("input"),
+            outlineVariant = c("border"),
+            error = c("error"),
+            // "Connected" and "working".
+            secondary = c("success"),
+            tertiary = c("warning"),
+        )
+    }
 }
 
 // Bundled, as on the desktop (OFL; licences in assets/licences).
@@ -179,6 +167,11 @@ fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
         LocalDensity provides Density(density.density, density.fontScale * prefs.textScale),
         LocalCodeFont provides if (prefs.codeFont == "system") FontFamily.Monospace else JetBrainsMono,
     ) {
-        MaterialTheme(colorScheme = prefs.colours(), typography = type, content = content)
+        // The brand's radii.
+        val shapes = Shapes(
+            RoundedCornerShape(4.dp), RoundedCornerShape(6.dp), RoundedCornerShape(8.dp),
+            RoundedCornerShape(12.dp), RoundedCornerShape(16.dp),
+        )
+        MaterialTheme(prefs.colours(), shapes, type, content)
     }
 }
