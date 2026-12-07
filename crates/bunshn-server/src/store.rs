@@ -770,6 +770,7 @@ impl Store {
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
+            | Request::Speak { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }

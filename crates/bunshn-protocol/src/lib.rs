@@ -819,11 +819,20 @@ pub enum Request {
     Transcribe {
         pcm: Vec<i16>,
     },
+    /// Text to speech on the server's machine: at most `MAX_SPEAK_CHARS` of plain English,
+    /// in a Kokoro voice ("bf_emma"). Responds `Audio`.
+    Speak {
+        text: String,
+        voice: String,
+    },
 }
 
 /// Longest `Request::Transcribe` clip: 60 seconds at 16 kHz. Attention memory grows with the
 /// square of the clip, so longer ones would need gigabytes.
 pub const MAX_TRANSCRIBE_SAMPLES: usize = 60 * 16_000;
+
+/// Longest `Request::Speak` text. Clients send a reply a few sentences at a time.
+pub const MAX_SPEAK_CHARS: usize = 2_000;
 
 /// What one thread did over a period (`Response::Overview`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -961,7 +970,8 @@ impl Request {
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::AnswerQuestion { .. }
-            | Request::Transcribe { .. } => None,
+            | Request::Transcribe { .. }
+            | Request::Speak { .. } => None,
         }
     }
 }
@@ -1033,6 +1043,11 @@ pub enum Response {
         timeline: Timeline,
         more: bool,
         users_before: u32,
+    },
+    /// Mono 16-bit samples at `rate` Hz.
+    Audio {
+        rate: u32,
+        pcm: Vec<i16>,
     },
 }
 

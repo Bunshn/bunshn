@@ -23,6 +23,7 @@ mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
+mod speak;
 pub mod stdio;
 mod store;
 mod terminal;
@@ -381,6 +382,12 @@ impl Core {
             Request::Transcribe { pcm } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || transcribe::run(&data, &pcm))
+                    .await
+                    .map_err(|e| internal_err(e.into()))?
+            }
+            Request::Speak { text, voice } => {
+                let data = lock(&self.store).data_dir().to_path_buf();
+                tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
                     .await
                     .map_err(|e| internal_err(e.into()))?
             }
@@ -906,6 +913,7 @@ async fn serve_connection(
                         | Request::CodeMap { .. }
                         | Request::PolishText { .. }
                         | Request::Transcribe { .. }
+                        | Request::Speak { .. }
                         | Request::ListModels { .. }
                         | Request::ListAgents { .. }
                         | Request::ListCommands { .. }
