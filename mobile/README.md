@@ -6,7 +6,7 @@ Status: MVP for Android. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
 
 ## What works
 
-- Pair by pasting the `bunshn://pair` link (or the contents of `pairing.json`).
+- Pair by scanning the QR code that `bunshn-server pair` prints, or by pasting the `bunshn://pair` link (or the contents of `pairing.json`).
 - Projects and threads with live status; reconnects by itself and replays missed events.
 - Timeline: messages, streaming text, markdown, tool rows.
 - Send, Stop, Allow or Deny approvals, New thread.

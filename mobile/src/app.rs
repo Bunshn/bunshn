@@ -4,7 +4,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bunshn_protocol::{
@@ -261,13 +264,15 @@ live_design! {
                     padding: 20
                     <Heading> { text: "Pair with a Bunshn server" }
                     <Small> {
-                        text: "On the machine that runs your agents:\n\n  bunshn-server pair\n\nPaste the bunshn://pair link it prints, with HOST replaced by that machine's name or IP. The server must listen beyond loopback (--addr 0.0.0.0:7878)."
+                        text: "On the machine that runs your agents:\n\n  bunshn-server pair\n\nScan the QR code it prints, or paste the bunshn://pair link. The server must listen beyond loopback (--addr 0.0.0.0:7878)."
                     }
+                    scan_button = <Primary> { width: Fill, height: 44, text: "Scan QR code" }
+                    scan_view = <Image> { visible: false, width: Fill, height: Fit, fit: Horizontal }
                     <Card> {
                         padding: { left: 6, right: 6, top: 4, bottom: 4 }
                         pair_input = <Field> { empty_text: "bunshn://pair?addr=..." }
                     }
-                    pair_button = <Primary> { width: Fill, height: 44, text: "Connect" }
+                    pair_button = <Pill> { width: Fill, height: 44, text: "Connect" }
                     pair_error = <Body> { text: "", draw_text: { color: (RED) } }
                 }
 
@@ -330,6 +335,34 @@ app_main!(App);
 /// A render thread's result: the diagram's source and its image.
 #[derive(Debug)]
 struct DiagramDone(String, Diagram);
+
+/// From the camera thread while scanning: a preview picture (BGRA, width, height) or the text
+/// of a QR code.
+#[derive(Debug)]
+enum Scan {
+    Frame(Mutex<Vec<u32>>, usize, usize),
+    Code(String),
+}
+
+/// Ask for the camera. False when the user still has to answer Android's question.
+#[cfg(target_os = "android")]
+fn camera_allowed() -> bool {
+    use makepad_widgets::makepad_platform::os::linux::android::android_jni as jni;
+    // Makepad's own permission type covers only the microphone, so no answer comes back.
+    const CAMERA: &str = "android.permission.CAMERA";
+    unsafe {
+        if jni::to_java_check_permission(CAMERA) == 1 {
+            return true;
+        }
+        jni::to_java_request_permission(CAMERA, 0);
+    }
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+fn camera_allowed() -> bool {
+    true
+}
 
 /// How the mic button looks.
 enum Mic {
@@ -578,6 +611,15 @@ pub struct App {
     /// The playback callback is registered (once, on the first speech).
     #[rust]
     speaker_started: bool,
+    /// The camera is on and frames are being read for a QR code.
+    #[rust]
+    scanning: Arc<AtomicBool>,
+    /// The camera callback is registered (once, on the first scan).
+    #[rust]
+    scan_started: bool,
+    /// The back camera and the frame size to read, once the cameras are known.
+    #[rust]
+    camera: Option<(VideoInputId, VideoFormatId)>,
 }
 
 impl LiveRegister for App {
@@ -598,6 +640,83 @@ fn parse_pairing(text: &str) -> Option<Pairing> {
 }
 
 impl App {
+    /// Use a pasted or scanned pairing: keep it for the next launch and connect.
+    fn pair(&mut self, cx: &mut Cx, text: &str) {
+        let Some(p) = parse_pairing(text) else {
+            let note = "That is not a bunshn://pair link.";
+            self.ui.label(ids!(pair_error)).set_text(cx, note);
+            return;
+        };
+        let saved = serde_json::to_string(&p)
+            .map_err(std::io::Error::other)
+            .and_then(|s| std::fs::write(pairing_file(cx), s));
+        let note = match saved {
+            Ok(()) => String::new(),
+            Err(e) => format!("Could not save the pairing: {e}"),
+        };
+        self.ui.label(ids!(pair_error)).set_text(cx, &note);
+        self.stop_scan(cx);
+        self.connect(cx, p);
+    }
+
+    fn toggle_scan(&mut self, cx: &mut Cx) {
+        if self.scanning.load(Ordering::Relaxed) {
+            return self.stop_scan(cx);
+        }
+        if !camera_allowed() {
+            let note = "Allow the camera, then tap Scan QR code again.";
+            self.ui.label(ids!(pair_error)).set_text(cx, note);
+            return;
+        }
+        self.scanning.store(true, Ordering::Relaxed);
+        self.ui.label(ids!(pair_error)).set_text(cx, "");
+        self.ui
+            .button(ids!(scan_button))
+            .set_text(cx, "Stop scanning");
+        if !self.scan_started {
+            self.scan_started = true;
+            let scanning = self.scanning.clone();
+            let mut frames = 0u32;
+            // Registering asks the platform for its cameras (`handle_video_inputs`).
+            cx.video_input(0, move |frame| {
+                frames += 1;
+                // The camera gives ~30 frames a second; 5 are plenty to aim and to read.
+                if !scanning.load(Ordering::Relaxed) || !frames.is_multiple_of(6) {
+                    return;
+                }
+                let (w, h) = (frame.format.width, frame.format.height);
+                // The first plane of a YUV frame is the brightness, a byte per pixel.
+                // shortcut: rows are taken as `w` bytes long; a camera that pads its rows
+                // would give a slanted picture, upgrade by reading the row stride.
+                let luma: &[u8] = match &frame.data {
+                    VideoBufferRefData::U8(d) => d,
+                    VideoBufferRefData::U32(d) => unsafe {
+                        std::slice::from_raw_parts(d.as_ptr().cast(), d.len() * 4)
+                    },
+                };
+                if let Some(text) = crate::scan::decode(luma, w, h) {
+                    Cx::post_action(Scan::Code(text));
+                } else {
+                    let (px, pw, ph) = crate::scan::preview(luma, w, h);
+                    Cx::post_action(Scan::Frame(Mutex::new(px), pw, ph));
+                }
+            });
+        }
+        if let Some(camera) = self.camera {
+            cx.use_video_input(&[camera]);
+        }
+    }
+
+    fn stop_scan(&mut self, cx: &mut Cx) {
+        if self.scanning.swap(false, Ordering::Relaxed) {
+            cx.use_video_input(&[]);
+        }
+        self.ui
+            .button(ids!(scan_button))
+            .set_text(cx, "Scan QR code");
+        self.ui.image(ids!(scan_view)).set_visible(cx, false);
+    }
+
     fn show(&mut self, cx: &mut Cx, page: Page) {
         for (id, p) in [
             (ids!(pair_page), Page::Pair),
@@ -966,6 +1085,39 @@ impl MatchEvent for App {
         }
     }
 
+    fn handle_video_inputs(&mut self, cx: &mut Cx, devices: &VideoInputsEvent) {
+        // The back camera if the platform names one, at the smallest size a QR code reads
+        // well at.
+        let device = devices
+            .descs
+            .iter()
+            .find(|d| d.name == "Back Camera")
+            .or(devices.descs.first());
+        self.camera = device.and_then(|d| {
+            let formats = d
+                .formats
+                .iter()
+                .filter(|f| f.pixel_format == VideoPixelFormat::YUV420);
+            let big_enough = formats
+                .clone()
+                .filter(|f| f.width >= 640 && f.height >= 480);
+            big_enough
+                .min_by_key(|f| f.width * f.height)
+                .or_else(|| formats.max_by_key(|f| f.width * f.height))
+                .map(|f| (d.input_id, f.format_id))
+        });
+        if self.scanning.load(Ordering::Relaxed) {
+            match self.camera {
+                Some(camera) => cx.use_video_input(&[camera]),
+                None => {
+                    self.stop_scan(cx);
+                    let note = "No camera that Bunshn can read. Paste the link instead.";
+                    self.ui.label(ids!(pair_error)).set_text(cx, note);
+                }
+            }
+        }
+    }
+
     fn handle_audio_devices(&mut self, cx: &mut Cx, devices: &AudioDevicesEvent) {
         self.mic_inputs = devices.default_input();
         self.speaker_outputs = devices.default_output();
@@ -992,25 +1144,35 @@ impl MatchEvent for App {
             }
         }
 
+        for action in actions {
+            match action.downcast_ref::<Scan>() {
+                Some(_) if !self.scanning.load(Ordering::Relaxed) => {}
+                Some(Scan::Code(text)) => self.pair(cx, text),
+                Some(Scan::Frame(px, w, h)) => {
+                    let data = std::mem::take(&mut *px.lock().unwrap_or_else(|e| e.into_inner()));
+                    let texture = Texture::new_with_format(
+                        cx,
+                        TextureFormat::VecBGRAu8_32 {
+                            width: *w,
+                            height: *h,
+                            data: Some(data),
+                            updated: TextureUpdated::Full,
+                        },
+                    );
+                    let view = self.ui.image(ids!(scan_view));
+                    view.set_texture(cx, Some(texture));
+                    view.set_visible(cx, true);
+                    self.ui.redraw(cx);
+                }
+                None => {}
+            }
+        }
+        if self.ui.button(ids!(scan_button)).clicked(actions) {
+            self.toggle_scan(cx);
+        }
         if self.ui.button(ids!(pair_button)).clicked(actions) {
             let text = self.ui.text_input(ids!(pair_input)).text();
-            match parse_pairing(&text) {
-                Some(p) => {
-                    let saved = serde_json::to_string(&p)
-                        .map_err(std::io::Error::other)
-                        .and_then(|s| std::fs::write(pairing_file(cx), s));
-                    let note = match saved {
-                        Ok(()) => String::new(),
-                        Err(e) => format!("Could not save the pairing: {e}"),
-                    };
-                    self.ui.label(ids!(pair_error)).set_text(cx, &note);
-                    self.connect(cx, p);
-                }
-                None => self
-                    .ui
-                    .label(ids!(pair_error))
-                    .set_text(cx, "That is not a bunshn://pair link."),
-            }
+            self.pair(cx, &text);
         }
         if self.ui.button(ids!(unpair)).clicked(actions) {
             let _ = std::fs::remove_file(pairing_file(cx));
