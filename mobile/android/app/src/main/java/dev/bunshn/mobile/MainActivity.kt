@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -392,6 +393,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     ) { inner ->
         LazyColumn(
             Modifier.padding(inner).fillMaxSize().padding(horizontal = 16.dp), state = list,
+            contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
             reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(chat.live.asReversed()) { Reply(it) }
