@@ -297,6 +297,13 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     let (mut tx, mut rx, _) = welcome(&good, None).await;
     let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
     assert_eq!(local, Response::Text(good.token.clone()));
+    // All three connections are still open; only the last came in with the local token.
+    let (Response::Clients(clients), _) = call(&mut tx, &mut rx, 2, Request::ListClients, 0).await
+    else {
+        panic!("expected clients")
+    };
+    let local: Vec<bool> = clients.iter().map(|c| c.local).collect();
+    assert_eq!(local, [false, false, true]);
 
     let err = connect(&with_code, None)
         .await

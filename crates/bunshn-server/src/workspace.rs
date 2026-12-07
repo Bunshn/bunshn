@@ -116,6 +116,15 @@ impl Core {
                 })
                 .await
             }
+            Request::ReadImage { thread_id, path } => {
+                self.blocking_ok(move |store| {
+                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
+                    crate::files::read_image(&root, &path)
+                        .map(Response::Image)
+                        .map_err(git_err)
+                })
+                .await
+            }
             Request::GetGitStatus { thread_id } => {
                 self.blocking_ok(move |store| {
                     let ctx = ctx(store, &thread_id)?;

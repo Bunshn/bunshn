@@ -275,6 +275,17 @@ pub struct FileText {
     pub truncated: bool,
 }
 
+/// A connection to the server (see `Request::ListClients`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    /// Where it connects from, `ip:port`.
+    pub addr: String,
+    /// It came in with this machine's own token (the desktop here), not as a paired device.
+    pub local: bool,
+    /// Unix seconds.
+    pub since: i64,
+}
+
 /// A harness on the server's machine (see `Request::ListHarnesses`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessInfo {
@@ -739,6 +750,15 @@ pub enum Request {
     /// hello and keep the answer: a pairing code is swapped for the device's own token, and
     /// that token for a fresh one now and then (tokens expire). Responds `Text`.
     PairToken,
+    /// Who is connected to the server right now. Responds `Clients`.
+    ListClients,
+    /// An image a reply points to, for clients that cannot open the server's files: `path` is
+    /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
+    /// Responds `Image`.
+    ReadImage {
+        thread_id: ThreadId,
+        path: String,
+    },
 }
 
 /// A hello token that starts with this is a pairing code: short-lived and good for one
@@ -854,6 +874,7 @@ impl Request {
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
+            | Request::ReadImage { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
             | Request::ArchiveThread { thread_id, .. }
@@ -883,7 +904,8 @@ impl Request {
             | Request::Overview { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
-            | Request::PairToken => None,
+            | Request::PairToken
+            | Request::ListClients => None,
         }
     }
 }
@@ -953,6 +975,9 @@ pub enum Response {
         rate: u32,
         pcm: Vec<i16>,
     },
+    Clients(Vec<ClientInfo>),
+    /// The bytes of an image file.
+    Image(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

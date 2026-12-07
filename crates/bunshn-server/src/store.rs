@@ -730,6 +730,8 @@ impl Store {
             | Request::Transcribe { .. }
             | Request::Speak { .. }
             | Request::PairToken
+            | Request::ListClients
+            | Request::ReadImage { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }

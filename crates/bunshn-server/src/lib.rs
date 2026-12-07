@@ -108,6 +108,8 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
+    /// The connections past their hello, by quinn's id, for `ListClients`.
+    clients: Mutex<std::collections::HashMap<usize, bunshn_protocol::ClientInfo>>,
 }
 
 impl Core {
@@ -364,6 +366,11 @@ impl Core {
             }
             // Answered per connection (`pair_token`): it depends on how the client got in.
             Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
+            Request::ListClients => {
+                let mut list: Vec<_> = lock(&self.clients).values().cloned().collect();
+                list.sort_by_key(|c| c.since);
+                Ok(Response::Clients(list))
+            }
             Request::Speak { text, voice } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
@@ -438,7 +445,8 @@ impl Core {
             | Request::RemoveWorktree { .. }
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
-            | Request::ReadFile { .. }) => {
+            | Request::ReadFile { .. }
+            | Request::ReadImage { .. }) => {
                 // A terminal keeps its old directory; end it when the workspace moves.
                 let moved = match &req {
                     Request::CreateWorktree { thread_id, .. }
@@ -567,6 +575,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
+            clients: Default::default(),
             store,
         });
         let mcp_bin = match config.mcp_bin {
@@ -630,6 +639,27 @@ fn internal_err(e: anyhow::Error) -> ProtoError {
 /// Compare secrets in time that does not depend on where they first differ.
 fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Keeps a connection in `Core::clients` for as long as it is served.
+struct Listed(Arc<Core>, usize);
+
+impl Listed {
+    fn new(core: &Arc<Core>, conn: &quinn::Connection, local: bool) -> Self {
+        let info = bunshn_protocol::ClientInfo {
+            addr: conn.remote_address().to_string(),
+            local,
+            since: devices::now(),
+        };
+        lock(&core.clients).insert(conn.stable_id(), info);
+        Listed(core.clone(), conn.stable_id())
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        lock(&self.0.clients).remove(&self.1);
+    }
 }
 
 /// How a connection proved itself at its hello.
@@ -703,6 +733,7 @@ async fn serve_connection(
         return Ok(());
     }
 
+    let _listed = Listed::new(&core, &conn, matches!(who, Who::Local));
     let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",
