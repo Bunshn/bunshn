@@ -22,7 +22,7 @@ pub enum NetMsg {
     Event(Event),
     Ephemeral(EphemeralEvent),
     Response(u64, Result<Response, ProtoError>),
-    /// A pairing code was swapped for the server's lasting token: keep this pairing.
+    /// The server gave a new token (the first swaps the pairing code): keep this pairing.
     Paired(Pairing),
     /// The pairing code was refused (used or expired); the thread has stopped.
     PairFailed(String),
@@ -84,12 +84,10 @@ async fn session(
     let (mut tx, mut rx, welcome) = connect(pairing, *last_seq).await?;
     *last_seq = Some(welcome.seq);
     Cx::post_action(NetMsg::Online(welcome.snapshot));
-    // First connection with a pairing code: ask for the token before anything else, so a
-    // dropped link cannot leave us holding a used code.
-    if pairing.token.starts_with(PAIR_CODE_PREFIX) {
-        let req = Request::PairToken;
-        tx.send(&ClientMsg::Request { id: PAIR_ID, req }).await?;
-    }
+    // Tokens expire and the server swaps them while they are in use: ask at every connect,
+    // before anything else. The first time this turns the pairing code into our token.
+    let req = Request::PairToken;
+    tx.send(&ClientMsg::Request { id: PAIR_ID, req }).await?;
     let writer = async {
         while let Ok((id, req)) = requests.recv().await {
             tx.send(&ClientMsg::Request { id, req }).await?;
@@ -109,6 +107,7 @@ async fn session(
                     id: PAIR_ID,
                     result,
                 } => match result {
+                    Ok(Response::Text(token)) if token == pairing.token => {}
                     Ok(Response::Text(token)) => {
                         pairing.token = token;
                         Cx::post_action(NetMsg::Paired(pairing.clone()));
