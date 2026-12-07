@@ -1,0 +1,85 @@
+# Plan
+
+Android first. Rust only, no webview. UI in Makepad, if the spike passes. Version 1 is a companion, not a second desktop.
+
+## Shape
+
+```
+ phone (Bunshn/mobile)                          your machine (Bunshn/bunshn)
+┌──────────────────────────┐                   ┌──────────────────────────┐
+│ Makepad UI               │                   │ bunshn-server            │
+│   ▲ actions              │   QUIC, pinned    │   --addr 0.0.0.0:7878    │
+│ net thread (smol)        │◀──cert + token───▶│ agents, SQLite, events   │
+│   bunshn-client          │  LAN / Tailscale  │ bunshn-dictate (speech)  │
+│   bunshn-protocol        │                   │                          │
+└──────────────────────────┘                   └──────────────────────────┘
+        git dependency on a Bunshn/bunshn tag
+```
+
+The phone is one more thin client. The server holds all state. `bunshn-client` (`probe`, `connect`, the `smol` feature) and `bunshn-protocol` are used as they are, through a git dependency pinned to a release tag of `Bunshn/bunshn`.
+
+## Version 1 scope
+
+In: pair with a server, list projects and threads, read the timeline, send prompts by text or voice, stop a turn, allow or deny approvals, start a new thread.
+
+Out: diffs, files, terminal, git actions, notifications, iOS, QR scanning.
+
+## Steps
+
+| # | Step | Done when |
+|---|---|---|
+| S0 | Spike (throwaway, 1–2 days) | See "Spike pass marks" |
+| A0 | Prep in `Bunshn/bunshn` | See "Changes in the main repo" |
+| A1 | Repo and pairing | CI builds an APK; brand theme; paste link → probe → show fingerprint → Trust |
+| A2 | Threads | Projects and threads with live status; reconnect replays with `Hello { last_seq }` |
+| A3 | Timeline | Messages, streaming text, markdown, tool calls as collapsed rows |
+| A4 | Act | Send, stop, allow or deny approvals, new thread, mic button |
+| A5 | Ship | Light and dark themes, back gesture, resume after sleep, signed APK on GitHub Releases |
+
+## Spike pass marks
+
+An APK on a real phone must:
+
+- connect to a real `bunshn-server` over QUIC and list threads;
+- take typing, autocorrect and paste in a composer that the soft keyboard does not cover;
+- scroll a 500-message thread with streaming markdown smoothly;
+- record 16 kHz mono audio from the mic (`RECORD_AUDIO`);
+- stay under about 150 MB of RAM with a long timeline open.
+
+If the keyboard, scrolling or mic fails: Kotlin Compose over a Rust core (UniFFI). Steps A2–A5 stay the same.
+
+## Changes in the main repo (A0)
+
+All protocol changes are append-only.
+
+- `bunshn-client` builds for `aarch64-linux-android`.
+- `bunshn-server pair` prints a one-line link: `bunshn://pair?addr=…&fp=…&token=…`.
+- The desktop can start its owned server listening beyond loopback (a setting, off by default, that says what it exposes).
+- `Request::Transcribe { audio }`, answered with `Response::Text`. The server gains the `bunshn-dictate` dependency, loads the model on demand and unloads it after 5 minutes idle. An optional instruction runs the existing `PolishText` step in the same request.
+
+## Voice
+
+Hold the mic button to record, release to insert the text into the composer, then edit or send.
+
+```
+phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ text ──▶ composer
+              (QUIC)        └─ optional polish (Clean up, Agent prompt…)
+```
+
+- The phone only records. Speech to text and polishing run on the server, which already has the model and the harnesses.
+- Clips are capped at 5 minutes (about 1.9 MB a minute; the frame cap is 16 MiB).
+- The keyboard's own mic keeps working as a fallback.
+
+## Decisions
+
+- **Pairing by link.** The app takes the pairing link by paste. No camera code in version 1.
+- **No relay server.** The phone reaches the machine directly: same Wi-Fi or Tailscale. Tailscale is the recommended way, as it keeps port 7878 off the open network.
+- **No notifications in version 1.** Android drops the connection in the background, and push needs FCM plus a relay. The app catches up by replay when opened.
+- **Token storage.** App-private storage in version 1; Android Keystore before a public release.
+
+## Risks
+
+- **Listening on `0.0.0.0`.** Anyone on the network can reach the port. The pinned certificate and the token still guard it.
+- **Makepad text input.** The main unknown; the spike comes first because of it.
+- **Version skew.** An old app against a new server works while changes stay append-only. A `PROTOCOL_VERSION` bump needs a clear "update the app" screen.
+- **Server RAM.** About 790 MB while the speech model is loaded. A server on an ARM machine transcribes on the slow scalar path.

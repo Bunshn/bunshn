@@ -1,0 +1,6 @@
+/target
+*.apk
+*.aab
+*.keystore
+*.jks
+local.properties
