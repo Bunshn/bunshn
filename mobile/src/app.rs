@@ -11,7 +11,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, MAX_TRANSCRIBE_SAMPLES, Pairing, Request, Response, ThreadId, ThreadStatus,
+    ApprovalDecision, MAX_TRANSCRIBE_SAMPLES, PAIR_CODE_PREFIX, Pairing, Request, Response,
+    ThreadId, ThreadStatus,
 };
 use makepad_widgets::{
     permission::{Permission, PermissionStatus},
@@ -647,16 +648,27 @@ impl App {
             self.ui.label(ids!(pair_error)).set_text(cx, note);
             return;
         };
-        let saved = serde_json::to_string(&p)
+        self.ui.label(ids!(pair_error)).set_text(cx, "");
+        // A pairing code is not worth keeping: the token it is swapped for is saved when it
+        // arrives (`NetMsg::Paired`).
+        if !p.token.starts_with(PAIR_CODE_PREFIX) {
+            self.save_pairing(cx, &p);
+        }
+        self.stop_scan(cx);
+        // The link is spent (or holds a token): do not leave it on the screen.
+        self.ui.text_input(ids!(pair_input)).set_text(cx, "");
+        self.connect(cx, p);
+    }
+
+    /// Keep the pairing for the next launch.
+    fn save_pairing(&mut self, cx: &mut Cx, p: &Pairing) {
+        let saved = serde_json::to_string(p)
             .map_err(std::io::Error::other)
             .and_then(|s| std::fs::write(pairing_file(cx), s));
-        let note = match saved {
-            Ok(()) => String::new(),
-            Err(e) => format!("Could not save the pairing: {e}"),
-        };
-        self.ui.label(ids!(pair_error)).set_text(cx, &note);
-        self.stop_scan(cx);
-        self.connect(cx, p);
+        if let Err(e) = saved {
+            let note = format!("Could not save the pairing: {e}");
+            self.ui.label(ids!(pair_error)).set_text(cx, &note);
+        }
     }
 
     fn toggle_scan(&mut self, cx: &mut Cx) {
@@ -843,6 +855,17 @@ impl App {
             NetMsg::Offline(why) => {
                 self.state.conn = Conn::Offline(why.clone());
                 self.pending.clear();
+            }
+            NetMsg::Paired(pairing) => self.save_pairing(cx, pairing),
+            NetMsg::PairFailed(why) => {
+                self.net = None;
+                self.pending.clear();
+                self.show(cx, Page::Pair);
+                let note = format!(
+                    "That code did not work. A code lasts 5 minutes and works once; show a \
+                     new one and scan again. ({why})"
+                );
+                self.ui.label(ids!(pair_error)).set_text(cx, &note);
             }
             NetMsg::Event(e) => {
                 self.state.apply_event(e.clone());
