@@ -970,6 +970,17 @@ impl BunshnApp {
                     e.version = Some(v);
                 }
             }
+            NetEvent::Token(new) => {
+                // Both copies: the live environment and the one saved in `desktop.json`.
+                let saved = self.settings.environments.iter_mut();
+                let live = self.envs.iter_mut().map(|e| &mut e.cfg);
+                for cfg in saved.chain(live).filter(|c| c.id == env_id) {
+                    if let env::Kind::Quic { token, .. } = &mut cfg.kind {
+                        token.clone_from(&new);
+                    }
+                }
+                self.save_settings();
+            }
             NetEvent::Status(s) => {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.status = s;

@@ -477,6 +477,25 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
     ))
 }
 
+/// Ask which token to present next time (`Request::PairToken`), right after a handshake
+/// and before any other request: a pairing code becomes this device's token, an old token
+/// a fresh one. Events that arrive meanwhile are skipped, so use it on a connection that is
+/// only being tried.
+pub async fn pair_token(tx: &mut ClientTx, rx: &mut ClientRx) -> Result<String> {
+    use bunshn_protocol::{Request, Response};
+    let req = Request::PairToken;
+    tx.send(&ClientMsg::Request { id: 0, req }).await?;
+    loop {
+        match rx.recv().await? {
+            ServerMsg::Response { id: 0, result } => match result {
+                Ok(Response::Text(token)) => return Ok(token),
+                other => bail!("the server did not give a token: {other:?}"),
+            },
+            _ => continue,
+        }
+    }
+}
+
 /// Send the hello and read the `Welcome`.
 pub async fn handshake(
     tx: &mut ClientTx,

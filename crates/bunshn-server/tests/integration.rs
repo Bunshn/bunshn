@@ -251,15 +251,19 @@ async fn end_to_end() {
     let snap = w.snapshot.expect("snapshot");
     assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
 
-    // State and identity survive a restart.
+    // State and the certificate survive a restart; the local token lasts one run.
     drop((tx, rx, _tx2, rx2));
     server.shutdown().await;
     let server = start(&data).await;
     let again = server.pairing();
-    assert_eq!(
-        (&again.cert_sha256, &again.token),
-        (&pairing.cert_sha256, &pairing.token)
-    );
+    assert_eq!(again.cert_sha256, pairing.cert_sha256);
+    assert_ne!(again.token, pairing.token);
+    let stale = Pairing {
+        token: pairing.token.clone(),
+        ..again.clone()
+    };
+    let err = connect(&stale, None).await.err().expect("old token");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
     let (_t, _r, w) = welcome(again, None).await;
     assert_eq!(w.seq, 4);
     assert_eq!(w.snapshot.unwrap().threads.len(), 3);
@@ -277,8 +281,22 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     };
 
     let (mut tx, mut rx, _) = welcome(&with_code, None).await;
-    let (token, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
-    assert_eq!(token, Response::Text(good.token.clone()));
+    let (Response::Text(token), _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await else {
+        panic!("expected a token")
+    };
+    // The device gets a token of its own, not the local one.
+    assert!(token != good.token && !token.starts_with("pair-"));
+    let device = Pairing {
+        token: token.clone(),
+        ..good.clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&device, None).await;
+    // Fresh tokens are kept; a local client keeps the local token.
+    let (again, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
+    assert_eq!(again, Response::Text(token));
+    let (mut tx, mut rx, _) = welcome(&good, None).await;
+    let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
+    assert_eq!(local, Response::Text(good.token.clone()));
 
     let err = connect(&with_code, None)
         .await

@@ -9,6 +9,7 @@ mod code;
 mod codex;
 mod commands;
 mod defaults;
+mod devices;
 mod files;
 mod folders;
 mod git;
@@ -361,13 +362,8 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
             }
-            // Every connection has already shown the token or a pairing code.
-            Request::PairToken => {
-                let data = lock(&self.store).data_dir().to_path_buf();
-                std::fs::read_to_string(data.join("token"))
-                    .map(|t| Response::Text(t.trim().to_owned()))
-                    .map_err(|e| internal_err(e.into()))
-            }
+            // Answered per connection (`pair_token`): it depends on how the client got in.
+            Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
             Request::Speak { text, voice } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
@@ -636,6 +632,34 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// How a connection proved itself at its hello.
+enum Who {
+    Local,
+    /// A pairing code: the client becomes a device when it asks for its token.
+    Code,
+    Device(i64),
+}
+
+/// `Request::PairToken`: the token this client presents from now on. A pairing code is
+/// swapped for a new device's token, a device's old token for a fresh one; otherwise it is
+/// the one it came with.
+fn pair_token(core: &Core, who: &mut Who, presented: &str) -> Result<Response, ProtoError> {
+    let store = lock(&core.store);
+    let now = devices::now();
+    let token = match *who {
+        Who::Local => None,
+        Who::Code => {
+            let (id, token) = devices::issue(store.db(), now).map_err(internal_err)?;
+            *who = Who::Device(id);
+            Some(token)
+        }
+        Who::Device(id) => devices::renew(store.db(), id, now).map_err(internal_err)?,
+    };
+    Ok(Response::Text(
+        token.unwrap_or_else(|| presented.to_owned()),
+    ))
+}
+
 async fn serve_connection(
     incoming: quinn::Incoming,
     core: Arc<Core>,
@@ -656,16 +680,21 @@ async fn serve_connection(
             return Ok(());
         }
     };
-    // A phone's first hello brings a pairing code instead; it then asks for the token
-    // (`Request::PairToken`).
-    let paired = client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && {
+    // Three ways in: the local token (this machine only), a pairing code (once), or a paired
+    // device's own token.
+    let local = conn.remote_address().ip().to_canonical().is_loopback();
+    let who = if local && same_secret(&client_token, &token) {
+        Some(Who::Local)
+    } else if client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) {
         let data = lock(&core.store).data_dir().to_path_buf();
-        bunshn_client::take_pair_code(&data, &client_token)
+        bunshn_client::take_pair_code(&data, &client_token).then_some(Who::Code)
+    } else {
+        devices::check(lock(&core.store).db(), &client_token, devices::now())?.map(Who::Device)
     };
-    if !paired && !same_secret(&client_token, &token) {
+    let Some(mut who) = who else {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
-    }
+    };
     if protocol_version != PROTOCOL_VERSION {
         conn.close(
             close::VERSION_MISMATCH.into(),
@@ -773,7 +802,11 @@ async fn serve_connection(
                     });
                     continue;
                 }
-                let result = core.handle(req).await;
+                let result = if matches!(req, Request::PairToken) {
+                    pair_token(&core, &mut who, &client_token)
+                } else {
+                    core.handle(req).await
+                };
                 // Anything the response reflects was broadcast before the store lock was
                 // released, so flush those events first: a client can then treat events that
                 // arrive before a response as already covered by it.

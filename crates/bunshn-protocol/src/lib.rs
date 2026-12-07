@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -735,9 +735,9 @@ pub enum Request {
         text: String,
         voice: String,
     },
-    /// The server's lasting token, for a client that connected with a pairing code (its hello
-    /// token starts with `PAIR_CODE_PREFIX`): it keeps this for later connections. Responds
-    /// `Text`.
+    /// The token to present at the next hello. Clients on another machine ask after every
+    /// hello and keep the answer: a pairing code is swapped for the device's own token, and
+    /// that token for a fresh one now and then (tokens expire). Responds `Text`.
     PairToken,
 }
 

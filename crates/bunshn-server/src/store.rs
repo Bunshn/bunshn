@@ -426,6 +426,7 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(crate::devices::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -1656,6 +1657,11 @@ impl Store {
                 },
             )
         })
+    }
+
+    /// For `devices`: the paired devices live in the same database.
+    pub(crate) fn db(&self) -> &Connection {
+        &self.db
     }
 
     pub fn data_dir(&self) -> &Path {

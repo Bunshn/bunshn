@@ -117,7 +117,10 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
         "  Address        <this machine's name or IP>:{port}  (listening on {})",
         p.addr
     );
-    println!("  Pairing token  {}", p.token);
+    println!(
+        "  Pairing code   {}  (works once, within 5 minutes)",
+        bunshn_client::new_pair_code(data_dir)?
+    );
     println!("  Certificate    SHA256:{fp}");
     println!();
     let host = host.or_else(lan_ip).unwrap_or_else(|| "HOST".into());

@@ -16,18 +16,15 @@ pub struct Identity {
 /// Load `cert.der`, `key.der` and `token` from `dir`, creating them on first run.
 pub fn load_or_create(dir: &Path) -> Result<Identity> {
     let (cert_p, key_p, token_p) = (dir.join("cert.der"), dir.join("key.der"), dir.join("token"));
-    if !(cert_p.exists() && key_p.exists() && token_p.exists()) {
+    if !(cert_p.exists() && key_p.exists()) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["bunshn".to_owned()])?;
         write_private(&key_p, signing_key.serialized_der())?;
         fs::write(&cert_p, cert.der())?;
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        write_private(&token_p, token.as_bytes())?;
     }
+    // The local token lives as long as this server run: local clients read it from
+    // `pairing.json` at every connect, and it is accepted from this machine only.
+    write_private(&token_p, crate::devices::new_token().as_bytes())?;
     Ok(Identity {
         cert: CertificateDer::from(fs::read(&cert_p).context("reading cert.der")?),
         key: PrivatePkcs8KeyDer::from(fs::read(&key_p).context("reading key.der")?).into(),
