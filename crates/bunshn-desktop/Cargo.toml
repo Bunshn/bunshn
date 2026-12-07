@@ -18,12 +18,14 @@ gpui-kit = { version = "0.12.0", features = ["syntect"] }
 # The editor's hover provider speaks lsp-types (already built for gpui-kit).
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 smol = "2.0.2"
-bunshn-client = { path = "../bunshn-client", features = ["smol"] }
+bunshn-client = { path = "../bunshn-client", features = ["smol", "hosts"] }
 bunshn-protocol = { path = "../bunshn-protocol" }
 bunshn-dictate = { path = "../bunshn-dictate" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
+# The QR code that pairs a phone (Settings > Environments).
+qrcode = { version = "0.14.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 markdown = "1"
 percent-encoding = "2"

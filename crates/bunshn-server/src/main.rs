@@ -128,8 +128,11 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
     };
     let link = bunshn_client::pair_link(&format!("{host}:{port}"), &p);
     println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
-    println!("Both hold the token: treat them like a password. Phones reach this machine as");
-    println!("{host}; pass --host NAME for another name or IP (a Tailscale name, say).");
+    println!("Both hold the token: treat them like a password. They point phones at {host}.");
+    println!("For another of this machine's addresses, or a name, pass --host:");
+    for a in bunshn_client::host_addrs() {
+        println!("  --host {:<15}  {}", a.ip, a.name);
+    }
     println!();
     match qrcode::QrCode::new(&link) {
         // Light modules drawn as blocks: the code reads dark-on-light on a dark terminal.

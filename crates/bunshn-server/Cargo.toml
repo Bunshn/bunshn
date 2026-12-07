@@ -13,7 +13,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0.154"
-bunshn-client = { path = "../bunshn-client", features = ["tokio"] }
+bunshn-client = { path = "../bunshn-client", features = ["tokio", "hosts"] }
 bunshn-protocol = { path = "../bunshn-protocol" }
 # Speech to text for clients that cannot run the model themselves (transcribe.rs). The weights
 # load on the first request and unload after 5 minutes idle.

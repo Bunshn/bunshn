@@ -47,6 +47,45 @@ pub fn pair_link(addr: &str, p: &Pairing) -> String {
     )
 }
 
+/// An address another device may reach this machine by.
+#[cfg(feature = "hosts")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostAddr {
+    /// The network it is on: "Tailscale", or the interface's own name ("Wi-Fi", "eth0").
+    pub name: String,
+    pub ip: std::net::Ipv4Addr,
+}
+
+/// Tailscale gives every device an address in 100.64.0.0/10.
+#[cfg(feature = "hosts")]
+fn tailscale(ip: std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64
+}
+
+/// This machine's IPv4 addresses on its networks, Tailscale first. Loopback and
+/// self-assigned (169.254) addresses are left out.
+#[cfg(feature = "hosts")]
+pub fn host_addrs() -> Vec<HostAddr> {
+    let mut out: Vec<HostAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => {
+                let name = if tailscale(ip) {
+                    "Tailscale".into()
+                } else {
+                    i.name
+                };
+                Some(HostAddr { name, ip })
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|a| !tailscale(a.ip)); // stable: the rest keep the system's order
+    out.dedup();
+    out
+}
+
 /// Read a `pair_link`. Values are taken as they are: addresses, hex and tokens need no
 /// escaping.
 pub fn parse_pair_link(link: &str) -> Option<Pairing> {
@@ -438,6 +477,16 @@ pub async fn probe(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{ServerMsg, encode};
+
+    #[cfg(feature = "hosts")]
+    #[test]
+    fn tailscale_addresses_are_recognised() {
+        assert!(super::tailscale([100, 64, 0, 1].into()));
+        assert!(super::tailscale([100, 127, 255, 254].into()));
+        assert!(!super::tailscale([100, 128, 0, 1].into()));
+        assert!(!super::tailscale([192, 168, 1, 20].into()));
+        assert!(super::host_addrs().iter().all(|a| !a.ip.is_loopback()));
+    }
 
     #[test]
     fn pair_link_round_trips() {

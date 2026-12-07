@@ -24,6 +24,7 @@ mod linked_image;
 mod modelpick;
 mod net;
 mod overview;
+mod pairphone;
 mod palette;
 mod panel;
 mod picker;
@@ -137,6 +138,7 @@ struct BunshnApp {
     last_model: Option<String>,
     settings: Settings,
     data_dir: PathBuf,
+    pair_phone: pairphone::PairPhone,
     collapsed: HashSet<ThreadId>,
     collapsed_projects: HashSet<ProjectId>,
     filter: Filter,
@@ -434,6 +436,7 @@ impl BunshnApp {
             dictation: Default::default(),
             settings,
             data_dir,
+            pair_phone: Default::default(),
             collapsed: HashSet::new(),
             collapsed_projects: HashSet::new(),
             filter: Filter::All,
@@ -1583,6 +1586,7 @@ fn main() {
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
+    net::set_listen_public(settings.listen_public);
     application().with_assets(theme::Assets).run(move |cx| {
         init(cx);
         theme::install(&settings, cx);

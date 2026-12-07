@@ -242,6 +242,13 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
 /// shuts down when this process exits (Quit in the tray), not when the window hides.
 static LOCAL_SERVER: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
+/// Settings > "Allow other devices": the server we start listens on every network.
+static LISTEN_PUBLIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_listen_public(on: bool) {
+    LISTEN_PUBLIC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `BUNSHN_SERVER_BIN`, or `bunshn-server` beside this executable.
 fn server_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BUNSHN_SERVER_BIN") {
@@ -266,10 +273,15 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     std::fs::create_dir_all(data_dir).ok();
     let log = std::fs::File::create(data_dir.join("server.log")).context("server.log")?;
     let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("--data-dir")
-        .arg(data_dir)
-        .arg("--owned")
-        .stdin(std::process::Stdio::piped())
+    cmd.arg("--data-dir").arg(data_dir).arg("--owned");
+    if LISTEN_PUBLIC.load(std::sync::atomic::Ordering::Relaxed) {
+        let port = bunshn_protocol::DEFAULT_ADDR
+            .rsplit(':')
+            .next()
+            .unwrap_or("7878");
+        cmd.arg("--addr").arg(format!("0.0.0.0:{port}"));
+    }
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(windows)]
