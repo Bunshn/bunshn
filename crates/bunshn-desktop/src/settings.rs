@@ -309,6 +309,8 @@ pub struct Settings {
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
     pub files_tree_right: bool,
+    /// The server this desktop starts listens on every network, not just this computer.
+    pub listen_public: bool,
 }
 
 impl Default for Settings {
@@ -350,6 +352,7 @@ impl Default for Settings {
             zoom: 1.,
             auto_archive_days: 7,
             files_tree_right: true,
+            listen_public: false,
         }
     }
 }

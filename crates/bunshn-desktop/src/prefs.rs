@@ -394,7 +394,12 @@ fn heading(text: &str, pal: &Palette) -> Div {
         .child(text.to_owned())
 }
 
-fn row(pal: &Palette, title: &str, desc: Option<&str>, control: impl IntoElement) -> AnyElement {
+pub(crate) fn row(
+    pal: &Palette,
+    title: &str,
+    desc: Option<&str>,
+    control: impl IntoElement,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -926,19 +931,33 @@ impl BunshnApp {
             ),
             row(
                 pal,
-                "Pair another machine",
-                Some(
-                    "Run \"bunshn-server pair\" here, and start the server with --addr 0.0.0.0:7878",
-                ),
-                div(),
-            ),
-            row(
-                pal,
                 "Data directory",
                 None,
                 mono(crate::palette::short_path(&self.data_dir.to_string_lossy())),
             ),
+            row(
+                pal,
+                "Allow other devices",
+                Some(
+                    "Phones and other machines on your networks can connect (they still need \
+                     the pairing token). Applies when Bunshn next starts: Quit from the tray, \
+                     then reopen",
+                ),
+                self.switch(
+                    "set-listen-public",
+                    self.settings.listen_public,
+                    cx,
+                    |a, v, _, cx| {
+                        a.settings.listen_public = v;
+                        crate::net::set_listen_public(v);
+                        a.pair_phone.restart = v;
+                        a.hide_pair_code(cx);
+                    },
+                ),
+            ),
         ];
+        let mut local = local;
+        local.extend(self.pair_phone_rows(pal, cx));
         div()
             .child(
                 div()

@@ -890,6 +890,7 @@ dependencies = [
  "bunshn-protocol",
  "dirs 7.0.0",
  "futures-lite",
+ "if-addrs",
  "quinn",
  "rustls",
  "serde_json",
@@ -919,6 +920,7 @@ dependencies = [
  "mermaid-rs-renderer",
  "percent-encoding",
  "plantuml-core",
+ "qrcode",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -961,6 +963,7 @@ dependencies = [
  "futures-lite",
  "portable-pty",
  "postcard",
+ "qrcode",
  "quinn",
  "rcgen",
  "rusqlite",
@@ -4041,6 +4044,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf39cc0423ee66021dc5eccface85580e4a001e0c5288bae8bea7ecb69225e90"
+dependencies = [
+ "libc",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6209,6 +6222,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

@@ -47,6 +47,115 @@ pub fn pair_link(addr: &str, p: &Pairing) -> String {
     )
 }
 
+/// How long a pairing code lasts.
+pub const PAIR_CODE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Pairing codes wait in this file of the server's data dir, one `code expiry` per line
+/// (expiry in Unix seconds). Whoever shows a code writes it (`bunshn-server pair`, the
+/// desktop); the server reads the file when a hello brings a code.
+const PAIR_CODES: &str = "pair-codes";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The codes that have not expired.
+fn pair_codes(dir: &Path) -> Vec<(String, u64)> {
+    let now = unix_now();
+    std::fs::read_to_string(dir.join(PAIR_CODES))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (code, expiry) = line.split_once(' ')?;
+            Some((code.to_owned(), expiry.parse().ok()?))
+        })
+        .filter(|(_, expiry)| *expiry > now)
+        .collect()
+}
+
+/// Owner-only, like the token: a code is a password while it lasts.
+fn write_pair_codes(dir: &Path, codes: &[(String, u64)]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let text: String = codes.iter().map(|(c, at)| format!("{c} {at}\n")).collect();
+    opts.open(dir.join(PAIR_CODES))?.write_all(text.as_bytes())
+}
+
+/// A new pairing code for the server whose data dir is `dir`: valid for `PAIR_CODE_TTL` and
+/// for one connection. It goes into a `pair_link` in place of the token.
+pub fn new_pair_code(dir: &Path) -> Result<String> {
+    let mut bytes = [0u8; 16];
+    ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("no random numbers"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let code = format!("{}{hex}", bunshn_protocol::PAIR_CODE_PREFIX);
+    let mut codes = pair_codes(dir);
+    codes.push((code.clone(), unix_now() + PAIR_CODE_TTL.as_secs()));
+    write_pair_codes(dir, &codes).context("saving the pairing code")?;
+    Ok(code)
+}
+
+/// Use up `code` (the server, at a hello): true once, while the code is valid.
+pub fn take_pair_code(dir: &Path, code: &str) -> bool {
+    let mut codes = pair_codes(dir);
+    // Compared in time that does not depend on where they first differ.
+    let same = |a: &str| {
+        a.len() == code.len() && a.bytes().zip(code.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    };
+    let Some(i) = codes.iter().position(|(c, _)| same(c)) else {
+        return false;
+    };
+    codes.remove(i);
+    // A code that cannot be struck off could be used twice: refuse it.
+    write_pair_codes(dir, &codes).is_ok()
+}
+
+/// An address another device may reach this machine by.
+#[cfg(feature = "hosts")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostAddr {
+    /// The network it is on: "Tailscale", or the interface's own name ("Wi-Fi", "eth0").
+    pub name: String,
+    pub ip: std::net::Ipv4Addr,
+}
+
+/// Tailscale gives every device an address in 100.64.0.0/10.
+#[cfg(feature = "hosts")]
+fn tailscale(ip: std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64
+}
+
+/// This machine's IPv4 addresses on its networks, Tailscale first. Loopback and
+/// self-assigned (169.254) addresses are left out.
+#[cfg(feature = "hosts")]
+pub fn host_addrs() -> Vec<HostAddr> {
+    let mut out: Vec<HostAddr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => {
+                let name = if tailscale(ip) {
+                    "Tailscale".into()
+                } else {
+                    i.name
+                };
+                Some(HostAddr { name, ip })
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort_by_key(|a| !tailscale(a.ip)); // stable: the rest keep the system's order
+    out.dedup();
+    out
+}
+
 /// Read a `pair_link`. Values are taken as they are: addresses, hex and tokens need no
 /// escaping.
 pub fn parse_pair_link(link: &str) -> Option<Pairing> {
@@ -368,6 +477,25 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
     ))
 }
 
+/// Ask which token to present next time (`Request::PairToken`), right after a handshake
+/// and before any other request: a pairing code becomes this device's token, an old token
+/// a fresh one. Events that arrive meanwhile are skipped, so use it on a connection that is
+/// only being tried.
+pub async fn pair_token(tx: &mut ClientTx, rx: &mut ClientRx) -> Result<String> {
+    use bunshn_protocol::{Request, Response};
+    let req = Request::PairToken;
+    tx.send(&ClientMsg::Request { id: 0, req }).await?;
+    loop {
+        match rx.recv().await? {
+            ServerMsg::Response { id: 0, result } => match result {
+                Ok(Response::Text(token)) => return Ok(token),
+                other => bail!("the server did not give a token: {other:?}"),
+            },
+            _ => continue,
+        }
+    }
+}
+
 /// Send the hello and read the `Welcome`.
 pub async fn handshake(
     tx: &mut ClientTx,
@@ -438,6 +566,36 @@ pub async fn probe(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{ServerMsg, encode};
+
+    #[test]
+    fn a_pair_code_works_once_and_only_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("bunshn-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let code = super::new_pair_code(&dir).unwrap();
+        let other = super::new_pair_code(&dir).unwrap();
+        assert!(code.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && code != other);
+        assert!(!super::take_pair_code(&dir, "pair-wrong"));
+        assert!(super::take_pair_code(&dir, &code));
+        assert!(!super::take_pair_code(&dir, &code), "a code works once");
+        assert!(
+            super::take_pair_code(&dir, &other),
+            "the other code is kept"
+        );
+        let stale = format!("pair-old {}\n", super::unix_now() - 1);
+        std::fs::write(dir.join(super::PAIR_CODES), stale).unwrap();
+        assert!(!super::take_pair_code(&dir, "pair-old"), "expired");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "hosts")]
+    #[test]
+    fn tailscale_addresses_are_recognised() {
+        assert!(super::tailscale([100, 64, 0, 1].into()));
+        assert!(super::tailscale([100, 127, 255, 254].into()));
+        assert!(!super::tailscale([100, 128, 0, 1].into()));
+        assert!(!super::tailscale([192, 168, 1, 20].into()));
+        assert!(super::host_addrs().iter().all(|a| !a.ip.is_loopback()));
+    }
 
     #[test]
     fn pair_link_round_trips() {

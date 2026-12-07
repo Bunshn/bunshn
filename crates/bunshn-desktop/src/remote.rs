@@ -400,7 +400,7 @@ impl AddEnvView {
             cx.new(|cx| InputState::new(window, cx).placeholder("devbox.example.ts.net:7878"));
         let token = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("From `bunshn-server pair` on that machine")
+                .placeholder("pair-… from `bunshn-server pair` on that machine")
                 .masked(true)
         });
         let host = cx.new(|cx| {
@@ -519,7 +519,14 @@ impl AddEnvView {
             let res = task.await;
             v.update_in(cx, |v, window, cx| {
                 match res {
-                    Ok((version, projects)) => {
+                    Ok((version, projects, token)) => {
+                        // The code is spent: from here on the form holds the token it bought.
+                        let mut kind = kind;
+                        if let (Kind::Quic { token: t, .. }, Some(new)) = (&mut kind, token) {
+                            v.token
+                                .update(cx, |i, cx| i.set_value(new.clone(), window, cx));
+                            *t = new;
+                        }
                         let s = if projects == 1 { "" } else { "s" };
                         let what = match &kind {
                             Kind::Ssh { .. } => "Connected over SSH",
@@ -682,7 +689,7 @@ impl Render for AddEnvView {
                             )
                             .disabled(busy),
                     )
-                    .child(label("Pairing token"))
+                    .child(label("Pairing code"))
                     .child(
                         div()
                             .flex()

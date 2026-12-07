@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -273,6 +273,17 @@ pub struct FileText {
     pub text: Option<String>,
     /// Only the first `text.len()` bytes were read (large file).
     pub truncated: bool,
+}
+
+/// A connection to the server (see `Request::ListClients`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    /// Where it connects from, `ip:port`.
+    pub addr: String,
+    /// It came in with this machine's own token (the desktop here), not as a paired device.
+    pub local: bool,
+    /// Unix seconds.
+    pub since: i64,
 }
 
 /// A harness on the server's machine (see `Request::ListHarnesses`).
@@ -735,7 +746,24 @@ pub enum Request {
         text: String,
         voice: String,
     },
+    /// The token to present at the next hello. Clients on another machine ask after every
+    /// hello and keep the answer: a pairing code is swapped for the device's own token, and
+    /// that token for a fresh one now and then (tokens expire). Responds `Text`.
+    PairToken,
+    /// Who is connected to the server right now. Responds `Clients`.
+    ListClients,
+    /// An image a reply points to, for clients that cannot open the server's files: `path` is
+    /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
+    /// Responds `Image`.
+    ReadImage {
+        thread_id: ThreadId,
+        path: String,
+    },
 }
+
+/// A hello token that starts with this is a pairing code: short-lived and good for one
+/// connection (the QR code and link for a phone carry one, never the lasting token).
+pub const PAIR_CODE_PREFIX: &str = "pair-";
 
 /// Longest `Request::Speak` text. Clients send a reply a few sentences at a time.
 pub const MAX_SPEAK_CHARS: usize = 2_000;
@@ -846,6 +874,7 @@ impl Request {
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
+            | Request::ReadImage { thread_id, .. }
             | Request::SetAgentAccess { thread_id, .. }
             | Request::SetAutoContinue { thread_id, .. }
             | Request::ArchiveThread { thread_id, .. }
@@ -874,7 +903,9 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::Transcribe { .. }
-            | Request::Speak { .. } => None,
+            | Request::Speak { .. }
+            | Request::PairToken
+            | Request::ListClients => None,
         }
     }
 }
@@ -944,6 +975,9 @@ pub enum Response {
         rate: u32,
         pcm: Vec<i16>,
     },
+    Clients(Vec<ClientInfo>),
+    /// The bytes of an image file.
+    Image(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
