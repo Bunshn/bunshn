@@ -16,8 +16,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Effort, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
-    Request, Response, ThreadId, ThreadStatus, Workspace,
+    ApprovalDecision, ApprovalId, Effort, Event, PAIR_CODE_PREFIX, Pairing, PlanStatus, ProtoError,
+    Provider, Request, Response, ThreadId, ThreadStatus, Workspace,
 };
 use model::{Conn, Diagram, DiagramKind, ListRow, Row, State};
 use net::{Net, NetMsg};
@@ -121,6 +121,24 @@ pub struct Chat {
     pub live: Vec<String>,
     /// The last request that failed, "" if none.
     pub error: String,
+    /// Subagents still running, each by what it was asked to do.
+    pub agents: Vec<String>,
+    /// The agent's plan while some of it is left.
+    pub tasks: Vec<Task>,
+}
+
+/// One task of the agent's plan.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Task {
+    pub text: String,
+    pub state: TaskState,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum TaskState {
+    Pending,
+    Active,
+    Done,
 }
 
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
@@ -231,6 +249,7 @@ impl Inner {
         self.state.open = Some(id.clone());
         self.state.rows.clear();
         self.state.diagrams.clear();
+        self.state.plan.clear();
         self.state.live = None;
         self.chat_error.clear();
         let req = Request::GetTimeline {
@@ -555,6 +574,25 @@ impl Core {
             items,
             live: me.state.live_rows(),
             error: me.chat_error.clone(),
+            // A turn cut short leaves its calls unfinished: no subagent outlives the turn.
+            agents: if t.status == ThreadStatus::Idle {
+                Vec::new()
+            } else {
+                me.state.subagents()
+            },
+            tasks: me
+                .state
+                .open_plan()
+                .iter()
+                .map(|e| Task {
+                    text: e.content.clone(),
+                    state: match e.status {
+                        PlanStatus::Pending => TaskState::Pending,
+                        PlanStatus::InProgress => TaskState::Active,
+                        PlanStatus::Completed => TaskState::Done,
+                    },
+                })
+                .collect(),
         })
     }
 

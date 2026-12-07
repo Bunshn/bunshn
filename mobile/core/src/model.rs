@@ -2,8 +2,8 @@
 //! code here, so it is tested on its own.
 
 use bunshn_protocol::{
-    ApprovalId, EphemeralEvent, Event, MAX_SPEAK_CHARS, Project, Role, Snapshot, Thread, ThreadId,
-    Timeline,
+    ApprovalId, EphemeralEvent, Event, MAX_SPEAK_CHARS, PlanEntry, PlanStatus, Project, Role,
+    Snapshot, Thread, ThreadId, Timeline,
 };
 
 /// One line of the thread list.
@@ -77,6 +77,8 @@ pub struct State {
     pub live: Option<(String, String)>,
     /// Diagram images for the open thread, by source.
     pub diagrams: std::collections::HashMap<String, Diagram>,
+    /// The open thread's plan: the tasks the agent tracks.
+    pub plan: Vec<PlanEntry>,
 }
 
 impl State {
@@ -93,6 +95,33 @@ impl State {
         self.live
             .as_ref()
             .map_or(Vec::new(), |(_, text)| blocks(text))
+    }
+
+    /// Subagents of the open thread still running, each by what it was asked to do.
+    pub fn subagents(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Tool {
+                    name,
+                    summary,
+                    ok: None,
+                    ..
+                } if matches!(name.to_ascii_lowercase().as_str(), "task" | "agent") => {
+                    Some(summary.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The plan while some of it is left; a finished plan is not shown.
+    pub fn open_plan(&self) -> &[PlanEntry] {
+        if self.plan.iter().all(|e| e.status == PlanStatus::Completed) {
+            &[]
+        } else {
+            &self.plan
+        }
     }
 
     pub fn apply_snapshot(&mut self, s: Snapshot) {
@@ -133,6 +162,7 @@ impl State {
     pub fn set_timeline(&mut self, t: Timeline) {
         self.live = None;
         self.rows.clear();
+        self.plan = t.plan.clone().unwrap_or_default();
         let tools = |rows: &mut Vec<Row>, after: i64| {
             for c in t.tool_calls.iter().filter(|c| c.after_message_id == after) {
                 rows.push(Row::Tool {
@@ -232,6 +262,9 @@ impl State {
             } if self.is_open(&thread_id) => {
                 self.rows
                     .retain(|r| !matches!(r, Row::Approval { id, .. } if *id == approval_id));
+            }
+            Event::PlanUpdated { thread_id, entries } if self.is_open(&thread_id) => {
+                self.plan = entries;
             }
             Event::TurnCompleted {
                 thread_id, error, ..
@@ -847,6 +880,52 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn subagents_and_the_plan_are_tracked_while_running() {
+        let mut s = State {
+            open: Some(tid("t")),
+            ..Default::default()
+        };
+        let start = |id: &str, name: &str| Event::ToolCallStarted {
+            thread_id: tid("t"),
+            call_id: id.into(),
+            name: name.into(),
+            input_summary: format!("{id} job"),
+            input_json: String::new(),
+        };
+        s.apply_event(start("a", "Task"));
+        s.apply_event(start("b", "Bash"));
+        s.apply_event(start("c", "agent"));
+        assert_eq!(s.subagents(), ["a job", "c job"]);
+        s.apply_event(Event::ToolCallFinished {
+            thread_id: tid("t"),
+            call_id: "a".into(),
+            ok: true,
+            output_excerpt: String::new(),
+        });
+        assert_eq!(s.subagents(), ["c job"]);
+
+        let entry = |status| PlanEntry {
+            content: "x".into(),
+            status,
+        };
+        s.apply_event(Event::PlanUpdated {
+            thread_id: tid("other"),
+            entries: vec![entry(PlanStatus::Pending)],
+        });
+        assert!(s.open_plan().is_empty());
+        s.apply_event(Event::PlanUpdated {
+            thread_id: tid("t"),
+            entries: vec![entry(PlanStatus::Completed), entry(PlanStatus::InProgress)],
+        });
+        assert_eq!(s.open_plan().len(), 2);
+        s.apply_event(Event::PlanUpdated {
+            thread_id: tid("t"),
+            entries: vec![entry(PlanStatus::Completed)],
+        });
+        assert!(s.open_plan().is_empty());
     }
 
     #[test]

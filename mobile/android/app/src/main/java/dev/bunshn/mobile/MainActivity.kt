@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -90,6 +93,8 @@ import uniffi.bunshn_mobile_core.ListItem
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.Polish
 import uniffi.bunshn_mobile_core.Status
+import uniffi.bunshn_mobile_core.Task
+import uniffi.bunshn_mobile_core.TaskState
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as App
@@ -349,7 +354,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         bottomBar = {
             Composer(
                 prefs, draft, { draft = it }, chat.status != Status.IDLE, busy,
-                error.ifEmpty { chat.error },
+                error.ifEmpty { chat.error }, chat.agents, chat.tasks,
                 onListening = { listening = it },
                 onSend = {
                     core.send(draft)
@@ -475,6 +480,57 @@ private fun ItemRow(app: App, item: Item, version: Int) {
     }
 }
 
+/**
+ * Above the composer: subagents still running and the agent's plan, as one piece of progress.
+ * Folded, it shows the first subagent and the task in hand; the arrow shows all of both.
+ */
+@Composable
+private fun Tracked(agents: List<String>, tasks: List<Task>) {
+    if (agents.isEmpty() && tasks.isEmpty()) return
+    var open by rememberSaveable { mutableStateOf(false) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val line = @Composable { icon: Int, tint: Color, text: String, colour: Color ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(icon), null, Modifier.size(14.dp), tint = tint)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text, color = colour, style = MaterialTheme.typography.bodySmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    val primary = MaterialTheme.colorScheme.primary
+    val done = tasks.count { it.state == TaskState.DONE }
+    val title = listOfNotNull(
+        if (agents.isNotEmpty()) "Agents ${agents.size}" else null,
+        if (tasks.isNotEmpty()) "Tasks $done/${tasks.size}" else null,
+    ).joinToString(" · ")
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(Modifier.fillMaxWidth().clickable { open = !open }, verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), color = muted, style = MaterialTheme.typography.labelMedium)
+            IconButton({ open = !open }, Modifier.size(32.dp)) {
+                Icon(
+                    if (open) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                    if (open) "Fold the progress" else "Show all progress", tint = muted,
+                )
+            }
+        }
+        for (a in if (open) agents else agents.take(1)) line(R.drawable.agent, primary, "$a …", primary)
+        if (tasks.isNotEmpty()) {
+            val shown = if (open) tasks else listOf(tasks.firstOrNull { it.state == TaskState.ACTIVE }
+                ?: tasks.first { it.state != TaskState.DONE })
+            for (t in shown) when (t.state) {
+                TaskState.DONE -> line(R.drawable.task_done, muted, t.text, muted)
+                TaskState.ACTIVE -> line(R.drawable.task_active, primary, t.text, MaterialTheme.colorScheme.onSurface)
+                TaskState.PENDING -> line(R.drawable.task_pending, muted, t.text, muted)
+            }
+        }
+    }
+}
+
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 private fun Composer(
@@ -484,6 +540,8 @@ private fun Composer(
     working: Boolean,
     busy: Boolean,
     error: String,
+    agents: List<String>,
+    tasks: List<Task>,
     onListening: (Boolean) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -525,6 +583,7 @@ private fun Composer(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        Tracked(agents, tasks)
         if (error.isNotEmpty()) {
             Text(
                 error, Modifier.padding(horizontal = 8.dp), color = MaterialTheme.colorScheme.error,
