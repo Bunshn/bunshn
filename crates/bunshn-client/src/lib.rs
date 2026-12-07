@@ -47,6 +47,76 @@ pub fn pair_link(addr: &str, p: &Pairing) -> String {
     )
 }
 
+/// How long a pairing code lasts.
+pub const PAIR_CODE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Pairing codes wait in this file of the server's data dir, one `code expiry` per line
+/// (expiry in Unix seconds). Whoever shows a code writes it (`bunshn-server pair`, the
+/// desktop); the server reads the file when a hello brings a code.
+const PAIR_CODES: &str = "pair-codes";
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The codes that have not expired.
+fn pair_codes(dir: &Path) -> Vec<(String, u64)> {
+    let now = unix_now();
+    std::fs::read_to_string(dir.join(PAIR_CODES))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (code, expiry) = line.split_once(' ')?;
+            Some((code.to_owned(), expiry.parse().ok()?))
+        })
+        .filter(|(_, expiry)| *expiry > now)
+        .collect()
+}
+
+/// Owner-only, like the token: a code is a password while it lasts.
+fn write_pair_codes(dir: &Path, codes: &[(String, u64)]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let text: String = codes.iter().map(|(c, at)| format!("{c} {at}\n")).collect();
+    opts.open(dir.join(PAIR_CODES))?.write_all(text.as_bytes())
+}
+
+/// A new pairing code for the server whose data dir is `dir`: valid for `PAIR_CODE_TTL` and
+/// for one connection. It goes into a `pair_link` in place of the token.
+pub fn new_pair_code(dir: &Path) -> Result<String> {
+    let mut bytes = [0u8; 16];
+    ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("no random numbers"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let code = format!("{}{hex}", bunshn_protocol::PAIR_CODE_PREFIX);
+    let mut codes = pair_codes(dir);
+    codes.push((code.clone(), unix_now() + PAIR_CODE_TTL.as_secs()));
+    write_pair_codes(dir, &codes).context("saving the pairing code")?;
+    Ok(code)
+}
+
+/// Use up `code` (the server, at a hello): true once, while the code is valid.
+pub fn take_pair_code(dir: &Path, code: &str) -> bool {
+    let mut codes = pair_codes(dir);
+    // Compared in time that does not depend on where they first differ.
+    let same = |a: &str| {
+        a.len() == code.len() && a.bytes().zip(code.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    };
+    let Some(i) = codes.iter().position(|(c, _)| same(c)) else {
+        return false;
+    };
+    codes.remove(i);
+    // A code that cannot be struck off could be used twice: refuse it.
+    write_pair_codes(dir, &codes).is_ok()
+}
+
 /// An address another device may reach this machine by.
 #[cfg(feature = "hosts")]
 #[derive(Clone, Debug, PartialEq)]
@@ -477,6 +547,26 @@ pub async fn probe(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{ServerMsg, encode};
+
+    #[test]
+    fn a_pair_code_works_once_and_only_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("bunshn-codes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let code = super::new_pair_code(&dir).unwrap();
+        let other = super::new_pair_code(&dir).unwrap();
+        assert!(code.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && code != other);
+        assert!(!super::take_pair_code(&dir, "pair-wrong"));
+        assert!(super::take_pair_code(&dir, &code));
+        assert!(!super::take_pair_code(&dir, &code), "a code works once");
+        assert!(
+            super::take_pair_code(&dir, &other),
+            "the other code is kept"
+        );
+        let stale = format!("pair-old {}\n", super::unix_now() - 1);
+        std::fs::write(dir.join(super::PAIR_CODES), stale).unwrap();
+        assert!(!super::take_pair_code(&dir, "pair-old"), "expired");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(feature = "hosts")]
     #[test]

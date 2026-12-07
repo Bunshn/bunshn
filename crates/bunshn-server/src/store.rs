@@ -728,6 +728,7 @@ impl Store {
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
+            | Request::PairToken
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }

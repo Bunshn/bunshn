@@ -267,6 +267,28 @@ async fn end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_code_connects_once_and_yields_the_token() {
+    let data = temp_dir("paircode");
+    let server = start(&data).await;
+    let good = server.pairing().clone();
+    let with_code = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..good.clone()
+    };
+
+    let (mut tx, mut rx, _) = welcome(&with_code, None).await;
+    let (token, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
+    assert_eq!(token, Response::Text(good.token.clone()));
+
+    let err = connect(&with_code, None)
+        .await
+        .err()
+        .expect("a used code must fail");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rejects_bad_credentials() {
     let data = temp_dir("auth");
     let server = start(&data).await;

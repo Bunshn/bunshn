@@ -64,12 +64,36 @@ impl BunshnApp {
         let Some(host) = state.addrs.as_ref().and_then(|a| a.get(state.pick)) else {
             return;
         };
-        let Ok(p) = bunshn_client::load_pairing(&self.data_dir) else {
+        // The code carries a pairing code, never the lasting token.
+        let (Ok(mut p), Ok(code)) = (
+            bunshn_client::load_pairing(&self.data_dir),
+            bunshn_client::new_pair_code(&self.data_dir),
+        ) else {
             return;
         };
+        p.token = code;
         let port = p.addr.rsplit(':').next().unwrap_or("7878");
         let link = bunshn_client::pair_link(&format!("{}:{port}", host.ip), &p);
-        self.pair_phone.shown = qr_image(&link).map(|image| (link, image));
+        self.pair_phone.shown = qr_image(&link).map(|image| (link.clone(), image));
+        // Take the code off the screen when it stops working.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(bunshn_client::PAIR_CODE_TTL)
+                .await;
+            this.update(cx, |app, cx| {
+                if app
+                    .pair_phone
+                    .shown
+                    .as_ref()
+                    .is_some_and(|(l, _)| *l == link)
+                {
+                    app.hide_pair_code(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The rows under "This computer": the address to hand out, and the code for it.
@@ -130,7 +154,7 @@ impl BunshnApp {
         } else if addrs.is_empty() {
             "This computer has no network address"
         } else {
-            "The Bunshn app scans it: Pair > Scan QR code. Treat the code like a password"
+            "The Bunshn app scans it: Pair > Scan QR code. A code works once, for 5 minutes"
         };
         let mut rows = vec![
             crate::prefs::row(

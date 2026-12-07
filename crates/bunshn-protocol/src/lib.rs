@@ -735,7 +735,15 @@ pub enum Request {
         text: String,
         voice: String,
     },
+    /// The server's lasting token, for a client that connected with a pairing code (its hello
+    /// token starts with `PAIR_CODE_PREFIX`): it keeps this for later connections. Responds
+    /// `Text`.
+    PairToken,
 }
+
+/// A hello token that starts with this is a pairing code: short-lived and good for one
+/// connection (the QR code and link for a phone carry one, never the lasting token).
+pub const PAIR_CODE_PREFIX: &str = "pair-";
 
 /// Longest `Request::Speak` text. Clients send a reply a few sentences at a time.
 pub const MAX_SPEAK_CHARS: usize = 2_000;
@@ -874,7 +882,8 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::Transcribe { .. }
-            | Request::Speak { .. } => None,
+            | Request::Speak { .. }
+            | Request::PairToken => None,
         }
     }
 }

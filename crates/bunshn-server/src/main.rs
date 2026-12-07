@@ -126,9 +126,12 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
     } else {
         host
     };
-    let link = bunshn_client::pair_link(&format!("{host}:{port}"), &p);
+    // The phone gets a pairing code, never the lasting token.
+    let mut code = p.clone();
+    code.token = bunshn_client::new_pair_code(data_dir)?;
+    let link = bunshn_client::pair_link(&format!("{host}:{port}"), &code);
     println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
-    println!("Both hold the token: treat them like a password. They point phones at {host}.");
+    println!("Both work once, within 5 minutes, and point phones at {host}.");
     println!("For another of this machine's addresses, or a name, pass --host:");
     for a in bunshn_client::host_addrs() {
         println!("  --host {:<15}  {}", a.ip, a.name);

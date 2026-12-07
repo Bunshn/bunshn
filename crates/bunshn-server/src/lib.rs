@@ -361,6 +361,13 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
             }
+            // Every connection has already shown the token or a pairing code.
+            Request::PairToken => {
+                let data = lock(&self.store).data_dir().to_path_buf();
+                std::fs::read_to_string(data.join("token"))
+                    .map(|t| Response::Text(t.trim().to_owned()))
+                    .map_err(|e| internal_err(e.into()))
+            }
             Request::Speak { text, voice } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
@@ -649,7 +656,13 @@ async fn serve_connection(
             return Ok(());
         }
     };
-    if !same_secret(&client_token, &token) {
+    // A phone's first hello brings a pairing code instead; it then asks for the token
+    // (`Request::PairToken`).
+    let paired = client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && {
+        let data = lock(&core.store).data_dir().to_path_buf();
+        bunshn_client::take_pair_code(&data, &client_token)
+    };
+    if !paired && !same_secret(&client_token, &token) {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     }
