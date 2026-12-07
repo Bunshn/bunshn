@@ -17,9 +17,9 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, Effort, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
-    Request, Response, ThreadId, ThreadStatus,
+    Request, Response, ThreadId, ThreadStatus, Workspace,
 };
-use model::{Conn, Diagram, ListRow, Row, State};
+use model::{Conn, Diagram, DiagramKind, ListRow, Row, State};
 use net::{Net, NetMsg};
 
 /// The title of a thread made on the phone, until its first prompt names it.
@@ -81,11 +81,18 @@ pub enum Item {
     User {
         text: String,
     },
-    /// Markdown.
+    /// Markdown, and what it points to: `Core::image` loads an image that is not a web
+    /// address, `Core::file` a file.
     Assistant {
         text: String,
+        images: Vec<String>,
+        files: Vec<String>,
     },
-    /// A Mermaid or PlantUML diagram; `Core::picture(src)` has its image.
+    /// An HTML page the agent wrote.
+    Html {
+        src: String,
+    },
+    /// A Mermaid, PlantUML or SVG drawing; `Core::picture(src)` has its image.
     Diagram {
         src: String,
     },
@@ -158,6 +165,15 @@ impl Polish {
             Polish::Custom => custom.trim().to_owned(),
         })
     }
+}
+
+/// A text file of the open thread's workspace.
+#[derive(uniffi::Record, Debug)]
+pub struct FileView {
+    pub path: String,
+    pub text: String,
+    /// Only the start of a large file.
+    pub truncated: bool,
 }
 
 /// Speech: mono 16-bit little-endian samples.
@@ -503,7 +519,19 @@ impl Core {
             .filter(|(_, work)| show_work || !**work)
             .map(|(row, _)| match row.clone() {
                 Row::User(text) => Item::User { text },
-                Row::Assistant(text) => Item::Assistant { text },
+                Row::Assistant(text) => match model::html(&text) {
+                    Some(src) => Item::Html {
+                        src: src.to_owned(),
+                    },
+                    None => {
+                        let r = model::refs(&text);
+                        Item::Assistant {
+                            text: r.text,
+                            images: r.images,
+                            files: r.files,
+                        }
+                    }
+                },
                 Row::Diagram { src, .. } => Item::Diagram { src },
                 Row::Note(text) => Item::Note { text },
                 Row::Tool {
@@ -643,6 +671,60 @@ impl Core {
             Ok(Response::Text(tidy)) if !tidy.trim().is_empty() => tidy,
             _ => text,
         })
+    }
+
+    /// An image on the server that a reply of the open thread points to, as PNG, JPEG, GIF,
+    /// WebP or BMP bytes (an SVG file arrives drawn as PNG).
+    pub async fn image(&self, path: String) -> Result<Vec<u8>, CoreError> {
+        let thread_id = lock(&self.inner)
+            .state
+            .open
+            .clone()
+            .ok_or_else(|| failed("No thread is open"))?;
+        let path = model::relative(&path, "");
+        let svg = path.to_ascii_lowercase().ends_with(".svg");
+        let req = Request::ReadImage { thread_id, path };
+        match self.ask(req).await? {
+            Response::Image(bytes) if svg => {
+                diagram::render(DiagramKind::Svg, &String::from_utf8_lossy(&bytes)).map_err(failed)
+            }
+            Response::Image(bytes) => Ok(bytes),
+            _ => Err(failed("Unexpected answer")),
+        }
+    }
+
+    /// A text file of the open thread's workspace. `path` may carry a `:line` suffix and may
+    /// be absolute if it lies inside the workspace.
+    pub async fn file(&self, path: String) -> Result<FileView, CoreError> {
+        let (thread_id, root) = {
+            let me = lock(&self.inner);
+            let t = me
+                .state
+                .open_thread()
+                .ok_or_else(|| failed("No thread is open"))?;
+            let root = match &t.workspace {
+                Workspace::Worktree { path, .. } => path.clone(),
+                Workspace::Main => me
+                    .state
+                    .projects
+                    .iter()
+                    .find(|p| p.id == t.project_id)
+                    .map_or(String::new(), |p| p.path.clone()),
+            };
+            (t.id.clone(), root)
+        };
+        let path = model::relative(&path, &root);
+        match self.ask(Request::ReadFile { thread_id, path }).await? {
+            Response::File(f) => match f.text {
+                Some(text) => Ok(FileView {
+                    path: f.path,
+                    text,
+                    truncated: f.truncated,
+                }),
+                None => Err(failed("Not a text file")),
+            },
+            _ => Err(failed("Unexpected answer")),
+        }
     }
 
     /// Text to speech on the server.

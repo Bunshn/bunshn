@@ -277,6 +277,8 @@ private fun ListScreen(app: App, link: Link, version: Int, onSettings: () -> Uni
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
+    Peek.thread = chat.threadId
+    Peeks(app)
     val core = app.core
     val scope = rememberCoroutineScope()
     var draft by rememberSaveable(chat.threadId) { mutableStateOf("") }
@@ -396,10 +398,10 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 private fun Reply(text: String) {
     val code = MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalCodeFont.current)
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
-    Markdown(
+    Links { Markdown(
         text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
         typography = markdownTypography(code = code, inlineCode = code),
-    )
+    ) }
 }
 
 @Composable
@@ -413,7 +415,12 @@ private fun ItemRow(app: App, item: Item, version: Int) {
             ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
         }
 
-        is Item.Assistant -> Reply(item.text)
+        is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (item.text.isNotBlank()) Reply(item.text)
+            Attached(app, item.images, item.files)
+        }
+
+        is Item.Html -> OutlinedButton({ Peek.html = item.src }) { Text("Open HTML page") }
 
         is Item.Diagram -> when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
             is Picture.Ready -> {

@@ -69,6 +69,7 @@ fn svg(kind: DiagramKind, src: &str) -> Result<String, String> {
             };
             plantuml_core::render(&full).map_err(|e| format!("{e:?}"))
         }
+        DiagramKind::Svg => Ok(src.to_owned()),
     }
 }
 

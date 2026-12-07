@@ -13,8 +13,8 @@ android {
         applicationId = "dev.bunshn.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.2.0-dev.7"
+        versionCode = 9
+        versionName = "0.2.0-dev.8"
     }
     buildTypes {
         release {

@@ -88,6 +88,11 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
                 prefs.showWork = it
             }
 
+            Heading("Notifications")
+            Toggle("When a turn finishes", "Off still notifies when an agent needs your approval", prefs.notifyFinished) {
+                prefs.notifyFinished = it
+            }
+
             Heading("Voice")
             Toggle("Read replies aloud", "The answer of each turn is spoken, not the work before it", prefs.readAloud) {
                 prefs.readAloud = it

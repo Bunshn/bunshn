@@ -84,6 +84,9 @@ class Prefs(context: Context) {
     /** Send what was dictated without showing it first. */
     var sendDictation by Saved("sendDictation", true)
 
+    /** Notify when a turn ends. "Needs your approval" always notifies. */
+    var notifyFinished by Saved("notifyFinished", true)
+
     /** The mic to record with when it is there: "auto", "phone", "wired" or "bluetooth". */
     var mic by Saved("mic", "auto")
 

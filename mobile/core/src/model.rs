@@ -44,6 +44,8 @@ pub enum Row {
 pub enum DiagramKind {
     Mermaid,
     PlantUml,
+    /// Already an SVG: an `svg` fence, or an `html` fence that is one `<svg>`.
+    Svg,
 }
 
 /// A diagram's image, keyed by its source in `State::diagrams`.
@@ -356,16 +358,149 @@ fn table(block: &str) -> String {
         .join("\n")
 }
 
-/// The kind and source of a block that is one closed Mermaid or PlantUML fence.
-pub fn diagram(block: &str) -> Option<(DiagramKind, &str)> {
+/// The language and source of a block that is one closed code fence.
+fn fence(block: &str) -> Option<(&str, &str)> {
     let (first, rest) = block.strip_prefix("```")?.split_once('\n')?;
-    let kind = match first.trim() {
+    Some((first.trim(), rest.trim_end().strip_suffix("```")?))
+}
+
+/// The kind and source of a block that is one closed Mermaid, PlantUML or SVG fence.
+pub fn diagram(block: &str) -> Option<(DiagramKind, &str)> {
+    let (lang, src) = fence(block)?;
+    let one_svg = src.trim().starts_with("<svg") && src.trim().ends_with("</svg>");
+    let kind = match lang {
         "mermaid" => DiagramKind::Mermaid,
         "plantuml" | "puml" | "uml" => DiagramKind::PlantUml,
+        "svg" => DiagramKind::Svg,
+        "html" if one_svg => DiagramKind::Svg,
         _ => return None,
     };
-    let src = rest.trim_end().strip_suffix("```")?;
     Some((kind, src))
+}
+
+/// The page of a block that is one closed `html` fence.
+pub fn html(block: &str) -> Option<&str> {
+    fence(block)
+        .filter(|(lang, _)| *lang == "html")
+        .map(|(_, src)| src)
+}
+
+const IMAGE_EXT: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
+
+/// What a reply paragraph points to on the server or the web.
+#[derive(Debug, Default, PartialEq)]
+pub struct Refs {
+    /// The paragraph without its markdown images (they are in `images`).
+    pub text: String,
+    /// Image paths and web addresses.
+    pub images: Vec<String>,
+    /// Other file paths, without a `:line` suffix.
+    pub files: Vec<String>,
+}
+
+/// The images and files `block` names: markdown images, and words that look like a path.
+// shortcut: a path needs a `/` or `\` and no spaces, so bare names (`README.md`) are missed;
+// upgrade by asking the server which words are files.
+pub fn refs(block: &str) -> Refs {
+    let mut out = Refs::default();
+    if block.starts_with("```") {
+        out.text = block.to_owned();
+        return out;
+    }
+    let mut rest = block;
+    while let Some(i) = rest.find("![") {
+        let after = &rest[i..];
+        let target = after.find("](").and_then(|open| {
+            let close = after[open..].find(')')?;
+            Some((&after[open + 2..open + close], open + close + 1))
+        });
+        out.text.push_str(&rest[..i]);
+        match target {
+            Some((src, end)) => {
+                // A title may follow the address.
+                if let Some(src) = src.split_whitespace().next() {
+                    out.images.push(src.to_owned());
+                }
+                rest = &after[end..];
+            }
+            None => {
+                out.text.push_str("![");
+                rest = &after[2..];
+            }
+        }
+    }
+    out.text.push_str(rest);
+    let breaks = |c: char| c.is_whitespace() || "`()[]\"'<>,;*".contains(c);
+    for token in out.text.split(breaks) {
+        let Some((path, image)) = path_of(token) else {
+            continue;
+        };
+        let list = if image {
+            &mut out.images
+        } else {
+            &mut out.files
+        };
+        if !list.iter().any(|p| p == path) {
+            list.push(path.to_owned());
+        }
+    }
+    out
+}
+
+/// `token` as a path, and whether it names an image.
+fn path_of(token: &str) -> Option<(&str, bool)> {
+    let web = token.starts_with("http://") || token.starts_with("https://");
+    let path = strip_line(token.trim_end_matches(['.', ':']));
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    let image = IMAGE_EXT.iter().any(|e| ext.eq_ignore_ascii_case(e));
+    let ok = if web {
+        image
+    } else {
+        !path.contains("://")
+            && name.len() < path.len()
+            && !stem.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ext.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    ok.then_some((path, image))
+}
+
+/// `path` without a `:line`, `:line:column` or `#L` suffix.
+fn strip_line(mut path: &str) -> &str {
+    for _ in 0..2 {
+        if let Some((head, tail)) = path.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            path = head;
+        }
+    }
+    path.split("#L").next().unwrap_or(path)
+}
+
+/// `path` as the server wants it: forward slashes, no line suffix, and relative to the
+/// workspace `root` when it lies inside it.
+pub fn relative(path: &str, root: &str) -> String {
+    let path = strip_line(path).replace('\\', "/");
+    // A link target like `/C:/work/a.rs`.
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &path[1..],
+        _ => &path,
+    };
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    match path.get(..root.len()) {
+        Some(head)
+            if !root.is_empty()
+                && head.eq_ignore_ascii_case(root)
+                && path[root.len()..].starts_with('/') =>
+        {
+            path[root.len() + 1..].to_owned()
+        }
+        _ => path.trim_start_matches("./").to_owned(),
+    }
 }
 
 /// `text` cut to `max` characters, with an ellipsis if anything was cut. Used where a line
@@ -476,6 +611,36 @@ pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_name_their_images_and_files() {
+        let r = refs(
+            "Saved ![shot](C:\\tmp\\a.png) and `docs/screens/b.PNG`. See \
+             [lib.rs:42](/src/lib.rs:42), core/src/model.rs:10:2 and https://x.dev/a/b.html, \
+             e.g. v0.2.0 and/or https://x.dev/c.png.",
+        );
+        assert_eq!(
+            r.images,
+            [
+                "C:\\tmp\\a.png",
+                "docs/screens/b.PNG",
+                "https://x.dev/c.png"
+            ]
+        );
+        assert_eq!(r.files, ["/src/lib.rs", "core/src/model.rs"]);
+        assert!(!r.text.contains("!["));
+        assert!(refs("```\na/b.rs\n```").files.is_empty());
+        assert_eq!(
+            relative("C:\\Work\\app\\src\\a.rs:3", "c:/work/app"),
+            "src/a.rs"
+        );
+        assert_eq!(relative("/C:/tmp/a.png", ""), "C:/tmp/a.png");
+        assert_eq!(
+            diagram("```html\n<svg></svg>\n```").map(|d| d.0),
+            Some(DiagramKind::Svg)
+        );
+        assert_eq!(html("```html\n<p>hi</p>\n```"), Some("<p>hi</p>\n"));
+    }
 
     #[test]
     fn the_answer_is_what_follows_the_last_tool_call() {
