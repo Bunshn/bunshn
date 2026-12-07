@@ -10,12 +10,16 @@ import android.util.LruCache
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -51,7 +55,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -149,29 +152,53 @@ private fun image(app: App, src: String): Pair<Bitmap?, String?> {
     return bitmap to error
 }
 
-/** The images and files a reply names: images drawn (tap to zoom), files as links. */
+/** The one look of everything shown beside a reply's text: pictures, pages, files, approvals. */
+@Composable
+fun Frame(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
+    val shape = MaterialTheme.shapes.large
+    Surface(
+        modifier.clip(shape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), content = content,
+    )
+}
+
+/** A line in a [Frame]: loading or failed. */
+@Composable
+fun FrameNote(text: String) {
+    Text(
+        text, Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+/** The images and files a reply names: images drawn (tap to zoom), files as chips. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Attached(app: App, images: List<String>, files: List<String>) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val small = MaterialTheme.typography.bodySmall
     images.forEach { src ->
         val (bitmap, error) = image(app, src)
-        when {
-            bitmap != null -> Image(
-                bitmap.asImageBitmap(), name(src),
-                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable { Peek.image = src },
-                contentScale = ContentScale.FillWidth,
-            )
+        Frame(Modifier.fillMaxWidth(), onClick = if (bitmap != null) ({ Peek.image = src }) else null) {
+            when {
+                bitmap != null -> Image(
+                    bitmap.asImageBitmap(), name(src), Modifier.fillMaxWidth(),
+                    contentScale = ContentScale.FillWidth,
+                )
 
-            error != null -> Text("${name(src)}: $error", color = muted, style = small)
-            else -> Text("Loading ${name(src)}…", color = muted, style = small)
+                error != null -> FrameNote("${name(src)}: $error")
+                else -> FrameNote("Loading ${name(src)}…")
+            }
         }
     }
-    files.forEach { path ->
-        Text(
-            path, Modifier.clickable { Peek.file = path }, color = MaterialTheme.colorScheme.primary,
-            style = small.copy(fontFamily = LocalCodeFont.current, textDecoration = TextDecoration.Underline),
-        )
+    if (files.isNotEmpty()) {
+        val code = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            files.forEach { path ->
+                Frame(onClick = { Peek.file = path }) {
+                    Text(name(path), Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = code)
+                }
+            }
+        }
     }
 }
 

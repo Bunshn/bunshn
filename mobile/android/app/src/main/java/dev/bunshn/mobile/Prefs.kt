@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.brandPalette
 import kotlin.reflect.KProperty
 
@@ -162,14 +163,14 @@ fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
     }
     val t = Typography()
     val type = Typography(
-        t.displayLarge.copy(fontFamily = family), t.displayMedium.copy(fontFamily = family),
-        t.displaySmall.copy(fontFamily = family), t.headlineLarge.copy(fontFamily = family),
-        t.headlineMedium.copy(fontFamily = family), t.headlineSmall.copy(fontFamily = family),
-        t.titleLarge.copy(fontFamily = family), t.titleMedium.copy(fontFamily = family),
-        t.titleSmall.copy(fontFamily = family), t.bodyLarge.copy(fontFamily = family),
-        t.bodyMedium.copy(fontFamily = family), t.bodySmall.copy(fontFamily = family),
-        t.labelLarge.copy(fontFamily = family), t.labelMedium.copy(fontFamily = family),
-        t.labelSmall.copy(fontFamily = family),
+        t.displayLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.displayMedium.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.displaySmall.copy(fontFamily = family, letterSpacing = 0.sp), t.headlineLarge.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.headlineMedium.copy(fontFamily = family, letterSpacing = 0.sp), t.headlineSmall.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.titleLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.titleMedium.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.titleSmall.copy(fontFamily = family, letterSpacing = 0.sp), t.bodyLarge.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.bodyMedium.copy(fontFamily = family, letterSpacing = 0.sp), t.bodySmall.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.labelLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.labelMedium.copy(fontFamily = family, letterSpacing = 0.sp),
+        t.labelSmall.copy(fontFamily = family, letterSpacing = 0.sp),
     )
     val density = LocalDensity.current
     CompositionLocalProvider(

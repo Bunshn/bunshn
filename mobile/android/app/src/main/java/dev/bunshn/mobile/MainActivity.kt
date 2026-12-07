@@ -72,6 +72,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -384,8 +386,8 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         },
     ) { inner ->
         LazyColumn(
-            Modifier.padding(inner).fillMaxSize().padding(horizontal = 12.dp), state = list,
-            reverseLayout = true, verticalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.padding(inner).fillMaxSize().padding(horizontal = 16.dp), state = list,
+            reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(chat.live.asReversed()) { Reply(it) }
             items(chat.items.asReversed()) { ItemRow(app, it, version) }
@@ -400,7 +402,10 @@ private fun Reply(text: String) {
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
     Links { Markdown(
         text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
-        typography = markdownTypography(code = code, inlineCode = code),
+        typography = markdownTypography(
+            code = code, inlineCode = code,
+            textLink = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary)),
+        ),
     ) }
 }
 
@@ -410,7 +415,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
     when (item) {
         is Item.User -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             Surface(
-                Modifier.padding(start = 48.dp), shape = MaterialTheme.shapes.extraLarge,
+                Modifier.padding(start = 48.dp), shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surfaceVariant,
             ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
         }
@@ -420,18 +425,28 @@ private fun ItemRow(app: App, item: Item, version: Int) {
             Attached(app, item.images, item.files)
         }
 
-        is Item.Html -> OutlinedButton({ Peek.html = item.src }) { Text("Open HTML page") }
-
-        is Item.Diagram -> when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
-            is Picture.Ready -> {
-                val bitmap = remember(item.src) {
-                    BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
-                }
-                Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+        is Item.Html -> Frame(Modifier.fillMaxWidth(), onClick = { Peek.html = item.src }) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("HTML page")
+                Text("Open", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
             }
+        }
 
-            is Picture.Failed -> Text("Diagram: ${picture.why}", color = muted)
-            Picture.Pending -> Text("Drawing the diagram…", color = muted)
+        is Item.Diagram -> Frame(Modifier.fillMaxWidth()) {
+            when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
+                is Picture.Ready -> {
+                    val bitmap = remember(item.src) {
+                        BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
+                    }
+                    Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                }
+
+                is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
+                Picture.Pending -> FrameNote("Drawing the diagram…")
+            }
         }
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
@@ -443,9 +458,7 @@ private fun ItemRow(app: App, item: Item, version: Int) {
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
 
-        is Item.Approval -> Surface(
-            shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceVariant,
-        ) {
+        is Item.Approval -> Frame(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Allow ${item.tool}?", fontWeight = FontWeight.SemiBold)
                 Text(
