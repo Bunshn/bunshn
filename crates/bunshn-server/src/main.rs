@@ -5,13 +5,15 @@ use bunshn_server::{Config, Server};
 
 const USAGE: &str = "\
 usage: bunshn-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
-       bunshn-server pair [--data-dir DIR]
+       bunshn-server pair [--data-dir DIR] [--host NAME]
        bunshn-server mcp [--data-dir DIR]   (started by agent harnesses; needs BUNSHN_MCP_TOKEN)
 
   --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
   --stdio    speak the protocol on stdin/stdout (for `ssh host bunshn-server --stdio`)
   --owned    exit when stdin closes (the desktop that started it has quit)
-  pair       print what a desktop on another machine needs to pair with this server";
+  pair       print what another machine needs to pair with this server, and a QR code for the
+             phone app. --host is the name or IP phones reach this machine by (default: its
+             LAN address)";
 
 fn main() -> Result<()> {
     #[cfg(windows)]
@@ -27,11 +29,13 @@ async fn run() -> Result<()> {
         bunshn_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
     let mut addr: SocketAddr = bunshn_protocol::DEFAULT_ADDR.parse()?;
     let (mut stdio, mut pair, mut mcp, mut owned) = (false, false, false, false);
+    let mut host = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = args.next().context(USAGE)?.into(),
             "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
+            "--host" => host = Some(args.next().context(USAGE)?),
             "--stdio" => stdio = true,
             "--owned" => owned = true,
             "pair" => pair = true,
@@ -44,7 +48,7 @@ async fn run() -> Result<()> {
         }
     }
     if pair {
-        return print_pairing(&data_dir);
+        return print_pairing(&data_dir, host);
     }
     if mcp {
         return bunshn_server::mcp::shim(data_dir).await;
@@ -89,7 +93,15 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-fn print_pairing(data_dir: &std::path::Path) -> Result<()> {
+/// The address this machine has on its network: the source address the OS would pick for an
+/// outside destination. Connecting a UDP socket sends nothing.
+fn lan_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip().to_string())
+}
+
+fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()> {
     let p = bunshn_client::load_pairing(data_dir)
         .context("no pairing.json yet; start bunshn-server once first")?;
     let port = p.addr.rsplit(':').next().unwrap_or("7878");
@@ -108,12 +120,30 @@ fn print_pairing(data_dir: &std::path::Path) -> Result<()> {
     println!("  Pairing token  {}", p.token);
     println!("  Certificate    SHA256:{fp}");
     println!();
-    println!("Pair a phone: paste this link into the mobile app, with this machine's name or IP");
-    println!("in place of HOST. Treat it like a password.");
-    println!(
-        "  {}",
-        bunshn_client::pair_link(&format!("HOST:{port}"), &p)
-    );
+    let host = host.or_else(lan_ip).unwrap_or_else(|| "HOST".into());
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]") // a bare IPv6 address
+    } else {
+        host
+    };
+    let link = bunshn_client::pair_link(&format!("{host}:{port}"), &p);
+    println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
+    println!("Both hold the token: treat them like a password. Phones reach this machine as");
+    println!("{host}; pass --host NAME for another name or IP (a Tailscale name, say).");
+    println!();
+    match qrcode::QrCode::new(&link) {
+        // Light modules drawn as blocks: the code reads dark-on-light on a dark terminal.
+        Ok(code) => println!(
+            "{}",
+            code.render::<qrcode::render::unicode::Dense1x2>()
+                .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                .build()
+        ),
+        Err(e) => println!("  (no QR code: {e})"),
+    }
+    println!();
+    println!("  {link}");
     println!();
     println!("The desktop shows the certificate it sees; check it matches before pairing.");
     println!("To accept other machines, run the server with --addr 0.0.0.0:{port}.");
