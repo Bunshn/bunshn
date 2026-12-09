@@ -767,8 +767,9 @@ impl AcpAdapter {
         );
         // The Bunshn tools this asks about: a direct MCP call, or calls inside OpenCode's
         // code-mode `execute`.
-        let bunshn: Vec<String> = match crate::mcp::bunshn_tool(&name, &summary) {
-            Some(t) => vec![t.to_owned()],
+        let direct = crate::mcp::bunshn_tool(&name, &summary).map(str::to_owned);
+        let bunshn: Vec<String> = match &direct {
+            Some(t) => vec![t.clone()],
             None => crate::mcp::bunshn_calls(&tool.input)
                 .into_iter()
                 .map(str::to_owned)
@@ -778,9 +779,8 @@ impl AcpAdapter {
             name = format!("bunshn__{first}");
         }
         // Bunshn's read-only tools never ask, whatever the harness's own policy (Grok asks for
-        // every MCP call).
-        if !bunshn.is_empty()
-            && bunshn.iter().all(|t| crate::mcp::is_read_tool(t))
+        // every MCP call). Only direct calls: a code-mode `execute` can run other code too.
+        if direct.as_deref().is_some_and(crate::mcp::is_read_tool)
             && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once")
         {
             let answer = json!({"outcome": {"outcome": "selected", "optionId": id}});

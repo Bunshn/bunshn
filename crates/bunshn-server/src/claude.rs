@@ -424,7 +424,7 @@ impl ClaudeAdapter {
         let input = req["input"].clone();
         let always = lock(&self.0.threads)
             .get(&s.thread_id)
-            .is_some_and(|t| t.always.contains(&tool_name));
+            .is_some_and(|t| t.always.contains(&always_key(&tool_name, &input)));
         if always {
             s.send(allow_response(&request_id, &input));
             return;
@@ -624,7 +624,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 .entry(thread_id.clone())
                 .or_default()
                 .always
-                .insert(pending.tool_name.clone());
+                .insert(always_key(&pending.tool_name, &pending.input));
         }
         session.send(match decision {
             ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways => {
@@ -672,6 +672,15 @@ impl ProviderAdapter for ClaudeAdapter {
         for s in sessions {
             s.kill();
         }
+    }
+}
+
+/// What "allow always" remembers: the tool, and for Bash the exact command, so one approved
+/// command does not approve every later one.
+fn always_key(tool_name: &str, input: &Value) -> String {
+    match (tool_name, input["command"].as_str()) {
+        ("Bash", Some(cmd)) => format!("Bash\0{cmd}"),
+        _ => tool_name.to_owned(),
     }
 }
 
@@ -728,5 +737,13 @@ mod tests {
         assert_eq!(summarize("Bash", &json!({"command": "ls\nmore"})), "ls");
         assert_eq!(summarize("Edit", &json!({"file_path": "a.rs"})), "a.rs");
         assert_eq!(summarize("Other", &json!({"x": 1})), r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn always_allow_bash_is_per_command() {
+        let k = |c: &str| always_key("Bash", &json!({"command": c}));
+        assert_ne!(k("git status"), k("rm -rf ."));
+        assert_eq!(k("ls"), k("ls"));
+        assert_eq!(always_key("Edit", &json!({"file_path": "a"})), "Edit");
     }
 }

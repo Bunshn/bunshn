@@ -8,6 +8,8 @@ use tokio::{
     net::TcpStream,
 };
 
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Where the server listens and how to authenticate.
 #[derive(Clone)]
 pub struct Endpoint {
@@ -36,6 +38,23 @@ impl Endpoint {
     /// Send a request and return the JSON body (`Null` when empty). A non-2xx status is an error
     /// carrying the body.
     pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        // A wedged agent server must not hang the caller (an approval answer runs on the
+        // client's connection); every call here returns quickly (prompts return once queued).
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.request_inner(method, path, body, headers),
+        )
+        .await
+        .with_context(|| format!("{method} {path}: no reply in {REQUEST_TIMEOUT:?}"))?
+    }
+
+    async fn request_inner(
         &self,
         method: &str,
         path: &str,

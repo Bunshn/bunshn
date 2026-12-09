@@ -33,7 +33,9 @@ fn command(cwd: &Path, args: &[&str]) -> Command {
     // Fail instead of asking: no terminal prompt, no credential-manager UI, no index refresh.
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never")
-    .env("GIT_OPTIONAL_LOCKS", "0");
+    .env("GIT_OPTIONAL_LOCKS", "0")
+    // Paths are file names, not globs: `[id].tsx` must not also match `i.tsx`.
+    .env("GIT_LITERAL_PATHSPECS", "1");
     cmd
 }
 

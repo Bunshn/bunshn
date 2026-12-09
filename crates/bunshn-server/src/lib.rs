@@ -737,6 +737,7 @@ async fn serve_connection(
                         | Request::HarnessDefault { .. }
                         | Request::GenerateCommitMessage { .. }
                         | Request::Interrupt { .. }
+                        | Request::AnswerApproval { .. }
                 ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {

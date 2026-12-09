@@ -102,6 +102,8 @@ impl Repo {
         .env("GIT_WORK_TREE", &self.work_tree)
         .env("GIT_INDEX_FILE", &self.index)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Paths are file names, not globs: `[id].tsx` must not also match `i.tsx`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .envs(IDENT);
         cmd
     }
@@ -1149,6 +1151,29 @@ mod tests {
             "ignored
 "
         );
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
+    #[test]
+    fn revert_treats_brackets_literally() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        write(&proj, "[id].tsx", "old\n");
+        write(&proj, "i.tsx", "old\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, "[id].tsx", "new\n");
+        write(&proj, "i.tsx", "mine\n");
+        cp.revert_file(&t, &a, "[id].tsx").unwrap();
+        let read = |p: &str| std::fs::read_to_string(proj.join(p)).unwrap();
+        assert_eq!(read("[id].tsx"), "old\n");
+        assert_eq!(read("i.tsx"), "mine\n");
         std::fs::remove_dir_all(data).ok();
         std::fs::remove_dir_all(proj).ok();
     }
