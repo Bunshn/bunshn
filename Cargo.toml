@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 # One version for every crate and the release (docs/RELEASING.md).
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 license = "MIT OR Apache-2.0"
 
 # Disk: line tables keep file:line in backtraces at a fraction of full debug info;

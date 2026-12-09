@@ -878,7 +878,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bunshn-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bunshn-protocol",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-dictate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-lite",
  "postcard",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bunshn-client",
