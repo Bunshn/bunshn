@@ -948,6 +948,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "bunshn-client",
+ "bunshn-dictate",
  "bunshn-protocol",
  "chrono",
  "futures-lite",

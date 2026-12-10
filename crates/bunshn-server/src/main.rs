@@ -108,6 +108,13 @@ fn print_pairing(data_dir: &std::path::Path) -> Result<()> {
     println!("  Pairing token  {}", p.token);
     println!("  Certificate    SHA256:{fp}");
     println!();
+    println!("Pair a phone: paste this link into the mobile app, with this machine's name or IP");
+    println!("in place of HOST. Treat it like a password.");
+    println!(
+        "  {}",
+        bunshn_client::pair_link(&format!("HOST:{port}"), &p)
+    );
+    println!();
     println!("The desktop shows the certificate it sees; check it matches before pairing.");
     println!("To accept other machines, run the server with --addr 0.0.0.0:{port}.");
     Ok(())

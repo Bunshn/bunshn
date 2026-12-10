@@ -726,6 +726,7 @@ impl Store {
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
+            | Request::Transcribe { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
