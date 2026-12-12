@@ -13,9 +13,9 @@ use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, DiffScope, Effort, EphemeralEvent, ErrorCode,
     Event, GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, Request, Response, Role, Snapshot, Thread, ThreadActivity,
-    ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Usage, Wait,
-    Workspace,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, Snapshot, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -192,6 +192,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "settled_at", "INTEGER"),
     // `Effort` as 0..4; NULL is the harness default.
     ("threads", "effort", "INTEGER"),
+    // 1 when the user queued the prompt (`Request::QueuePrompt`).
+    ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -537,10 +539,12 @@ impl Store {
             .query_map([], thread_row)?
             .collect::<rusqlite::Result<_>>()?;
         let automations = self.automations().map_err(|e| anyhow::anyhow!(e.message))?;
+        let queued = queue_of(&self.db, None)?;
         Ok(Snapshot {
             projects,
             threads,
             automations,
+            queued,
         })
     }
 
@@ -706,7 +710,11 @@ impl Store {
                 .and_then(|()| self.turns(&thread_id))
                 .map(Response::Turns),
             Request::Overview { since } => self.overview(since).map(Response::Overview),
+            Request::CancelQueuedPrompt { thread_id, id } => {
+                self.cancel_queued(&thread_id, id).map(|()| Response::Ok)
+            }
             Request::SendPrompt { .. }
+            | Request::QueuePrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
             | Request::GetDiff { .. }
@@ -2294,43 +2302,72 @@ impl Store {
         })
     }
 
-    /// Queue `text` for `thread`: at the back, or at the front to put a popped prompt back.
+    /// Queue `text` for `thread` at the back; `user`: the user wrote it (`QueuePrompt`).
     pub fn queue_prompt(
-        &self,
+        &mut self,
         thread: &ThreadId,
         text: &str,
-        front: bool,
+        user: bool,
     ) -> Result<(), ProtoError> {
-        let sql = if front {
-            "INSERT INTO prompt_queue(seq, thread_id, text)
-             VALUES ((SELECT COALESCE(MIN(seq), 1) - 1 FROM prompt_queue), ?1, ?2)"
-        } else {
-            "INSERT INTO prompt_queue(thread_id, text) VALUES (?1, ?2)"
-        };
-        self.db
-            .execute(sql, params![thread.0, text])
-            .map(drop)
-            .map_err(internal)
+        self.mutate(|tx, events| {
+            tx.execute(
+                "INSERT INTO prompt_queue(thread_id, text, user) VALUES (?1, ?2, ?3)",
+                params![thread.0, text, user],
+            )
+            .map_err(internal)?;
+            queue_changed(tx, events, thread)
+        })
     }
 
-    /// Take `thread`'s oldest queued prompt.
-    pub fn pop_prompt(&self, thread: &ThreadId) -> Result<Option<String>, ProtoError> {
-        let row: Option<(i64, String)> = self
-            .db
-            .query_row(
-                "SELECT seq, text FROM prompt_queue WHERE thread_id = ?1 ORDER BY seq LIMIT 1",
-                [&thread.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+    /// Put a popped prompt back where it was, at the front.
+    pub fn requeue(&mut self, p: &QueuedPrompt) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute(
+                "INSERT INTO prompt_queue(seq, thread_id, text, user) VALUES (?1, ?2, ?3, ?4)",
+                params![p.id, p.thread_id.0, p.text, p.user],
             )
-            .optional()
             .map_err(internal)?;
-        let Some((seq, text)) = row else {
-            return Ok(None);
-        };
-        self.db
-            .execute("DELETE FROM prompt_queue WHERE seq = ?1", [seq])
-            .map_err(internal)?;
-        Ok(Some(text))
+            queue_changed(tx, events, &p.thread_id)
+        })
+    }
+
+    /// Take `thread`'s oldest queued prompt; none while `hold_user` and it is the user's.
+    pub fn pop_prompt(
+        &mut self,
+        thread: &ThreadId,
+        hold_user: bool,
+    ) -> Result<Option<QueuedPrompt>, ProtoError> {
+        self.mutate(|tx, events| {
+            let Some(p) = queue_of(tx, Some(thread))
+                .map_err(internal)?
+                .into_iter()
+                .next()
+            else {
+                return Ok(None);
+            };
+            if hold_user && p.user {
+                return Ok(None);
+            }
+            tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
+                .map_err(internal)?;
+            queue_changed(tx, events, thread)?;
+            Ok(Some(p))
+        })
+    }
+
+    pub fn cancel_queued(&mut self, thread: &ThreadId, id: i64) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            let n = tx
+                .execute(
+                    "DELETE FROM prompt_queue WHERE seq = ?1 AND thread_id = ?2",
+                    params![id, thread.0],
+                )
+                .map_err(internal)?;
+            if n == 0 {
+                return Err(not_found("queued prompt"));
+            }
+            queue_changed(tx, events, thread)
+        })
     }
 
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
@@ -2648,6 +2685,39 @@ fn append(
         .map_err(internal)?;
     events.push((tx.last_insert_rowid() as u64, event));
     Ok(())
+}
+
+/// Queued prompts, oldest first: `thread`'s, or every thread's.
+fn queue_of(db: &Connection, thread: Option<&ThreadId>) -> rusqlite::Result<Vec<QueuedPrompt>> {
+    db.prepare_cached(
+        "SELECT seq, thread_id, text, user FROM prompt_queue
+         WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY seq",
+    )?
+    .query_map([thread.map(|t| &t.0)], |r| {
+        Ok(QueuedPrompt {
+            id: r.get(0)?,
+            thread_id: ThreadId(r.get(1)?),
+            text: r.get(2)?,
+            user: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+fn queue_changed(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    thread: &ThreadId,
+) -> Result<(), ProtoError> {
+    let prompts = queue_of(tx, Some(thread)).map_err(internal)?;
+    append(
+        tx,
+        events,
+        Event::QueueChanged {
+            thread_id: thread.clone(),
+            prompts,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3155,24 +3225,33 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (ThreadId("a".into()), ThreadId("b".into()));
         {
-            let s = Store::open(&dir.join("t.db")).unwrap();
-            s.queue_prompt(&a, "one", false).unwrap();
+            let mut s = Store::open(&dir.join("t.db")).unwrap();
+            s.queue_prompt(&a, "one", true).unwrap();
             s.queue_prompt(&a, "two", false).unwrap();
             s.queue_prompt(&b, "other", false).unwrap();
             s.charge_auto(&a).unwrap();
             s.charge_auto(&a).unwrap();
         }
-        let s = Store::open(&dir.join("t.db")).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
         let mut queued = s.queued_threads().unwrap();
         queued.sort_by(|x, y| x.0.cmp(&y.0));
         assert_eq!(queued, [a.clone(), b.clone()]);
-        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("one"));
-        // A prompt put back goes before the rest.
-        s.queue_prompt(&a, "one", true).unwrap();
-        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("one"));
-        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("two"));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.snapshot().unwrap().queued.len(), 3);
+        // A user prompt first is held after a failed turn.
+        assert_eq!(s.pop_prompt(&a, true).unwrap(), None);
+        let one = s.pop_prompt(&a, false).unwrap().unwrap();
+        assert_eq!((one.text.as_str(), one.user), ("one", true));
+        // A prompt put back goes before the rest, with its id.
+        s.requeue(&one).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some(one));
+        let two = s.pop_prompt(&a, true).unwrap().unwrap();
+        assert_eq!((two.text.as_str(), two.user), ("two", false));
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
+        let other = s.snapshot().unwrap().queued.remove(0);
+        assert!(s.cancel_queued(&a, other.id).is_err());
+        s.cancel_queued(&b, other.id).unwrap();
+        assert!(!s.has_queued(&b));
         assert_eq!(s.auto_turns(&a).unwrap(), Some(2));
         s.user_wrote(&a).unwrap();
         assert_eq!(s.auto_turns(&a).unwrap(), None);

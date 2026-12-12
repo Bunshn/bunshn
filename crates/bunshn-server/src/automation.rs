@@ -205,17 +205,38 @@ impl Core {
         self.deliver(&target, prompt).await.map(|_| ())
     }
 
-    /// Send `thread`'s next queued prompt, if any.
-    async fn send_queued(&self, thread_id: &ThreadId) {
-        let next = match lock(&self.store).pop_prompt(thread_id) {
+    /// The user's `QueuePrompt`: queued behind any others, sent now if the thread is idle. Not
+    /// charged to the automatic-turn budget; it resets it, like `SendPrompt`.
+    pub(crate) async fn queue_user_prompt(
+        &self,
+        thread: &ThreadId,
+        text: String,
+    ) -> Result<(), ProtoError> {
+        let idle = {
+            let mut st = lock(&self.store);
+            st.user_wrote(thread)?;
+            st.queue_prompt(thread, &text, true)?;
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        // A turn that ended before the insert left the queue to us.
+        if idle {
+            self.send_queued(thread, false).await;
+        }
+        Ok(())
+    }
+
+    /// Send `thread`'s next queued prompt, if any; with `hold_user` (the turn failed) not when
+    /// the user's is next.
+    async fn send_queued(&self, thread_id: &ThreadId, hold_user: bool) {
+        let next = match lock(&self.store).pop_prompt(thread_id, hold_user) {
             Ok(Some(next)) => next,
             Ok(None) => return,
             Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
         };
-        if let Err(e) = self.send_prompt(thread_id.clone(), next.clone()).await {
+        if let Err(e) = self.send_prompt(thread_id.clone(), next.text.clone()).await {
             // Still busy (a user prompt won the race): keep it at the front.
             eprintln!("automation: queued prompt not sent yet: {}", e.message);
-            if let Err(e) = lock(&self.store).queue_prompt(thread_id, &next, true) {
+            if let Err(e) = lock(&self.store).requeue(&next) {
                 eprintln!("automation: queued prompt lost: {}", e.message);
             }
         }
@@ -230,15 +251,17 @@ impl Core {
                 .ctx(&id)
                 .is_ok_and(|c| c.thread.status == ThreadStatus::Idle);
             if idle {
-                self.send_queued(&id).await;
+                self.send_queued(&id, false).await;
             }
         }
     }
 
     /// A turn of `thread` ended: send its next queued prompt, report to a parent that asked
     /// for it, and fire matching automations.
-    async fn turn_ended(&self, thread_id: &ThreadId, ok: bool) {
-        self.send_queued(thread_id).await;
+    async fn turn_ended(&self, thread_id: &ThreadId, ok: bool, error: Option<String>) {
+        // After a failure the user decides; an interrupt is the user moving on.
+        let failed = !ok && error.as_deref() != Some("interrupted");
+        self.send_queued(thread_id, failed).await;
         let (threads, autos) = {
             let st = lock(&self.store);
             (
@@ -482,8 +505,8 @@ pub async fn run(core: Arc<Core>) {
                     stalls.on_event(&e, tokio::time::Instant::now());
                     let core = core.clone();
                     match e {
-                        Event::TurnCompleted { thread_id, ok, .. } => {
-                            tokio::spawn(async move { core.turn_ended(&thread_id, ok).await });
+                        Event::TurnCompleted { thread_id, ok, error, .. } => {
+                            tokio::spawn(async move { core.turn_ended(&thread_id, ok, error).await });
                         }
                         Event::ApprovalRequested { thread_id, .. } => {
                             tokio::spawn(async move { core.needs_approval(&thread_id).await });

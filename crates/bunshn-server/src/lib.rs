@@ -168,6 +168,10 @@ impl Core {
                 self.send_prompt(thread_id, text).await?;
                 Ok(Response::Ok)
             }
+            Request::QueuePrompt { thread_id, text } => {
+                self.queue_user_prompt(&thread_id, text).await?;
+                Ok(Response::Ok)
+            }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
                 let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);

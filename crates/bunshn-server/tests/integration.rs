@@ -933,6 +933,86 @@ async fn resync_sends_a_stuck_queued_prompt() {
     server.shutdown().await;
 }
 
+/// Prompts the user queues while a turn runs are sent in order as turns end; a cancelled one
+/// is not; the queue survives a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_queue_runs_in_order_and_survives_restart() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let queue = |thread: &ThreadId, text: &str| Request::QueuePrompt {
+        thread_id: thread.clone(),
+        text: text.into(),
+    };
+    // The approval keeps the turn running while prompts queue up.
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let thread = rig.thread.clone();
+    for text in ["one [text]", "gone [text]", "two [text]"] {
+        assert_eq!(rig.call(queue(&thread, text)).await, Response::Ok);
+    }
+    let Event::QueueChanged { prompts, .. } = rig
+        .wait_event(|e| matches!(e, Event::QueueChanged { prompts, .. } if prompts.len() == 3))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(prompts.iter().all(|p| p.user));
+    let r = rig
+        .call(Request::CancelQueuedPrompt {
+            thread_id: thread.clone(),
+            id: prompts[1].id,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    // Three turns end, the last leaving the thread idle.
+    loop {
+        let ends = rig
+            .events
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::TurnCompleted { ok: true, .. }))
+            .count();
+        let idle = rig.events.iter().rev().find_map(|(_, e)| match e {
+            Event::ThreadUpdated(t) => Some(t.status == ThreadStatus::Idle),
+            _ => None,
+        });
+        if ends == 3 && idle == Some(true) {
+            break;
+        }
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let users = |tl: &bunshn_protocol::Timeline| -> Vec<String> {
+        tl.messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text.clone())
+            .collect()
+    };
+    let tl = rig.timeline().await;
+    assert_eq!(users(&tl), ["[allow]", "one [text]", "two [text]"]);
+
+    // Queued during a turn the server never finishes: sent after the restart.
+    rig.prompt("[allow]").await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert_eq!(rig.call(queue(&thread, "kept [text]")).await, Response::Ok);
+    drop(rig);
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !users(&rig.timeline().await).contains(&"kept [text]".to_owned()) {
+        assert!(std::time::Instant::now() < deadline, "queued prompt lost");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_failures_complete_the_turn() {
     // Missing executable.
