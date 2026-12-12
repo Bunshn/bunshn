@@ -251,13 +251,18 @@ impl BunshnApp {
                 this.complete_typed(cx);
             }
             if let InputEvent::PressEnter { shift: false, .. } = ev {
-                // Enter allows the pending approval when there is nothing typed.
+                // With an approval pending, Enter allows it, or denies it with the typed reply.
                 let pending = this.tl.pending_approval().map(|a| a.id.clone());
+                let typed = this.input.read(cx).value().trim().to_owned();
                 match pending {
-                    Some(id) if this.input.read(cx).value().trim().is_empty() => {
-                        this.answer(id, ApprovalDecision::AllowOnce, cx);
+                    Some(id) if typed.is_empty() => {
+                        this.answer(id, ApprovalDecision::AllowOnce, None, cx);
                     }
-                    _ => this.send(window, cx),
+                    Some(id) => {
+                        this.answer(id, ApprovalDecision::Deny, Some(typed), cx);
+                        this.input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    None => this.send(window, cx),
                 }
             }
         })
@@ -850,7 +855,10 @@ impl BunshnApp {
                     app.select(id.clone(), window, cx);
                     app.apply_then_turn(changes, id, wt, text, window, cx);
                 }
-                other => app.on_reply(other, cx),
+                other => {
+                    app.on_reply(other, cx);
+                    app.restore_prompt(&text, window, cx);
+                }
             });
             return;
         }
@@ -908,8 +916,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let Some(base) = worktree else {
-            self.fire(Request::SendPrompt { thread_id, text }, cx);
-            return;
+            return self.send_prompt(thread_id, text, window, cx);
         };
         let req = Request::CreateWorktree {
             thread_id: thread_id.clone(),
@@ -919,7 +926,7 @@ impl BunshnApp {
             Some(Ok(Response::Thread(t))) => {
                 upsert(&mut app.threads, t, |t| &t.id);
                 app.sync_selects(window, cx);
-                app.fire(Request::SendPrompt { thread_id, text }, cx);
+                app.send_prompt(thread_id, text, window, cx);
             }
             Some(Err(e)) => {
                 window.push_notification(
@@ -928,10 +935,48 @@ impl BunshnApp {
                     )),
                     cx,
                 );
-                app.input.update(cx, |i, cx| i.set_value(text, window, cx));
+                app.restore_prompt(&text, window, cx);
             }
-            _ => {}
+            _ => app.restore_prompt(&text, window, cx),
         });
+    }
+
+    /// Send a prompt; if it fails or the reply is lost, the text goes back into the composer.
+    fn send_prompt(
+        &mut self,
+        thread_id: ThreadId,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let req = Request::SendPrompt {
+            thread_id,
+            text: text.clone(),
+        };
+        let Some(rx) = self.dispatch(req) else {
+            return self.restore_prompt(&text, window, cx);
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = rx.recv().await.ok();
+            this.update_in(cx, |app, window, cx| match reply {
+                Some(Ok(_)) => {}
+                other => {
+                    app.on_reply(other, cx);
+                    app.restore_prompt(&text, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Put an unsent prompt back, keeping anything typed since.
+    fn restore_prompt(&mut self, lost: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.input.read(cx).value().to_string();
+        let text = restored_prompt(lost, &now);
+        if text != now {
+            self.input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -1159,6 +1204,18 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     }
 }
 
+/// The composer text after an unsent prompt `lost` comes back while `now` is in the box:
+/// an empty box gets the prompt, typed text stays after it, and a prompt already there is kept once.
+fn restored_prompt(lost: &str, now: &str) -> String {
+    if now.trim().is_empty() {
+        lost.to_owned()
+    } else if now.contains(lost) {
+        now.to_owned()
+    } else {
+        format!("{lost}\n{now}")
+    }
+}
+
 /// A thread's title from its first prompt: the first line, about 60 chars.
 fn title_from_prompt(text: &str) -> String {
     const MAX: usize = 60;
@@ -1383,8 +1440,13 @@ impl Render for BunshnApp {
                 } else if matches!(app.view, View::Settings | View::Overview) {
                     app.view = View::Chat;
                     cx.notify();
-                } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone()) {
-                    app.answer(id, ApprovalDecision::Deny, cx);
+                } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
+                    // Only from the chat: Esc in the editor, diff or terminal is theirs.
+                    && (window.focused(cx).is_none()
+                        || app.focus.is_focused(window)
+                        || app.input.read(cx).focus_handle(cx).is_focused(window))
+                {
+                    app.answer(id, ApprovalDecision::Deny, None, cx);
                 }
             }))
             .child(div().flex_1().min_h_0().child(content))
@@ -1626,6 +1688,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[core::prelude::v1::test]
+    fn restored_prompt_keeps_typed_text() {
+        assert_eq!(super::restored_prompt("fix it", ""), "fix it");
+        assert_eq!(super::restored_prompt("fix it", "  "), "fix it");
+        assert_eq!(
+            super::restored_prompt("fix it", "and test"),
+            "fix it\nand test"
+        );
+        assert_eq!(super::restored_prompt("fix it", "fix it"), "fix it");
+    }
+
     #[core::prelude::v1::test]
     fn token_counts() {
         assert_eq!(super::tokens(950), "950");

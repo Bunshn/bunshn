@@ -964,7 +964,7 @@ impl BunshnApp {
                     .child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg)),
             )
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.answer(id.clone(), ApprovalDecision::AllowOnce, cx)
+                app.answer(id.clone(), ApprovalDecision::AllowOnce, None, cx)
             }));
         let always = Button::new("always")
             .outline()
@@ -977,7 +977,7 @@ impl BunshnApp {
                     .child(glyph("chevron-down", 13., pal.muted_fg)),
             )
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.answer(id2.clone(), ApprovalDecision::AllowAlways, cx)
+                app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));
         let deny = Button::new("deny")
             .ghost()
@@ -990,7 +990,7 @@ impl BunshnApp {
                     .child(chip("Esc", pal.accent, pal.muted_fg)),
             )
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.answer(id3.clone(), ApprovalDecision::Deny, cx)
+                app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
             }));
         div()
             .flex()
@@ -1024,11 +1024,19 @@ impl BunshnApp {
                     .gap(px(8.))
                     .px(px(14.))
                     .pt(px(10.))
-                    .pb(px(12.))
+                    .pb(px(6.))
                     .child(allow)
                     .child(always)
                     .child(div().flex_1())
                     .child(deny),
+            )
+            .child(
+                div()
+                    .px(px(14.))
+                    .pb(px(10.))
+                    .text_size(px(crate::theme::text::XS))
+                    .text_color(pal.muted_fg)
+                    .child("Type a reply and press Enter to deny with feedback"),
             )
             .into_any_element()
     }
@@ -1151,13 +1159,14 @@ impl BunshnApp {
         &mut self,
         approval_id: ApprovalId,
         decision: ApprovalDecision,
+        message: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.fire(
             Request::AnswerApproval {
                 approval_id,
                 decision,
-                message: None,
+                message,
             },
             cx,
         );
