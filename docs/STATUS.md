@@ -97,3 +97,4 @@ Genuinely open, roughly by weight:
 | Security | `pairing.json` trust model: an agent that can read the data dir gets the full token (`docs/agent-tools.md` "Guardrails") |
 | Threads | Search inside thread content; export a thread |
 | Automations | Cost guard (the loop guard counts turns, not spend) |
+- Harness guide: `docs/ADDING_A_HARNESS.md` (adapter choice, server and desktop wiring, tests, checklist).
