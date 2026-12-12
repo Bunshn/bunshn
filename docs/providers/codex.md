@@ -16,14 +16,16 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 ## Handshake and threads
 
 - `initialize {clientInfo:{name,title,version}}` → `{userAgent, codexHome, platformFamily, platformOs}`, then the `initialized` notification.
-- `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Bunshn session id.
-- `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated. A failed resume starts a new thread.
+- `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox, config?}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Bunshn session id. `config` carries Bunshn's MCP server (`mcp_servers.bunshn`: command, args, `BUNSHN_MCP_TOKEN`, `tool_timeout_sec` 660); it is left out when the thread's agent access is Off.
+- `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated.
+- **Resume fallback:** a resume that Codex rejects starts a new thread with `thread/start` (the earlier context is lost). A resume cut off by the process exiting fails the turn instead.
+- **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Removing a thread's worktree, archiving or deleting the thread (`end_session`) forgets the loaded thread, so the next turn resumes it (after a worktree removal, with the new `cwd`).
 - **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
 - The user's `~/.codex/config.toml` default model applies when `Thread.model` is `None`; here it was a model the account may not use, so the turn failed with `error {codexErrorInfo:"modelNotFound"}` then `turn/completed status:"failed"` (fixture `model_error`).
 
 ## Turns
 
-`turn/start {threadId, input:[{type:"text",text,text_elements:[]}], cwd, model?, approvalPolicy, approvalsReviewer, sandboxPolicy:{type}}` → `{turn:{id,status:"inProgress"}}`; the turn ends with the `turn/completed {turn:{id,status,error}}` notification (`completed` | `interrupted` | `failed`).
+`turn/start {threadId, input:[{type:"text",text,text_elements:[]}, {type:"skill",name,path}*], cwd, model?, effort?, approvalPolicy, approvalsReviewer, sandboxPolicy:{type}}` → `{turn:{id,status:"inProgress"}}`; the turn ends with the `turn/completed {turn:{id,status,error}}` notification (`completed` | `interrupted` | `failed`).
 
 | Bunshn mode | approvalPolicy | sandbox / sandboxPolicy.type |
 |---|---|---|
@@ -43,13 +45,22 @@ Notifications (all carry `threadId`; the adapter routes by it):
 | `item/started` `mcpToolCall` / `dynamicToolCall` / `webSearch` / `imageView` | `ToolCallStarted` `server.tool` / tool / `websearch` / `view` |
 | `item/completed` tool items | `ToolCallFinished`, ok = `status:"completed"`; output = `aggregatedOutput` or the diffs; `declined` → failed |
 | `turn/plan/updated {plan:[{step,status}]}` | `PlanUpdated` (not observed yet) |
-| `thread/tokenUsage/updated {tokenUsage:{last,total}}` | `last` is one model call; their sum is the turn's `Usage` (cost unknown, 0) |
+| `thread/tokenUsage/updated {tokenUsage:{last,total,modelContextWindow}}` | `last` is one model call; their sum is the turn's `Usage` (input = `inputTokens` + `cacheWriteInputTokens`; cost unknown, 0). Context: the latest `last.totalTokens` of `modelContextWindow` |
 | `error {error:{message}, willRetry}` | the turn's error text when not retried |
 | `serverRequest/resolved {requestId}` | an approval still open for that request is resolved as denied |
 | `item/reasoning/summaryTextDelta` / `item/reasoning/textDelta {itemId, delta}` | `ReasoningDelta` (not verified live) |
 | `userMessage`/`reasoning` items, `thread/status/changed`, `turn/diff/updated`, `item/commandExecution/outputDelta`, other `item/reasoning/*` | ignored |
 
 On Windows the model mostly writes files with shell commands (`Set-Content`), not `apply_patch`; ask it explicitly for the patch tool to see `fileChange`.
+
+## Models, effort, agents, plans
+
+- Models: `ListModels` asks `model/list` (hidden models left out; names from `displayName`). `Thread.model` goes in `turn/start.model`.
+- Defaults: `config/read` `model` and `model_reasoning_effort`, else the `model/list` entry with `isDefault` and its `defaultReasoningEffort` (`defaults::parse_codex`).
+- Effort: `turn/start.effort` gets `low`, `medium` or `high`; Bunshn's `XHigh` and `Max` both send `xhigh`.
+- Agents: none. `ListAgents` answers an empty list.
+- Plan mode is only the permission mapping above (no approvals, read-only sandbox); `collaborationMode` is not used. `turn/plan/updated` gives `PlanUpdated`.
+- Skills: `ListCommands` uses `skills/list {cwds}`; a `$name` mention of a known skill adds a `skill` input to the turn.
 
 ## Approvals
 
@@ -58,16 +69,26 @@ Server requests (numeric `id` from 0):
 - `item/commandExecution/requestApproval {itemId, command, commandActions, cwd, reason?, availableDecisions}` → `{"decision": "accept" | "acceptForSession" | "decline" | "cancel"}`. `availableDecisions` listed only `accept`, `acceptWithExecpolicyAmendment` and `cancel`, but `decline` and `acceptForSession` are accepted.
 - `item/fileChange/requestApproval {itemId, reason?, grantRoot?}` → same decisions minus the amendment. The paths and diff come from the `fileChange` item already started.
 
-Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). `item/tool/requestUserInput` (params `{threadId, turnId, itemId, isBlocking, questions: [{id, header, question, isOther, isSecret, options: [{label, description}] | null}]}`, from `codex app-server generate-json-schema`) becomes `ApprovalRequested` (tool `request_user_input`) plus `QuestionAsked` (no multi-select; free text when `isOther` or there are no options); `AnswerQuestion` replies `{answers: {<question id>: {answers: [...]}}}`, a deny replies `{answers: {}}` (fixture `question`). **A real Codex (0.177.1, checked with gpt-6-luna) never sends it**, not even in Plan mode with `capabilities.experimentalApi` (the request is in the stable schema, so the flag does not gate it; the `default_mode_request_user_input` feature did not change anything either). It asks asynchronously instead: a final `agentMessage` with `delivery: "async"` and `questions: [{title, options: [string] | null}]` (`AsyncUserInputQuestion`), then the turn completes. Bunshn opens a question approval after `TurnCompleted` (thread Needs you; free text always allowed); `AnswerQuestion` sends "question: answer" lines as the next prompt, `Deny` or a typed prompt closes it (fixture `async_question`). Other server requests (`mcpServer/elicitation/request`, `item/permissions/requestApproval`, auth refresh) are answered `-32601`.
+Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). The reply has only `decision`, so **a typed deny message does not reach Codex**.
+
+**Questions:** `item/tool/requestUserInput` (params `{threadId, turnId, itemId, isBlocking, questions: [{id, header, question, isOther, isSecret, options: [{label, description}] | null}]}`, from `codex app-server generate-json-schema`) becomes `ApprovalRequested` (tool `request_user_input`) plus `QuestionAsked` (no multi-select; free text when `isOther` or there are no options); `AnswerQuestion` replies `{answers: {<question id>: {answers: [...]}}}`, a deny replies `{answers: {}}` (fixture `question`). **A real Codex (0.177.1, checked with gpt-6-luna) never sends it**, not even in Plan mode with `capabilities.experimentalApi` (the request is in the stable schema, so the flag does not gate it; the `default_mode_request_user_input` feature did not change anything either). It asks asynchronously instead: a final `agentMessage` with `delivery: "async"` and `questions: [{title, options: [string] | null}]` (`AsyncUserInputQuestion`), then the turn completes. Bunshn opens a question approval after `TurnCompleted` (thread Needs you; free text always allowed); `AnswerQuestion` sends "question: answer" lines as the next prompt, `Deny` or a typed prompt closes it (fixture `async_question`). Other server requests (`mcpServer/elicitation/request`, `item/permissions/requestApproval`, auth refresh) are answered `-32601`.
 
 ## Interrupt
 
-`turn/interrupt {threadId, turnId}` → `{}`, then `turn/completed status:"interrupted"`. A command running at the time never gets `item/completed`; Bunshn closes open tools as failed. An interrupt that arrives before `turn/start` has answered is sent once the turn id is known.
+`turn/interrupt {threadId, turnId}` → `{}`, then `turn/completed status:"interrupted"`. A command running at the time never gets `item/completed`; Bunshn closes open tools as failed. An interrupt that arrives before `turn/start` has answered is sent once the turn id is known; one that arrives while the process or thread is still starting ends the turn as interrupted before it is sent.
 
-## Open issue (real run, before deferral)
+If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives up on that turn only, since the process serves other threads: it sends `turn/interrupt` once more, declines the turn's open approvals, ends the turn as interrupted and drops whatever Codex still sends for it. The process is not killed.
 
-In `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
+## Open issues
+
+- A typed deny reply is dropped (see Approvals). Denying an async question with typed text also drops the text: only `AnswerQuestion` or a new prompt carries words back.
+- `requestUserInput`, `turn/plan/updated` and the reasoning deltas are handled but were not seen from a real Codex.
+- Real run before deferral: in `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
 
 ## Not used
 
-`turn/steer`, `thread/fork`, `review/start`, `model/list` (the desktop uses a static list: `gpt-6-luna`, `gpt-5.6-terra`, `gpt-5.6-luna`), reasoning effort, images, MCP configuration.
+`turn/steer`, `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.
+
+## One-shot calls
+
+Dictation rewrite (`polish.rs`): `codex exec --skip-git-repo-check --ephemeral -s read-only --ignore-user-config --disable shell_tool --disable apps --disable plugins --disable browser_use --disable computer_use --disable image_generation -c web_search="disabled" [-m M] [-c model_reasoning_effort="E"] -o <reply file> -`, prompt on stdin, run in `<data>/polish`.

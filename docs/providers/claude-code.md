@@ -9,14 +9,21 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
   --include-partial-messages --thinking-display summarized --permission-prompt-tool stdio \
   --permission-mode <default|acceptEdits|plan|bypassPermissions> [--model <alias>] \
   [--effort <level>] [--agent <name>] \
+  [--mcp-config <data>/mcp/<thread>.json --allowedTools mcp__bunshn__<read-only tools>] \
   (--session-id <uuid> | --resume <session_id>)
 ```
 
+Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's workspace.
+
 - One process per thread, kept alive across turns. It exits when stdin closes.
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
+- **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again. The earlier context is lost.
+- `--thinking-display summarized` makes thinking deltas carry a prose summary (see the stdout table).
+- `--effort` gets `low`, `medium`, `high`, `xhigh` or `max`: Bunshn's five levels map one to one (`polish::effort_word`).
+- `--mcp-config` names a per-thread file with Bunshn's MCP server (`mcpServers.bunshn`, stdio, with the thread's `BUNSHN_MCP_TOKEN`). It is left out when the thread's agent access is Off. `--allowedTools` lists Bunshn's read-only tools, so only those run without asking.
 - Nothing is printed until the first user message arrives. `system`/`init` is printed again at the start of every turn.
 - `--permission-prompt-tool stdio` is what turns permission prompts into `control_request` messages. Without a prompt-worthy tool call nothing is asked: read-only/benign commands such as `echo hi` run without a request, `touch x` asks.
-- Model, permission mode, effort and agent are fixed at spawn. Bunshn restarts the process (with `--resume`) on the next turn after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`.
+- **Restart triggers:** model, permission mode, effort and agent are fixed at spawn. If any of the four differs from the live process when the next turn starts (after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`), Bunshn kills the process and starts a new one with `--resume`. A new process also starts at the next turn after the worktree is removed, the thread is archived or deleted (`end_session`), a resume fails (see Resume fallback) or the process exits. A change of agent access takes effect only at the next spawn.
 - `--agent <name>` runs the whole session as that agent (`claude --help`: "Agent for the current session").
 
 ## Models and agents
@@ -79,7 +86,11 @@ After a deny the tool result is `{"is_error":true,"content":"<message>"}` and th
 
 `AskUserQuestion` also arrives as `can_use_tool`, input `{"questions":[{"question","header","options":[{"label","description"}],"multiSelect"}]}` (1-4 questions, 2-4 options; the CLI adds its own "Other"). The answers go back in the allow: `updatedInput` is the input plus `"answers":{"<question text>":"<label or typed text>"}`, several picks joined by `", "` (the Agent SDK's documented path; the CLI's schema describes `answers` the same way). Bunshn sends `ApprovalRequested` then `QuestionAsked` and answers on `AnswerQuestion`; a deny declines. Not checked against a real `claude` run yet.
 
-`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. For M1, `AllowAlways` is kept in server memory per thread and tool name and auto-answered.
+`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. `AllowAlways` is kept in server memory per thread, keyed by tool name (for `Bash`, by the exact command), and answered without asking until the server restarts. A question is never auto-answered.
+
+**Deny:** the user's typed reply goes in `message` (default `"User denied"`), so the model sees it as the tool's error result. The turn carries on.
+
+**Plans:** a `TodoWrite` tool call also gives `PlanUpdated`. Plan mode is `--permission-mode plan`; Claude's `ExitPlanMode` tool arrives as an ordinary `can_use_tool` approval.
 
 ## Interrupt
 
@@ -91,9 +102,13 @@ stdin:
 
 stdout: `{"type":"control_response","response":{"subtype":"success","request_id":"<same>","response":{"still_queued":[]}}}`, then the partial `assistant` message, a `user` line with `[Request interrupted by user]`, and finally a `result` with `subtype: "error_during_execution"`, `is_error: true`, `terminal_reason: "aborted_streaming"`. The process stays alive and accepts the next turn. Bunshn maps this to `TurnCompleted { ok: false, error: "interrupted" }`.
 
+If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the process; the turn ends as interrupted and the next turn resumes the session in a new process.
+
 ## Result
 
 `result` has `subtype` (`success` | `error_during_execution` | ...), `is_error`, `result` (final text), `usage` (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`; per turn), and `total_cost_usd`, which is **cumulative for the process**, so Bunshn reports the difference from the previous result. Bunshn's `Usage.input_tokens` includes the cache read and creation tokens.
+
+Context: `context_used` is the last entry of `usage.iterations` (input + cache read + cache creation + output tokens), `context_window` the largest `modelUsage.*.contextWindow`.
 
 ## Mapping to Bunshn events
 
@@ -113,3 +128,13 @@ stdout: `{"type":"control_response","response":{"subtype":"success","request_id"
 ## Windows
 
 `claude` may be `claude.exe` (this machine) or `claude.cmd`. The server uses `Config::claude_bin`, else `BUNSHN_CLAUDE_BIN`, else the first of `claude.exe`/`claude.cmd`/`claude.bat` found on `PATH`. Children are spawned with `CREATE_NO_WINDOW`.
+
+## One-shot calls
+
+- Defaults (`defaults.rs`): a separate probe of the same kind (`claude -p` stream-json, no session) sends `initialize` then `get_settings`; the `applied` model and effort are the harness defaults (cached 10 min).
+- Dictation rewrite (`polish.rs`): `claude -p --tools "" --strict-mcp-config --no-session-persistence --output-format text [--model M] [--effort E]`, prompt on stdin, run in `<data>/polish`.
+
+## Known open issues
+
+- `AskUserQuestion` answers and `control_cancel_request` follow the SDK's documented shape but were not seen in a real run.
+- Agents from `initialize` are listed with none marked current; a picked agent applies from the next process start.

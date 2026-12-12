@@ -1,0 +1,81 @@
+# Harness providers
+
+How Bunshn drives each coding agent. Each page below is checked against its adapter in `crates/bunshn-server/src`.
+
+| Page | Harness | Adapter |
+|---|---|---|
+| [claude-code.md](claude-code.md) | Claude Code | `claude.rs` |
+| [codex.md](codex.md) | Codex | `codex.rs` |
+| [opencode-http.md](opencode-http.md) | OpenCode (default transport) | `opencode_http.rs`, `http.rs` |
+| [opencode-acp.md](opencode-acp.md) | OpenCode over ACP (fallback, tests) | `acp_adapter.rs`, `opencode.rs` |
+| [grok-acp.md](grok-acp.md) | Grok Build | `acp_adapter.rs`, `grok.rs` |
+| [interface-review.md](interface-review.md) | why each interface, what is still unused | |
+
+Shared code: `provider.rs` (the adapter trait), `acp.rs` (JSON-RPC over stdio, also used by Codex), `commands.rs` (completions, Claude models and agents), `defaults.rs` (harness defaults), `polish.rs` (one-shot dictation rewrite).
+
+## Comparison
+
+OpenCode is shown over HTTP. Over ACP (`opencode acp`) it shares Grok's cells for process, start/resume, model, interrupt and deny, but differs:
+
+- Permission policy comes from `OPENCODE_CONFIG_CONTENT`; there is no `_x.ai/yolo_mode_changed`.
+- No `_x.ai/exit_plan_mode` plan review.
+- Usage, cost and context figures come from `usage_update`, not `_meta.usage`.
+- Effort is the `effort` option (category `thought_level`); agents are the `mode` option.
+
+| | Claude Code | Codex | OpenCode (HTTP) | Grok Build (ACP) |
+|---|---|---|---|---|
+| Process | `claude -p` stream-json, one per thread | `codex app-server`, **one for all threads** | `opencode serve` on a private port, one per thread | `grok agent --no-leader stdio`, one per thread |
+| Start / resume | `--session-id` / `--resume` | `thread/start` / `thread/resume` | `POST /api/session` / `GET /api/session/{id}` | `session/new` / `session/load` |
+| Resume fallback | new session, same prompt resent | `thread/start` | new session | `session/new` |
+| Restart on option change | model, permission, effort, agent | never (all per turn) | model, permission, effort, agent | model, permission, effort, agent |
+| Model | `--model` | `turn/start.model` | session model ref | `model` config option |
+| Effort | `--effort` (all 5 levels) | `turn/start.effort` (max `xhigh`) | nearest model variant | nearest `reasoning_effort` value |
+| Agent | `--agent` (from `initialize`) | none | primary agent, or `@subagent` mention | session ACP modes, if any |
+| Permission mode | `--permission-mode` | approval policy + sandbox | config `permission` | `_x.ai/yolo_mode_changed` (+ `plan` mode) |
+| Bunshn MCP tools | `--mcp-config` file | `thread/start.config` | config `mcp` | `mcpServers` |
+| Deny message reaches agent | yes | no | sent (`message`); unverified whether the model sees it | no (plan review: yes) |
+| Turn after deny | continues | continues | ends (shown as completed) | ends (shown as completed) |
+| Questions | `AskUserQuestion` | `requestUserInput`; async questions after the turn | none | none |
+| Plans | `TodoWrite`; plan approval via `ExitPlanMode` | `turn/plan/updated` | none | ACP `plan`; `_x.ai/exit_plan_mode` approval |
+| Reasoning | thinking summaries | reasoning deltas (unverified live) | reasoning deltas (unverified live) | `agent_thought_chunk` |
+| Usage and cost | per turn; cost from cumulative total | tokens only, cost 0 | tokens and cost per step | `_meta.usage`, cost in ticks |
+| Context bar | yes | yes | yes | no |
+| Interrupt | control `interrupt` | `turn/interrupt` | `POST …/interrupt` | `session/cancel` |
+| Still running 5 s later | process killed | turn abandoned, process kept | server killed | process killed |
+
+The 5 s grace is `CANCEL_GRACE` in `acp_adapter.rs`, shared by every adapter. In every case the turn then ends as `interrupted`.
+
+## Deny semantics
+
+What happens today when the user denies an approval:
+
+```mermaid
+flowchart LR
+    D[User denies, optional reply] --> C[Claude: deny + message]
+    D --> X[Codex: decline]
+    D --> O[OpenCode HTTP: reject + message]
+    D --> G[ACP: reject_once]
+    C --> K[turn continues]
+    X --> K
+    O --> E[turn ends, shown as completed]
+    G --> E
+```
+
+### What Bunshn promises
+
+1. **The deny always reaches the harness.** The tool does not run. Bunshn records `ApprovalResolved` once the harness has the answer; if sending it fails (OpenCode HTTP), the approval stays open to answer again.
+2. **The reply goes with it where the harness has a field for it.** Claude (`message`, default `"User denied"`), OpenCode HTTP (`message`; whether the model sees it before the run ends is unverified), Grok's plan review (`feedback`). Codex and ACP permission replies have no such field, so the reply is dropped there.
+3. **Whether the turn continues is up to the harness.** Bunshn neither ends nor extends the turn because of a deny. A turn the harness ends after a deny is reported as completed (`ok: true`), never as interrupted or failed.
+4. **Closing a turn denies what is still open.** When a turn ends, is interrupted or its process exits, every approval still pending is resolved as denied.
+5. **A question deny is a decline.** It sends no answers (Claude: deny; Codex: `{answers: {}}`; an async Codex question just closes).
+
+### How the UI should word it
+
+| Moment | Wording |
+|---|---|
+| Hint under the card, harness takes a reply | "Type a reply and press Enter to deny with feedback" (today's text) |
+| Hint under the card, harness takes no reply (Codex, ACP; except Grok plan review, which takes a reply) | "Press Esc to deny. {Harness} does not pass a reply on; send it as your next message." |
+| Resolved approval | "Denied" (questions: "Declined"), as today |
+| Turn ended by the harness after a deny | the normal end of turn, no error; optionally "{Harness} stopped after the deny" |
+
+Today the desktop shows the feedback hint for every harness (`cards.rs`), so on Codex and ACP threads a typed reply is silently lost. Fixing that needs the desktop to know the thread's harness when it draws the card; the table above is the target.
