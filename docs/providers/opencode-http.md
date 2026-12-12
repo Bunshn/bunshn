@@ -1,12 +1,12 @@
 # OpenCode over its HTTP API
 
-Verified against opencode 2.0.6 on Windows (2026-12-03). Code: `crates/bunshn-server/src/opencode_http.rs`, client `http.rs`; test double `tests/support/fake_opencode.rs`. `BUNSHN_OPENCODE_TRANSPORT=acp` switches back to `opencode acp` (`docs/providers/opencode-acp.md`).
+Verified against opencode 2.0.6 on Windows (2026-12-03). Code: `crates/bunshn-server/src/opencode_http.rs`, client `http.rs`; test double `tests/support/fake_opencode.rs`. This is the default OpenCode transport; `BUNSHN_OPENCODE_TRANSPORT=acp` switches back to `opencode acp` (`docs/providers/opencode-acp.md`).
 
 Why not ACP: `opencode acp` lists only `build`/`plan` (no plugin agents, no subagents) and its prompts cannot target a subagent. See `interface-review.md`.
 
 ## Process
 
-One private server per active thread, like the ACP path:
+One private server per active thread:
 
 ```
 opencode serve --hostname 127.0.0.1 --port <free port>
@@ -15,11 +15,18 @@ opencode serve --hostname 127.0.0.1 --port <free port>
   cwd = the thread's workspace
 ```
 
-- Ready when stdout prints `… listening on http://127.0.0.1:<port>`.
-- `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*"}, "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permission values follow the thread's mode (as in the ACP spec).
+- Ready when stdout prints `… listening on http://127.0.0.1:<port>` (90 s timeout).
+- `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*"}, "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permissions follow the thread's mode (table below); `mcp` is left out when the thread's agent access is Off.
 - Plugins load after the server listens. `/api/agent` first returns the built-ins (`build, general, explore, plan`), and ~0.7 s later the plugin agents, which may replace `build`. Bunshn polls `GET /api/plugin` until it is non-empty and no plugin's `state.status` is loading, then lists agents.
-- A change of model, mode, effort or agent restarts the process on the next turn; the session is resumed.
+- **Restart triggers:** a change of model, permission mode, effort or picked agent kills the server at the next turn; the new one resumes the session.
+- If the event stream ends, Bunshn kills the server (no turn could finish without events).
 - Spec: `GET /openapi.json`.
+
+| Bunshn mode | edit | bash | bunshn_* |
+|---|---|---|---|
+| Default, Plan | ask | ask | ask |
+| Accept edits | allow | ask | ask |
+| Bypass | allow | allow | allow |
 
 ## Requests (all with header `x-opencode-directory: <workspace, forward slashes>`)
 
@@ -29,19 +36,23 @@ opencode serve --hostname 127.0.0.1 --port <free port>
 | Models | `GET /api/model` → `data[{id, providerID, name, enabled, limit.context, variants[{id}]}]` (Bunshn id `providerID/id`) |
 | Plugins | `GET /api/plugin` → `data[{id, state.status}]` |
 | New session | `POST /api/session {title, agent?, model?{providerID, id, variant?}, location{directory}}` → `data{id: ses_…, agent, model}` |
-| Resume | `GET /api/session/{id}` (404 → create) |
+| Resume | `GET /api/session/{id}` |
 | Switch | `POST /api/session/{id}/agent {agent}`, `POST /api/session/{id}/model {model}` |
-| Prompt | `POST /api/session/{id}/prompt {text, agents?[{name, mention{start, end, text}}]}`. It returns once queued. |
+| Prompt | `POST /api/session/{id}/prompt {text, agents?[{name, mention{start, end, text}}], skills?[{id, mention}]}`. It returns once queued. |
+| Command | `POST /api/session/{id}/command {name, text}` when the prompt starts with `/name` and `name` is in `GET /api/command` |
 | Interrupt | `POST /api/session/{id}/interrupt` → `{interrupted: true}` |
 | Permission | `POST /api/session/{sid}/permission/{per_id}/reply {decision: once\|always\|reject, message?}` |
 
 - The location must be in the create body; the header alone gave the wrong directory, and an empty location aborts the run with "shutdown".
-- Effort is a model variant (`low … max`); Bunshn picks the nearest one the model offers.
+- **Resume and fallback:** a stored id starting `ses` is looked up; if the lookup fails, Bunshn creates a new session (the earlier context is lost). On a resumed session Bunshn switches the agent and model when they differ from what is wanted.
+- Model: `Thread.model` as a model reference; none keeps OpenCode's default. `ListModels` lists enabled models from `/api/model`.
+- Effort is a model variant (`low … max`); Bunshn picks the nearest one the model offers (Low → `low`/`minimal`/`none`, Medium → `medium`/`default`/`low`, High → `high`/`medium`, XHigh → `xhigh`/`high`/`max`, Max → `max`/`xhigh`/`high`). With no model picked, the variant is applied to the session's default model after creation.
+- Agents: `ListAgents` lists visible agents, primaries first, subagents marked. The current agent is the picked one, else the session's, else the first primary (OpenCode's own rule). Plan mode with no pick selects `plan` if offered.
 - A subagent pick keeps the primary agent and sends each prompt as `@name text` with an agent attachment for the mention. In tests the subagent answered directly; with a plugin orchestrator, it may call the `subagent` tool instead.
 
 ## Events: `GET /api/event` (SSE, chunked)
 
-Each event is a line `data: {id, type, data, location?, durable?}`, with `: heartbeat` lines between events. Events can arrive twice, so they are de-duplicated by `id`. A subagent runs in a child session (`session.created` with `parentID`); its tools and permission requests are shown, but its text is not.
+Each event is a line `data: {id, type, data, location?, durable?}`, with `: heartbeat` lines between events. Events can arrive twice, so they are de-duplicated by `id` (last 512 kept). A subagent runs in a child session (`session.created` with `parentID`); its tools and permission requests are shown, but its text is not. Events outside a running turn are ignored.
 
 | Event | Bunshn |
 |---|---|
@@ -51,9 +62,30 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.tool.success {id, content[{text}]}` / `session.tool.failed {id, error}` | `ToolCallFinished` |
 | `permission.asked {id: per_…, sessionID, action, resources, metadata.files[{file, patch}], source.id}` | `ApprovalRequested` (tool = action; `diff` = patch); Bunshn's read-only MCP tools are answered `once` at once |
 | `session.step.started {agent, model}` | current model |
-| `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage`; context = the last step's input + output |
+| `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage` (input includes cache read and write); context = the last step's input + output, window = the model's `limit.context` |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
 | `session.execution.succeeded` / `interrupted {reason}` / `failed` | `TurnCompleted` (a rejected permission ends `interrupted` and counts as ok) |
 | `session.reasoning.delta {assistantMessageID, delta}` | `ReasoningDelta` (fields assumed like `session.text.delta`, not verified live) |
 | other `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |
 | todos | none: opencode 2.0.6 has no todo tool or todo event (checked against a real `opencode serve`), so there is no plan |
+
+## Approvals
+
+Allow once → `once`, Always → `always` (OpenCode remembers it for the session), Deny → `reject`. **A typed deny reply goes in `message`.** A rejected permission ends the run with `session.execution.interrupted`; Bunshn reports the turn as completed (ok), not interrupted. If the reply POST fails, the approval stays pending so the user can answer again.
+
+Questions: none (OpenCode has no question request here).
+
+## Interrupt
+
+`POST /api/session/{id}/interrupt` (given up after 5 s). A kill timer starts first: if the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the server and the turn ends as interrupted. An interrupt while the server is still starting ends the turn before the prompt is sent.
+
+## One-shot calls
+
+- Defaults (`defaults.rs`): a short-lived `opencode serve` answers `/api/model/default` once providers load. No effort.
+- Completions (`commands.rs`): a short-lived `opencode serve` in the project folder: `/api/command` as `/name`, `/api/skill` as `$id`, subagents from `/api/agent` as `@name`.
+- Dictation rewrite (`polish.rs`): `opencode run --standalone [-m provider/model[#variant]]` with `OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}`, prompt on stdin, run in `<data>/polish`. A variant needs a model; its word is `low`, `medium` or `high`.
+
+## Known open issues
+
+- Whether the model sees a reject `message` before the run ends was not checked.
+- Reasoning deltas are not verified live; there are no plans.

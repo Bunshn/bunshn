@@ -14,9 +14,13 @@ grok agent --no-leader stdio
 ## Handshake, model, mode
 
 - `initialize` advertises `loadSession`, `sessionCapabilities {list, resume, close}` and many `_meta` extensions.
-- `session/new {cwd, mcpServers:[]}` → `sessionId`, `models` (unstable ACP model API) and `configOptions`: `model` (`grok-4.7`, `grok-4.7-build-fast`, `grok-4.6`, `grok-4.5`) and `reasoning_effort` (`xhigh|high|medium|low`). **No `mode` config option.**
-- Model: `session/set_config_option {configId:"model"}` works. Mode: `session/set_config_option "mode"` fails, so the adapter falls back to `session/set_mode {modeId}`: `plan` enters plan mode, any other id (Bunshn sends `default`) leaves it.
+- `session/new {cwd, mcpServers}` → `sessionId`, `models` (unstable ACP model API) and `configOptions`: `model` (`grok-4.7`, `grok-4.7-build-fast`, `grok-4.6`, `grok-4.5`) and `reasoning_effort` (`xhigh|high|medium|low`). **No `mode` config option.** `mcpServers` holds Bunshn's MCP server (stdio, `BUNSHN_MCP_TOKEN` in `env`) unless the thread's agent access is Off.
+- Model: `session/set_config_option {configId:"model"}` works; `ListModels` reads the `model` option. Mode: `session/set_config_option "mode"` fails, so the adapter falls back to `session/set_mode {modeId}`: `plan` enters plan mode, any other id (Bunshn sends `default`) leaves it.
+- Effort: `session/set_config_option {configId:"reasoning_effort"}` with the offered value nearest Bunshn's level (`acp_adapter::pick_effort`: `Max` → `xhigh`), set after the model.
+- Agents: `ListAgents` shows the session's ACP modes (`modes.availableModes`), if Grok sends any; the recorded handshake has none. Grok's agent profiles (`_meta.agentProfile`, `grok inspect --json` `.agents`) are not used.
 - `session/load {sessionId, cwd, mcpServers}` replays history as `session/update` (`user_message_chunk`, `agent_message_chunk`, `tool_call` with final status) before answering; ignored while loading. Verified across processes (the model named the file it created).
+- **Resume fallback:** if `session/load` fails with an agent error, Bunshn opens a new session (the earlier context is lost); if the process dies during the load, the turn fails.
+- **Restart triggers:** a change of model, permission mode, effort or picked agent kills the process at the next turn; the new one loads the session.
 
 ## Permissions
 
@@ -28,7 +32,9 @@ Grok seeds its permission mode from config, **including a Claude-compatible `def
 
 sent after the session opens (applies to every session in the process). Bunshn sends `ask` for Default, Accept edits and Plan, and `yolo_mode:true, permission_mode:"always-approve"` for Bypass. Grok has no accept-edits mode over ACP, so **Accept edits asks for everything**. Built-in read-only commands (`echo`, `git status`, file reads) still run without asking.
 
-`session/request_permission` options: `allow-once` (`allow_once`), `always-allow` (`allow_always`), `reject-once` (`reject_once`), `reject-always` (`reject_always`). As with OpenCode, **rejecting ends the turn** with `stopReason:"cancelled"`; Bunshn reports it as completed.
+`session/request_permission` options: `allow-once` (`allow_once`), `always-allow` (`allow_always`), `reject-once` (`reject_once`), `reject-always` (`reject_always`). As with OpenCode, **rejecting ends the turn** with `stopReason:"cancelled"`; Bunshn reports it as completed (ok), not interrupted. ACP's permission outcome has no message field, so **a typed deny reply does not reach Grok**. "Always allow" is remembered by Grok for the session (the process). Grok asks for every MCP call; Bunshn answers its own read-only tools `allow_once` without showing an approval.
+
+Questions: Grok has no question request over ACP; Bunshn shows none.
 
 ## Plan mode
 
@@ -38,7 +44,7 @@ In plan mode only the plan file (`<session dir>/plan.md`) may be edited; other e
 {"method":"_x.ai/exit_plan_mode","id":0,"params":{"sessionId","toolCallId","planContent":"# ..."}}
 ```
 
-and waits. Answer `{"outcome":"approved"}`, or `{"outcome":"cancelled","feedback":"..."}` (also `"abandoned"`; wire types in `xai-grok-tools/.../exit_plan_mode/types.rs`). An error answer leaves plan mode on and fails the tool ("client disconnected"). Bunshn shows it as an `ExitPlanMode` approval (input `{plan}`); Allow → approved, Deny → cancelled with the deny message as feedback. After approval Grok sends `current_mode_update` and carries on with the work in the same turn (asking for permissions as usual).
+and waits. Answer `{"outcome":"approved"}`, or `{"outcome":"cancelled","feedback":"..."}` (also `"abandoned"`; wire types in `xai-grok-tools/.../exit_plan_mode/types.rs`). An error answer leaves plan mode on and fails the tool ("client disconnected"). Bunshn shows it as an `ExitPlanMode` approval (input `{plan}`); Allow → approved, Deny → cancelled with the deny message as feedback. After approval Grok sends `current_mode_update` and carries on with the work in the same turn (asking for permissions as usual). What Grok does after a cancelled plan was not checked; if the prompt then stops with `cancelled`, Bunshn reports the turn as completed, as for a rejected permission. Plan entries (ACP `plan` updates) give `PlanUpdated`.
 
 ## Updates
 
@@ -49,11 +55,22 @@ Same ACP updates as OpenCode, with these differences:
 | `agent_message_chunk` | **no `messageId`**: Bunshn makes one id per message, ending it at a tool call, plan or turn end |
 | `tool_call` | `title` is the tool (`run_terminal_command`, `search_replace`, `write`, `read_file`, ...), `kind` only in `_meta["x.ai/tool"].kind` (`execute`, `edit`, `write`, `read`); later updates carry top-level `kind`. Bunshn names the tool by kind |
 | `rawInput` | full on the first `tool_call` (`command`, `file_path`/`old_string`/`new_string`, `content`) |
-| cancel | `session/cancel` → `stopReason:"cancelled"`; the running tool stays `in_progress` (Bunshn closes it as failed) |
-| usage | not in `result.usage` but `result._meta.usage {inputTokens (includes cache reads), outputTokens, cachedReadTokens, cacheCreationTokens, costUsdTicks}`; 1 USD = 1e10 ticks |
+| cancel | `session/cancel` → `stopReason:"cancelled"`; the running tool stays `in_progress` (Bunshn closes it as failed). A turn still running 5 s after the cancel (`CANCEL_GRACE`) is ended by killing the process |
+| usage | not in `result.usage` but `result._meta.usage {inputTokens (includes cache reads), outputTokens, cachedReadTokens, cacheCreationTokens, costUsdTicks}`; 1 USD = 1e10 ticks. Bunshn's input = `inputTokens` + `cacheCreationTokens`. **No context figures:** the Grok branch of the usage code sets none, so Grok threads show no context bar |
 | `agent_thought_chunk` | `ReasoningDelta` |
 | extra | `current_mode_update`, `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
 
 ## Not exposed
 
-`reasoning_effort`, `session/list|resume|close`, images, MCP servers, sandbox profiles, `--agent-profile`.
+`session/list|resume|close`, images, sandbox profiles, agent profiles (`--agent-profile`, `_meta.agentProfile`).
+
+## One-shot calls
+
+- Defaults (`defaults.rs`): `grok models` prints "Default model: <id>"; its name and `reasoning_effort` come from `~/.grok/models_cache.json`.
+- Completions (`commands.rs`): `grok inspect --json` `skills`, offered as `/name`.
+- Dictation rewrite (`polish.rs`): `grok --tools todo_write --disallowed-tools search_tool,use_tool --disable-web-search --no-subagents --no-memory --permission-mode dontAsk --prompt-file <file> --output-format plain [-m M] [--reasoning-effort E]` in `<data>/polish`. Its effort word is `low`, `medium` or `high` (`XHigh` and `Max` send `high`).
+
+## Known open issues
+
+- A typed deny reply is dropped (ACP has no field for it); the turn ends.
+- The agent list depends on Grok sending ACP modes, which the recorded handshake does not show.
