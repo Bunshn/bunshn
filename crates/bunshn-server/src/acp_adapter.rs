@@ -1134,6 +1134,7 @@ impl ProviderAdapter for AcpAdapter {
                 _ => json!({"outcome": "approved"}),
             }
         } else {
+            // ACP's permission outcome has no field for a deny message.
             match option {
                 Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
                 None => json!({"outcome": {"outcome": "cancelled"}}),

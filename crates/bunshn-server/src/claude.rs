@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, truncate},
+    acp_adapter::{CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, truncate},
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, lock},
 };
@@ -48,6 +48,10 @@ struct SessionState {
     /// Id of the assistant message currently streaming.
     stream_message: String,
     stderr_tail: String,
+    /// The session announced itself (`system`/`init`).
+    started: bool,
+    /// The current turn's prompt, resent once if a resume fails before the session starts.
+    prompt: Option<String>,
 }
 
 struct Session {
@@ -56,6 +60,8 @@ struct Session {
     model: Option<String>,
     permission_mode: PermissionMode,
     effort: Option<bunshn_protocol::Effort>,
+    /// Started with `--resume`.
+    resumed: bool,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
@@ -195,6 +201,7 @@ impl ClaudeAdapter {
             model: ctx.thread.model.clone(),
             permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
+            resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
             child: Mutex::new(child),
@@ -202,7 +209,7 @@ impl ClaudeAdapter {
         });
 
         let s = session.clone();
-        tokio::spawn(async move {
+        let stderr_done = tokio::spawn(async move {
             let mut buf = String::new();
             let mut tail = [0u8; 1024];
             while let Ok(n) = stderr.read(&mut tail).await {
@@ -228,6 +235,9 @@ impl ClaudeAdapter {
                     Err(e) => eprintln!("claude: unparseable line ({e}): {line:.120}"),
                 }
             }
+            // Let the last stderr arrive (it names why the process ended); a grandchild may
+            // hold the pipe open, so not for long.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_done).await;
             this.on_exit(&s);
         });
         Ok(session)
@@ -266,6 +276,33 @@ impl ClaudeAdapter {
             }
         }
         let mut st = s.state();
+        // Claude no longer has the session (its store was wiped or moved): start a new one and
+        // send the turn again, as the other adapters do when a resume fails.
+        if s.resumed
+            && !st.started
+            && !st.interrupting
+            && st.stderr_tail.contains("No conversation found")
+            && let Some(turn_id) = st.turn.take()
+        {
+            let text = st.prompt.take().unwrap_or_default();
+            drop(st);
+            eprintln!("claude: resume failed; starting a new session");
+            let ctx = {
+                let mut store = lock(&self.0.store);
+                if let Err(e) = store.clear_session_id(&s.thread_id) {
+                    eprintln!("claude: failed to clear session id: {e}");
+                }
+                store.ctx(&s.thread_id)
+            };
+            match ctx {
+                Ok(mut ctx) => {
+                    ctx.session_id = None;
+                    self.start(&ctx, turn_id, text);
+                }
+                Err(e) => self.fail_turn(&s.thread_id, turn_id, e.message),
+            }
+            return;
+        }
         let mut events = self.deny_all_pending(&mut st);
         if let Some(turn_id) = st.turn.take() {
             let tail = st.stderr_tail.trim();
@@ -273,7 +310,10 @@ impl ClaudeAdapter {
                 thread_id: s.thread_id.clone(),
                 turn_id,
                 ok: false,
-                error: Some(if tail.is_empty() {
+                error: Some(if st.interrupting {
+                    // Killed after ignoring the interrupt.
+                    "interrupted".to_owned()
+                } else if tail.is_empty() {
                     "claude exited".to_owned()
                 } else {
                     format!("claude exited: {tail}")
@@ -294,6 +334,7 @@ impl ClaudeAdapter {
         let nested = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => {
+                s.state().started = true;
                 if let Some(id) = v["session_id"].as_str()
                     && let Err(e) = lock(&self.0.store).set_session_id(thread_id, id)
                 {
@@ -514,6 +555,24 @@ impl ClaudeAdapter {
         self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
     }
 
+    /// Start a process for `ctx` and send it the turn.
+    fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
+        match self.spawn(ctx) {
+            Ok(s) => {
+                lock(&self.0.threads)
+                    .entry(ctx.thread.id.clone())
+                    .or_default()
+                    .session = Some(s.clone());
+                begin(&s, turn_id, text);
+            }
+            Err(e) => self.fail_turn(
+                &ctx.thread.id,
+                turn_id,
+                format!("failed to start claude: {e}"),
+            ),
+        }
+    }
+
     fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
         self.emit(
             thread_id,
@@ -538,13 +597,13 @@ impl ProviderAdapter for ClaudeAdapter {
             .or_default()
             .session
             .clone();
-        let session = match existing {
+        match existing {
             Some(s)
                 if s.model == ctx.thread.model
                     && s.permission_mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort =>
             {
-                s
+                begin(&s, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {
@@ -554,27 +613,9 @@ impl ProviderAdapter for ClaudeAdapter {
                         .or_default()
                         .session = None;
                 }
-                match self.spawn(&ctx) {
-                    Ok(s) => {
-                        lock(&self.0.threads)
-                            .entry(thread_id.clone())
-                            .or_default()
-                            .session = Some(s.clone());
-                        s
-                    }
-                    Err(e) => {
-                        self.fail_turn(&thread_id, turn_id, format!("failed to start claude: {e}"));
-                        return;
-                    }
-                }
+                self.start(&ctx, turn_id, text);
             }
-        };
-        {
-            let mut st = session.state();
-            st.turn = Some(turn_id);
-            st.interrupting = false;
         }
-        session.send(json!({"type": "user", "message": {"role": "user", "content": text}}));
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
@@ -589,12 +630,22 @@ impl ProviderAdapter for ClaudeAdapter {
             return Ok(());
         }
         st.interrupting = true;
+        let turn = st.turn.clone();
         drop(st);
         session.send(json!({
             "type": "control_request",
             "request_id": format!("bunshn-interrupt-{}", uuid::Uuid::new_v4()),
             "request": {"subtype": "interrupt"}
         }));
+        // A process that ignores the interrupt is killed; `on_exit` ends the turn as interrupted.
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_GRACE).await;
+            let st = session.state();
+            if st.interrupting && st.turn == turn {
+                drop(st);
+                session.kill();
+            }
+        });
         Ok(())
     }
 
@@ -673,6 +724,17 @@ impl ProviderAdapter for ClaudeAdapter {
             s.kill();
         }
     }
+}
+
+/// Make `text` the session's current turn and send it.
+fn begin(s: &Session, turn_id: TurnId, text: String) {
+    {
+        let mut st = s.state();
+        st.turn = Some(turn_id);
+        st.interrupting = false;
+        st.prompt = Some(text.clone());
+    }
+    s.send(json!({"type": "user", "message": {"role": "user", "content": text}}));
 }
 
 /// What "allow always" remembers: the tool, and for Bash the exact command, so one approved

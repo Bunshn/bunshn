@@ -1774,6 +1774,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_session_id(&mut self, thread_id: &ThreadId) -> Result<()> {
+        self.db.execute(
+            "UPDATE threads SET session_id = NULL WHERE id = ?1",
+            params![thread_id.0],
+        )?;
+        Ok(())
+    }
+
     // ---- agent tools and automations ----------------------------------------------------
 
     pub fn set_mcp_launch(&mut self, launch: crate::mcp::Launch) {

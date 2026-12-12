@@ -1,7 +1,8 @@
 //! Fake `codex app-server` for the integration tests.
 //!
 //! Replays the transcripts in `tests/fixtures/codex`, picking the scenario from a tag in the
-//! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[cancel]`, `[fail]` or `[crash]`; anything else
+//! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[cancel]`, `[hang]` (ignores `turn/interrupt`;
+//! the thread's next turn first gets late events of it), `[fail]` or `[crash]`; anything else
 //! is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
@@ -26,6 +27,8 @@ struct Fake {
     /// Codex thread id -> cwd.
     threads: HashMap<String, String>,
     next: u32,
+    /// Codex thread -> its `[hang]` turn, which still has late events to send.
+    hung: HashMap<String, String>,
 }
 
 impl Fake {
@@ -75,6 +78,7 @@ fn main() {
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
         threads: HashMap::new(),
         next: 0,
+        hung: HashMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
@@ -110,6 +114,16 @@ fn main() {
                 log(&cwd, &format!("turn {p}"));
                 fake.next += 1;
                 let turn = format!("turn_fake{}", fake.next);
+                if let Some(old) = fake.hung.remove(&thread) {
+                    for m in [
+                        json!({"method": "item/completed", "params": {"threadId": thread, "turnId": old,
+                            "item": {"type": "agentMessage", "id": "msg_late", "text": "LATE"}}}),
+                        json!({"method": "turn/completed", "params": {"threadId": thread,
+                            "turn": {"id": old, "status": "interrupted", "error": null}}}),
+                    ] {
+                        send(&m);
+                    }
+                }
                 fake.reply(
                     &id,
                     json!({"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}),
@@ -123,6 +137,11 @@ fn main() {
                     t if t.contains("[edit_deny]") => "edit_deny",
                     t if t.contains("[deny]") => "approval_deny",
                     t if t.contains("[cancel]") => "interrupt",
+                    t if t.contains("[hang]") => {
+                        // The turn starts, then never ends; `turn/interrupt` is answered below.
+                        fake.hung.insert(thread.clone(), turn.clone());
+                        continue;
+                    }
                     t if t.contains("[fail]") => "model_error",
                     _ => "text_turn",
                 };
