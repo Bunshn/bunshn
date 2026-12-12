@@ -5,6 +5,7 @@ use std::{path::Path, rc::Rc};
 use bunshn_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline, TurnInfo};
 use gpui_kit::component::{
     Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     text::{TextView, TextViewStyle},
 };
@@ -87,6 +88,11 @@ pub struct TimelineState {
     pub plan_at: Option<usize>,
     /// Work-log groups the user toggled, by first call id (default: open while a call runs).
     pub group_open: std::collections::HashMap<String, bool>,
+    /// Older messages exist on the server; `first_id` (the oldest loaded) is the cursor for them.
+    pub more: bool,
+    pub first_id: Option<i64>,
+    /// User messages before the loaded ones, so turns still pair with user messages by order.
+    pub users_before: usize,
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -147,6 +153,43 @@ impl TimelineState {
         }
         st.plan = t.plan;
         st
+    }
+
+    /// The newest page of a thread (or an older one, for [`Self::prepend`]).
+    pub fn from_page(t: Timeline, more: bool, users_before: u32) -> Self {
+        let first_id = t.messages.first().map(|m| m.id);
+        let plan_after = t.plan_after_message_id;
+        let mut st = Self::from_timeline(t);
+        st.more = more;
+        st.first_id = first_id;
+        st.users_before = users_before as usize;
+        // The plan followed a message not loaded yet: show it at the top until it is.
+        if more && st.plan_at.is_none() && plan_after.zip(first_id).is_some_and(|(p, f)| p < f) {
+            st.plan_at = Some(0);
+        }
+        st
+    }
+
+    /// Put an older page in front of what is loaded.
+    pub fn prepend(&mut self, page: Timeline, more: bool, users_before: u32) {
+        let plan_after = page.plan_after_message_id;
+        let old_first = self.first_id;
+        let page = Timeline {
+            approvals: Vec::new(),
+            ..page
+        };
+        let mut earlier = Self::from_page(page, more, users_before);
+        let n = earlier.items.len();
+        self.plan_at = if plan_after.zip(old_first).is_some_and(|(p, f)| p < f) {
+            earlier.plan_at
+        } else {
+            self.plan_at.map(|i| i + n)
+        };
+        earlier.items.append(&mut self.items);
+        self.items = earlier.items;
+        self.more = more;
+        self.first_id = earlier.first_id.or(old_first);
+        self.users_before = earlier.users_before;
     }
 
     fn add_approval(&mut self, a: ApprovalItem) {
@@ -387,9 +430,24 @@ impl BunshnApp {
         let mut plan_done = false;
         // Turn bookkeeping: the k-th user message belongs to the k-th turn. Children added while
         // a reverted turn was current are muted.
-        let mut user_n = 0usize;
-        let mut cur: Option<&TurnInfo> = None;
+        let mut user_n = self.tl.users_before;
+        let mut cur: Option<&TurnInfo> = user_n.checked_sub(1).and_then(|i| self.turns.get(i));
         let mut muted: Vec<bool> = Vec::new();
+        if self.tl.more {
+            children.push(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Button::new("load-earlier")
+                            .ghost()
+                            .small()
+                            .child("Load earlier messages")
+                            .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
         let mut ix = 0;
         while ix < items.len() {
             if let Some(p) = plan
@@ -787,5 +845,37 @@ mod tests {
         });
         assert!(st.live.is_none());
         assert_eq!(st.items.len(), 1);
+    }
+
+    #[core::prelude::v1::test]
+    fn older_page_goes_on_top_and_places_the_plan() {
+        let page = |messages, tool_calls| Timeline {
+            messages,
+            tool_calls,
+            approvals: Vec::new(),
+            plan: Some(Vec::new()),
+            // The plan followed message 2, which only the older page holds.
+            plan_after_message_id: Some(2),
+        };
+        let mut st =
+            TimelineState::from_page(page(vec![msg(5), msg(9)], vec![call("c", 5)]), true, 3);
+        assert_eq!(
+            (st.plan_at, st.first_id, st.users_before),
+            (Some(0), Some(5), 3)
+        );
+        st.prepend(page(vec![msg(1), msg(2)], vec![call("z", 0)]), false, 0);
+        let seq: Vec<String> = st
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::Msg { text, .. } => text.clone(),
+                Item::Tool(t) => t.call_id.clone(),
+                Item::Approval(a) => format!("ap:{}", a.id.0),
+            })
+            .collect();
+        assert_eq!(seq, ["z", "m1", "m2", "m5", "c", "m9"]);
+        // Right after m2.
+        assert_eq!(st.plan_at, Some(3));
+        assert_eq!((st.more, st.first_id, st.users_before), (false, Some(1), 0));
     }
 }

@@ -38,8 +38,8 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg,
-    close, read_frame, write_frame,
+    ALPN, ClientMsg, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError, Provider,
+    Request, Response, ServerMsg, close, encode, read_frame, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -612,6 +612,20 @@ fn internal_err(e: anyhow::Error) -> ProtoError {
     }
 }
 
+/// A response's frame; one too large for a frame becomes an error, so the connection lives.
+fn response_frame(id: u64, result: Result<Response, ProtoError>) -> Result<Vec<u8>, FrameError> {
+    match encode(&ServerMsg::Response { id, result }) {
+        Err(FrameError::TooLarge(n)) => encode(&ServerMsg::Response {
+            id,
+            result: Err(ProtoError {
+                code: bunshn_protocol::ErrorCode::Internal,
+                message: format!("response of {n} bytes is over the {MAX_FRAME} byte frame limit"),
+            }),
+        }),
+        r => r,
+    }
+}
+
 /// Compare secrets in time that does not depend on where they first differ.
 fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
@@ -766,10 +780,10 @@ async fn serve_connection(
                         Err(TryRecvError::Closed) => return Ok(()),
                     }
                 }
-                write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+                send.write_all(&response_frame(id, result)?).await?;
             }
             Some((id, result)) = done_rx.recv() => {
-                write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
+                send.write_all(&response_frame(id, result)?).await?;
             }
             ev = ephemeral.recv() => match ev {
                 Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
@@ -791,5 +805,27 @@ async fn serve_connection(
                 Err(RecvError::Closed) => return Ok(()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversize_response_becomes_an_error() {
+        let big = Ok(Response::Text("x".repeat(MAX_FRAME + 1)));
+        let msg: ServerMsg = bunshn_protocol::decode(&response_frame(9, big).unwrap()).unwrap();
+        assert!(
+            matches!(msg, ServerMsg::Response { id: 9, result: Err(e) } if e.message.contains("frame limit"))
+        );
+        let small = response_frame(1, Ok(Response::Ok)).unwrap();
+        assert!(matches!(
+            bunshn_protocol::decode(&small).unwrap(),
+            ServerMsg::Response {
+                id: 1,
+                result: Ok(Response::Ok)
+            }
+        ));
     }
 }

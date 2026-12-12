@@ -31,9 +31,11 @@ struct TurnCalls {
 
 use crate::timeline::now_ms;
 
-fn turns_of(items: &[Item]) -> Vec<TurnCalls> {
+/// `users_before`: user messages before the loaded page, so numbers match the whole thread.
+fn turns_of(items: &[Item], users_before: usize) -> Vec<TurnCalls> {
     let now = now_ms();
     let mut out: Vec<TurnCalls> = Vec::new();
+    let mut users = users_before;
     for it in items {
         match it {
             Item::Msg {
@@ -41,7 +43,12 @@ fn turns_of(items: &[Item]) -> Vec<TurnCalls> {
                 at,
                 ..
             } => out.push(TurnCalls {
-                n: out.len() + 1,
+                n: if users_before == 0 {
+                    out.len() + 1
+                } else {
+                    users += 1;
+                    users
+                },
                 start: *at,
                 end: *at,
                 calls: Vec::new(),
@@ -53,8 +60,9 @@ fn turns_of(items: &[Item]) -> Vec<TurnCalls> {
             }
             Item::Tool(c) if c.started_at > 0 => {
                 if out.is_empty() {
+                    // A page that starts mid-turn: these calls belong to the last unloaded turn.
                     out.push(TurnCalls {
-                        n: 1,
+                        n: users_before.max(1),
                         start: c.started_at,
                         end: c.started_at,
                         calls: Vec::new(),
@@ -138,7 +146,7 @@ impl BunshnApp {
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let root = self.project_root();
-        let turns = turns_of(&self.tl.items);
+        let turns = turns_of(&self.tl.items, self.tl.users_before);
         let calls: Vec<&Call> = turns.iter().flat_map(|t| &t.calls).collect();
         if calls.is_empty() {
             return div()
@@ -367,5 +375,50 @@ impl BunshnApp {
             ))
             .child(section(&pal, "Slowest calls", slowest))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::ToolItem;
+
+    fn msg(role: Role, at: i64) -> Item {
+        Item::Msg {
+            role,
+            text: String::new(),
+            at,
+            prepared: Default::default(),
+        }
+    }
+
+    fn tool(at: i64) -> Item {
+        Item::Tool(ToolItem {
+            call_id: format!("c{at}"),
+            name: "Bash".into(),
+            summary: String::new(),
+            input_json: String::new(),
+            ok: Some(true),
+            output: None,
+            expanded: false,
+            show_all: false,
+            started_at: at,
+            finished_at: Some(at + 1),
+        })
+    }
+
+    #[core::prelude::v1::test]
+    fn page_starting_mid_turn_keeps_thread_numbers() {
+        let items = [
+            msg(Role::Assistant, 1),
+            tool(2),
+            msg(Role::User, 3),
+            tool(4),
+            msg(Role::User, 5),
+        ];
+        let n: Vec<usize> = turns_of(&items, 3).iter().map(|t| t.n).collect();
+        assert_eq!(n, [3, 4, 5]);
+        let n: Vec<usize> = turns_of(&items[2..], 0).iter().map(|t| t.n).collect();
+        assert_eq!(n, [1, 2]);
     }
 }
