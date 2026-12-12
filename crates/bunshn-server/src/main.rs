@@ -14,6 +14,11 @@ usage: bunshn-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
   pair       print what a desktop on another machine needs to pair with this server";
 
 fn main() -> Result<()> {
+    // stderr is `server.log` when the desktop owns this server; always include a backtrace.
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        eprintln!("panic: {info}\n{bt}");
+    }));
     #[cfg(windows)]
     win_path::refresh();
     tokio::runtime::Builder::new_multi_thread()

@@ -390,23 +390,20 @@ impl Settings {
         s
     }
 
-    pub fn save(&self, dir: &std::path::Path) {
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(b) = serde_json::to_vec_pretty(self) {
-            // Write a temporary file and rename it over: a crash mid-write never leaves a
-            // truncated desktop.json behind.
-            let tmp = dir.join("desktop.json.tmp");
-            if std::fs::write(&tmp, b).is_err() {
-                return;
-            }
-            // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, Self::path(dir));
+    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let b = serde_json::to_vec_pretty(self)?;
+        // Write a temporary file and rename it over: a crash mid-write never leaves a
+        // truncated desktop.json behind.
+        let tmp = dir.join("desktop.json.tmp");
+        std::fs::write(&tmp, b)?;
+        // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
+        std::fs::rename(&tmp, Self::path(dir))
     }
 }
 
@@ -436,7 +433,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Settings::default();
         s.disabled_harnesses.push("grok".into());
-        s.save(&dir);
+        s.save(&dir).unwrap();
         assert!(!dir.join("desktop.json.tmp").exists());
         assert_eq!(
             Settings::load(&dir).disabled_harnesses,
