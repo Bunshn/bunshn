@@ -212,23 +212,32 @@ impl Core {
         thread: &ThreadId,
         text: String,
     ) -> Result<(), ProtoError> {
-        let idle = {
-            let mut st = lock(&self.store);
+        let (idle, held) = {
+            let st = lock(&self.store);
+            let held = st.queue_held(thread);
             st.user_wrote(thread)?;
-            st.queue_prompt(thread, &text, true)?;
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+            (st.ctx(thread)?.thread.status == ThreadStatus::Idle, held)
         };
+        // Idle with prompts held after a failure: this one goes now, like `SendPrompt`, and
+        // the held ones wait for its turn to end well.
+        if idle && held {
+            match self.send_prompt(thread.clone(), text.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code == ErrorCode::BadRequest => {}
+                Err(e) => return Err(e),
+            }
+        }
+        lock(&self.store).queue_prompt(thread, &text, true)?;
         // A turn that ended before the insert left the queue to us.
-        if idle {
-            self.send_queued(thread, false).await;
+        if idle && !held {
+            self.send_queued(thread).await;
         }
         Ok(())
     }
 
-    /// Send `thread`'s next queued prompt, if any; with `hold_user` (the turn failed) not when
-    /// the user's is next.
-    async fn send_queued(&self, thread_id: &ThreadId, hold_user: bool) {
-        let next = match lock(&self.store).pop_prompt(thread_id, hold_user) {
+    /// Send `thread`'s next queued prompt, if any (not user prompts held after a failure).
+    async fn send_queued(&self, thread_id: &ThreadId) {
+        let next = match lock(&self.store).pop_prompt(thread_id) {
             Ok(Some(next)) => next,
             Ok(None) => return,
             Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
@@ -251,7 +260,7 @@ impl Core {
                 .ctx(&id)
                 .is_ok_and(|c| c.thread.status == ThreadStatus::Idle);
             if idle {
-                self.send_queued(&id, false).await;
+                self.send_queued(&id).await;
             }
         }
     }
@@ -260,8 +269,14 @@ impl Core {
     /// for it, and fire matching automations.
     async fn turn_ended(&self, thread_id: &ThreadId, ok: bool, error: Option<String>) {
         // After a failure the user decides; an interrupt is the user moving on.
-        let failed = !ok && error.as_deref() != Some("interrupted");
-        self.send_queued(thread_id, failed).await;
+        // The hold lasts until the user writes again (`Store::user_wrote`).
+        if !ok
+            && error.as_deref() != Some("interrupted")
+            && let Err(e) = lock(&self.store).hold_queue(thread_id, true)
+        {
+            eprintln!("automation: holding the queue: {}", e.message);
+        }
+        self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);
             (

@@ -158,6 +158,7 @@ CREATE INDEX IF NOT EXISTS turns_finished ON turns(finished_at);
 CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -2331,23 +2332,17 @@ impl Store {
         })
     }
 
-    /// Take `thread`'s oldest queued prompt; none while `hold_user` and it is the user's.
-    pub fn pop_prompt(
-        &mut self,
-        thread: &ThreadId,
-        hold_user: bool,
-    ) -> Result<Option<QueuedPrompt>, ProtoError> {
+    /// Take `thread`'s oldest queued prompt, skipping the user's while the queue is held.
+    pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+        let held = self.queue_held(thread);
         self.mutate(|tx, events| {
             let Some(p) = queue_of(tx, Some(thread))
                 .map_err(internal)?
                 .into_iter()
-                .next()
+                .find(|p| !(held && p.user))
             else {
                 return Ok(None);
             };
-            if hold_user && p.user {
-                return Ok(None);
-            }
             tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
@@ -2370,9 +2365,32 @@ impl Store {
         })
     }
 
+    /// Prompts waiting to be sent; held user prompts do not count.
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
         self.db
-            .prepare_cached("SELECT 1 FROM prompt_queue WHERE thread_id = ?1")
+            .prepare_cached(
+                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND
+                 EXISTS (SELECT 1 FROM queue_hold h WHERE h.thread_id = q.thread_id))",
+            )
+            .and_then(|mut s| s.exists([&thread.0]))
+            .unwrap_or(false)
+    }
+
+    /// Hold (after a failed turn) or release `thread`'s queued user prompts. Persisted, so a
+    /// restart does not send prompts held after a failure.
+    pub fn hold_queue(&self, thread: &ThreadId, hold: bool) -> Result<(), ProtoError> {
+        let sql = if hold {
+            "INSERT OR IGNORE INTO queue_hold(thread_id) VALUES (?1)"
+        } else {
+            "DELETE FROM queue_hold WHERE thread_id = ?1"
+        };
+        self.db.execute(sql, [&thread.0]).map_err(internal)?;
+        Ok(())
+    }
+
+    pub fn queue_held(&self, thread: &ThreadId) -> bool {
+        self.db
+            .prepare_cached("SELECT 1 FROM queue_hold WHERE thread_id = ?1")
             .and_then(|mut s| s.exists([&thread.0]))
             .unwrap_or(false)
     }
@@ -2410,12 +2428,13 @@ impl Store {
             .map_err(internal)
     }
 
-    /// The user wrote to `thread`: its automatic-turn budget starts again.
+    /// The user wrote to `thread`: its automatic-turn budget starts again, and prompts held
+    /// after a failed turn run once a turn ends well.
     pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
         self.db
             .execute("DELETE FROM auto_turns WHERE thread_id = ?1", [&thread.0])
-            .map(drop)
-            .map_err(internal)
+            .map_err(internal)?;
+        self.hold_queue(thread, false)
     }
 
     /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
@@ -3232,21 +3251,29 @@ mod tests {
             s.charge_auto(&a).unwrap();
             s.charge_auto(&a).unwrap();
         }
-        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let s = Store::open(&dir.join("t.db")).unwrap();
         let mut queued = s.queued_threads().unwrap();
         queued.sort_by(|x, y| x.0.cmp(&y.0));
         assert_eq!(queued, [a.clone(), b.clone()]);
         assert_eq!(s.snapshot().unwrap().queued.len(), 3);
-        // A user prompt first is held after a failed turn.
-        assert_eq!(s.pop_prompt(&a, true).unwrap(), None);
-        let one = s.pop_prompt(&a, false).unwrap().unwrap();
+        // Held (a failed turn, kept over a reopen): the user's prompt stays, the one behind
+        // it goes.
+        s.hold_queue(&a, true).unwrap();
+        drop(s);
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        assert!(s.queue_held(&a) && s.has_queued(&a));
+        let two = s.pop_prompt(&a).unwrap().unwrap();
+        assert_eq!((two.text.as_str(), two.user), ("two", false));
+        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert!(!s.has_queued(&a));
+        s.hold_queue(&a, false).unwrap();
+        assert!(s.has_queued(&a));
+        let one = s.pop_prompt(&a).unwrap().unwrap();
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
         s.requeue(&one).unwrap();
-        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some(one));
-        let two = s.pop_prompt(&a, true).unwrap().unwrap();
-        assert_eq!((two.text.as_str(), two.user), ("two", false));
-        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a).unwrap(), Some(one));
+        assert_eq!(s.pop_prompt(&a).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);
         assert!(s.cancel_queued(&a, other.id).is_err());

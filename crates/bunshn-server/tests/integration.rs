@@ -1013,6 +1013,97 @@ async fn user_queue_runs_in_order_and_survives_restart() {
     server.shutdown().await;
 }
 
+/// The thread's user prompts, oldest first.
+async fn user_texts(rig: &mut Rig) -> Vec<String> {
+    rig.timeline()
+        .await
+        .messages
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text)
+        .collect()
+}
+
+/// Poll until the thread's user prompts are `want`.
+async fn wait_users(rig: &mut Rig, want: &[&str]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = user_texts(rig).await;
+        if got == want {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "users {got:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A prompt queued during a turn that fails is held, also over a restart; a prompt the user
+/// then queues goes first, and the held one follows once that turn ends well.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_queue_is_held_after_a_failed_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let queue = |text: &str| Request::QueuePrompt {
+        thread_id: thread.clone(),
+        text: text.into(),
+    };
+    rig.prompt("[crash-after-approval]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert_eq!(rig.call(queue("held [text]")).await, Response::Ok);
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert!(!completed(&done).0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(user_texts(&mut rig).await, ["[crash-after-approval]"]);
+
+    // The restart's resync does not send it either.
+    drop(rig);
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(user_texts(&mut rig).await, ["[crash-after-approval]"]);
+
+    assert_eq!(rig.call(queue("new [text]")).await, Response::Ok);
+    wait_users(
+        &mut rig,
+        &["[crash-after-approval]", "new [text]", "held [text]"],
+    )
+    .await;
+    server.shutdown().await;
+}
+
+/// A prompt queued during a turn the user interrupts runs straight after.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_queue_runs_after_an_interrupt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let thread_id = rig.thread.clone();
+    let r = rig
+        .call(Request::QueuePrompt {
+            thread_id: thread_id.clone(),
+            text: "after [text]".into(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    wait_users(&mut rig, &["[slow]", "after [text]"]).await;
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_failures_complete_the_turn() {
     // Missing executable.

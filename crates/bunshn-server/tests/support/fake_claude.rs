@@ -2,7 +2,8 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
-//! `[slow]`, `[hang]` (ignores the interrupt), `[resume]` or `[crash]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
+//! `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]` or
+//! `[crash-after-approval]` (fails the turn once the approval is answered). `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
@@ -167,6 +168,17 @@ fn main() {
         apply_fs_ops(text);
         match text {
             t if t.contains("[crash]") => {
+                eprintln!("boom");
+                std::process::exit(1);
+            }
+            t if t.contains("[crash-after-approval]") => {
+                let lines = fixture("approval_allow");
+                let at = lines
+                    .iter()
+                    .position(|l| l.contains("\"control_request\""))
+                    .unwrap();
+                fake.emit(&lines[..=at]);
+                fake.wait_for("control_response");
                 eprintln!("boom");
                 std::process::exit(1);
             }
