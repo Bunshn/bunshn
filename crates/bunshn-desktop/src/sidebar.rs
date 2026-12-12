@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use bunshn_protocol::{
-    PrInfo, Project, Provider, Thread, ThreadId, ThreadOrigin, ThreadStatus, Workspace,
+    PrInfo, Project, ProjectId, Provider, Thread, ThreadId, ThreadOrigin, ThreadStatus, Workspace,
 };
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _, Size,
@@ -60,6 +60,11 @@ enum Chip {
 /// with their parent so titles keep their room.
 const INDENT: f32 = 12.;
 const MAX_INDENT: usize = 2;
+
+/// Indent levels drawn for a thread `depth` levels down.
+fn indent_levels(depth: usize) -> usize {
+    depth.min(MAX_INDENT)
+}
 
 struct ThreadRow {
     id: ThreadId,
@@ -296,185 +301,230 @@ impl Emit<'_> {
     }
 }
 
+/// Everything the sidebar rows depend on, so they can be built (and tested) without a window.
+struct RowsIn<'a> {
+    threads: &'a [Thread],
+    projects: &'a [Project],
+    /// The global orchestrator, when it is switched on.
+    orchestrator: Option<ThreadId>,
+    show_archived: bool,
+    collapsed: &'a HashSet<ThreadId>,
+    collapsed_projects: &'a HashSet<ProjectId>,
+    filter: Filter,
+    /// Lower-case search text, empty when not searching.
+    query: String,
+    group: Group,
+    inbox_mode: InboxMode,
+    /// Index in `BunshnApp::envs` of each project's environment.
+    env_ix: &'a dyn Fn(&ProjectId) -> usize,
+    envs: usize,
+    /// Dots of the "Needs you" and "Working" Inbox labels.
+    dots: (Hsla, Hsla),
+}
+
 impl BunshnApp {
     /// Build the flat list of sidebar rows for the current grouping, filter and search.
     fn sidebar_rows(&self, cx: &App) -> Vec<Row> {
         let pal = palette(cx);
-        let orch = self.orchestrator().map(|t| t.id.clone());
-        // Archived threads only on request; the orchestrator only while it is switched on
-        // (otherwise the threads it started stand on their own).
-        let visible: Vec<Thread> = self
-            .threads
-            .iter()
-            .filter(|t| self.show_archived || !t.archived)
-            .filter(|t| orch.is_some() || !(t.projectless() && t.parent_id.is_none()))
-            .cloned()
-            .collect();
-        let forest = Forest {
-            threads: &visible,
-            pinned: orch.as_ref(),
+        let env_ix = |p: &ProjectId| {
+            let e = &self.env_of_project(p).cfg.id;
+            self.envs.iter().position(|x| &x.cfg.id == e).unwrap_or(0)
         };
-        let defaults: HashSet<ThreadId> = self
-            .projects
-            .iter()
-            .map(|p| p.default_thread_id.clone())
-            .collect();
-        let query = self.search_text(cx);
-        let filter = self.filter;
-        let base = move |t: &Thread| {
-            filter.matches(t) && (query.is_empty() || t.title.to_lowercase().contains(&query))
-        };
-        let mut out = Vec::new();
-        let mk = |pass: &dyn Fn(&Thread) -> bool,
-                  muted: &dyn Fn(&Thread) -> bool,
-                  chip: Chip,
-                  base_lp: f32,
-                  roots: Vec<&Thread>,
-                  out: &mut Vec<Row>| {
-            Emit {
-                forest: &forest,
-                collapsed: &self.collapsed,
-                defaults: &defaults,
-                projects: &self.projects,
-                pass,
-                muted,
-                chip,
-                base_lp,
-            }
-            .roots(roots, out)
-        };
-        // Default thread first, then by recency.
-        let project_roots = |p: &Project| -> Vec<&Thread> {
-            let mut r: Vec<&Thread> = forest
-                .roots()
-                .into_iter()
-                .filter(|t| t.project_id == p.id)
-                .collect();
-            r.sort_by_key(|t| t.id != p.default_thread_id);
-            r
-        };
-        let project_count = |p: &Project| {
-            visible
-                .iter()
-                .filter(|t| t.project_id == p.id && base(t) && forest.under_pin(t).is_none())
-                .count()
-        };
-        // The orchestrator and the threads it started, above every grouping.
-        if let Some(o) = orch
-            .as_ref()
-            .and_then(|id| visible.iter().find(|t| &t.id == id))
-        {
-            let pass = |t: &Thread| t.id == o.id || base(t);
-            mk(&pass, &|_| false, Chip::None, 8., vec![o], &mut out);
-            out.push(Row::Gap);
+        rows(&RowsIn {
+            threads: &self.threads,
+            projects: &self.projects,
+            orchestrator: self.orchestrator().map(|t| t.id.clone()),
+            show_archived: self.show_archived,
+            collapsed: &self.collapsed,
+            collapsed_projects: &self.collapsed_projects,
+            filter: self.filter,
+            query: self.search_text(cx),
+            group: self.settings.group,
+            inbox_mode: self.settings.inbox_mode,
+            env_ix: &env_ix,
+            envs: self.envs.len(),
+            dots: (pal.warning_fg, pal.primary),
+        })
+    }
+}
+
+/// The flat list of sidebar rows for a grouping, filter and search.
+fn rows(i: &RowsIn) -> Vec<Row> {
+    let orch = i.orchestrator.clone();
+    // Archived threads only on request; the orchestrator only while it is switched on
+    // (otherwise the threads it started stand on their own).
+    let visible: Vec<Thread> = i
+        .threads
+        .iter()
+        .filter(|t| i.show_archived || !t.archived)
+        .filter(|t| orch.is_some() || !(t.projectless() && t.parent_id.is_none()))
+        .cloned()
+        .collect();
+    let forest = Forest {
+        threads: &visible,
+        pinned: orch.as_ref(),
+    };
+    let defaults: HashSet<ThreadId> = i
+        .projects
+        .iter()
+        .map(|p| p.default_thread_id.clone())
+        .collect();
+    let query = i.query.clone();
+    let filter = i.filter;
+    let base = move |t: &Thread| {
+        filter.matches(t) && (query.is_empty() || t.title.to_lowercase().contains(&query))
+    };
+    let mut out = Vec::new();
+    let mk = |pass: &dyn Fn(&Thread) -> bool,
+              muted: &dyn Fn(&Thread) -> bool,
+              chip: Chip,
+              base_lp: f32,
+              roots: Vec<&Thread>,
+              out: &mut Vec<Row>| {
+        Emit {
+            forest: &forest,
+            collapsed: i.collapsed,
+            defaults: &defaults,
+            projects: i.projects,
+            pass,
+            muted,
+            chip,
+            base_lp,
         }
-        match self.settings.group {
-            Group::Inbox => {
-                let act = |t: &Thread| t.status != ThreadStatus::Idle;
-                let sections: [(&'static str, Option<Hsla>, ThreadStatus); 2] = [
-                    ("Needs you", Some(pal.warning_fg), ThreadStatus::NeedsYou),
-                    ("Working", Some(pal.primary), ThreadStatus::Working),
-                ];
-                // By default each tree lives in its most urgent section only; with "every matching
-                // section" it is listed wherever one of its threads has that status.
-                let every = self.settings.inbox_mode == InboxMode::Every;
-                for (label, dot, status) in sections {
-                    let roots: Vec<_> = forest
-                        .roots()
-                        .into_iter()
-                        .filter(|t| every || forest.tree_status(t) == status)
-                        .collect();
-                    let mut rows = Vec::new();
-                    let n = mk(
-                        &|t| t.status == status && base(t),
-                        &|t| !act(t),
-                        Chip::Name,
-                        8.,
-                        roots,
-                        &mut rows,
-                    );
-                    if n > 0 {
-                        out.push(Row::Label {
-                            text: label,
-                            dot,
-                            count: n,
-                        });
-                        out.append(&mut rows);
-                        out.push(Row::Gap);
-                    }
-                }
-                // Idle trees; an unused default thread is not "recent".
+        .roots(roots, out)
+    };
+    // Default thread first, then by recency.
+    let project_roots = |p: &Project| -> Vec<&Thread> {
+        let mut r: Vec<&Thread> = forest
+            .roots()
+            .into_iter()
+            .filter(|t| t.project_id == p.id)
+            .collect();
+        r.sort_by_key(|t| t.id != p.default_thread_id);
+        r
+    };
+    let project_count = |p: &Project| {
+        visible
+            .iter()
+            .filter(|t| t.project_id == p.id && base(t) && forest.under_pin(t).is_none())
+            .count()
+    };
+    // The orchestrator and the threads it started, above every grouping.
+    if let Some(o) = orch
+        .as_ref()
+        .and_then(|id| visible.iter().find(|t| &t.id == id))
+    {
+        let pass = |t: &Thread| t.id == o.id || base(t);
+        mk(&pass, &|_| false, Chip::None, 8., vec![o], &mut out);
+        out.push(Row::Gap);
+    }
+    match i.group {
+        Group::Inbox => {
+            let act = |t: &Thread| t.status != ThreadStatus::Idle;
+            let sections: [(&'static str, Option<Hsla>, ThreadStatus); 2] = [
+                ("Needs you", Some(i.dots.0), ThreadStatus::NeedsYou),
+                ("Working", Some(i.dots.1), ThreadStatus::Working),
+            ];
+            // By default each tree lives in its most urgent section only; with "every matching
+            // section" it is listed wherever one of its threads has that status.
+            let every = i.inbox_mode == InboxMode::Every;
+            for (label, dot, status) in sections {
                 let roots: Vec<_> = forest
                     .roots()
                     .into_iter()
-                    .filter(|t| {
-                        forest.tree_status(t) == ThreadStatus::Idle
-                            && !(defaults.contains(&t.id) && t.updated_at <= t.created_at)
-                    })
-                    .take(15)
+                    .filter(|t| every || forest.tree_status(t) == status)
                     .collect();
                 let mut rows = Vec::new();
-                let n = mk(&base, &|_| false, Chip::Name, 8., roots, &mut rows);
+                let n = mk(
+                    &|t| t.status == status && base(t),
+                    &|t| !act(t),
+                    Chip::Name,
+                    8.,
+                    roots,
+                    &mut rows,
+                );
                 if n > 0 {
                     out.push(Row::Label {
-                        text: "Recent",
-                        dot: None,
+                        text: label,
+                        dot,
                         count: n,
                     });
                     out.append(&mut rows);
+                    out.push(Row::Gap);
                 }
             }
-            Group::Projects | Group::Environment => {
-                let env = self.settings.group == Group::Environment;
-                // Under Environment, each environment heads its own projects.
-                let mut last_env = None;
-                for (ix, p) in self.projects.iter().enumerate() {
-                    if env {
-                        let e = self.env_of_project(&p.id).cfg.id.clone();
-                        if last_env.as_ref() != Some(&e) {
-                            let eix = self.envs.iter().position(|x| x.cfg.id == e).unwrap_or(0);
-                            let count = self
-                                .projects
-                                .iter()
-                                .filter(|q| self.env_of_project(&q.id).cfg.id == e)
-                                .map(project_count)
-                                .sum();
-                            out.push(Row::Env { ix: eix, count });
-                            last_env = Some(e);
-                        }
-                    }
-                    let count = project_count(p);
-                    if count == 0 && self.filter != Filter::All {
-                        continue;
-                    }
-                    let open = !self.collapsed_projects.contains(&p.id);
-                    out.push(Row::Project {
-                        ix,
-                        project: p.clone(),
-                        open,
-                        count,
-                        // Only worth saying when there is more than one environment.
-                        env_chip: !env && self.envs.len() > 1,
-                    });
-                    if open {
-                        mk(
-                            &base,
-                            &|_| false,
-                            Chip::None,
-                            20.,
-                            project_roots(p),
-                            &mut out,
-                        );
-                    }
-                }
-            }
-            Group::None => {
-                mk(&base, &|_| false, Chip::Env, 8., forest.roots(), &mut out);
+            // Idle trees; an unused default thread is not "recent".
+            let roots: Vec<_> = forest
+                .roots()
+                .into_iter()
+                .filter(|t| {
+                    forest.tree_status(t) == ThreadStatus::Idle
+                        && !(defaults.contains(&t.id) && t.updated_at <= t.created_at)
+                })
+                .take(15)
+                .collect();
+            let mut rows = Vec::new();
+            let n = mk(&base, &|_| false, Chip::Name, 8., roots, &mut rows);
+            if n > 0 {
+                out.push(Row::Label {
+                    text: "Recent",
+                    dot: None,
+                    count: n,
+                });
+                out.append(&mut rows);
             }
         }
-        out
+        Group::Projects | Group::Environment => {
+            let env = i.group == Group::Environment;
+            // Under Environment, each environment heads its own projects.
+            let mut last_env = None;
+            for (ix, p) in i.projects.iter().enumerate() {
+                if env {
+                    let e = (i.env_ix)(&p.id);
+                    if last_env != Some(e) {
+                        let count = i
+                            .projects
+                            .iter()
+                            .filter(|q| (i.env_ix)(&q.id) == e)
+                            .map(project_count)
+                            .sum();
+                        out.push(Row::Env { ix: e, count });
+                        last_env = Some(e);
+                    }
+                }
+                let count = project_count(p);
+                if count == 0 && i.filter != Filter::All {
+                    continue;
+                }
+                let open = !i.collapsed_projects.contains(&p.id);
+                out.push(Row::Project {
+                    ix,
+                    project: p.clone(),
+                    open,
+                    count,
+                    // Only worth saying when there is more than one environment.
+                    env_chip: !env && i.envs > 1,
+                });
+                if open {
+                    mk(
+                        &base,
+                        &|_| false,
+                        Chip::None,
+                        20.,
+                        project_roots(p),
+                        &mut out,
+                    );
+                }
+            }
+        }
+        Group::None => {
+            mk(&base, &|_| false, Chip::Env, 8., forest.roots(), &mut out);
+        }
     }
+    out
+}
 
+impl BunshnApp {
     fn search_text(&self, cx: &App) -> String {
         if self.searching {
             self.search.read(cx).value().trim().to_lowercase()
@@ -819,7 +869,7 @@ impl BunshnApp {
             (Density::Compact, false) => (26., 4.),
         };
         let selected = self.selected.as_ref() == Some(&t.id);
-        let lp = t.base_lp + INDENT * t.depth.min(MAX_INDENT) as f32;
+        let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
         let rail = pal.border;
@@ -898,7 +948,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)));
         // One straight rail per indent level, under the parent's leading glyph; consecutive
         // children join into a continuous line.
-        for level in 0..t.depth.min(MAX_INDENT) {
+        for level in 0..indent_levels(t.depth) {
             wrap = wrap.child(
                 div()
                     .absolute()
@@ -1295,4 +1345,328 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
                 .child(count.to_string()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::{ORCHESTRATOR_PROJECT, PermissionMode};
+
+    /// A thread in project `p`, updated at `at`.
+    fn th(id: &str, p: &str, parent: Option<&str>, status: ThreadStatus, at: i64) -> Thread {
+        Thread {
+            id: ThreadId(id.into()),
+            project_id: ProjectId(p.into()),
+            title: id.into(),
+            created_at: 0,
+            updated_at: at,
+            status,
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            parent_id: parent.map(|p| ThreadId(p.into())),
+            origin: None,
+            workspace: Workspace::Main,
+            branch: None,
+            pr: None,
+            agent: None,
+            agent_access: None,
+            auto_continue: false,
+            archived: false,
+            settled_at: None,
+            effort: None,
+        }
+    }
+
+    fn proj(id: &str, default: &str) -> Project {
+        Project {
+            id: ProjectId(id.into()),
+            path: format!("/{id}"),
+            name: id.into(),
+            default_thread_id: ThreadId(default.into()),
+        }
+    }
+
+    struct Case {
+        threads: Vec<Thread>,
+        projects: Vec<Project>,
+        orchestrator: Option<ThreadId>,
+        show_archived: bool,
+        collapsed: HashSet<ThreadId>,
+        collapsed_projects: HashSet<ProjectId>,
+        filter: Filter,
+        query: String,
+        group: Group,
+        inbox_mode: InboxMode,
+        envs: usize,
+    }
+
+    impl Case {
+        fn new(group: Group, threads: Vec<Thread>, projects: Vec<Project>) -> Self {
+            Case {
+                threads,
+                projects,
+                orchestrator: None,
+                show_archived: false,
+                collapsed: HashSet::new(),
+                collapsed_projects: HashSet::new(),
+                filter: Filter::All,
+                query: String::new(),
+                group,
+                inbox_mode: InboxMode::Urgent,
+                envs: 1,
+            }
+        }
+
+        fn rows(&self) -> Vec<Row> {
+            // Project "p2" lives in the second environment.
+            let env_ix = |p: &ProjectId| usize::from(p.0 == "p2");
+            rows(&RowsIn {
+                threads: &self.threads,
+                projects: &self.projects,
+                orchestrator: self.orchestrator.clone(),
+                show_archived: self.show_archived,
+                collapsed: &self.collapsed,
+                collapsed_projects: &self.collapsed_projects,
+                filter: self.filter,
+                query: self.query.clone(),
+                group: self.group,
+                inbox_mode: self.inbox_mode,
+                env_ix: &env_ix,
+                envs: self.envs,
+                dots: (Hsla::default(), Hsla::default()),
+            })
+        }
+
+        /// Rows as short strings: `# label n`, `@env n`, `[project n]`, `-`, and threads as
+        /// two spaces per depth plus the id, with flags.
+        fn lines(&self) -> Vec<String> {
+            self.rows().iter().map(line).collect()
+        }
+    }
+
+    fn line(r: &Row) -> String {
+        match r {
+            Row::Label { text, count, .. } => format!("# {text} {count}"),
+            Row::Env { ix, count } => format!("@{ix} {count}"),
+            Row::Project {
+                project,
+                open,
+                count,
+                env_chip,
+                ..
+            } => format!(
+                "[{} {count}{}{}]",
+                project.name,
+                if *open { "" } else { " closed" },
+                if *env_chip { " env" } else { "" }
+            ),
+            Row::Gap => "-".into(),
+            Row::Thread(t) => {
+                let mut s = format!("{}{}", "  ".repeat(t.depth), t.id.0);
+                if t.collapsed {
+                    s += &format!(" +{} {:?}", t.hidden_count, t.status);
+                }
+                if t.muted {
+                    s += " muted";
+                }
+                s
+            }
+        }
+    }
+
+    use ThreadStatus::{Idle, NeedsYou, Working};
+
+    /// `a` (working) has a child `a1` that needs you; `c` works; `b` is idle; `d` is the
+    /// unused default thread.
+    fn inbox_case() -> Case {
+        Case::new(
+            Group::Inbox,
+            vec![
+                th("d", "p1", None, Idle, 0),
+                th("a", "p1", None, Working, 40),
+                th("a1", "p1", Some("a"), NeedsYou, 30),
+                th("b", "p1", None, Idle, 20),
+                th("c", "p1", None, Working, 10),
+            ],
+            vec![proj("p1", "d")],
+        )
+    }
+
+    #[core::prelude::v1::test]
+    fn inbox_lists_each_tree_in_its_most_urgent_section() {
+        assert_eq!(
+            inbox_case().lines(),
+            [
+                "# Needs you 2",
+                "a",
+                "  a1",
+                "-",
+                "# Working 1",
+                "c",
+                "-",
+                "# Recent 1",
+                "b"
+            ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn inbox_every_mode_lists_a_tree_in_each_matching_section() {
+        let mut c = inbox_case();
+        c.inbox_mode = InboxMode::Every;
+        assert_eq!(
+            c.lines(),
+            [
+                "# Needs you 2",
+                "a",
+                "  a1",
+                "-",
+                "# Working 2",
+                "a",
+                "c",
+                "-",
+                "# Recent 1",
+                "b"
+            ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn inbox_mutes_idle_context_rows() {
+        let mut c = inbox_case();
+        c.threads[1].status = Idle;
+        assert_eq!(c.lines()[..3], ["# Needs you 2", "a muted", "  a1"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn collapsed_parent_shows_its_most_urgent_descendant() {
+        let mut c = inbox_case();
+        c.collapsed.insert(ThreadId("a".into()));
+        assert_eq!(c.lines()[..2], ["# Needs you 2", "a +1 NeedsYou"]);
+        // A parent without visible children is never collapsed.
+        c.collapsed = HashSet::from([ThreadId("b".into())]);
+        assert!(c.lines().contains(&"b".to_owned()));
+    }
+
+    fn projects_case(group: Group) -> Case {
+        Case::new(
+            group,
+            vec![
+                th("d1", "p1", None, Idle, 0),
+                th("x", "p1", None, Working, 30),
+                th("x1", "p1", Some("x"), Idle, 25),
+                th("d2", "p2", None, Idle, 0),
+                th("y", "p2", None, Idle, 20),
+            ],
+            vec![proj("p1", "d1"), proj("p2", "d2")],
+        )
+    }
+
+    #[core::prelude::v1::test]
+    fn projects_group_lists_default_thread_first() {
+        let c = projects_case(Group::Projects);
+        assert_eq!(
+            c.lines(),
+            ["[p1 3]", "d1", "x", "  x1", "[p2 2]", "d2", "y"]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn projects_group_collapsed_project_and_env_chip() {
+        let mut c = projects_case(Group::Projects);
+        c.collapsed_projects.insert(ProjectId("p1".into()));
+        c.envs = 2;
+        assert_eq!(c.lines(), ["[p1 3 closed env]", "[p2 2 env]", "d2", "y"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn environment_group_heads_projects_with_their_environment() {
+        let mut c = projects_case(Group::Environment);
+        c.envs = 2;
+        assert_eq!(
+            c.lines(),
+            [
+                "@0 3", "[p1 3]", "d1", "x", "  x1", "@1 2", "[p2 2]", "d2", "y"
+            ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn none_group_lists_every_root_by_recency() {
+        let c = projects_case(Group::None);
+        assert_eq!(c.lines(), ["x", "  x1", "y", "d1", "d2"]);
+    }
+
+    /// One thread per filter case under group None.
+    fn filter_case(filter: Filter) -> Vec<String> {
+        let mut settled = th("s", "p1", None, Idle, 10);
+        settled.settled_at = Some(5);
+        let mut c = Case::new(
+            Group::None,
+            vec![
+                th("w", "p1", None, Working, 40),
+                th("n", "p1", None, Idle, 30),
+                th("n1", "p1", Some("n"), NeedsYou, 30),
+                th("i", "p1", None, Idle, 20),
+                settled,
+            ],
+            vec![proj("p1", "i")],
+        );
+        c.filter = filter;
+        c.lines()
+    }
+
+    #[core::prelude::v1::test]
+    fn filter_chips() {
+        assert_eq!(filter_case(Filter::All), ["w", "n", "  n1", "i", "s"]);
+        assert_eq!(filter_case(Filter::Working), ["w"]);
+        // The parent stays as context for the matching child.
+        assert_eq!(filter_case(Filter::NeedsYou), ["n", "  n1"]);
+        assert_eq!(filter_case(Filter::Idle), ["n", "i"]);
+        assert_eq!(filter_case(Filter::Settled), ["s"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn filter_hides_empty_projects_and_search_matches_titles() {
+        let mut c = projects_case(Group::Projects);
+        c.filter = Filter::Working;
+        assert_eq!(c.lines(), ["[p1 1]", "x"]);
+        c.filter = Filter::All;
+        c.query = "y".into();
+        assert_eq!(c.lines(), ["[p1 0]", "[p2 1]", "y"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn archived_hidden_unless_shown() {
+        let mut c = projects_case(Group::None);
+        c.threads[1].archived = true;
+        // An archived parent takes its children with it; the orphan stands alone.
+        assert_eq!(c.lines(), ["x1", "y", "d1", "d2"]);
+        c.show_archived = true;
+        assert_eq!(c.lines(), ["x muted", "  x1", "y", "d1", "d2"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn orchestrator_pinned_above_every_grouping() {
+        for group in Group::ALL {
+            let mut c = projects_case(group);
+            c.threads.push(th("o", ORCHESTRATOR_PROJECT, None, Idle, 1));
+            c.threads.push(th("o1", "p1", Some("o"), Working, 50));
+            c.orchestrator = Some(ThreadId("o".into()));
+            let lines = c.lines();
+            assert_eq!(lines[..3], ["o", "  o1", "-"], "{group:?}");
+            assert_eq!(lines.iter().filter(|l| l.contains("o1")).count(), 1);
+            // Switched off, the orchestrator is hidden and its children stand alone.
+            c.orchestrator = None;
+            let lines = c.lines();
+            assert!(!lines.contains(&"o".to_owned()), "{group:?}");
+            assert!(lines.contains(&"o1".to_owned()), "{group:?}");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn indent_capped_at_two_levels() {
+        assert_eq!([0, 1, 2, 3, 7].map(indent_levels), [0, 1, 2, 2, 2]);
+    }
 }
