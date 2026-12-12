@@ -110,6 +110,8 @@ struct BunshnApp {
     threads: Vec<Thread>,
     /// Automations of every connected environment.
     automations: Vec<bunshn_protocol::Automation>,
+    /// Prompts waiting for each thread's running turn to end, oldest first.
+    queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
     auto_form: Option<automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
@@ -465,6 +467,7 @@ impl BunshnApp {
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
             automations: Vec::new(),
+            queued: HashMap::new(),
             auto_form: None,
             threads: Vec::new(),
             selected: None,
@@ -918,9 +921,6 @@ impl BunshnApp {
             return;
         };
         let thread_id = thread.id.clone();
-        if thread.status != ThreadStatus::Idle {
-            return;
-        }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.start_turn(thread_id, wt, text, window, cx);
     }
@@ -993,7 +993,8 @@ impl BunshnApp {
         });
     }
 
-    /// Send a prompt; if it fails or the reply is lost, the text goes back into the composer.
+    /// Send a prompt, or queue it while a turn runs; if that fails or the reply is lost, the
+    /// text goes back into the composer.
     fn send_prompt(
         &mut self,
         thread_id: ThreadId,
@@ -1001,9 +1002,20 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let req = Request::SendPrompt {
-            thread_id: thread_id.clone(),
-            text: text.clone(),
+        let busy = self
+            .threads
+            .iter()
+            .any(|t| t.id == thread_id && t.status != ThreadStatus::Idle);
+        let req = if busy {
+            Request::QueuePrompt {
+                thread_id: thread_id.clone(),
+                text: text.clone(),
+            }
+        } else {
+            Request::SendPrompt {
+                thread_id: thread_id.clone(),
+                text: text.clone(),
+            }
         };
         let Some(rx) = self.dispatch(req) else {
             return self.restore_prompt(Some(&thread_id), &text, window, cx);
@@ -1120,7 +1132,13 @@ impl BunshnApp {
                 projects,
                 threads,
                 automations,
+                queued,
             }) => {
+                let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
+                self.queued.retain(|id, _| !ids.contains(id));
+                for p in queued {
+                    self.queued.entry(p.thread_id.clone()).or_default().push(p);
+                }
                 self.replace_env_state(&env_id, projects, threads);
                 // Keep the other environments' automations.
                 let envs = &self.project_env;
@@ -1159,6 +1177,13 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
+            }
+            NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
+                if prompts.is_empty() {
+                    self.queued.remove(&thread_id);
+                } else {
+                    self.queued.insert(thread_id, prompts);
+                }
             }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 self.git.insert(thread_id, status);

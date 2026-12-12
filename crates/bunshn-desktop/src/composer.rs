@@ -376,6 +376,7 @@ impl BunshnApp {
         let pal = crate::theme::palette(cx);
         let working = view.status == ThreadStatus::Working;
         let live = self.connected();
+        let busy = view.status != ThreadStatus::Idle;
         let action = if working {
             Button::new("stop")
                 .primary()
@@ -387,9 +388,19 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
-                .disabled(!live || view.status != ThreadStatus::Idle)
+                .disabled(!live || busy)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
+        // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
+        let queue = busy.then(|| {
+            Button::new("queue")
+                .ghost()
+                .icon(icon("list-end"))
+                .rounded(px(999.))
+                .tooltip("Queue prompt")
+                .disabled(!live)
+                .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
+        });
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
         // Width follows the label so each caret sits right after its value.
         let fit = |label: &str| 62. + label.chars().count() as f32 * 7.4;
@@ -505,6 +516,7 @@ impl BunshnApp {
                 ))
                 .child(div().flex_1())
                 .child(self.render_dictate(cx))
+                .children(queue)
                 .child(action)
         } else {
             div()
@@ -533,6 +545,7 @@ impl BunshnApp {
                 ))
                 .child(div().flex_1())
                 .child(self.render_dictate(cx))
+                .children(queue)
                 .child(action)
         };
         let base = self.base_label().unwrap_or_default();
@@ -599,9 +612,84 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .gap(px(6.))
+            .children(self.render_queued(view, cx))
             .child(self.complete_keys(card, cx))
             .child(ws_row)
             .into_any_element()
+    }
+
+    /// The shown thread's queued prompts as chips: click to edit (take it back into the
+    /// composer), x to cancel.
+    fn render_queued(&self, view: &CView, cx: &mut Context<Self>) -> Option<Div> {
+        let id = self.selected.as_ref().filter(|_| !view.draft)?;
+        let list = self.queued.get(id).filter(|l| !l.is_empty())?;
+        let pal = crate::theme::palette(cx);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(list.iter().map(|p| {
+                    let first = p.text.lines().next().unwrap_or_default();
+                    let label: String = first.chars().take(48).collect();
+                    let label = if label.len() < p.text.len() {
+                        format!("{label}…")
+                    } else {
+                        label
+                    };
+                    let (edit, cancel) = (p.clone(), p.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .max_w(px(320.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.card)
+                        .child(
+                            Button::new(("queued", p.id as u64))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("list-end"))
+                                .label(label)
+                                .tooltip("Edit queued prompt")
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.take_queued(&edit, Some(window), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("queued-x", p.id as u64))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("x"))
+                                .tooltip("Cancel queued prompt")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.take_queued(&cancel, None, cx)
+                                })),
+                        )
+                })),
+        )
+    }
+
+    /// Cancel a queued prompt; with a window, its text then goes back into the composer.
+    fn take_queued(
+        &mut self,
+        p: &bunshn_protocol::QueuedPrompt,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let req = Request::CancelQueuedPrompt {
+            thread_id: p.thread_id.clone(),
+            id: p.id,
+        };
+        let Some(window) = window else {
+            return self.fire(req, cx);
+        };
+        let (thread_id, text) = (p.thread_id.clone(), p.text.clone());
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(_)) => app.restore_prompt(Some(&thread_id), &text, window, cx),
+            other => app.on_reply(other, cx),
+        });
     }
 
     /// An icon-only composer button that opens a menu of choices (`items`: label, current).

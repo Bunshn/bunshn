@@ -1040,7 +1040,8 @@ fn find_project(core: &Core, key: &str) -> Result<ProjectId, String> {
         .ok_or_else(|| format!("no project {key}; see list_projects"))
 }
 
-/// Block until `thread` is idle with nothing queued, or needs approval, or `limit` passes.
+/// Block until `thread` is idle with nothing to send (held prompts aside), or needs approval,
+/// or `limit` passes.
 async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
     let mut rx = lock(&core.store).subscribe();
     let _waiting = core.auto.waiting(thread);

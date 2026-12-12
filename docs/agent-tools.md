@@ -25,7 +25,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |
-| `wait_thread` | Returns when the thread is idle with nothing queued, or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
+| `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
 | `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |

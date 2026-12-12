@@ -357,6 +357,19 @@ pub struct Snapshot {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub automations: Vec<Automation>,
+    /// Every thread's queued prompts, oldest first.
+    pub queued: Vec<QueuedPrompt>,
+}
+
+/// A prompt waiting for its thread's running turn to end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub thread_id: ThreadId,
+    pub id: i64,
+    pub text: String,
+    /// Written by the user (`QueuePrompt`), not sent by an agent or automation. After a failed
+    /// turn the queue waits while a user prompt is next; after an ok or interrupted one it runs.
+    pub user: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,6 +768,18 @@ pub enum Request {
     RemoveProject {
         project_id: ProjectId,
     },
+    // Prompt queue.
+    /// Send `text` to the thread as the user: now if it is idle, else after the prompts already
+    /// queued, as each turn ends. Responds `Ok`.
+    QueuePrompt {
+        thread_id: ThreadId,
+        text: String,
+    },
+    /// Drop a queued prompt (`QueuedPrompt.id`). Responds `Ok`; `NotFound` once it was sent.
+    CancelQueuedPrompt {
+        thread_id: ThreadId,
+        id: i64,
+    },
 }
 
 /// What one thread did over a period (`Response::Overview`).
@@ -871,7 +896,9 @@ impl Request {
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
             | Request::GetTimelinePage { thread_id, .. }
-            | Request::DeleteThread { thread_id } => Some(thread_id),
+            | Request::DeleteThread { thread_id }
+            | Request::QueuePrompt { thread_id, .. }
+            | Request::CancelQueuedPrompt { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -1073,6 +1100,12 @@ pub enum Event {
     /// A project, its threads and its automations are gone from Bunshn.
     ProjectRemoved {
         project_id: ProjectId,
+    },
+    // Prompt queue.
+    /// The thread's queued prompts now, oldest first (empty when none are left).
+    QueueChanged {
+        thread_id: ThreadId,
+        prompts: Vec<QueuedPrompt>,
     },
 }
 
