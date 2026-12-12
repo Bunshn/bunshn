@@ -592,6 +592,11 @@ pub enum Request {
     SpawnThread {
         parent_id: ThreadId,
         title: String,
+        // Child worktree (appended, v3).
+        /// Start the child in a new worktree of its own instead of the parent's checkout.
+        worktree: bool,
+        /// The worktree's base branch or commit; `None` for the parent's HEAD.
+        base: Option<String>,
     },
     /// Copy a thread into a new child with the same settings and workspace. Its first prompt
     /// is preceded by the conversation before the thread's `before_user_message`-th user

@@ -414,6 +414,7 @@ impl Core {
                 self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
                     .await
             }
+            req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }

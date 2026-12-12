@@ -216,6 +216,29 @@ impl Core {
         }
     }
 
+    /// `SpawnThread` with `worktree`: the child, then its worktree.
+    pub(crate) async fn spawn_in_worktree(&self, req: Request) -> Result<Response, ProtoError> {
+        let Request::SpawnThread {
+            ref parent_id,
+            ref base,
+            ..
+        } = req
+        else {
+            return Err(bad("not a spawn request"));
+        };
+        let (parent_id, base) = (parent_id.clone(), base.clone());
+        self.blocking_ok(move |store| {
+            // Resolve the base first so the common failures leave no child behind.
+            let base = parent_base(store, &parent_id, base)?;
+            let child = match lock(store).handle(req)? {
+                Response::Thread(t) => t.id,
+                _ => return Err(internal("SpawnThread returned no thread")),
+            };
+            child_worktree(store, &child, Some(&base))
+        })
+        .await
+    }
+
     /// Fill in a new thread's branch (best effort; silent outside git repositories).
     pub(crate) async fn refresh_branch(&self, thread_id: ThreadId) {
         let store = self.store.clone();
@@ -267,6 +290,38 @@ fn create_worktree(
     };
     let _ = refresh(store, thread_id);
     Ok(Response::Thread(thread))
+}
+
+/// The base for a child's worktree: `base`, else the commit the parent's checkout is on.
+pub(crate) fn parent_base(
+    store: &Arc<Mutex<Store>>,
+    parent_id: &ThreadId,
+    base: Option<String>,
+) -> Result<String, ProtoError> {
+    if let Some(b) = base.filter(|b| !b.trim().is_empty()) {
+        return Ok(b);
+    }
+    let cwd = repo_cwd(&ctx(store, parent_id)?)?;
+    git::ok(&cwd, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .map_err(|_| bad("cannot create a worktree: the repository has no commits yet"))
+}
+
+/// Move a just-spawned child into its own worktree. On failure the child is archived, so it
+/// never runs in the shared checkout it was created in.
+pub(crate) fn child_worktree(
+    store: &Arc<Mutex<Store>>,
+    child: &ThreadId,
+    base: Option<&str>,
+) -> Result<Response, ProtoError> {
+    let res = create_worktree(store, child, base);
+    if res.is_err() {
+        let _ = lock(store).handle(Request::ArchiveThread {
+            thread_id: child.clone(),
+            archived: true,
+        });
+    }
+    res
 }
 
 fn check_removable(

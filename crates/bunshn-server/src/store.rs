@@ -646,9 +646,13 @@ impl Store {
                 model,
                 permission_mode,
             } => self.create_thread(project_id, title, provider, model, permission_mode),
-            Request::SpawnThread { parent_id, title } => {
-                self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None, None)
-            }
+            // With `worktree`, `Core` creates the worktree once the child exists.
+            Request::SpawnThread {
+                parent_id,
+                title,
+                worktree,
+                ..
+            } => self.child_thread(&parent_id, ThreadOrigin::Spawn, title, None, None, worktree),
             Request::ForkThread {
                 thread_id,
                 before_user_message,
@@ -661,7 +665,7 @@ impl Store {
                 } else {
                     title
                 };
-                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed, None)
+                self.child_thread(&thread_id, ThreadOrigin::Fork, title, seed, None, false)
             }
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
             Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
@@ -822,7 +826,8 @@ impl Store {
     }
 
     /// A child of `parent_id` with its settings and workspace; `note` is put before the
-    /// child's first prompt.
+    /// child's first prompt. `own_checkout` starts it in the main checkout instead of the
+    /// parent's workspace (its worktree is created next).
     fn child_thread(
         &mut self,
         parent_id: &ThreadId,
@@ -830,6 +835,7 @@ impl Store {
         title: String,
         note: Option<String>,
         project: Option<ProjectId>,
+        own_checkout: bool,
     ) -> Result<Response, ProtoError> {
         let parent = self.ctx(parent_id)?.thread;
         // A child in another project works in that project's main checkout.
@@ -872,7 +878,7 @@ impl Store {
                 parent.model.clone(),
                 parent.permission_mode,
             )?;
-            let sql = if same_project {
+            let sql = if same_project && !own_checkout {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
                     (workspace_path, workspace_branch, branch, agent) =
                     (SELECT workspace_path, workspace_branch, branch, agent
@@ -2196,7 +2202,8 @@ impl Store {
     }
 
     /// A new child of `parent_id` started by its agent, with optional overrides (`project`:
-    /// another project to work in).
+    /// another project to work in; `worktree`: start in the main checkout, as the caller
+    /// creates the child's worktree next).
     pub fn agent_child(
         &mut self,
         parent_id: &ThreadId,
@@ -2204,9 +2211,16 @@ impl Store {
         provider: Option<Provider>,
         model: Option<String>,
         project: Option<ProjectId>,
+        worktree: bool,
     ) -> Result<Thread, ProtoError> {
-        let Response::Thread(child) =
-            self.child_thread(parent_id, ThreadOrigin::Agent, title, None, project)?
+        let Response::Thread(child) = self.child_thread(
+            parent_id,
+            ThreadOrigin::Agent,
+            title,
+            None,
+            project,
+            worktree,
+        )?
         else {
             return Err(internal("child_thread returned no thread"));
         };
@@ -3020,7 +3034,7 @@ mod tests {
         assert_eq!(s.projects().unwrap(), vec![p.clone()]);
         // A child in a real project works there, not in the orchestrator's folder.
         let child = s
-            .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()))
+            .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()), false)
             .unwrap();
         assert_eq!(child.project_id, p.id);
         assert_eq!(s.ctx(&child.id).unwrap().cwd, p.path);
@@ -3063,6 +3077,8 @@ mod tests {
             .handle(Request::SpawnThread {
                 parent_id: t.id.clone(),
                 title: "c".into(),
+                worktree: false,
+                base: None,
             })
             .unwrap()
         else {
@@ -3105,6 +3121,8 @@ mod tests {
             .handle(Request::SpawnThread {
                 parent_id: t.id.clone(),
                 title: "c".into(),
+                worktree: false,
+                base: None,
             })
             .unwrap()
         else {

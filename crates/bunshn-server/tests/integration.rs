@@ -2977,6 +2977,8 @@ async fn worktree_shared_with_a_child_is_not_removed() {
         .call(Request::SpawnThread {
             parent_id: t.clone(),
             title: "Child".into(),
+            worktree: false,
+            base: None,
         })
         .await
     else {
@@ -2994,6 +2996,49 @@ async fn worktree_shared_with_a_child_is_not_removed() {
         assert!(err.message.contains("another thread"), "{err:?}");
     }
     assert!(wt.exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawned_child_gets_its_own_worktree_from_the_parent_head() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Parent").await;
+    let (wt, branch) = rig.worktree(&t, None).await;
+    // The parent's branch is ahead of the project's: the child must start from it.
+    std::fs::write(wt.join("parent.txt"), "p\n").unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &["commit", "-qm", "parent work"]);
+    let spawn = |base: Option<&str>| Request::SpawnThread {
+        parent_id: t.clone(),
+        title: "Child".into(),
+        worktree: true,
+        base: base.map(Into::into),
+    };
+    let Response::Thread(child) = rig.call(spawn(None)).await else {
+        panic!("expected thread")
+    };
+    let bunshn_protocol::Workspace::Worktree { path, branch: cb } = &child.workspace else {
+        panic!("child not in a worktree: {child:?}")
+    };
+    let cw = PathBuf::from(path);
+    assert!(cw.starts_with(data.join("worktrees")), "{cw:?}");
+    assert!(cw != wt && *cb != branch);
+    assert!(cw.join("parent.txt").exists());
+
+    turn_in(
+        &mut rig,
+        &child.id,
+        &cw,
+        "[fs write only-child.txt=C] [text]",
+    )
+    .await;
+    assert!(cw.join("only-child.txt").exists());
+    assert!(!wt.join("only-child.txt").exists() && !dir.join("only-child.txt").exists());
+
+    assert!(rig.try_call(spawn(Some("no-such-branch"))).await.is_err());
     server.shutdown().await;
 }
 
@@ -3349,6 +3394,8 @@ async fn spawned_children_report_back_and_forks_carry_the_conversation() {
         .call(Request::SpawnThread {
             parent_id: parent.clone(),
             title: "Child".into(),
+            worktree: false,
+            base: None,
         })
         .await
     else {
@@ -3374,6 +3421,8 @@ async fn spawned_children_report_back_and_forks_carry_the_conversation() {
         .call(Request::SpawnThread {
             parent_id: child.id.clone(),
             title: "Grandchild".into(),
+            worktree: false,
+            base: None,
         })
         .await
     {
@@ -3384,6 +3433,8 @@ async fn spawned_children_report_back_and_forks_carry_the_conversation() {
         .try_call(Request::SpawnThread {
             parent_id: grandchild.id.clone(),
             title: "Too deep".into(),
+            worktree: false,
+            base: None,
         })
         .await;
     assert!(too_deep.is_err());
