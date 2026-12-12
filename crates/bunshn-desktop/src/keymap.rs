@@ -21,6 +21,8 @@ pub enum Cmd {
     ZoomOut,
     ZoomReset,
     Overview,
+    Stop,
+    PickModel,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -41,6 +43,8 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::ZoomOut, "ctrl--", "Ctrl+-"),
     (Cmd::ZoomReset, "ctrl-0", "Ctrl+0"),
     (Cmd::Overview, "ctrl-shift-o", "Ctrl+Shift+O"),
+    (Cmd::Stop, "ctrl-.", "Ctrl+."),
+    (Cmd::PickModel, "ctrl-shift-m", "Ctrl+Shift+M"),
     // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
@@ -63,7 +67,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
-        Overview
+        Overview,
+        Stop,
+        PickModel
     ]
 );
 
@@ -91,6 +97,8 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::ZoomOut => KeyBinding::new(keys, ZoomOut, ctx),
         Cmd::ZoomReset => KeyBinding::new(keys, ZoomReset, ctx),
         Cmd::Overview => KeyBinding::new(keys, Overview, ctx),
+        Cmd::Stop => KeyBinding::new(keys, Stop, ctx),
+        Cmd::PickModel => KeyBinding::new(keys, PickModel, ctx),
     }
 }
 
@@ -116,7 +124,9 @@ pub fn handlers(root: Div, cx: &mut Context<BunshnApp>) -> Div {
     let root = on::<ZoomIn>(root, Cmd::ZoomIn, cx);
     let root = on::<ZoomOut>(root, Cmd::ZoomOut, cx);
     let root = on::<ZoomReset>(root, Cmd::ZoomReset, cx);
-    on::<Overview>(root, Cmd::Overview, cx)
+    let root = on::<Overview>(root, Cmd::Overview, cx);
+    let root = on::<Stop>(root, Cmd::Stop, cx);
+    on::<PickModel>(root, Cmd::PickModel, cx)
 }
 
 #[cfg(test)]

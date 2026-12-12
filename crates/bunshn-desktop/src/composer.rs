@@ -381,6 +381,10 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("square"))
                 .rounded(px(10.))
+                .tooltip(format!(
+                    "Stop ({})",
+                    crate::keymap::hint(crate::keymap::Cmd::Stop).unwrap_or_default()
+                ))
                 .on_click(cx.listener(|app, _, _, cx| app.interrupt(cx)))
         } else {
             Button::new("send")

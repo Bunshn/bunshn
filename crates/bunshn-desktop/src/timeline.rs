@@ -204,6 +204,18 @@ impl TimelineState {
         }
     }
 
+    /// The latest loaded user prompt (what a failed turn ran).
+    pub fn last_prompt(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Msg {
+                role: Role::User,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn pending_approval(&self) -> Option<&ApprovalItem> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Approval(a) if a.resolved.is_none() => Some(a),
@@ -597,6 +609,36 @@ impl BunshnApp {
             } else {
                 format!("Turn failed: {err}")
             };
+            // Resend the turn's prompt as it was, or put it in the composer to change first.
+            let actions = self
+                .tl
+                .last_prompt()
+                .filter(|_| self.idle() && self.connected())
+                .map(|p| {
+                    let (retry, edit) = (p.to_owned(), p.to_owned());
+                    [
+                        Button::new("turn-retry")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon("rotate-ccw"))
+                            .label("Retry")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if let Some(id) = app.selected.clone() {
+                                    app.send_prompt(id, retry.clone(), window, cx);
+                                }
+                            })),
+                        Button::new("turn-edit")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon("pencil"))
+                            .label("Edit and resend")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let id = app.selected.clone();
+                                app.restore_prompt(id.as_ref(), &edit, window, cx);
+                                app.input.update(cx, |i, cx| i.focus(window, cx));
+                            })),
+                    ]
+                });
             children.push(
                 div()
                     .flex()
@@ -606,6 +648,7 @@ impl BunshnApp {
                     .text_color(pal.error_fg)
                     .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
                     .child(text)
+                    .children(actions.into_iter().flatten())
                     .into_any_element(),
             );
         }
