@@ -10,11 +10,13 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+            DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FindWindowW,
+            FlashWindowEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, HICON,
             IMAGE_ICON, IsIconic, IsZoomed, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
             RegisterClassW, RegisterWindowMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
             SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
@@ -28,6 +30,8 @@ use windows_sys::Win32::{
 /// What the tray asks of the app.
 pub enum TrayEvent {
     Quit,
+    /// A notification balloon was clicked: open this thread.
+    Open(bunshn_protocol::ThreadId),
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -119,6 +123,50 @@ pub fn remove() {
     let nid = notify_data(hwnd);
     // SAFETY: `nid` names our icon.
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+/// The thread the last balloon names, opened when it is clicked.
+static BALLOON: std::sync::Mutex<Option<bunshn_protocol::ThreadId>> = std::sync::Mutex::new(None);
+
+/// Show a notification balloon (a toast on Windows 10 and later) from the tray icon, and
+/// flash the taskbar button while the window is not in front.
+pub fn balloon(title: &str, text: &str, thread: bunshn_protocol::ThreadId) {
+    let hwnd = TRAY.load(Ordering::SeqCst);
+    if hwnd.is_null() {
+        return;
+    }
+    *BALLOON.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+    let mut nid = notify_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    fill(&mut nid.szInfoTitle, title);
+    fill(&mut nid.szInfo, text);
+    let main = MAIN.load(Ordering::SeqCst);
+    // SAFETY: `nid` names our icon; `main` is the app window (or null, then nothing flashes).
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if !main.is_null() && GetForegroundWindow() != main {
+            FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd: main,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 0,
+                dwTimeout: 0,
+            });
+        }
+    }
+}
+
+/// Copy `s` into a fixed UTF-16 buffer, cut to fit and NUL-terminated.
+fn fill(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (d, c) in dst[..n]
+        .iter_mut()
+        .zip(s.encode_utf16().chain(std::iter::repeat(0)))
+    {
+        *d = c;
+    }
+    dst[n] = 0;
 }
 
 fn show_main() {
@@ -216,6 +264,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TRAY => match lparam as u32 & 0xffff {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main(),
+            NIN_BALLOONUSERCLICK => {
+                show_main();
+                if let Some(id) = BALLOON.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    send(TrayEvent::Open(id));
+                }
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 // SAFETY: a popup menu owned by this thread's window.
                 unsafe { menu(hwnd) }

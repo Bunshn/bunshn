@@ -23,6 +23,7 @@ mod layout;
 mod linked_image;
 mod modelpick;
 mod net;
+mod notify;
 mod overview;
 mod palette;
 mod panel;
@@ -142,6 +143,8 @@ struct BunshnApp {
     /// A failed `desktop.json` write waiting to be shown, and whether this failure run was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
+    /// OS notifications waiting out the coalescing gap.
+    notes: notify::Coalescer,
     collapsed: HashSet<ThreadId>,
     collapsed_projects: HashSet<ProjectId>,
     filter: Filter,
@@ -451,6 +454,7 @@ impl BunshnApp {
             data_dir,
             settings_err: Default::default(),
             settings_err_shown: Default::default(),
+            notes: Default::default(),
             collapsed: HashSet::new(),
             collapsed_projects: HashSet::new(),
             filter: Filter::All,
@@ -1225,6 +1229,7 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                self.notify_event(&ev, window, cx);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1727,7 +1732,7 @@ fn data_dir() -> PathBuf {
 /// Close hides the window to the tray (or quits, per Settings > General > Close button); the
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
-fn install_tray(window: &mut Window, cx: &mut App) {
+fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     let Some(hwnd) = window.window_handle().ok().and_then(|h| match h.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
@@ -1746,13 +1751,23 @@ fn install_tray(window: &mut Window, cx: &mut App) {
         }
         false
     });
-    cx.spawn(async move |cx| {
-        while let Ok(tray::TrayEvent::Quit) = rx.recv().await {
-            tray::remove();
-            cx.update(|cx| cx.quit());
-        }
-    })
-    .detach();
+    window
+        .spawn(cx, async move |cx| {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    tray::TrayEvent::Quit => {
+                        tray::remove();
+                        cx.update(|_, cx| cx.quit()).ok();
+                    }
+                    // A notification balloon was clicked: show its thread.
+                    tray::TrayEvent::Open(id) => {
+                        view.update_in(cx, |app, window, cx| app.select(id, window, cx))
+                            .ok();
+                    }
+                }
+            }
+        })
+        .detach();
 }
 
 fn main() {
@@ -1787,7 +1802,7 @@ fn main() {
             let weak = view.downgrade();
             keymap::bind(cx);
             #[cfg(windows)]
-            install_tray(window, cx);
+            install_tray(weak.clone(), window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {

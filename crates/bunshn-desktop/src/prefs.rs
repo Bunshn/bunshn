@@ -1187,6 +1187,34 @@ impl BunshnApp {
                 Some("Hiding keeps the server and its agents running; Quit stops them"),
                 close,
             ));
+            use crate::settings::Notifications as N;
+            const NOTIFY: [(N, &str); 3] = [
+                (N::All, "All"),
+                (N::NeedsYou, "Needs you only"),
+                (N::Off, "Off"),
+            ];
+            let notify = NOTIFY
+                .iter()
+                .enumerate()
+                .fold(RadioGroup::horizontal("notifications"), |g, (i, (_, l))| {
+                    g.child(Radio::new(("notifications", i)).label(*l))
+                })
+                .selected_index(
+                    NOTIFY
+                        .iter()
+                        .position(|(n, _)| *n == self.settings.notifications),
+                )
+                .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                    app.settings.notifications = NOTIFY[*ix].0;
+                    app.save_settings();
+                    cx.notify();
+                }));
+            rows.push(row(
+                pal,
+                "Notifications",
+                Some("While Bunshn is in the background: approvals, and with All also finished turns"),
+                notify,
+            ));
         }
         const ARCHIVE_DAYS: [(u32, &str); 4] =
             [(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")];

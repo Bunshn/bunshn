@@ -116,6 +116,16 @@ pub enum Density {
     Comfortable,
 }
 
+/// Which events raise an OS notification while the window is in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notifications {
+    All,
+    #[default]
+    NeedsYou,
+    Off,
+}
+
 /// Chat column width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -309,6 +319,8 @@ pub struct Settings {
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
     pub files_tree_right: bool,
+    /// OS notifications while the window is in the background (Windows).
+    pub notifications: Notifications,
 }
 
 impl Default for Settings {
@@ -350,6 +362,7 @@ impl Default for Settings {
             zoom: 1.,
             auto_archive_days: 7,
             files_tree_right: true,
+            notifications: Notifications::default(),
         }
     }
 }
