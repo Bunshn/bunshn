@@ -10,6 +10,7 @@ mod codemap;
 mod complete;
 mod composer;
 mod context;
+mod delete;
 mod diagram;
 mod dictate;
 mod diff;
@@ -549,7 +550,9 @@ impl BunshnApp {
     /// Route project and thread requests to their environment. Other requests use the current one.
     fn route(&self, req: &Request) -> &env::Env {
         let project = match req {
-            Request::CreateThread { project_id, .. } => Some(project_id.clone()),
+            Request::CreateThread { project_id, .. } | Request::RemoveProject { project_id } => {
+                Some(project_id.clone())
+            }
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
@@ -1150,6 +1153,12 @@ impl BunshnApp {
             NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
             NetEvent::Event(Event::AutomationDeleted { id }) => {
                 self.automations.retain(|a| a.id != id);
+            }
+            NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
+                self.thread_deleted(&thread_id, window, cx);
+            }
+            NetEvent::Event(Event::ProjectRemoved { project_id }) => {
+                self.project_removed(&project_id, window, cx);
             }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 self.git.insert(thread_id, status);

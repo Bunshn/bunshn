@@ -75,6 +75,18 @@ impl ThreadCtx {
     }
 }
 
+/// Threads checked and held for deletion, and what to clean up outside the database.
+pub struct Doomed {
+    /// Children before parents.
+    pub ids: Vec<ThreadId>,
+    /// (project id, thread id) of each, for its checkpoint refs and index.
+    pub checkpoints: Vec<(String, String)>,
+    /// (project path, worktree path, branch) of worktrees no other thread uses.
+    pub worktrees: Vec<(String, String, String)>,
+    /// Set when the whole project goes.
+    pub project: Option<Project>,
+}
+
 /// Everything a new connection needs, captured atomically.
 pub struct Attach {
     pub head: u64,
@@ -740,7 +752,9 @@ impl Store {
             | Request::CodeSearch { .. }
             | Request::CodeMap { .. }
             | Request::SaveAutomation(_)
-            | Request::RunAutomation { .. } => Err(bad("request needs the server core")),
+            | Request::RunAutomation { .. }
+            | Request::DeleteThread { .. }
+            | Request::RemoveProject { .. } => Err(bad("request needs the server core")),
         }
     }
 
@@ -2060,6 +2074,181 @@ impl Store {
             )
             .and_then(|mut s| s.query_map([&id.0], |r| r.get(0))?.collect())
             .map_err(internal)
+    }
+
+    /// Check that a thread and its subtree may be deleted, and hold them (no turn starts) until
+    /// [`Self::delete_rows`] or [`Self::release_doomed`].
+    pub fn doom_thread(&mut self, id: &ThreadId) -> Result<Doomed, ProtoError> {
+        self.ctx(id)?;
+        self.doom("SELECT ?1, 0", &id.0, None)
+    }
+
+    /// As [`Self::doom_thread`], for every thread of a project and the project itself.
+    pub fn doom_project(&mut self, id: &ProjectId) -> Result<Doomed, ProtoError> {
+        if id.0 == ORCHESTRATOR_PROJECT {
+            return Err(bad("the orchestrator's project cannot be removed"));
+        }
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *id)
+            .ok_or_else(|| not_found("project"))?;
+        self.doom(
+            "SELECT id, 0 FROM threads WHERE project_id = ?1",
+            &id.0,
+            Some(project),
+        )
+    }
+
+    fn doom(
+        &mut self,
+        roots: &str,
+        key: &str,
+        project: Option<Project>,
+    ) -> Result<Doomed, ProtoError> {
+        // Deepest first, so `ThreadDeleted` never leaves a child without its parent.
+        let ids: Vec<ThreadId> = self
+            .db
+            .prepare(&format!(
+                "WITH RECURSIVE tree(id, d) AS (
+                    {roots} UNION SELECT t.id, tree.d + 1 FROM threads t
+                    JOIN tree ON t.parent_id = tree.id)
+                 SELECT id FROM tree GROUP BY id ORDER BY MAX(d) DESC"
+            ))
+            .and_then(|mut s| s.query_map([key], |r| Ok(ThreadId(r.get(0)?)))?.collect())
+            .map_err(internal)?;
+        let mut doomed = Doomed {
+            ids,
+            checkpoints: Vec::new(),
+            worktrees: Vec::new(),
+            project,
+        };
+        let threads = self.threads()?;
+        for id in &doomed.ids {
+            let ctx = self.ctx(id)?;
+            let t = &ctx.thread;
+            if doomed.project.is_none() {
+                let is_default = self
+                    .db
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE default_thread_id = ?1",
+                        [&id.0],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(internal)?
+                    .is_some();
+                if is_default {
+                    return Err(bad(
+                        "a project's default thread and the orchestrator cannot be deleted",
+                    ));
+                }
+            }
+            if t.status != ThreadStatus::Idle {
+                return Err(bad("stop the thread (and its children) before deleting"));
+            }
+            doomed
+                .checkpoints
+                .push((t.project_id.0.clone(), t.id.0.clone()));
+            if let Workspace::Worktree { path, branch } = &t.workspace {
+                // Children share their parent's worktree; one used outside the subtree stays.
+                let shared = threads
+                    .iter()
+                    .any(|o| !doomed.ids.contains(&o.id) && o.workspace == t.workspace);
+                if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) {
+                    doomed
+                        .worktrees
+                        .push((ctx.project_path.clone(), path.clone(), branch.clone()));
+                }
+            }
+        }
+        if doomed.ids.iter().any(|id| self.held.contains(id)) {
+            return Err(bad("the checkout is already being changed"));
+        }
+        self.held.extend(doomed.ids.iter().cloned());
+        Ok(doomed)
+    }
+
+    pub fn release_doomed(&mut self, doomed: &Doomed) {
+        for id in &doomed.ids {
+            self.held.remove(id);
+        }
+    }
+
+    /// Delete the rows of doomed threads (and their project) in one transaction, then release
+    /// them.
+    pub fn delete_rows(&mut self, doomed: &Doomed) -> Result<(), ProtoError> {
+        use bunshn_protocol::AutomationTarget;
+        let automations: Vec<String> = self
+            .automations()?
+            .into_iter()
+            .filter(|a| {
+                doomed
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| a.project_id == p.id)
+                    || matches!(&a.target,
+                        AutomationTarget::Thread(t) | AutomationTarget::NewChild(t)
+                            if doomed.ids.contains(t))
+            })
+            .map(|a| a.id)
+            .collect();
+        let res = self.mutate(|tx, events| {
+            for id in &doomed.ids {
+                for table in [
+                    "messages",
+                    "tool_calls",
+                    "approvals",
+                    "plans",
+                    "turns",
+                    "waits",
+                    "prompt_queue",
+                    "auto_turns",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE thread_id = ?1"),
+                        [&id.0],
+                    )
+                    .map_err(internal)?;
+                }
+                tx.execute(
+                    "DELETE FROM config WHERE key LIKE 'mcp:%' AND value = ?1",
+                    [&id.0],
+                )
+                .map_err(internal)?;
+                tx.execute("DELETE FROM threads WHERE id = ?1", [&id.0])
+                    .map_err(internal)?;
+                append(
+                    tx,
+                    events,
+                    Event::ThreadDeleted {
+                        thread_id: id.clone(),
+                    },
+                )?;
+            }
+            for id in automations {
+                tx.execute("DELETE FROM automations WHERE id = ?1", [&id])
+                    .map_err(internal)?;
+                append(tx, events, Event::AutomationDeleted { id })?;
+            }
+            if let Some(p) = &doomed.project {
+                // Also any automation too old to read.
+                tx.execute("DELETE FROM automations WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                append(
+                    tx,
+                    events,
+                    Event::ProjectRemoved {
+                        project_id: p.id.clone(),
+                    },
+                )?;
+            }
+            Ok(())
+        });
+        self.release_doomed(doomed);
+        res
     }
 
     /// Mark a thread and its subtree done (or reopen them). A new turn reopens a thread.

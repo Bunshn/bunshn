@@ -731,6 +731,19 @@ pub enum Request {
         before: Option<i64>,
         limit: u32,
     },
+    // Delete and remove (appended together).
+    /// Delete a thread and its children for good: history, checkpoints, and a worktree (with its
+    /// `bunshn/` branch) no other thread uses. Refused while any of them is busy, and for default
+    /// threads and the orchestrator. Broadcast as `ThreadDeleted`; responds `Ok`.
+    DeleteThread {
+        thread_id: ThreadId,
+    },
+    /// Remove a project from Bunshn: every thread as `DeleteThread` does, its automations and its
+    /// checkpoints. The project folder and the user's own branches are never touched. Refused for
+    /// the orchestrator's project. Broadcast as `ProjectRemoved`; responds `Ok`.
+    RemoveProject {
+        project_id: ProjectId,
+    },
 }
 
 /// What one thread did over a period (`Response::Overview`).
@@ -846,7 +859,8 @@ impl Request {
             | Request::CodeSearch { thread_id, .. }
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
-            | Request::GetTimelinePage { thread_id, .. } => Some(thread_id),
+            | Request::GetTimelinePage { thread_id, .. }
+            | Request::DeleteThread { thread_id } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -863,7 +877,8 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
-            | Request::Overview { .. } => None,
+            | Request::Overview { .. }
+            | Request::RemoveProject { .. } => None,
         }
     }
 }
@@ -1038,6 +1053,15 @@ pub enum Event {
     AutomationSaved(Automation),
     AutomationDeleted {
         id: String,
+    },
+    // Delete and remove (appended together).
+    /// A thread is gone for good (one per thread of a deleted subtree, children first).
+    ThreadDeleted {
+        thread_id: ThreadId,
+    },
+    /// A project, its threads and its automations are gone from Bunshn.
+    ProjectRemoved {
+        project_id: ProjectId,
     },
 }
 

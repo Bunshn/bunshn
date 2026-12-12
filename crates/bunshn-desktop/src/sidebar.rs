@@ -725,6 +725,7 @@ impl BunshnApp {
             .unwrap_or_default();
         let pid = project.id.clone();
         let pid2 = project.id.clone();
+        let pid3 = project.id.clone();
         let hover = pal.accent.opacity(0.5);
         div()
             .id(("project", pix))
@@ -765,8 +766,21 @@ impl BunshnApp {
             .child(div().flex_1())
             .child(
                 div()
+                    .flex()
+                    .gap(px(2.))
                     .invisible()
                     .group_hover("project", |s| s.visible())
+                    .child(
+                        Button::new(("remove-project", pix))
+                            .icon(icon("trash-2"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Remove project…")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.confirm_remove_project(pid3.clone(), window, cx);
+                            })),
+                    )
                     .child(
                         Button::new(("new-in", pix))
                             .icon(icon("plus"))
@@ -845,7 +859,21 @@ impl BunshnApp {
                     app.archive(aid.clone(), !restore, cx);
                 }))
         });
-        let actions = (settle.is_some() || archive.is_some()).then(|| {
+        // Delete behind a confirm dialog; never default threads or the orchestrator.
+        let delete =
+            (!t.is_default && !t.orchestrator && t.status == ThreadStatus::Idle).then(|| {
+                let did = t.id.clone();
+                Button::new(("delete", ix))
+                    .icon(icon("trash-2"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Delete thread…")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.confirm_delete_thread(did.clone(), window, cx);
+                    }))
+            });
+        let actions = (settle.is_some() || archive.is_some() || delete.is_some()).then(|| {
             div()
                 .absolute()
                 .right(px(10.))
@@ -858,6 +886,7 @@ impl BunshnApp {
                 .bg(if selected { pal.accent } else { pal.sidebar })
                 .children(settle)
                 .children(archive)
+                .children(delete)
         });
         let mut wrap = div()
             .id(("thread", ix))
