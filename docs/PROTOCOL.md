@@ -58,7 +58,7 @@ enum ServerMsg {
    - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
 4. After that, frames flow both ways until either side closes. A second `Hello` closes with `BAD_HELLO` (`unexpected hello`).
 
-Over `--stdio` there are no close codes. A version mismatch, or an upstream server that closed before its `Welcome`, is answered with one frame in place of the `Welcome`: `ServerMsg::Response { id: 0, result: Err(BadRequest, reason) }`. Every protocol version decodes it. Nothing is written to stderr, which the desktop would show instead.
+Over `--stdio` there are no close codes. A version mismatch, or an upstream server that closed before its `Welcome`, is answered with one frame in place of the `Welcome`: `ServerMsg::Response { id: 0, result: Err(BadRequest, reason) }`. Every protocol version decodes it. The refusal itself writes nothing to stderr, which the desktop would show in its place.
 
 The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cannot decode it, `welcome_protocol()` still reads its version. A version refusal, from any transport, comes back as `bunshn_client::Refused`: retrying cannot help, so the desktop shows the reason and retries every 60 s. A bad token is not `Refused`; re-pairing fixes it.
 
@@ -93,13 +93,14 @@ sequenceDiagram
     S->>A: prompt
     A-->>S: text, tool call
     S-->>C: Ephemeral TextDelta …
+    S-->>C: Event ToolCallStarted
     S-->>C: Event ApprovalRequested, ThreadUpdated (NeedsYou)
     C->>S: Request { id: 2, AnswerApproval { AllowOnce } }
     S->>A: allow
     S-->>C: Event ApprovalResolved, ThreadUpdated (Working)
     S-->>C: Response { id: 2, Ok }
     A-->>S: tool result, final text, result
-    S-->>C: Event ToolCallStarted / ToolCallFinished, MessageAppended (Assistant)
+    S-->>C: Event ToolCallFinished, MessageAppended (Assistant)
     S-->>C: Event TurnCompleted, TurnCheckpointed, ThreadUpdated (Idle)
     S-->>C: Event GitStatusChanged (git repos only)
 ```
@@ -119,7 +120,7 @@ sequenceDiagram
 | Kind | Logged | `seq` | Replayed | Dropped when slow |
 |---|---|---|---|---|
 | `Event` | Yes, in the `events` table, in the same transaction as the change | Yes | Yes | Never: the connection closes with `LAGGED` instead |
-| `EphemeralEvent` | No | No | No | Yes, silently; the final logged event covers it (e.g. `MessageAppended` supersedes `TextDelta`) |
+| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback |
 
 Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
 
@@ -132,7 +133,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3 renumbered turns from the page start). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -169,7 +170,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree |
 | `SetAutoArchive{days}` | `Ok` | none (a server setting; later archivals send `ThreadUpdated`) |
-| `DeleteThread{thread_id}` | `Ok` | `ThreadDeleted` per thread, children first |
+| `DeleteThread{thread_id}` | `Ok` | `ThreadDeleted` per thread, deepest first, then `AutomationDeleted` per automation aimed at them. Refused for default threads, the orchestrator, or while any thread in the subtree is not Idle |
 | `GetMessages{thread_id}` | `Messages` | none |
 | `GetTimeline{thread_id}` | `Timeline` | none |
 | `GetTimelinePage{thread_id, before, limit}` | `TimelinePage{timeline, more, users_before}` | none |
@@ -180,7 +181,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | Request | Response | Events |
 |---|---|---|
 | `SendPrompt{thread_id, text}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
-| `QueuePrompt{thread_id, text}` | `Ok` | Idle: as `SendPrompt`; busy: `QueueChanged` |
+| `QueuePrompt{thread_id, text}` | `Ok` | Idle: `QueueChanged` (added), `QueueChanged` (taken), then the `SendPrompt` events; busy: `QueueChanged` |
 | `CancelQueuedPrompt{thread_id, id}` | `Ok` (`NotFound` once sent) | `QueueChanged` |
 | `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
 | `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
