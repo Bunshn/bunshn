@@ -627,6 +627,21 @@ impl Lsps {
         }
     }
 
+    /// Kill the servers of one workspace root, so its folder can be removed (Windows refuses
+    /// to delete a folder a process runs in).
+    pub async fn close_root(&self, root: &Path) {
+        let Ok(root) = crate::files::resolve(root, "") else {
+            return;
+        };
+        let root = norm(&root);
+        self.clients.lock().await.retain(|(r, _), c| {
+            if *r == root {
+                c.proc.kill();
+            }
+            *r != root
+        });
+    }
+
     /// The server for `rel` in `root` (started if needed) and the file's absolute path.
     async fn client(&self, root: &Path, rel: &str) -> Result<(Arc<Client>, PathBuf), String> {
         let root = crate::files::resolve(root, "").map_err(|e| format!("{e:#}"))?;

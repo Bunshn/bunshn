@@ -484,6 +484,9 @@ impl Core {
             self.codex.end_session(id).await;
             self.grok.end_session(id).await;
         }
+        for (_, path, _) in &doomed.worktrees {
+            self.lsp.close_root(std::path::Path::new(path)).await;
+        }
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let (cp, data_dir) = {

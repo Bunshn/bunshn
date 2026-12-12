@@ -48,6 +48,8 @@ pub struct Store {
     mcp: Option<crate::mcp::Launch>,
     /// Threads whose checkout is being rewound or removed: no turn starts in it meanwhile.
     held: std::collections::HashSet<ThreadId>,
+    /// Projects being removed: no thread is created in them meanwhile.
+    held_projects: std::collections::HashSet<ProjectId>,
 }
 
 /// What a provider adapter needs to run a turn.
@@ -468,6 +470,7 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             mcp: None,
             held: Default::default(),
+            held_projects: Default::default(),
         };
         store.recover()?;
         Ok(store)
@@ -849,6 +852,9 @@ impl Store {
         // A child in another project works in that project's main checkout.
         let project = project.unwrap_or_else(|| parent.project_id.clone());
         let same_project = project == parent.project_id;
+        if self.held.contains(parent_id) || self.held_projects.contains(&project) {
+            return Err(bad("that thread or project is being deleted"));
+        }
         if !same_project {
             self.db
                 .query_row("SELECT 1 FROM projects WHERE id = ?1", [&project.0], |_| {
@@ -1019,6 +1025,9 @@ impl Store {
         model: Option<String>,
         permission_mode: PermissionMode,
     ) -> Result<Response, ProtoError> {
+        if self.held_projects.contains(&project_id) {
+            return Err(bad("that project is being removed"));
+        }
         self.mutate(|tx, events| {
             let exists = tx
                 .query_row(
@@ -2162,16 +2171,26 @@ impl Store {
                 }
             }
         }
-        if doomed.ids.iter().any(|id| self.held.contains(id)) {
+        let project_held = doomed
+            .project
+            .as_ref()
+            .is_some_and(|p| self.held_projects.contains(&p.id));
+        if project_held || doomed.ids.iter().any(|id| self.held.contains(id)) {
             return Err(bad("the checkout is already being changed"));
         }
         self.held.extend(doomed.ids.iter().cloned());
+        if let Some(p) = &doomed.project {
+            self.held_projects.insert(p.id.clone());
+        }
         Ok(doomed)
     }
 
     pub fn release_doomed(&mut self, doomed: &Doomed) {
         for id in &doomed.ids {
             self.held.remove(id);
+        }
+        if let Some(p) = &doomed.project {
+            self.held_projects.remove(&p.id);
         }
     }
 
@@ -2932,6 +2951,46 @@ mod tests {
         assert!(s.begin_turn(&other.id, "x").is_ok());
         // A busy thread cannot be held.
         assert!(s.hold(&other.id).is_err());
+    }
+
+    #[test]
+    fn nothing_is_created_under_a_doomed_thread_or_project() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let create = Request::CreateThread {
+            project_id: p.id.clone(),
+            title: "T".into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        };
+        let Response::Thread(t) = s.handle(create.clone()).unwrap() else {
+            panic!("thread")
+        };
+        let spawn = |id: &ThreadId| Request::SpawnThread {
+            parent_id: id.clone(),
+            title: "C".into(),
+        };
+        let doomed = s.doom_thread(&t.id).unwrap();
+        assert!(s.handle(spawn(&t.id)).is_err());
+        s.release_doomed(&doomed);
+        assert!(s.handle(spawn(&t.id)).is_ok());
+
+        let doomed = s.doom_project(&p.id).unwrap();
+        assert!(s.doom_project(&p.id).is_err());
+        assert!(s.handle(create.clone()).is_err());
+        s.release_doomed(&doomed);
+        assert!(s.handle(create).is_ok());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
