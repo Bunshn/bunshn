@@ -403,13 +403,14 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "spawn_thread",
-            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once; use wait_thread for the result. The child works in your workspace.",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once; use wait_thread for the result. The child works in your workspace unless worktree is true.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
                 "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder. Default: your workspace."},
+                "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
             }, "required": ["prompt"]},
         }),
         json!({
@@ -933,9 +934,24 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 }
                 Some(p) => Some(find_project(core, p)?),
             };
-            let child = lock(&core.store)
-                .agent_child(caller, title, provider, model, project)
-                .map_err(|e| e.message)?;
+            let worktree = args["worktree"].as_bool().unwrap_or(false);
+            let (store, caller_id) = (core.store.clone(), caller.clone());
+            let child = tokio::task::spawn_blocking(move || {
+                // In another project the worktree starts from that project's HEAD.
+                let base = match (worktree, &project) {
+                    (true, None) => Some(crate::workspace::parent_base(&store, &caller_id, None)?),
+                    _ => None,
+                };
+                let child = lock(&store)
+                    .agent_child(&caller_id, title, provider, model, project, worktree)?;
+                if worktree {
+                    crate::workspace::child_worktree(&store, &child.id, base.as_deref())?;
+                }
+                Ok::<_, ProtoError>(child)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.message)?;
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;

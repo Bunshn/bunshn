@@ -158,13 +158,16 @@ fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) 
 }
 
 impl BunshnApp {
-    /// The thread git questions are about: the selected one, or for a draft the default thread
-    /// of its project (same repository).
+    /// The thread git questions are about: the selected one, for a child draft its parent (its
+    /// worktree starts there), else for a draft the default thread of its project.
     pub(crate) fn git_ctx_thread(&self) -> Option<ThreadId> {
         if let Some(id) = &self.selected {
             return Some(id.clone());
         }
         let d = self.draft.as_ref()?;
+        if let Some(crate::children::ChildOf::Spawn(parent)) = &d.child {
+            return Some(parent.clone());
+        }
         self.projects
             .iter()
             .find(|p| p.id == d.project_id)

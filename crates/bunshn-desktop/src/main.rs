@@ -885,7 +885,8 @@ impl BunshnApp {
             return;
         }
         // A new worktree is created before the first prompt (`Some(base)`).
-        let wt = (self.ws.new_worktree && self.can_new_worktree()).then(|| self.ws.base.clone());
+        let mut wt =
+            (self.ws.new_worktree && self.can_new_worktree()).then(|| self.ws.base.clone());
         if let Some(d) = &self.draft {
             // Create the thread now, then send the first message into it.
             let title = title_from_prompt(&text);
@@ -897,9 +898,13 @@ impl BunshnApp {
                     model: d.model.clone(),
                     permission_mode: d.mode,
                 },
-                Some(children::ChildOf::Spawn(parent_id)) => {
-                    Request::SpawnThread { parent_id, title }
-                }
+                // The server creates a spawned child's worktree from the parent's HEAD.
+                Some(children::ChildOf::Spawn(parent_id)) => Request::SpawnThread {
+                    parent_id,
+                    title,
+                    worktree: wt.is_some(),
+                    base: wt.take().flatten(),
+                },
                 Some(children::ChildOf::Fork(thread_id, before)) => Request::ForkThread {
                     thread_id,
                     before_user_message: before,
