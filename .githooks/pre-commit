@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks a commit that changes dependencies against deny.toml (licences, sources).
+git diff --cached --name-only | grep -qE '(^|/)Cargo\.(toml|lock)$' || exit 0
+exec "$(dirname "$0")/check-deps"

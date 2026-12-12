@@ -1,0 +1,8 @@
+#!/bin/sh
+# cargo-deny licence, ban and source checks (deny.toml). Install: cargo install cargo-deny --locked
+PATH="$HOME/.cargo/bin:$PATH" # a mise shim named cargo can shadow rustup's
+if ! cargo deny --version >/dev/null 2>&1; then
+    echo "cargo-deny is not installed: cargo install cargo-deny --locked" >&2
+    exit 1
+fi
+exec cargo deny --log-level warn check licenses bans sources

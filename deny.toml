@@ -1,0 +1,52 @@
+# cargo-deny: licence and source policy (CLAUDE.md "Rules"). Runs from the git hooks in .githooks/.
+#   cargo deny check licenses bans sources
+
+[graph]
+# Shipped today, and the planned ports.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+exclude-dev = true
+
+[licenses]
+# Permissive only. A crate passes if one side of an OR is on this list.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # MPL-2.0. Build-only on Windows (via the rust-embed-impl proc-macro). Linked on Linux and
+    # macOS through zed-font-kit and wry (dirs > dirs-sys): fix before those ports ship.
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    # MPL-2.0, never built: zed-font-kit wants it only on Windows, where GPUI does not use font-kit.
+    # cargo-deny merges the targets, so it sees the pair.
+    { allow = ["MPL-2.0"], crate = "dwrote" },
+    # MPL-2.0, a macOS build-dependency of gpui-pre-apple that generates C headers; not linked.
+    { allow = ["MPL-2.0"], crate = "cbindgen" },
+]
+# Not checked here: data a crate embeds (fonts, themes, icons). Read a new dependency's bundled
+# assets by hand; plantuml-core once hid a GPL-3+ theme under an MIT licence field.
+
+[licenses.private]
+# Bunshn's own crates (publish = false); their licence is the workspace's.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/Bunshn/brand"]
