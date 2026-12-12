@@ -7,7 +7,7 @@
 //! other cannot loop for ever.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -29,10 +29,9 @@ pub const MAX_AUTO_TURNS: u32 = 25;
 const TICK: Duration = Duration::from_secs(20);
 const REPORT_MAX: usize = 8000;
 
-/// Runner state kept on `Core`.
+/// Runner state kept on `Core`. Queued prompts and automatic-turn counts live in the store,
+/// so they survive a restart.
 pub struct Auto {
-    queues: Mutex<HashMap<ThreadId, VecDeque<String>>>,
-    auto_turns: Mutex<HashMap<ThreadId, u32>>,
     /// Threads an agent is blocked on in `wait_thread`; their reports are not also sent to the
     /// parent as a prompt.
     waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
@@ -60,8 +59,6 @@ impl Drop for Waiting {
 impl Default for Auto {
     fn default() -> Self {
         Self {
-            queues: Default::default(),
-            auto_turns: Default::default(),
             waits: Default::default(),
             stop: watch::channel(false).0,
         }
@@ -69,14 +66,6 @@ impl Default for Auto {
 }
 
 impl Auto {
-    pub fn has_queued(&self, thread: &ThreadId) -> bool {
-        self.queues
-            .lock()
-            .expect("queues")
-            .get(thread)
-            .is_some_and(|q| !q.is_empty())
-    }
-
     pub fn waiting(&self, thread: &ThreadId) -> Waiting {
         *self
             .waits
@@ -92,43 +81,6 @@ impl Auto {
 
     fn waited_on(&self, thread: &ThreadId) -> bool {
         self.waits.lock().expect("waits").contains_key(thread)
-    }
-
-    /// The user wrote to `thread`: its automatic-turn budget starts again.
-    pub fn user_wrote(&self, thread: &ThreadId) {
-        self.auto_turns.lock().expect("auto").remove(thread);
-    }
-
-    /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
-    fn charge(&self, thread: &ThreadId) -> Result<(), ProtoError> {
-        let mut turns = self.auto_turns.lock().expect("auto");
-        let n = turns.entry(thread.clone()).or_default();
-        if *n >= MAX_AUTO_TURNS {
-            return Err(bad(format!(
-                "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
-                 wrote to it; it takes no more until they do"
-            )));
-        }
-        *n += 1;
-        Ok(())
-    }
-
-    /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
-    /// chain of new threads (each one's turn end making the next) still stops.
-    fn carry(&self, from: &ThreadId, to: &ThreadId) {
-        let mut turns = self.auto_turns.lock().expect("auto");
-        if let Some(&n) = turns.get(from) {
-            turns.insert(to.clone(), n);
-        }
-    }
-
-    fn pop(&self, thread: &ThreadId) -> Option<String> {
-        let mut q = self.queues.lock().expect("queues");
-        let next = q.get_mut(thread)?.pop_front();
-        if q.get(thread).is_some_and(VecDeque::is_empty) {
-            q.remove(thread);
-        }
-        next
     }
 
     pub fn stop(&self) {
@@ -165,9 +117,12 @@ impl Core {
         thread: &ThreadId,
         text: String,
     ) -> Result<bool, ProtoError> {
-        self.auto.charge(thread)?;
-        let idle = lock(&self.store).ctx(thread)?.thread.status == ThreadStatus::Idle;
-        if idle && !self.auto.has_queued(thread) {
+        let idle = {
+            let st = lock(&self.store);
+            st.charge_auto(thread)?;
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle && !st.has_queued(thread)
+        };
+        if idle {
             match self.send_prompt(thread.clone(), text.clone()).await {
                 Ok(()) => return Ok(true),
                 // Raced with another turn starting: queue it.
@@ -175,13 +130,7 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
-        self.auto
-            .queues
-            .lock()
-            .expect("queues")
-            .entry(thread.clone())
-            .or_default()
-            .push_back(text);
+        lock(&self.store).queue_prompt(thread, &text, false)?;
         Ok(false)
     }
 
@@ -251,27 +200,45 @@ impl Core {
         if let (Some(t), AutomationTarget::NewChild(_) | AutomationTarget::NewThread) =
             (from, &a.target)
         {
-            self.auto.carry(&t.id, &target);
+            lock(&self.store).carry_auto(&t.id, &target)?;
         }
         self.deliver(&target, prompt).await.map(|_| ())
+    }
+
+    /// Send `thread`'s next queued prompt, if any.
+    async fn send_queued(&self, thread_id: &ThreadId) {
+        let next = match lock(&self.store).pop_prompt(thread_id) {
+            Ok(Some(next)) => next,
+            Ok(None) => return,
+            Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
+        };
+        if let Err(e) = self.send_prompt(thread_id.clone(), next.clone()).await {
+            // Still busy (a user prompt won the race): keep it at the front.
+            eprintln!("automation: queued prompt not sent yet: {}", e.message);
+            if let Err(e) = lock(&self.store).queue_prompt(thread_id, &next, true) {
+                eprintln!("automation: queued prompt lost: {}", e.message);
+            }
+        }
+    }
+
+    /// Send the next queued prompt of every idle thread: at start (the queue outlives a
+    /// restart) and after missed events, which may have held the turn end that would have.
+    async fn resync(&self) {
+        let ids = lock(&self.store).queued_threads().unwrap_or_default();
+        for id in ids {
+            let idle = lock(&self.store)
+                .ctx(&id)
+                .is_ok_and(|c| c.thread.status == ThreadStatus::Idle);
+            if idle {
+                self.send_queued(&id).await;
+            }
+        }
     }
 
     /// A turn of `thread` ended: send its next queued prompt, report to a parent that asked
     /// for it, and fire matching automations.
     async fn turn_ended(&self, thread_id: &ThreadId, ok: bool) {
-        if let Some(next) = self.auto.pop(thread_id)
-            && let Err(e) = self.send_prompt(thread_id.clone(), next.clone()).await
-        {
-            // Still busy (a user prompt won the race): keep it at the front.
-            eprintln!("automation: queued prompt not sent yet: {}", e.message);
-            self.auto
-                .queues
-                .lock()
-                .expect("queues")
-                .entry(thread_id.clone())
-                .or_default()
-                .push_front(next);
-        }
+        self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);
             (
@@ -484,6 +451,10 @@ pub async fn run(core: Arc<Core>) {
     // Handlers can wait on a prompt's before-snapshot; run them beside the loop, so it keeps
     // reading events (a lagging receiver drops turn ends). One tick at a time.
     let ticking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn({
+        let core = core.clone();
+        async move { core.resync().await }
+    });
     loop {
         tokio::select! {
             _ = stop.changed() => return,
@@ -520,7 +491,11 @@ pub async fn run(core: Arc<Core>) {
                         _ => {}
                     }
                 }
-                Err(RecvError::Lagged(n)) => eprintln!("automation: missed {n} events"),
+                Err(RecvError::Lagged(n)) => {
+                    eprintln!("automation: missed {n} events");
+                    let core = core.clone();
+                    tokio::spawn(async move { core.resync().await });
+                }
                 Err(RecvError::Closed) => return,
             },
         }
@@ -531,23 +506,6 @@ pub async fn run(core: Arc<Core>) {
 mod tests {
     use super::*;
     use chrono::Timelike as _;
-
-    #[test]
-    fn a_chain_of_new_threads_spends_one_budget() {
-        let auto = Auto::default();
-        let mut from = ThreadId("start".into());
-        let mut sent = 0;
-        for i in 0..100 {
-            let next = ThreadId(format!("child-{i}"));
-            auto.carry(&from, &next);
-            if auto.charge(&next).is_err() {
-                break;
-            }
-            sent += 1;
-            from = next;
-        }
-        assert_eq!(sent, MAX_AUTO_TURNS);
-    }
 
     #[test]
     fn every_adds_minutes() {

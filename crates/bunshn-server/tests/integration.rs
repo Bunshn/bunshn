@@ -891,6 +891,48 @@ async fn resume_after_restart_and_option_changes() {
     server.shutdown().await;
 }
 
+/// A prompt left in the persisted queue of an idle thread (its turn end missed, or the server
+/// stopped) is sent by the resync the automation runner does at start and after a lag.
+#[tokio::test(flavor = "multi_thread")]
+async fn resync_sends_a_stuck_queued_prompt() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    rusqlite::Connection::open(data.join("bunshn.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO prompt_queue(thread_id, text) VALUES (?1, 'stuck [text]')",
+            [&thread.0],
+        )
+        .unwrap();
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let tl = rig.timeline().await;
+        if tl
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.text == "stuck [text]")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queued prompt not sent"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_failures_complete_the_turn() {
     // Missing executable.

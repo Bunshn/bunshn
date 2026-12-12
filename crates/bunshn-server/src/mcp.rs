@@ -1052,7 +1052,7 @@ async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
             .thread
             .status;
         let settled = match status {
-            ThreadStatus::Idle => !core.auto.has_queued(thread),
+            ThreadStatus::Idle => !lock(&core.store).has_queued(thread),
             ThreadStatus::NeedsYou => true,
             ThreadStatus::Working => false,
         };

@@ -162,7 +162,9 @@ impl Core {
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::SendPrompt { thread_id, text } => {
-                self.auto.user_wrote(&thread_id);
+                if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
+                    eprintln!("automation: resetting the budget: {}", e.message);
+                }
                 self.send_prompt(thread_id, text).await?;
                 Ok(Response::Ok)
             }
