@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bunshn_dictate::{MODEL_BYTES, MODEL_FILE, MODEL_URL, Model, mic::Recorder};
+use bunshn_dictate::{MODEL_BYTES, MODEL_FILE, MODEL_SHA256, MODEL_URL, Model, mic::Recorder};
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -34,6 +34,8 @@ pub enum Phase {
         child: std::process::Child,
         part: PathBuf,
     },
+    /// The finished download is being hashed against `MODEL_SHA256`.
+    Verifying,
 }
 
 #[derive(Default)]
@@ -73,6 +75,20 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
         let _ = tx.send_blocking(f());
     });
     rx.recv().await.ok()
+}
+
+/// Lowercase hex SHA-256 of everything `r` yields.
+fn sha256_hex(mut r: impl std::io::Read) -> std::io::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        match r.read(&mut buf)? {
+            0 => break,
+            n => h.update(&buf[..n]),
+        }
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// "m:ss".
@@ -280,7 +296,7 @@ impl BunshnApp {
                     .await;
                 let go = this.update(cx, |app, cx| {
                     cx.notify();
-                    app.poll_download(&path)
+                    app.poll_download(&path, cx)
                 });
                 if !matches!(go, Ok(true)) {
                     break;
@@ -291,7 +307,7 @@ impl BunshnApp {
     }
 
     /// Check the download; false once it has ended.
-    fn poll_download(&mut self, path: &std::path::Path) -> bool {
+    fn poll_download(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> bool {
         let Phase::Downloading { child, part } = &mut self.dictation.phase else {
             return false;
         };
@@ -301,18 +317,43 @@ impl BunshnApp {
             Err(_) => None,
         };
         let size = std::fs::metadata(&*part).map_or(0, |m| m.len());
-        self.error = if status.is_some_and(|s| s.success()) && size == MODEL_BYTES {
-            std::fs::rename(&*part, path)
-                .err()
-                .map(|e| format!("Dictation: {e}"))
-        } else {
-            Some(format!(
+        if !(status.is_some_and(|s| s.success()) && size == MODEL_BYTES) {
+            self.error = Some(format!(
                 "Dictation: the speech model download stopped at {} of {} MB; press the microphone to resume",
                 size >> 20,
                 MODEL_BYTES >> 20
-            ))
-        };
-        self.dictation.phase = Phase::Idle;
+            ));
+            self.dictation.phase = Phase::Idle;
+            return false;
+        }
+        let (part, path) = (part.clone(), path.to_path_buf());
+        self.dictation.phase = Phase::Verifying;
+        cx.spawn(async move |this, cx| {
+            let error = off_thread(move || {
+                match std::fs::File::open(&part).and_then(sha256_hex) {
+                    Ok(h) if h == MODEL_SHA256 => std::fs::rename(&part, &path)
+                        .err()
+                        .map(|e| format!("Dictation: {e}")),
+                    Ok(h) => {
+                        let _ = std::fs::remove_file(&part);
+                        Some(format!(
+                            "Dictation: the downloaded speech model is corrupt (SHA-256 {h}, expected {MODEL_SHA256}) and was deleted; press the microphone to download it again"
+                        ))
+                    }
+                    Err(e) => Some(format!(
+                        "Dictation: could not check the speech model: {e}"
+                    )),
+                }
+            })
+            .await
+            .flatten();
+            let _ = this.update(cx, |app, cx| {
+                app.error = error;
+                app.dictation.phase = Phase::Idle;
+                cx.notify();
+            });
+        })
+        .detach();
         false
     }
 
@@ -363,6 +404,12 @@ impl BunshnApp {
                     .tooltip("Downloading the speech model")
                     .disabled(true)
             }
+            Phase::Verifying => base
+                .ghost()
+                .icon(icon("download"))
+                .label("Checking…")
+                .tooltip("Checking the speech model download")
+                .disabled(true),
         }
         .into_any_element()
     }
@@ -370,7 +417,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, clock, joined};
+    use super::{Duration, clock, joined, sha256_hex};
 
     #[test]
     fn spacing_and_clock() {
@@ -378,5 +425,13 @@ mod tests {
         assert_eq!(joined("fix ", "this"), "this");
         assert_eq!(joined("fix", "this"), " this");
         assert_eq!(clock(Duration::from_secs(65)), "1:05");
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        assert_eq!(
+            sha256_hex(&b"abc"[..]).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

@@ -15,6 +15,8 @@ pub const MODEL_FILE: &str = "parakeet-tdt-0.6b-v3.q8_0.gguf";
 pub const MODEL_URL: &str = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf";
 /// Size of the published file, for download progress and a completeness check.
 pub const MODEL_BYTES: u64 = 713_975_456;
+/// Lowercase hex SHA-256 of the file at that revision (its Hugging Face LFS oid).
+pub const MODEL_SHA256: &str = "e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
