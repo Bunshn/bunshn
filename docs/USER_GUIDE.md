@@ -47,7 +47,7 @@ flowchart LR
 
 ```
 ┌───────────────┬──────────────────────────────────┬─────────────────────────┐
-│ Sidebar       │ Header: title · project · branch │ Tool panel tabs  + ▢ ×  │
+│ Sidebar       │ Header: title · project · branch │ Tool panel tabs + ⤢ hide│
 │  search, +    ├──────────────────────────────────┼─────────────────────────┤
 │  filter chips │                                  │ Context | Activity |    │
 │  projects     │  Chat timeline                   │ Diff | Files | Code |   │
@@ -99,8 +99,8 @@ in that project.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
   whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
-- **Rename:** double-click the title in the header, or palette "Rename thread…". New titles come
-  from the first line of the first prompt.
+- **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
+  titled from the first line of its first prompt (up to 60 characters).
 
 ### Child threads
 
@@ -178,7 +178,7 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 | You do | Result |
 |---|---|
 | Enter (composer empty) or "Allow once" | allow this call |
-| "Always allow" | allow calls like it until the thread's harness session ends or the server restarts |
+| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends) |
 | Esc (in the chat or composer) or "Deny" | deny |
 | Type a reply, then Enter | deny, and send your reply to the agent as feedback |
 
@@ -233,18 +233,22 @@ flowchart LR
 ```
 
 - **This turn / All changes:** switch the diff scope. Unified or split view.
-- **Revert file:** restores one file to before the turn. A reverted file stays listed with a
+- **Revert file:** restores one file to before the turn (under All changes: to before the
+  thread's first turn; a file the agent added is deleted). A reverted file stays listed with a
   "Reverted" tag.
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
   turns. The conversation is kept.
 
 ## Git: worktrees, commit, push, pull requests
 
+**New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
+The thread then works in its own worktree on branch `bunshn/<thread>`. Only offered for a draft,
+or an idle thread with no messages that is still in the main checkout.
+
 The header shows the branch; its menu (and the palette, and the panel's Git submenu) has:
 
 | Command | What it does |
 |---|---|
-| New worktree… | moves the thread to its own worktree on branch `bunshn/<thread>`. Only before the thread's first turn. |
 | Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses `gh`, else the GitHub API with your git credentials, else opens the compare page |
