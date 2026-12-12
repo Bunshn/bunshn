@@ -17,7 +17,8 @@ All notable changes to Bunshn are listed here. The format follows
   "Thought for Ns"; click it to read the text. Works for Claude, Codex, OpenCode and Grok.
 - **Delete threads and remove projects** from a hover button or the palette, behind a
   confirmation. Bunshn's own data, worktrees and checkpoints go; the project folder and your
-  branches are never touched.
+  own branches are never touched; a deleted thread's `bunshn/…` worktree branch goes with its
+  worktree.
 - **Child threads in their own worktree.** "New child thread" follows the composer's
   Local checkout / New worktree choice; agents can ask for one through `spawn_thread`.
 - **Notifications (Windows).** While the window is hidden or unfocused, approvals (and, with
@@ -113,6 +114,8 @@ All notable changes to Bunshn are listed here. The format follows
 
 - OpenCode over its HTTP API, a unified model picker, a full-window diagram viewer and harness
   icons. The picker shows what harness defaults resolve to.
+- Fixed: harnesses installed after the terminal was opened are found (Windows); caption buttons
+  work on the settings screen.
 
 ## [0.1.9] - 2026-12-03
 

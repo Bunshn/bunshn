@@ -26,8 +26,8 @@ Real-harness smokes (cost money, need logins): `cargo test -p bunshn-server --te
 
 ## Part 1 · Hands-on script
 
-Tick each step; note anything odd with the time, so it can be found in the logs. Logs, all in
-the data folder (`%APPDATA%\bunshn` on Windows):
+Tick each step; note anything odd with the time, so it can be found in the logs. Logs (the first two
+are in the data folder, `%APPDATA%\bunshn` on Windows):
 
 | File | Written by |
 |---|---|
@@ -47,7 +47,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] Settings › Providers shows the harness as installed, with a version, under **Local**.
 - [ ] New thread (Ctrl+N), open the picker (the "Harness · model · effort · agent" button, or Ctrl+Shift+M), pick the harness and a cheap model, ask: "Create hello.txt containing hi, then run `git status`".
-- [ ] Picker by keyboard: Ctrl+Shift+M focuses its search; typing filters, Up/Down move across harness and model rows, Enter picks, Esc closes.
+- [ ] Picker by keyboard: Ctrl+Shift+M focuses its search; typing filters, Up/Down move across harness and model rows, Enter opens a harness or picks a model, Esc closes.
 - [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies (Esc only while the chat or composer has focus).
 - [ ] With an approval waiting, type a reason in the composer and press Enter: the approval is denied with that text as feedback.
 - [ ] **Stop** (button or **Ctrl+.**) mid-turn ends the turn within ~5 s, even if the harness ignores it.
@@ -66,7 +66,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
 - [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
 - [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
-- [ ] Codex (when subscribed): a question arrives at the end of the turn; the answer goes out as the next prompt.
+- [ ] Codex (when subscribed): a question asked during a turn is answered in place and the turn continues; a question in the final message appears when the turn ends, and the answer goes out as the next prompt.
 
 ### 2. Changes, diff and rewind
 
@@ -130,7 +130,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
 - [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
-- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows Latte/Mocha.
+- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Catppuccin, or GitHub for Neutral) and light/dark.
 
 ### 8. Threads: settle, archive, children
 
@@ -139,7 +139,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Palette **New child thread** and **Fork from here** on a user message: the child appears nested and reports back when done.
 - [ ] New child thread with **New worktree** chosen in the composer: the child runs in its own worktree, based on the parent's HEAD (or the base you pick).
 - [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its children leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
-- [ ] **Remove project…** (hover trash on the project header or palette): the project and its threads go; the project folder and your own branches are still there on disk.
+- [ ] **Remove project…** (hover trash on the project header or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
 
 ### 8a. Notifications (Windows)
 

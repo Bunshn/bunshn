@@ -21,7 +21,9 @@ Append-only protocol additions are not breaking.
 
 ## Steps
 
-1. Move the `Unreleased` entries in `CHANGELOG.md` under a new `[X.Y.Z] - YYYY-MM-DD` heading and add its compare link.
+1. Move the `Unreleased` entries in `CHANGELOG.md` under a new `[X.Y.Z] - YYYY-MM-DD` heading, add its
+   compare link, change the `[Unreleased]` link to `vX.Y.Z...HEAD`, and commit
+   ("docs: changelog for X.Y.Z") on main.
 2. `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on a clean main.
 3. `cargo release minor` (or `patch`/`major`) shows what it would do; add `--execute` to do it.
    [cargo-release](https://github.com/crate-ci/cargo-release) (`cargo install cargo-release`,
@@ -38,20 +40,25 @@ Notes cover changes since the last tag: `git log --oneline vPREV..vX.Y.Z`. Start
 
 ## Licence notices
 
-Every archive ships a `licenses/` folder. Gather it with
+Every archive ships a `licences/` folder. Gather it with
 `pwsh -File scripts/release-notices.ps1 -Out bunshn-X.Y.Z-<os>-<arch>`; it needs
 [cargo-license](https://github.com/onur/cargo-license) (`cargo install cargo-license`), a
 release-time tool, not a dependency.
 
-| File in `licenses/` | Covers | Source |
+| File in `licences/` | Covers | Source |
 |---|---|---|
 | `LICENSE-MIT`, `LICENSE-APACHE` | Bunshn | repo root |
 | `fonts-Inter-OFL.txt`, `fonts-JetBrainsMono-OFL.txt` | bundled fonts (OFL-1.1) | `bunshn-brand` crate, found with `cargo metadata` |
-| `harness-icons-NOTICE.txt` | harness marks (Lobe Icons, MIT) | `crates/bunshn-desktop/assets/harness/NOTICE.txt` |
+| `harness-icons-NOTICE.txt` | harness marks (Lobe Icons, MIT, with its licence text) | `crates/bunshn-desktop/assets/harness/NOTICE.txt` |
 | `gpui-pre-windows-LICENSE-APACHE.txt` | patched GPUI Windows backend (Apache-2.0) | `vendor/gpui-pre-windows/` |
-| `THIRD-PARTY-LICENSES.txt` | every Rust dependency, grouped by licence | `cargo license --avoid-dev-deps --avoid-build-deps` |
+| `THIRD-PARTY-LICENCES.txt` | every Rust dependency, grouped by licence | `cargo license --avoid-dev-deps --avoid-build-deps` |
 
 Read the third-party list before publishing: any licence that is not permissive (for example
 GPL, or a weak copyleft such as MPL-2.0 or EPL-2.0) needs a decision first (see the licence rule
-in `CLAUDE.md`). The list names each crate's licence but not its full text; if a full-text notice
-is needed, generate one with [cargo-about](https://github.com/EmbarkStudios/cargo-about) instead.
+in `CLAUDE.md`).
+
+The cargo-license summary is a review aid only: it names each crate's licence, not its copyright
+lines or licence text. MIT, Apache-2.0 and BSD require those texts to ship with a binary, so a
+compliant archive also needs a full-text file from
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo about generate`, with an
+`about.toml` and a template). The script does not make it yet: add it by hand before publishing.
