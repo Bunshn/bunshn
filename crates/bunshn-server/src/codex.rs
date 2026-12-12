@@ -15,7 +15,7 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, ModelInfo, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -74,6 +74,8 @@ struct Run {
     tools: HashMap<String, Tool>,
     /// Open approvals and the JSON-RPC id of the request to answer.
     pending: HashMap<ApprovalId, Value>,
+    /// The `pending` entries that are `requestUserInput` questions, with their question ids.
+    questions: HashMap<ApprovalId, Vec<String>>,
     usage: Option<Usage>,
     error: Option<String>,
     /// A Codex turn that ignored its interrupt and was given up; its late events are dropped.
@@ -355,6 +357,7 @@ impl CodexAdapter {
     }
 
     fn deny_all_pending(&self, r: &mut Run, thread_id: &ThreadId) -> Vec<Event> {
+        r.questions.clear();
         let mut approvals = lock(&self.0.approvals);
         r.pending
             .drain()
@@ -518,6 +521,9 @@ impl CodexAdapter {
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
                         Some(t),
                     ) => self.handle_approval(&t, id, &method, &params),
+                    ("item/tool/requestUserInput", Some(t)) => {
+                        self.handle_question(&t, id, &params)
+                    }
                     _ => {
                         if let Some(r) = rpc.get() {
                             r.respond_error(&id, -32601, "method not supported by client");
@@ -668,6 +674,7 @@ impl CodexAdapter {
                     .map(|(a, _)| a.clone());
                 if let Some(a) = found {
                     r.pending.remove(&a);
+                    r.questions.remove(&a);
                     lock(&self.0.approvals).remove(&a);
                     events.push(Event::ApprovalResolved {
                         approval_id: a,
@@ -726,6 +733,142 @@ impl CodexAdapter {
         });
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
     }
+
+    /// `item/tool/requestUserInput`: questions for the user, shown as a question approval.
+    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) {
+        let (ids, questions) = parse_questions(p);
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let mut runs = lock(&self.0.runs);
+        let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
+            return;
+        };
+        let mut events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
+        r.pending.insert(approval_id.clone(), rpc_id);
+        r.questions.insert(approval_id.clone(), ids);
+        drop(runs);
+        lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
+        let first = questions.first().map(|q| q.question.as_str()).unwrap_or("");
+        events.push(Event::ApprovalRequested {
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.clone(),
+            tool_name: "request_user_input".to_owned(),
+            input_summary: truncate(first.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_json: truncate(&p["questions"].to_string(), INPUT_JSON_MAX),
+            call_id: p["itemId"].as_str().map(str::to_owned),
+        });
+        events.push(Event::QuestionAsked {
+            thread_id: thread_id.clone(),
+            approval_id,
+            questions,
+        });
+        self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+
+    /// Answer a `requestUserInput` question approval.
+    pub async fn answer_question(
+        &self,
+        approval_id: &ApprovalId,
+        answers: Vec<Vec<String>>,
+    ) -> Result<(), ProtoError> {
+        self.resolve(approval_id, ApprovalDecision::AllowOnce, Some(answers))
+            .await
+    }
+
+    async fn resolve(
+        &self,
+        approval_id: &ApprovalId,
+        decision: ApprovalDecision,
+        answers: Option<Vec<Vec<String>>>,
+    ) -> Result<(), ProtoError> {
+        let thread_id = lock(&self.0.approvals)
+            .get(approval_id)
+            .cloned()
+            .ok_or_else(|| bad("no such pending approval"))?;
+        if answers.is_some() && !self.run(&thread_id, |r| r.questions.contains_key(approval_id)) {
+            return Err(bad("this approval is not a question"));
+        }
+        lock(&self.0.approvals).remove(approval_id);
+        let (rpc_id, ids, remaining, generation) = self
+            .run(&thread_id, |r| {
+                let id = r.pending.remove(approval_id)?;
+                let ids = r.questions.remove(approval_id);
+                Some((id, ids, r.pending.len(), r.generation))
+            })
+            .ok_or_else(|| bad("approval is no longer pending"))?;
+        let proc = self
+            .0
+            .proc
+            .lock()
+            .await
+            .clone()
+            .filter(|p| p.generation == generation)
+            .ok_or_else(|| bad("approval is no longer pending"))?;
+        let reply = match ids {
+            // A declined question gets no answers.
+            Some(ids) => json!({"answers": question_answers(&ids, &answers.unwrap_or_default())}),
+            None => json!({"decision": match decision {
+                ApprovalDecision::AllowOnce => "accept",
+                ApprovalDecision::AllowAlways => "acceptForSession",
+                ApprovalDecision::Deny => "decline",
+            }}),
+        };
+        proc.rpc.respond(&rpc_id, reply);
+        self.emit(
+            &thread_id,
+            Some(if remaining == 0 {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::NeedsYou
+            }),
+            vec![Event::ApprovalResolved {
+                approval_id: approval_id.clone(),
+                decision,
+                thread_id: thread_id.clone(),
+            }],
+        );
+        Ok(())
+    }
+}
+
+/// `requestUserInput` params `{questions: [{id, header, question, isOther, options:
+/// [{label, description}] | null}]}` as question ids and Bunshn questions. Codex has no
+/// multi-select; a question without options takes free text.
+fn parse_questions(p: &Value) -> (Vec<String>, Vec<Question>) {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    p["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| {
+            let options: Vec<QuestionOption> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|o| QuestionOption {
+                    label: s(&o["label"]),
+                    description: s(&o["description"]),
+                })
+                .collect();
+            let question = Question {
+                header: s(&q["header"]),
+                question: s(&q["question"]),
+                allow_other: options.is_empty() || q["isOther"].as_bool().unwrap_or(false),
+                options,
+                multi_select: false,
+            };
+            (s(&q["id"]), question)
+        })
+        .unzip()
+}
+
+/// `{<question id>: {answers: [...]}}` for the questions the user answered.
+fn question_answers(ids: &[String], answers: &[Vec<String>]) -> Value {
+    ids.iter()
+        .zip(answers)
+        .filter(|(_, a)| !a.is_empty())
+        .map(|(id, a)| (id.clone(), json!({"answers": a})))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 fn parse_model_list(res: &Value) -> Vec<ModelInfo> {
@@ -923,43 +1066,7 @@ impl ProviderAdapter for CodexAdapter {
         // The approval reply has only `decision`; Codex has no field for a deny message.
         _message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock(&self.0.approvals)
-            .remove(approval_id)
-            .ok_or_else(|| bad("no such pending approval"))?;
-        let (rpc_id, remaining, generation) = self
-            .run(&thread_id, |r| {
-                let id = r.pending.remove(approval_id)?;
-                Some((id, r.pending.len(), r.generation))
-            })
-            .ok_or_else(|| bad("approval is no longer pending"))?;
-        let proc = self
-            .0
-            .proc
-            .lock()
-            .await
-            .clone()
-            .filter(|p| p.generation == generation)
-            .ok_or_else(|| bad("approval is no longer pending"))?;
-        let answer = match decision {
-            ApprovalDecision::AllowOnce => "accept",
-            ApprovalDecision::AllowAlways => "acceptForSession",
-            ApprovalDecision::Deny => "decline",
-        };
-        proc.rpc.respond(&rpc_id, json!({"decision": answer}));
-        self.emit(
-            &thread_id,
-            Some(if remaining == 0 {
-                ThreadStatus::Working
-            } else {
-                ThreadStatus::NeedsYou
-            }),
-            vec![Event::ApprovalResolved {
-                approval_id: approval_id.clone(),
-                decision,
-                thread_id: thread_id.clone(),
-            }],
-        );
-        Ok(())
+        self.resolve(approval_id, decision, None).await
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {

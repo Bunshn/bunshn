@@ -727,6 +727,66 @@ async fn approval_round_trips() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn question_round_trips() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    rig.prompt("[question]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::QuestionAsked { .. }))
+        .await;
+    let Event::QuestionAsked {
+        approval_id,
+        questions,
+        ..
+    } = asked
+    else {
+        unreachable!()
+    };
+    assert_eq!(questions.len(), 2);
+    assert_eq!(questions[0].header, "Library");
+    assert_eq!(questions[0].options[0].label, "chrono");
+    assert!(questions[1].multi_select && questions[1].allow_other);
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    // Reconnecting clients get the questions with the pending approval.
+    let tl = rig.timeline().await;
+    assert_eq!(tl.approvals[0].questions, questions);
+
+    // Unknown ids are rejected.
+    let err = rig
+        .try_call(Request::AnswerQuestion {
+            approval_id: bunshn_protocol::ApprovalId("nope".into()),
+            answers: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, bunshn_protocol::ErrorCode::BadRequest);
+
+    let r = rig
+        .call(Request::AnswerQuestion {
+            approval_id,
+            answers: vec![
+                vec!["chrono".into()],
+                vec!["Parsing".into(), "Formatting".into()],
+            ],
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    assert!(rig.timeline().await.approvals.is_empty());
+    let log = rig.fake_log();
+    assert!(
+        log.contains(r#""answers":{"Which features do you want?":"Parsing, Formatting","Which library should we use for dates?":"chrono"}"#),
+        "{log}"
+    );
+    assert!(log.contains(r#""behavior":"allow""#));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn interrupt_turn() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
@@ -1561,6 +1621,36 @@ async fn codex_turns_and_approvals() {
         .await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
+
+    // requestUserInput: a question approval answered per question id.
+    rig.prompt("[question]").await;
+    let Event::QuestionAsked {
+        approval_id,
+        questions,
+        ..
+    } = rig
+        .wait_event(|e| matches!(e, Event::QuestionAsked { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(questions.len(), 2);
+    assert!(questions[0].allow_other && !questions[0].multi_select);
+    assert!(questions[1].options.is_empty() && questions[1].allow_other);
+    let r = rig
+        .call(Request::AnswerQuestion {
+            approval_id,
+            answers: vec![vec!["chrono".into()], vec!["dates".into()]],
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.codex_log();
+    assert!(
+        log.contains(r#"{"answers":{"lib":{"answers":["chrono"]},"name":{"answers":["dates"]}}}"#),
+        "{log}"
+    );
 
     // Models come from the app-server's model/list.
     let Response::Models { models, .. } = rig

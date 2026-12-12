@@ -71,6 +71,8 @@ Deny:
 
 After a deny the tool result is `{"is_error":true,"content":"<message>"}` and the model continues; the turn still ends with `result` `subtype: "success"`. An unsupported `control_request` subtype is answered with `{"subtype":"error","request_id":...,"error":"..."}`. The SDK also defines `control_cancel_request {request_id}` to withdraw a pending prompt; Bunshn handles it as a deny, though it was not observed.
 
+`AskUserQuestion` also arrives as `can_use_tool`, input `{"questions":[{"question","header","options":[{"label","description"}],"multiSelect"}]}` (1-4 questions, 2-4 options; the CLI adds its own "Other"). The answers go back in the allow: `updatedInput` is the input plus `"answers":{"<question text>":"<label or typed text>"}`, several picks joined by `", "` (the Agent SDK's documented path; the CLI's schema describes `answers` the same way). Bunshn sends `ApprovalRequested` then `QuestionAsked` and answers on `AnswerQuestion`; a deny declines. Not checked against a real `claude` run yet.
+
 `permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. For M1, `AllowAlways` is kept in server memory per thread and tool name and auto-answered.
 
 ## Interrupt
@@ -98,6 +100,7 @@ stdout: `{"type":"control_response","response":{"subtype":"success","request_id"
 | `user` `tool_result` | `ToolCallFinished` (output cut to 4 KB) |
 | `control_request` `can_use_tool` | `ApprovalRequested`, thread `NeedsYou` |
 | `AnswerApproval` | `control_response`, `ApprovalResolved`, thread `Working` |
+| `can_use_tool` `AskUserQuestion` | `ApprovalRequested` + `QuestionAsked`; `AnswerQuestion` allows with `answers` |
 | `result` | `TurnCompleted`, thread `Idle` |
 | process exit mid-turn | `TurnCompleted { ok: false, error: "claude exited: <stderr tail>" }` |
 

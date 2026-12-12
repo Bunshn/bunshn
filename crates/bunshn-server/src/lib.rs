@@ -250,6 +250,18 @@ impl Core {
                 }
                 Ok(Response::Ok)
             }
+            // Only Claude and Codex ask questions.
+            Request::AnswerQuestion {
+                approval_id,
+                answers,
+            } => {
+                if self.codex.has_approval(&approval_id) {
+                    self.codex.answer_question(&approval_id, answers).await?;
+                } else {
+                    self.claude.answer_question(&approval_id, answers)?;
+                }
+                Ok(Response::Ok)
+            }
             Request::ListAgents { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
                 let (agents, current) = match ctx.thread.provider {
@@ -754,6 +766,7 @@ async fn serve_connection(
                         | Request::GenerateCommitMessage { .. }
                         | Request::Interrupt { .. }
                         | Request::AnswerApproval { .. }
+                        | Request::AnswerQuestion { .. }
                 ) {
                     let (core, done) = (core.clone(), done_tx.clone());
                     tokio::spawn(async move {

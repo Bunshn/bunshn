@@ -259,9 +259,20 @@ impl BunshnApp {
                 this.complete_typed(cx);
             }
             if let InputEvent::PressEnter { shift: false, .. } = ev {
-                // With an approval pending, Enter allows it, or denies it with the typed reply.
-                let pending = this.tl.pending_approval().map(|a| a.id.clone());
+                // With an approval pending, Enter allows it (submits a question's answers), or
+                // denies it with the typed reply.
+                let pending = this
+                    .tl
+                    .pending_approval()
+                    .map(|a| (a.id.clone(), !a.questions.is_empty()));
                 let typed = this.input.read(cx).value().trim().to_owned();
+                let pending = match pending {
+                    Some((id, true)) if typed.is_empty() => {
+                        this.submit_question(id, cx);
+                        return;
+                    }
+                    p => p.map(|(id, _)| id),
+                };
                 match pending {
                     Some(id) if typed.is_empty() => {
                         this.answer(id, ApprovalDecision::AllowOnce, None, cx);
@@ -1196,6 +1207,7 @@ impl BunshnApp {
                     | Event::ToolCallFinished { thread_id, .. }
                     | Event::ApprovalRequested { thread_id, .. }
                     | Event::ApprovalResolved { thread_id, .. }
+                    | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
@@ -1346,6 +1358,7 @@ impl Render for BunshnApp {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
         self.sync_preview(window, cx);
+        self.ensure_question_inputs(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();

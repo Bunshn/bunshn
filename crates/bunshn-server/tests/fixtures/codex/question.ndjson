@@ -1,0 +1,6 @@
+< {"method":"turn/started","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"inProgress","error":null}}}
+< {"method":"item/tool/requestUserInput","id":0,"params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","itemId":"call_q1","isBlocking":true,"questions":[{"id":"lib","header":"Library","question":"Which library should we use?","isOther":true,"isSecret":false,"options":[{"label":"chrono","description":"Full featured"},{"label":"time","description":"Smaller"}]},{"id":"name","header":"Name","question":"What should the module be called?","isOther":false,"isSecret":false,"options":null}]}}
+> {"id":0,"result":{"answers":{"lib":{"answers":["chrono"]},"name":{"answers":["dates"]}}}}
+< {"method":"serverRequest/resolved","params":{"threadId":"THREAD_FIXTURE","requestId":0}}
+< {"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_q1","text":"Using chrono in dates.","phase":"final_answer"},"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE"}}
+< {"method":"turn/completed","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"completed","error":null}}}
