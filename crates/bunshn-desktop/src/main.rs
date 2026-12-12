@@ -899,11 +899,13 @@ impl BunshnApp {
                     let changes = draft_changes(&t, wanted, effort);
                     upsert(&mut app.threads, t, |t| &t.id);
                     app.select(id.clone(), window, cx);
-                    app.apply_then_turn(changes, id, wt, text, window, cx);
+                    app.run_steps(send_steps(changes, wt), id, text, window, cx);
                 }
                 other => {
                     app.on_reply(other, cx);
-                    app.restore_prompt(None, &text, window, cx);
+                    if failed(&Step::Create) == Next::Restore {
+                        app.restore_prompt(None, &text, window, cx);
+                    }
                 }
             });
             return;
@@ -913,7 +915,7 @@ impl BunshnApp {
         };
         let thread_id = thread.id.clone();
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.start_turn(thread_id, wt, text, window, cx);
+        self.run_steps(send_steps(Vec::new(), wt), thread_id, text, window, cx);
     }
 
     /// Queue a request whose only interesting reply is an error.
@@ -928,59 +930,56 @@ impl BunshnApp {
         }
     }
 
-    /// Send `changes` one after another (a new thread's settings), then start the turn.
-    fn apply_then_turn(
+    /// Run a send's steps in order (`send_steps`); after a failed step `failed` says whether
+    /// the send carries on or the text goes back into the composer.
+    fn run_steps(
         &mut self,
-        mut changes: Vec<Request>,
+        mut steps: Vec<Step>,
         thread_id: ThreadId,
-        worktree: Option<Option<String>>,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if changes.is_empty() {
-            return self.start_turn(thread_id, worktree, text, window, cx);
+        if steps.is_empty() {
+            return;
         }
-        let req = changes.remove(0);
+        let step = steps.remove(0);
+        let req = match &step {
+            Step::Create => unreachable!("create runs before the thread exists"),
+            Step::Prompt => return self.send_prompt(thread_id, text, window, cx),
+            Step::Change(req) => req.clone(),
+            Step::Worktree(base) => Request::CreateWorktree {
+                thread_id: thread_id.clone(),
+                base: base.clone(),
+            },
+        };
         self.request_in(req, window, cx, move |app, reply, window, cx| {
-            app.on_reply(reply, cx);
-            app.apply_then_turn(changes, thread_id, worktree, text, window, cx);
-        });
-    }
-
-    /// Send the prompt, first moving the thread to a new worktree when asked to. If that fails,
-    /// the text goes back into the composer.
-    fn start_turn(
-        &mut self,
-        thread_id: ThreadId,
-        worktree: Option<Option<String>>,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(base) = worktree else {
-            return self.send_prompt(thread_id, text, window, cx);
-        };
-        let req = Request::CreateWorktree {
-            thread_id: thread_id.clone(),
-            base,
-        };
-        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(Response::Thread(t))) => {
-                upsert(&mut app.threads, t, |t| &t.id);
-                app.sync_selects(window, cx);
-                app.send_prompt(thread_id, text, window, cx);
+            let ok = match (&step, reply) {
+                (Step::Worktree(_), Some(Ok(Response::Thread(t)))) => {
+                    upsert(&mut app.threads, t, |t| &t.id);
+                    app.sync_selects(window, cx);
+                    true
+                }
+                (Step::Worktree(_), Some(Err(e))) => {
+                    window.push_notification(
+                        gpui_kit::component::notification::Notification::error(format!(
+                            "Could not create the worktree: {e}"
+                        )),
+                        cx,
+                    );
+                    false
+                }
+                (Step::Worktree(_), _) => false,
+                (_, Some(Ok(_))) => true,
+                (_, other) => {
+                    app.on_reply(other, cx);
+                    false
+                }
+            };
+            match if ok { Next::Continue } else { failed(&step) } {
+                Next::Continue => app.run_steps(steps, thread_id, text, window, cx),
+                Next::Restore => app.restore_prompt(Some(&thread_id), &text, window, cx),
             }
-            Some(Err(e)) => {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(format!(
-                        "Could not create the worktree: {e}"
-                    )),
-                    cx,
-                );
-                app.restore_prompt(Some(&thread_id), &text, window, cx);
-            }
-            _ => app.restore_prompt(Some(&thread_id), &text, window, cx),
         });
     }
 
@@ -1348,9 +1347,42 @@ fn title_from_prompt(text: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-// A draft send runs: `draft_create`, then each of `draft_changes` (a failure only shows the
-// error), then `CreateWorktree` when `wt` is still set, then `prompt_request`. A failed create,
-// worktree or prompt puts the text back into the composer.
+/// One step of a send. A draft runs `Create` (`draft_create`) first; `send_steps` gives the rest.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Create,
+    /// A setting the new thread still lacks (`draft_changes`).
+    Change(Request),
+    /// Move the thread to a new worktree from this base.
+    Worktree(Option<String>),
+    /// `prompt_request`.
+    Prompt,
+}
+
+/// What a send does after a failed step.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Continue,
+    Restore,
+}
+
+/// The steps once the thread exists: its missing settings, then the worktree when `wt` is set,
+/// then the prompt.
+fn send_steps(changes: Vec<Request>, wt: Option<Option<String>>) -> Vec<Step> {
+    let mut steps: Vec<Step> = changes.into_iter().map(Step::Change).collect();
+    steps.extend(wt.map(Step::Worktree));
+    steps.push(Step::Prompt);
+    steps
+}
+
+/// After a failed step: a setting only shows its error and the send carries on; a failed
+/// create, worktree or prompt puts the text back into the composer.
+fn failed(step: &Step) -> Next {
+    match step {
+        Step::Change(_) => Next::Continue,
+        Step::Create | Step::Worktree(_) | Step::Prompt => Next::Restore,
+    }
+}
 
 /// The request that creates a draft's thread. A spawned child takes the worktree choice `wt`
 /// (the server creates it from the parent's HEAD); otherwise `wt` is left for after creation.
@@ -1948,7 +1980,10 @@ mod tests {
     }
 
     mod draft_send {
-        use super::super::{Draft, children::ChildOf, draft_changes, draft_create, prompt_request};
+        use super::super::{
+            Draft, Next, Step, children::ChildOf, draft_changes, draft_create, failed,
+            prompt_request, send_steps,
+        };
         use bunshn_protocol::{
             Effort, PermissionMode, ProjectId, Provider, Request, Thread, ThreadId, ThreadStatus,
             Workspace,
@@ -2101,6 +2136,35 @@ mod tests {
             };
             assert_eq!(prompt_request(false, &id("t"), "go"), send);
             assert_eq!(prompt_request(true, &id("t"), "go"), queue);
+        }
+
+        #[core::prelude::v1::test]
+        fn steps_run_settings_then_worktree_then_prompt() {
+            let d = draft(None);
+            let changes = draft_changes(&made(), (d.provider, d.model.clone(), d.mode), d.effort);
+            let mut want: Vec<Step> = changes.iter().cloned().map(Step::Change).collect();
+            assert_eq!(want.len(), 2);
+            want.push(Step::Worktree(Some("main".into())));
+            want.push(Step::Prompt);
+            assert_eq!(send_steps(changes, Some(Some("main".into()))), want);
+            // No worktree asked for: settings then the prompt; nothing at all: just the prompt.
+            assert_eq!(
+                send_steps(Vec::new(), Some(None)),
+                [Step::Worktree(None), Step::Prompt]
+            );
+            assert_eq!(send_steps(Vec::new(), None), [Step::Prompt]);
+        }
+
+        #[core::prelude::v1::test]
+        fn only_a_failed_setting_carries_on() {
+            let change = Step::Change(Request::SetThreadEffort {
+                thread_id: id("t"),
+                effort: None,
+            });
+            assert_eq!(failed(&change), Next::Continue);
+            for step in [Step::Create, Step::Worktree(None), Step::Prompt] {
+                assert_eq!(failed(&step), Next::Restore, "{step:?}");
+            }
         }
     }
 
