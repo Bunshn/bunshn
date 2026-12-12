@@ -1,7 +1,7 @@
-# Bunshn — Product & Architecture Plan (draft)
+# Bunshn — Product & Architecture Plan
 
 Decided: **parity with existing agent apps** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
-Constraint: native Rust only, low RAM/CPU. No webview/JS.
+Constraint: native Rust UI, low RAM/CPU. No Electron, Tauri or JS app code; a webview only for HTML previews in chat, loaded lazily and closed when unused.
 
 ## 1. Concepts
 
@@ -35,7 +35,7 @@ Environment (one bunshn-server + its machine)
 Ctrl/Cmd+K command palette · status bar: env, connection, usage
 ```
 
-gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. **Gap: terminal** (needs `alacritty_terminal` + custom render). Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
+gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. The terminal is the one custom widget (an `alacritty_terminal` grid drawn by Bunshn). Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
 
 ## 3. Core flows (v1)
 
@@ -56,16 +56,16 @@ gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView
 |---|---|---|
 | Codex | `codex app-server`, JSON-RPC over stdio (verified: [docs/providers/codex.md](providers/codex.md)) | **One process for all Codex threads** (model, sandbox, approval policy are per turn); `approvalsReviewer: "user"`; `thread/resume` after restart. Real smoke deferred (no subscription) |
 | Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` (verified: [docs/providers/claude-code.md](providers/claude-code.md)) | One process per thread; approvals and interrupt via stdio `control_request`/`control_response`; `--resume` after restart |
-| OpenCode | `opencode acp`, Agent Client Protocol (JSON-RPC over stdio) via a generic ACP adapter (verified: [docs/providers/opencode-acp.md](providers/opencode-acp.md)) | One process per thread; approvals via `session/request_permission`, `session/cancel`, `session/load` after restart; model through the `model` config option. `opencode serve` was not needed |
+| OpenCode | `opencode serve` HTTP API with `/api/event` SSE (verified: [docs/providers/opencode-http.md](providers/opencode-http.md)); fallback `opencode acp` through the generic ACP adapter (`BUNSHN_OPENCODE_TRANSPORT=acp`; [docs/providers/opencode-acp.md](providers/opencode-acp.md)) | One private server per thread (random port, Basic-auth password); lists every agent including subagents; child sessions' tools and approvals shown |
 | Grok Build (xAI) | `grok agent --no-leader stdio`, ACP through the generic adapter (verified: [docs/providers/grok-acp.md](providers/grok-acp.md)) | One process per thread; permission mode forced with `_x.ai/yolo_mode_changed` (else inherits e.g. Claude `defaultMode: auto`); plan approval via `_x.ai/exit_plan_mode`; `session/load` after restart |
 
-Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `bunshn-protocol` event model. Adapter trait: start/resume thread, send turn, interrupt, answer approval, list models.
+Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `bunshn-protocol` event model. Adapter trait (`provider.rs`): send turn (starting or resuming the session), interrupt, answer approval, end session, shut down.
 
 ## 5. Transport & persistence
 
-- **Protocol** (transport-agnostic): length-prefixed frames of `postcard`-encoded `bunshn-protocol` enums (JSON only as a debug mode). Request/response ids, event sequence numbers, snapshot-on-connect + replay since `seq` for reconnect. Runs over any bidirectional byte stream.
+- **Protocol** (transport-agnostic): length-prefixed frames of `postcard`-encoded `bunshn-protocol` enums. Request/response ids, event sequence numbers, snapshot-on-connect + replay since `seq` for reconnect. Runs over any bidirectional byte stream.
 - **Transports:**
-  - **QUIC** (`quinn`, `runtime-smol` on desktop) is the native transport whenever a `bunshn-server` is running, local or remote. It gives one stream per channel (control, events, terminal) so there's no head-of-line blocking, connection migration across network changes, fast reconnect, and TLS 1.3. Auth: the server's self-signed cert is pinned at pairing, plus a token. Details in M5.
+  - **QUIC** (`quinn`, `runtime-smol` on desktop) is the native transport whenever a `bunshn-server` is running, local or remote. One bidirectional stream per connection carries every frame (ALPN `bunshn/1`); QUIC adds connection migration, fast reconnect and TLS 1.3. Auth: the server's self-signed cert is pinned at pairing, plus a token. Details in M5.
   - **SSH** lets you work with harnesses on any machine you can `ssh` to, with no deployed server and no open port. The desktop runs `ssh host bunshn-server --stdio` (same protocol over stdio), and SSH provides encryption and auth.
 - Desktop network I/O: smol on GPUI's `background_executor` (no tokio in the desktop).
 - Server state: SQLite (`rusqlite`). Checkpoints: hidden git refs.
@@ -82,21 +82,23 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 | M4 | Workspaces & git | worktrees, commit/push/PR |
 | M5 | Remote | multi-env, QUIC pairing (pinned cert + token), SSH stdio mode, reconnect/replay, command palette |
 | M6 | Terminal | per-thread terminal drawer |
-| M7 | Code intelligence (done) | syntax highlighting and themes; language servers (diagnostics, hover) for the Files viewer and agents; tree-sitter code map, symbol search and outline (`docs/agent-tools.md`) |
+| M7 | Code intelligence | syntax highlighting and themes; language servers (diagnostics, hover) for the Files viewer and agents; tree-sitter code map, symbol search and outline (`docs/agent-tools.md`) |
 
-Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Built since: voice (dictation), scheduled tasks (automations), usage (Context tab cost). (The agent-facing `delegate_task` tool moved into scope for thread nesting, §9.)
+D and M0–M7 are all done; only the real Codex smoke is deferred (`docs/providers/codex.md`). Open work is the "Next" list in `docs/STATUS.md`.
 
-### M3 checkpoints (server half done)
+Deferred (post-parity): device preview, mobile, issue watching. Built since: HTML preview (Preview tab), voice (dictation), scheduled tasks (automations), usage (Context tab cost), PR state polling, agent-started threads (MCP `spawn_thread`, §9).
+
+### M3 checkpoints (done)
 
 - A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/bunshn/<thread>/<turn>/{before,after}`. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`).
 - `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/bunshn/<thread>/rewound-<ms>`.
 - **Limitation:** the provider conversation cannot be truncated generically, so the provider session is kept. The next prompt after a rewind is prefixed server-side with "Note: the workspace was rewound to before turn N; files changed after that point were reverted." (the timeline shows the original text). The model still remembers the reverted turns. Fork (§9) can later start a fresh provider session from a checkpoint.
 
-### M4 workspaces and git (server half done)
+### M4 workspaces and git (done)
 
 - A thread runs in the project's main checkout or its own **git worktree** (`<data>/worktrees/<project-slug>/<thread-slug>`, branch `bunshn/<slug>` from HEAD or a requested base). Decided: `CreateWorktree` only works on an Idle thread with no turns (a provider session is tied to its cwd, so moving later would break resume); `RemoveWorktree` returns the thread to the main checkout with a fresh session and a "Worktree removed" system note.
 - Checkpoints key the shadow repo per project but use one index file per thread, so worktrees of one project never share index state. Only `git worktree add/remove`, the user's explicit commit/push, and read-only status touch the user's repository (status runs with `GIT_OPTIONAL_LOCKS=0`).
-- Commits use the user's own identity. Push and every git call run with no prompts (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`) and timeouts. Pull requests: `gh pr create`, else the GitHub REST API via `curl` with a token from `git credential fill` (kept off argv and never logged), else a compare URL (`number: None`, nothing stored). PR state polling (merged/closed) is not built.
+- Commits use the user's own identity. Push and every git call run with no prompts (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`) and timeouts. Pull requests: `gh pr create`, else the GitHub REST API via `curl` with a token from `git credential fill` (kept off argv and never logged), else a compare URL (`number: None`, nothing stored). Open PRs are polled for merged/closed every 5 min while a client is connected (`workspace.rs` `poll_prs`).
 
 ### M5 remote (done)
 
@@ -104,7 +106,7 @@ Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Buil
 - **QUIC pairing.** `bunshn-server pair` prints the address, token and full certificate fingerprint. The Add environment dialog first runs `bunshn_client::probe` (TLS handshake only, no token sent) and shows the fingerprint; only after "Trust and add" does it connect with that fingerprint pinned and the token. Addresses may be names (`devbox.ts.net:7878`, IPv4 preferred); a bare host gets port 7878. A server bound to `0.0.0.0` writes a loopback address into its own `pairing.json`.
 - **SSH.** The desktop runs `ssh -T -o BatchMode=yes -o ServerAliveInterval=5 … -- HOST bunshn-server --stdio` (`BUNSHN_SSH_BIN` overrides `ssh`; no console window on Windows). There is no password prompt: keys or an agent only. `bunshn-server --stdio` reads the hello, swaps in the local token (SSH did the auth) and forwards frames to the server already running on that machine, or starts one in-process on a loopback port for the session. Failures show `ssh`'s own stderr. Tests: `stdio_*` through `fake-ssh` (`tests/support/fake_ssh.rs`), `probe_reports_the_pinned_fingerprint`.
 - **Onboarding.** With no projects anywhere, the chat area shows "Connect to an environment" (each environment and its state, Add environment, Add project, steps 1–3). It moves on by itself when a server comes up.
-- Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time); harness detection in Settings > Providers checks this machine only.
+- Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time). Harness detection runs on each environment's server (`Request::ListHarnesses`).
 
 ### M6 terminal (done)
 
@@ -121,7 +123,7 @@ Deferred (post-parity): browser/device preview, mobile, issues/PR watching. Buil
 2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
 3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
 4. ~~Theme/visual direction~~ → decided, see §8.
-5. Keyboard shortcuts: deferred until the harnesses are done (Grok Build is last). Default to common ones for now.
+5. Keyboard shortcuts: one fixed table (`keymap.rs`), listed in Settings > Keybindings. Rebinding is open.
 
 ## 8. UI design (decided)
 
@@ -129,15 +131,15 @@ Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpenci
 
 - UX and layout: sidebar, timeline, composer and side panels. Visuals: **Catppuccin** theme (Latte light / Mocha dark, primary = blue); a neutral zinc palette is an alternate theme.
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
-- Layout: sidebar 256 · header 52 · right panel 280 (diff panel ~640) · chat max 736 · status bar 24.
+- Layout: sidebar 256 · header 52 · tool panel 440 (drag 360–1200) · chat max 736 (Settings: Wider 1040, Full) · status bar 24.
 - Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Settled). Two-line thread rows: status · title · time, then provider · branch/worktree · PR badge. An environment chip on each project (no global env selector).
 
 ## 9. Thread nesting (decided)
 
 Threads form a tree. A child thread records `parent_id` and an `origin`:
-- **Fork**: created from a message in the parent. It copies history up to that message (via the checkpoint) and can optionally get its own worktree. Needs M3 checkpoints.
-- **Spawn**: a fresh thread started from inside the parent, sharing no history. M2.
-- **Agent**: a thread an agent starts through a Bunshn-provided tool (`delegate_task`-style). This pulls the agent-facing tool out of "Deferred". After M2.
+- **Fork**: created from a message in the parent. Built as a transcript seed: the child's first prompt carries the parent's conversation up to that message (`thread-nesting-options.md` "First cut").
+- **Spawn**: a fresh thread started from inside the parent, sharing no history. Built; it can get its own worktree.
+- **Agent**: a thread an agent starts through Bunshn's MCP tools (`spawn_thread`; `docs/agent-tools.md`). Built.
 - Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. They stay tool-call cards.
 
 UI:

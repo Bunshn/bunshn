@@ -42,7 +42,7 @@ the child, runs it, and reports back.
 
 - Depth and fan-out caps per tree (e.g. 3 levels, 8 live children) so an agent can't spawn without bound.
 - Children inherit the parent's environment and harness by default; a child in another environment needs both servers involved (out of scope for the first cut).
-- Archiving a parent archives or orphans its children; the default thread can't be archived.
+- Archiving a parent archives its children (built); the default thread can't be archived.
 - Protocol additions stay append-only: `Request::CreateThread` gains nothing; a new `Request::ForkThread { thread_id, from_turn, worktree }` and `Request::SpawnThread { parent_id, ... }` keep old clients working.
 
 ## Rough sizes (to help pick)
@@ -76,5 +76,9 @@ Picked so the owner could try it; any part can still change.
   1.5 KB), shown as a card. Nothing is sent to the parent's agent, so nothing can loop.
   Forks do not report back.
 - **Limits:** 3 levels; 8 busy (working or waiting) children per thread.
-- **Not built:** agent-started threads (question 2), native forks (1A), auto-continue (3B's
-  second half), archiving rules.
+- **Built since:** agent-started threads through the Bunshn MCP server (option 2A: `spawn_thread`,
+  `wait_thread` and more; `docs/agent-tools.md`), auto-continue (3B's second half: a per-thread
+  switch, with the 25-turn loop guard), archiving (a whole subtree, idle only; default threads and
+  the orchestrator never), and a worktree for a spawned child (`SpawnThread.worktree`, from the
+  parent's HEAD or a given base).
+- **Not built:** native forks (1A); forks always seed a transcript.
