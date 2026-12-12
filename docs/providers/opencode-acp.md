@@ -99,6 +99,12 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `k
 
 Switching a thread's harness clears the stored session id and records a "Switched to X" system message; context does not carry over.
 
+## Known open issues
+
+- A typed deny reply is dropped (the ACP outcome has no message field), and the turn ends (see Permissions).
+- ACP `plan` updates were never observed from OpenCode, so `PlanUpdated` is untested against the real agent.
+- Plugin agents and subagents are not listed over ACP, so they cannot be picked (see Custom agent setups).
+
 ## Not used
 
 `session/list|fork|close`, images and embedded context in prompts, `available_commands_update`. ACP cannot list plugin agents or subagents, nor target a subagent; that is why the HTTP API became the default (`interface-review.md`).

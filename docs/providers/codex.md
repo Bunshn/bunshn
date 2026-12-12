@@ -19,7 +19,7 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 - `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox, config?}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Bunshn session id. `config` carries Bunshn's MCP server (`mcp_servers.bunshn`: command, args, `BUNSHN_MCP_TOKEN`, `tool_timeout_sec` 660); it is left out when the thread's agent access is Off.
 - `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated.
 - **Resume fallback:** a resume that Codex rejects starts a new thread with `thread/start` (the earlier context is lost). A resume cut off by the process exiting fails the turn instead.
-- **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Moving a thread to a worktree (`end_session`) forgets the loaded thread, so the next turn resumes it with the new `cwd`.
+- **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Removing a thread's worktree, archiving or deleting the thread (`end_session`) forgets the loaded thread, so the next turn resumes it (after a worktree removal, with the new `cwd`).
 - **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
 - The user's `~/.codex/config.toml` default model applies when `Thread.model` is `None`; here it was a model the account may not use, so the turn failed with `error {codexErrorInfo:"modelNotFound"}` then `turn/completed status:"failed"` (fixture `model_error`).
 
@@ -83,10 +83,7 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 
 - A typed deny reply is dropped (see Approvals). Denying an async question with typed text also drops the text: only `AnswerQuestion` or a new prompt carries words back.
 - `requestUserInput`, `turn/plan/updated` and the reasoning deltas are handled but were not seen from a real Codex.
-
-## Open issue (real run, before deferral)
-
-In `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
+- Real run before deferral: in `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
 
 ## Not used
 

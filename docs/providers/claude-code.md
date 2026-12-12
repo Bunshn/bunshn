@@ -23,7 +23,7 @@ Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's wor
 - `--mcp-config` names a per-thread file with Bunshn's MCP server (`mcpServers.bunshn`, stdio, with the thread's `BUNSHN_MCP_TOKEN`). It is left out when the thread's agent access is Off. `--allowedTools` lists Bunshn's read-only tools, so only those run without asking.
 - Nothing is printed until the first user message arrives. `system`/`init` is printed again at the start of every turn.
 - `--permission-prompt-tool stdio` is what turns permission prompts into `control_request` messages. Without a prompt-worthy tool call nothing is asked: read-only/benign commands such as `echo hi` run without a request, `touch x` asks.
-- **Restart triggers:** model, permission mode, effort and agent are fixed at spawn. If any of the four differs from the live process when the next turn starts (after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`), Bunshn kills the process and starts a new one with `--resume`. Nothing else restarts it.
+- **Restart triggers:** model, permission mode, effort and agent are fixed at spawn. If any of the four differs from the live process when the next turn starts (after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`), Bunshn kills the process and starts a new one with `--resume`. A new process also starts at the next turn after the worktree is removed, the thread is archived or deleted (`end_session`), a resume fails (see Resume fallback) or the process exits. A change of agent access takes effect only at the next spawn.
 - `--agent <name>` runs the whole session as that agent (`claude --help`: "Agent for the current session").
 
 ## Models and agents
@@ -131,7 +131,7 @@ Context: `context_used` is the last entry of `usage.iterations` (input + cache r
 
 ## One-shot calls
 
-- Defaults (`defaults.rs`): the same probe sends `initialize` and `get_settings`; the `applied` model and effort are the harness defaults (cached 10 min).
+- Defaults (`defaults.rs`): a separate probe of the same kind (`claude -p` stream-json, no session) sends `initialize` then `get_settings`; the `applied` model and effort are the harness defaults (cached 10 min).
 - Dictation rewrite (`polish.rs`): `claude -p --tools "" --strict-mcp-config --no-session-persistence --output-format text [--model M] [--effort E]`, prompt on stdin, run in `<data>/polish`.
 
 ## Known open issues
