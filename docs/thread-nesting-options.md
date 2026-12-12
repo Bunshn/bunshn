@@ -40,10 +40,10 @@ the child, runs it, and reports back.
 
 ## Limits worth fixing whatever is chosen
 
-- Depth and fan-out caps per tree (e.g. 3 levels, 8 live children) so an agent can't spawn without bound.
+- Depth and fan-out caps per tree so an agent can't spawn without bound (built: 3 levels, 8 busy children; see "First cut").
 - Children inherit the parent's environment and harness by default; a child in another environment needs both servers involved (out of scope for the first cut).
 - Archiving a parent archives its children (built); the default thread can't be archived.
-- Protocol additions stay append-only: `Request::CreateThread` gains nothing; a new `Request::ForkThread { thread_id, from_turn, worktree }` and `Request::SpawnThread { parent_id, ... }` keep old clients working.
+- Protocol additions stay append-only: `Request::CreateThread` gains nothing; a new `Request::ForkThread` and `Request::SpawnThread` keep old clients working (built as `ForkThread { thread_id, before_user_message, title }`; see "First cut").
 
 ## Rough sizes (to help pick)
 

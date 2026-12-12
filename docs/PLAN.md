@@ -35,7 +35,7 @@ Environment (one bunshn-server + its machine)
 Ctrl/Cmd+K command palette · status bar: env, connection, usage
 ```
 
-gpui-kit coverage: sidebar, resizable/dock, virtualized list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. The terminal is the one custom widget (an `alacritty_terminal` grid drawn by Bunshn). Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
+gpui-kit coverage: sidebar, resizable/dock, virtualised list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. Bunshn draws a few widgets itself: the terminal (an `alacritty_terminal` grid), the Overview canvas, the diagram and image viewers, and the tool panel's tabs. Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
 
 ## 3. Core flows (v1)
 
@@ -106,7 +106,8 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 - **QUIC pairing.** `bunshn-server pair` prints the address, token and full certificate fingerprint. The Add environment dialog first runs `bunshn_client::probe` (TLS handshake only, no token sent) and shows the fingerprint; only after "Trust and add" does it connect with that fingerprint pinned and the token. Addresses may be names (`devbox.ts.net:7878`, IPv4 preferred); a bare host gets port 7878. A server bound to `0.0.0.0` writes a loopback address into its own `pairing.json`.
 - **SSH.** The desktop runs `ssh -T -o BatchMode=yes -o ServerAliveInterval=5 … -- HOST bunshn-server --stdio` (`BUNSHN_SSH_BIN` overrides `ssh`; no console window on Windows). There is no password prompt: keys or an agent only. `bunshn-server --stdio` reads the hello, swaps in the local token (SSH did the auth) and forwards frames to the server already running on that machine, or starts one in-process on a loopback port for the session. Failures show `ssh`'s own stderr. Tests: `stdio_*` through `fake-ssh` (`tests/support/fake_ssh.rs`), `probe_reports_the_pinned_fingerprint`.
 - **Onboarding.** With no projects anywhere, the chat area shows "Connect to an environment" (each environment and its state, Add environment, Add project, steps 1–3). It moves on by itself when a server comes up.
-- Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time). Harness detection runs on each environment's server (`Request::ListHarnesses`).
+- Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time).
+- Harness detection runs on each environment's server (`Request::ListHarnesses`).
 
 ### M6 terminal (done)
 
@@ -127,12 +128,12 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 
 ## 8. UI design (decided)
 
-Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `bunshn.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); the terminal is the only custom widget (`custom:TerminalView`).
+Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `bunshn.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); in the designs the terminal is the only custom layer (`custom:TerminalView`).
 
 - UX and layout: sidebar, timeline, composer and side panels. Visuals: **Catppuccin** theme (Latte light / Mocha dark, primary = blue); a neutral zinc palette is an alternate theme.
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
 - Layout: sidebar 256 · header 52 · tool panel 440 (drag 360–1200) · chat max 736 (Settings: Wider 1040, Full) · status bar 24.
-- Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Settled). Two-line thread rows: status · title · time, then provider · branch/worktree · PR badge. An environment chip on each project (no global env selector).
+- Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Idle / Settled). Child rows are one line (status · title · time); a root gets a second line only for a project chip, branch or PR. An environment chip on each project (no global env selector).
 
 ## 9. Thread nesting (decided)
 
