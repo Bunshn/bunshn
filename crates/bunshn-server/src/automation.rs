@@ -36,6 +36,8 @@ pub struct Auto {
     /// parent as a prompt.
     waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
     stop: watch::Sender<bool>,
+    /// One `send_queued` at a time per thread (resync and a turn end can race).
+    sending: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Held while a `wait_thread` call is waiting.
@@ -61,6 +63,7 @@ impl Default for Auto {
         Self {
             waits: Default::default(),
             stop: watch::channel(false).0,
+            sending: Default::default(),
         }
     }
 }
@@ -237,6 +240,11 @@ impl Core {
 
     /// Send `thread`'s next queued prompt, if any (not user prompts held after a failure).
     async fn send_queued(&self, thread_id: &ThreadId) {
+        let gate = lock(&self.auto.sending)
+            .entry(thread_id.clone())
+            .or_default()
+            .clone();
+        let _one = gate.lock().await;
         let next = match lock(&self.store).pop_prompt(thread_id) {
             Ok(Some(next)) => next,
             Ok(None) => return,

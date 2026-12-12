@@ -2,7 +2,8 @@
 //!
 //! Replays the transcripts in `tests/fixtures/codex`, picking the scenario from a tag in the
 //! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
-//! the thread's next turn first gets late events of it), `[fail]` or `[crash]`; anything else
+//! the thread's next turn first gets late events of it, an approval request among them),
+//! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`; anything else
 //! is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
@@ -29,6 +30,8 @@ struct Fake {
     next: u32,
     /// Codex thread -> its `[hang]` turn, which still has late events to send.
     hung: HashMap<String, String>,
+    /// Our request id -> cwd, so the client's answer is logged with its thread.
+    asked: HashMap<String, String>,
 }
 
 impl Fake {
@@ -79,6 +82,7 @@ fn main() {
         threads: HashMap::new(),
         next: 0,
         hung: HashMap::new(),
+        asked: HashMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
@@ -115,7 +119,10 @@ fn main() {
                 fake.next += 1;
                 let turn = format!("turn_fake{}", fake.next);
                 if let Some(old) = fake.hung.remove(&thread) {
+                    let late = format!("late_{old}");
+                    fake.asked.insert(late.clone(), cwd.clone());
                     for m in [
+                        approval(&late, &thread, &old),
                         json!({"method": "item/completed", "params": {"threadId": thread, "turnId": old,
                             "item": {"type": "agentMessage", "id": "msg_late", "text": "LATE"}}}),
                         json!({"method": "turn/completed", "params": {"threadId": thread,
@@ -139,6 +146,13 @@ fn main() {
                     t if t.contains("[edit_deny]") => "edit_deny",
                     t if t.contains("[deny]") => "approval_deny",
                     t if t.contains("[cancel]") => "interrupt",
+                    t if t.contains("[hang_approval]") => {
+                        fake.hung.insert(thread.clone(), turn.clone());
+                        let rid = format!("open_{turn}");
+                        fake.asked.insert(rid.clone(), cwd.clone());
+                        send(&approval(&rid, &thread, &turn));
+                        continue;
+                    }
                     t if t.contains("[hang]") => {
                         // The turn starts, then never ends; `turn/interrupt` is answered below.
                         fake.hung.insert(thread.clone(), turn.clone());
@@ -156,10 +170,23 @@ fn main() {
                 fake.reply(&id, json!({}));
             }
             "initialized" => {}
+            // The client's answer to one of our own requests.
+            "" if !id.is_null() => {
+                let key = id.as_str().unwrap_or_default();
+                if let Some(cwd) = fake.asked.remove(key) {
+                    log(&cwd, &format!("answer {key}: {}", m["result"]["decision"]));
+                }
+            }
             _ if !id.is_null() => {
                 send(&json!({"id": id, "error": {"code": -32601, "message": "Method not found"}}));
             }
             _ => {}
         }
     }
+}
+
+fn approval(id: &str, thread: &str, turn: &str) -> Value {
+    json!({"method": "item/commandExecution/requestApproval", "id": id, "params": {
+        "kind": "command", "threadId": thread, "turnId": turn, "itemId": format!("exec_{id}"),
+        "command": "echo late", "cwd": "."}})
 }

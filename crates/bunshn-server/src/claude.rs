@@ -52,6 +52,8 @@ struct SessionState {
     started: bool,
     /// The current turn's prompt, resent once if a resume fails before the session starts.
     prompt: Option<String>,
+    /// An error result said the resumed conversation is gone.
+    resume_missing: bool,
 }
 
 struct Session {
@@ -289,9 +291,11 @@ impl ClaudeAdapter {
         if s.resumed
             && !st.started
             && !st.interrupting
-            && st.stderr_tail.contains("No conversation found")
+            && (st.resume_missing || st.stderr_tail.contains("No conversation found"))
             && let Some(turn_id) = st.turn.take()
         {
+            // An interrupt between here and the new session's spawn finds no session and is
+            // dropped; accepted, as the window is only the spawn.
             let text = st.prompt.take().unwrap_or_default();
             drop(st);
             eprintln!("claude: resume failed; starting a new session");
@@ -636,6 +640,15 @@ impl ClaudeAdapter {
 
     fn handle_result(&self, s: &Arc<Session>, v: &Value) {
         let mut st = s.state();
+        // A failed resume can also come as an error result: end the process and let `on_exit`
+        // start a new session, as for the stderr message.
+        let missing = v["is_error"] == true && v.to_string().contains("No conversation found");
+        if s.resumed && !st.started && !st.interrupting && st.turn.is_some() && missing {
+            st.resume_missing = true;
+            drop(st);
+            s.kill();
+            return;
+        }
         let Some(turn_id) = st.turn.take() else {
             return;
         };

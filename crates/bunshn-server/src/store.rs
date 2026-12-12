@@ -496,6 +496,12 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            // MCP tokens of threads deleted before deletion took them along.
+            tx.execute(
+                "DELETE FROM config WHERE key LIKE 'mcp:%' AND value NOT IN (SELECT id FROM threads)",
+                [],
+            )
+            .map_err(internal)?;
             tx.execute(
                 "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
                 [now_ms()],
@@ -3142,6 +3148,54 @@ mod tests {
         assert!(s.handle(create.clone()).is_err());
         s.release_doomed(&doomed);
         assert!(s.handle(create).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mcp_tokens_go_with_their_thread() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id,
+                title: "T".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let put = |s: &Store, tok: &str, id: &str| {
+            s.db.execute(
+                "INSERT INTO config(key, value) VALUES (?1, ?2)",
+                params![format!("mcp:{tok}"), id],
+            )
+            .unwrap();
+        };
+        put(&s, "live", &t.id.0);
+        put(&s, "orphan", "gone");
+        drop(s);
+
+        // Reopening drops tokens of threads that no longer exist.
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        assert_eq!(s.mcp_thread("live"), Some(t.id.clone()));
+        assert_eq!(s.mcp_thread("orphan"), None);
+
+        // Deleting the thread drops its token.
+        let doomed = s.doom_thread(&t.id).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        assert_eq!(s.mcp_thread("live"), None);
         std::fs::remove_dir_all(dir).ok();
     }
 

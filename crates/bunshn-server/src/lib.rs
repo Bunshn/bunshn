@@ -798,15 +798,17 @@ async fn serve_connection(
             return Ok(());
         }
     };
-    if !same_secret(&client_token, &token) {
-        conn.close(close::UNAUTHORIZED.into(), b"bad token");
-        return Ok(());
-    }
+    // Version first, as `stdio.rs` does: an old client with a stale token is told to update,
+    // not to re-pair.
     if protocol_version != PROTOCOL_VERSION {
         // The code alone tells any client; the reason names both versions for newer ones.
         let why = bunshn_protocol::version_mismatch(PROTOCOL_VERSION, protocol_version);
         eprintln!("refused a client: {why}");
         conn.close(close::VERSION_MISMATCH.into(), why.as_bytes());
+        return Ok(());
+    }
+    if !same_secret(&client_token, &token) {
+        conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     }
 

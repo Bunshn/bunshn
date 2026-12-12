@@ -1016,6 +1016,30 @@ async fn claude_failed_resume_starts_a_new_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claude_failed_resume_as_error_result_starts_a_new_session() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    std::fs::write(dir.join("fake-claude-forget"), "result").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.fake_log();
+    let args: Vec<&str> = log.lines().filter(|l| l.starts_with("args:")).collect();
+    assert_eq!(args.len(), 3, "{log}");
+    assert!(args[1].contains("--resume ") && args[2].contains("--session-id "));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resume_after_restart_and_option_changes() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
@@ -2215,6 +2239,46 @@ async fn codex_ignored_interrupt_ends_only_that_turn() {
             .any(|(_, e)| matches!(e, Event::MessageAppended { text, .. } if text == "LATE"))
     );
     assert_eq!(rig.codex_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_abandoned_turn_declines_its_approvals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("[hang_approval]").await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+
+    // The next turn first gets a late approval request of the abandoned turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let wanted = |log: &str| {
+        log.contains(r#"answer open_"#)
+            && log.contains(r#"answer late_"#)
+            && log.matches("interrupt").count() >= 2
+    };
+    while !wanted(&rig.codex_log()) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = rig.codex_log();
+    for line in log.lines().filter(|l| l.starts_with("answer ")) {
+        assert!(line.ends_with(r#""decline""#), "{log}");
+    }
+    // The late request never reached the user.
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::ApprovalRequested { .. }))
+    );
     server.shutdown().await;
 }
 

@@ -7,7 +7,8 @@
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
-//! session Claude no longer has. Started without a session (a probe) it answers `initialize`
+//! session Claude no longer has (as an error result line instead when the file holds
+//! `result`). Started without a session (a probe) it answers `initialize`
 //! control requests from `initialize.ndjson` and nothing else.
 
 use std::{
@@ -177,7 +178,12 @@ fn main() {
         }
         return;
     };
-    if args.iter().any(|a| a == "--resume") && fs::metadata("fake-claude-forget").is_ok() {
+    let forget = args
+        .iter()
+        .any(|a| a == "--resume")
+        .then(|| fs::read_to_string("fake-claude-forget").ok())
+        .flatten();
+    if forget.as_deref().is_some_and(|f| f != "result") {
         eprintln!("No conversation found with session ID: {session_id}");
         std::process::exit(1);
     }
@@ -185,6 +191,20 @@ fn main() {
         session_id,
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
     };
+    if forget.is_some() {
+        // The same, reported as an error result; the process then waits for more input.
+        if fake.wait_for("user").is_some() {
+            let id = &fake.session_id;
+            println!(
+                "{}",
+                serde_json::json!({"type": "result", "subtype": "error_during_execution",
+                    "is_error": true, "session_id": id,
+                    "errors": [format!("No conversation found with session ID: {id}")]})
+            );
+        }
+        while fake.wait_for("user").is_some() {}
+        return;
+    }
     while let Some(msg) = fake.wait_for("user") {
         let text = msg["message"]["content"].as_str().unwrap_or_default();
         apply_fs_ops(text);

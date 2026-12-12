@@ -50,7 +50,8 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Reply>>>>;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
-/// Retry interval after the server refused this app (protocol version or token).
+/// Retry interval after the server refused this app's protocol version. A rejected token
+/// keeps the normal backoff, so a re-pair takes effect soon.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a handshake with the local server may take before it counts as not running.
 const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
@@ -98,7 +99,7 @@ pub async fn run(
         {
             return;
         }
-        // A refused version or token fails the same way until someone updates or re-pairs.
+        // A refused version fails the same way until someone updates.
         smol::Timer::after(if refused { REFUSED_BACKOFF } else { backoff }).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }

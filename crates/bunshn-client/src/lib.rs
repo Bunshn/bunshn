@@ -229,8 +229,8 @@ impl ClientTx {
         self.closed().map(|(_, why)| why)
     }
 
-    /// The server's close reason, and whether it refused this client for good (token or
-    /// protocol version), so retrying the same way cannot help.
+    /// The server's close reason, and whether it refused this client's protocol version, so
+    /// retrying the same way cannot help. A bad token is not: a re-pair fixes it at any time.
     fn closed(&self) -> Option<(bool, String)> {
         let Keep::Quic(conn, _) = &self.keep else {
             return None;
@@ -241,7 +241,7 @@ impl ClientTx {
                 Some(
                     match u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX) {
                         close::UNAUTHORIZED => {
-                            (true, "the server rejected the pairing token".to_owned())
+                            (false, "the server rejected the pairing token".to_owned())
                         }
                         // Servers before protocol 3 give no version in the reason.
                         close::VERSION_MISMATCH if reason.starts_with("Server speaks") => {
@@ -263,7 +263,7 @@ impl ClientTx {
     }
 }
 
-/// The server refused this client for good: another protocol version, or a bad token.
+/// The server refused this client for good: another protocol version.
 /// Reconnecting the same way fails the same way, so callers should back off.
 #[derive(Debug)]
 pub struct Refused(pub String);

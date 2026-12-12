@@ -82,8 +82,8 @@ struct Run {
     waiting: Option<(ApprovalId, Vec<Question>)>,
     usage: Option<Usage>,
     error: Option<String>,
-    /// A Codex turn that ignored its interrupt and was given up; its late events are dropped.
-    abandoned: Option<String>,
+    /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
+    abandoned: HashSet<String>,
 }
 
 struct Inner {
@@ -319,7 +319,7 @@ impl CodexAdapter {
                 let late = self.run(&thread_id, |r| {
                     if r.turn.as_ref() != Some(&turn_id) {
                         // Given up before Codex named it: drop what it still sends.
-                        r.abandoned = id.clone();
+                        r.abandoned.extend(id.clone());
                         return false;
                     }
                     r.codex_turn = id.clone();
@@ -477,7 +477,7 @@ impl CodexAdapter {
         turn.is_some_and(|t| {
             lock(&self.0.runs)
                 .get(thread_id)
-                .is_some_and(|r| r.abandoned.as_deref() == Some(t))
+                .is_some_and(|r| r.abandoned.contains(t))
         })
     }
 
@@ -488,18 +488,23 @@ impl CodexAdapter {
             if r.turn.as_ref() != Some(turn_id) || !r.interrupting {
                 return None;
             }
-            r.abandoned = r.codex_turn.clone();
+            r.abandoned.extend(r.codex_turn.clone());
             Some((
                 r.generation,
                 r.pending.values().cloned().collect::<Vec<_>>(),
+                r.codex_thread.clone().zip(r.codex_turn.clone()),
             ))
         });
-        let Some((generation, pending)) = found else {
+        let Some((generation, pending, known)) = found else {
             return;
         };
         if let Some(p) = self.0.proc.lock().await.clone()
             && p.generation == generation
         {
+            // Best effort: ask once more, so Codex stops working on a turn nobody watches.
+            if let Some((thread, turn)) = known {
+                self.send_interrupt(&p, &thread, &turn);
+            }
             for id in pending {
                 p.rpc.respond(&id, json!({"decision": "decline"}));
             }
