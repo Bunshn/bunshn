@@ -1,7 +1,7 @@
-//! Mermaid and PlantUML fences in chat messages, drawn as images.
+//! Mermaid fences in chat messages, drawn as images.
 //!
 //! A finished message is split into markdown and diagram segments. Each diagram renders to SVG on
-//! the background executor (`mermaid-rs-renderer`, `plantuml-core`; pure Rust, no browser) and is
+//! the background executor (`mermaid-rs-renderer`; pure Rust, no browser) and is
 //! shown through GPUI's SVG image path. Results are cached by source and theme.
 
 use std::collections::HashMap;
@@ -22,7 +22,6 @@ use crate::theme::{self, Palette};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Mermaid,
-    PlantUml,
     Svg,
     /// Drawn by a hidden webview (`html.rs`).
     Html,
@@ -33,7 +32,6 @@ impl Kind {
         let lang = info.split_whitespace().next()?.to_ascii_lowercase();
         match lang.as_str() {
             "mermaid" | "mmd" => Some(Kind::Mermaid),
-            "plantuml" | "puml" | "uml" => Some(Kind::PlantUml),
             "svg" => Some(Kind::Svg),
             "html" | "htm" => Some(Kind::Html),
             _ => None,
@@ -43,7 +41,6 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Kind::Mermaid => "Mermaid",
-            Kind::PlantUml => "PlantUML",
             Kind::Svg => "SVG",
             Kind::Html => "HTML",
         }
@@ -302,30 +299,6 @@ impl Colours {
         t.pie_legend_text_size = theme::text::LG;
         t
     }
-
-    /// A PlantUML `<style>` block; the diagram's own styles come after it and win.
-    fn plantuml(&self) -> String {
-        let Colours {
-            fg,
-            muted_fg,
-            node,
-            border,
-            soft,
-            primary,
-            ..
-        } = self;
-        format!(
-            "<style>\nroot {{\n BackgroundColor transparent\n FontColor {fg}\n LineColor {muted_fg}\n FontName {sans}\n FontSize {size}\n}}\n\
-             element {{\n BackgroundColor {node}\n LineColor {border}\n}}\n\
-             note {{\n BackgroundColor {soft}\n LineColor {border}\n}}\n\
-             arrow {{\n LineColor {muted_fg}\n}}\n\
-             title {{\n FontColor {fg}\n}}\n\
-             activity {{\n diamond {{\n  BackgroundColor {soft}\n }}\n}}\n\
-             circle {{\n BackgroundColor {primary}\n}}\n</style>\n",
-            sans = self.font,
-            size = theme::text::LG,
-        )
-    }
 }
 
 /// Renders the source to SVG in the app's colours.
@@ -337,19 +310,6 @@ fn to_svg(kind: Kind, src: &str, colours: &Colours) -> Result<String, String> {
                 ..Default::default()
             };
             mermaid_rs_renderer::render_with_options(src, opts).map_err(|e| e.to_string())
-        }
-        Kind::PlantUml => {
-            let style = colours.plantuml();
-            let src = match src.trim_start().strip_prefix("@start") {
-                // Keep the `@startxxx` line, then the theme.
-                Some(_) => {
-                    let src = src.trim_start();
-                    let (first, rest) = src.split_once('\n').unwrap_or((src, ""));
-                    format!("{first}\n{style}{rest}")
-                }
-                None => format!("@startuml\n{style}{src}\n@enduml\n"),
-            };
-            plantuml_core::render(&src).map_err(|e| format!("{e:?}"))
         }
         Kind::Svg => Ok(src.to_owned()),
         Kind::Html => Err("HTML is drawn by the webview".into()),
@@ -423,7 +383,7 @@ fn render(kind: Kind, src: &str, colours: &Colours, svgs: &SvgRenderer) -> State
 }
 
 impl BunshnApp {
-    /// Markdown with Mermaid and PlantUML fences drawn as diagrams.
+    /// Markdown with Mermaid fences drawn as diagrams.
     pub(crate) fn rich_text(
         &self,
         id: String,
@@ -990,12 +950,8 @@ mod tests {
                     lang: "mermaid",
                     src: "flowchart LR\n  A-->B\n",
                 },
-                Segment::Text("\nAfter\n```rust\nlet x = 1;\n```\n"),
-                Segment::Diagram {
-                    kind: Kind::PlantUml,
-                    lang: "puml",
-                    src: "A -> B\n",
-                },
+                // PlantUML is not drawn (licences: see Cargo.toml), so it stays code.
+                Segment::Text("\nAfter\n```rust\nlet x = 1;\n```\n~~~puml\nA -> B\n~~~\n"),
             ]
         );
     }
@@ -1009,17 +965,17 @@ mod tests {
     }
 
     #[test]
-    fn renders_both_kinds() {
-        for (kind, src) in [
-            (Kind::Mermaid, "sequenceDiagram\n  A->>B: hi\n"),
-            (Kind::PlantUml, "class Car\nCar *-- Wheel\n"),
-        ] {
-            let svg = svg(kind, src, &test_colours()).unwrap();
-            assert!(svg.contains("<svg"), "{kind:?}");
-            let (w, h) = view_box(&svg).unwrap();
-            assert!(w > 0. && h > 0., "{kind:?}");
-        }
-        assert!(svg(Kind::Mermaid, "not a diagram", &test_colours()).is_err());
+    fn renders_mermaid() {
+        let svg = svg(
+            Kind::Mermaid,
+            "sequenceDiagram\n  A->>B: hi\n",
+            &test_colours(),
+        )
+        .unwrap();
+        assert!(svg.contains("<svg"));
+        let (w, h) = view_box(&svg).unwrap();
+        assert!(w > 0. && h > 0.);
+        assert!(super::svg(Kind::Mermaid, "not a diagram", &test_colours()).is_err());
     }
 
     #[test]

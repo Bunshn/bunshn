@@ -585,7 +585,7 @@ fn with_port(addr: &str) -> String {
 
 /// Concrete `Host` names in `~/.ssh/config` (no patterns).
 fn ssh_config_hosts() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = std::env::home_dir() else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(home.join(".ssh").join("config")) else {

@@ -41,9 +41,8 @@ Notes cover changes since the last tag: `git log --oneline vPREV..vX.Y.Z`. Start
 ## Licence notices
 
 Every archive ships a `licences/` folder. Gather it with
-`pwsh -File scripts/release-notices.ps1 -Out bunshn-X.Y.Z-<os>-<arch>`; it needs
-[cargo-license](https://github.com/onur/cargo-license) (`cargo install cargo-license`), a
-release-time tool, not a dependency.
+`pwsh -File scripts/release-notices.ps1 -Out bunshn-X.Y.Z-<os>-<arch>` (plain `cargo tree`, no
+extra tools).
 
 | File in `licences/` | Covers | Source |
 |---|---|---|
@@ -51,13 +50,19 @@ release-time tool, not a dependency.
 | `fonts-Inter-OFL.txt`, `fonts-JetBrainsMono-OFL.txt` | bundled fonts (OFL-1.1) | `bunshn-brand` crate, found with `cargo metadata` |
 | `harness-icons-NOTICE.txt` | harness marks (Lobe Icons, MIT, with its licence text) | `crates/bunshn-desktop/assets/harness/NOTICE.txt` |
 | `gpui-pre-windows-LICENSE-APACHE.txt` | patched GPUI Windows backend (Apache-2.0) | `vendor/gpui-pre-windows/` |
-| `THIRD-PARTY-LICENCES.txt` | every Rust dependency, grouped by licence | `cargo license --avoid-dev-deps --avoid-build-deps` |
+| `icons-Lucide-LICENSE.txt` | the Lucide icons gpui-kit embeds (ISC) | `gpui-kit-assets` crate |
+| `dictation-model-NOTICE.txt` | credit for the Parakeet model (CC BY 4.0), downloaded on first use | written by the script |
+| `THIRD-PARTY-LICENCES.txt` | every Rust crate linked into the Windows binaries | `cargo tree -e normal,no-proc-macro --target x86_64-pc-windows-msvc` |
 
-Read the third-party list before publishing: any licence that is not permissive (for example
-GPL, or a weak copyleft such as MPL-2.0 or EPL-2.0) needs a decision first (see the licence rule
-in `CLAUDE.md`).
+The script fails if a linked crate has no permissive licence choice (the licence rule in
+`CLAUDE.md`). Build-time crates (proc-macros, build scripts) are not shipped and not checked:
+`option-ext` (MPL-2.0) reaches the build only that way, through `rust-embed-impl`. Data a crate
+embeds is not checked (the 2026-12 audit found a GPL-3+ theme inside plantuml-core, since
+removed), so read a new dependency's bundled assets by hand. Before a
+Linux or macOS release, run it with `-Target <triple>`: there `zed-font-kit` (GPUI fonts) and
+`wry` link `dirs`, which pulls `option-ext` (MPL-2.0).
 
-The cargo-license summary is a review aid only: it names each crate's licence, not its copyright
+The summary is a review aid only: it names each crate's licence, not its copyright
 lines or licence text. MIT, Apache-2.0 and BSD require those texts to ship with a binary, so a
 compliant archive also needs a full-text file from
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo about generate`, with an

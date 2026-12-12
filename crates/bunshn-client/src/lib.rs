@@ -26,7 +26,20 @@ pub use bunshn_protocol;
 
 /// Platform data dir shared by the server and the local client (`%APPDATA%\bunshn` on Windows).
 pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("bunshn"))
+    let home = std::env::home_dir;
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home().map(|h| h.join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".local/share")))
+    };
+    base.map(|d| d.join("bunshn"))
 }
 
 /// Read `pairing.json` from `dir`.

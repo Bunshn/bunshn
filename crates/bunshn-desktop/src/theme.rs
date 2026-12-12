@@ -126,7 +126,7 @@ pub fn sans() -> SharedString {
         .unwrap_or_else(|| SANS.into())
 }
 
-/// The font Mermaid and PlantUML diagrams are drawn in.
+/// The font Mermaid diagrams are drawn in.
 pub fn diagram_font() -> SharedString {
     if DIAGRAM_CODE.load(Ordering::Relaxed) {
         mono()

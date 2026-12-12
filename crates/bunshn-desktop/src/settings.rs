@@ -45,7 +45,7 @@ impl LineHeight {
     }
 }
 
-/// Font of Mermaid and PlantUML diagrams in chat.
+/// Font of Mermaid diagrams in chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiagramFont {

@@ -21,7 +21,7 @@ interface, so it starts fast and stays light on memory and CPU.
   map and symbol search, all also available to agents.
 - **Tools beside the chat:** context, activity, diff, files, code, automations and preview tabs,
   plus a terminal per thread.
-- **Rich chat:** Markdown, Mermaid and PlantUML diagrams, SVG and HTML previews, images.
+- **Rich chat:** Markdown, Mermaid diagrams, SVG and HTML previews, images.
 - **Overview:** see every agent's activity, cost and waits on one timeline.
 - **Remote machines:** pair another machine over QUIC, or reach it over SSH.
 - **Dictation:** local speech to text, optionally tidied into a prompt.

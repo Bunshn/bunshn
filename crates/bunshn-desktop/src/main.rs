@@ -200,7 +200,7 @@ struct BunshnApp {
     shell_key: String,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
-    /// Mermaid and PlantUML diagrams rendered for the timeline.
+    /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
     /// A diagram maximised over the window.
     viewer: Option<diagram::Viewer>,

@@ -887,7 +887,6 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "bunshn-protocol",
- "dirs 7.0.0",
  "futures-lite",
  "quinn",
  "rustls",
@@ -908,7 +907,6 @@ dependencies = [
  "bunshn-dictate",
  "bunshn-protocol",
  "chrono",
- "dirs 7.0.0",
  "embed-resource",
  "futures-lite",
  "gpui-kit",
@@ -918,7 +916,6 @@ dependencies = [
  "markdown",
  "mermaid-rs-renderer",
  "percent-encoding",
- "plantuml-core",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -1248,15 +1245,6 @@ checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
  "getrandom 0.4.3",
  "tiny-keccak",
-]
-
-[[package]]
-name = "constant_time_eq"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
-dependencies = [
- "rustversion",
 ]
 
 [[package]]
@@ -2007,17 +1995,6 @@ name = "fancy-regex"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f"
-dependencies = [
- "bit-set 0.8.0",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "fancy-regex"
-version = "0.20.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -3449,68 +3426,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "graphviz-pure"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "274df123879e44fe3024a77ef9de6f847a32896aa26b066ac01be8c9bf35c3e8"
-dependencies = [
- "graphviz-pure-core",
- "graphviz-pure-geom",
- "graphviz-pure-layout",
- "graphviz-pure-parser",
- "graphviz-pure-render",
-]
-
-[[package]]
-name = "graphviz-pure-core"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a5b0fee6128fbeb44cace660cc8bc6ce9465575f8ade4cd60cb750faca4dc6b"
-dependencies = [
- "libm",
-]
-
-[[package]]
-name = "graphviz-pure-geom"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ec43008f763599f3d931e675f48f952ba19e2a3e1e2d2218c66addb43d7d32"
-dependencies = [
- "graphviz-pure-core",
-]
-
-[[package]]
-name = "graphviz-pure-layout"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e2b4450df7ebb1496a79b127b5bbd38adddf2f82ce9c6b23ea0dd2219bfcf37"
-dependencies = [
- "graphviz-pure-core",
- "graphviz-pure-geom",
-]
-
-[[package]]
-name = "graphviz-pure-parser"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b36da71ff585925d5599edecdad6316a00470c6eeb047245665105e8ac67"
-dependencies = [
- "graphviz-pure-core",
-]
-
-[[package]]
-name = "graphviz-pure-render"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10204fb1afb0177d8f35836bb77daf3a15c39717781177738397de997d059f1a"
-dependencies = [
- "graphviz-pure-core",
- "graphviz-pure-geom",
- "graphviz-pure-layout",
- "graphviz-pure-parser",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4631,16 +4546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "md-5"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
-dependencies = [
- "cfg-if",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4859,18 +4764,6 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases 0.1.1",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases 0.2.2",
  "libc",
 ]
 
@@ -5542,7 +5435,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
- "md-5 0.10.6",
+ "md-5",
  "num",
  "num-bigint-dig",
  "pbkdf2",
@@ -5857,20 +5750,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plantuml-core"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf8d57b7b703686d8f91cac37d67985d4c465ef4fb2c2534110fc74442de655"
-dependencies = [
- "fancy-regex 0.20.2",
- "graphviz-pure",
- "log",
- "md-5 0.11.0",
- "regex",
- "zip",
-]
-
-[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5940,7 +5819,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
- "nix 0.28.0",
+ "nix",
  "serial2",
  "shared_library",
  "shell-words",
@@ -7470,7 +7349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "656b45c05d95a5704399aeef6bd0ddec7b2b3531b7c9e900abbf7c4d2190c925"
 dependencies = [
  "bincode",
- "fancy-regex 0.16.2",
+ "fancy-regex",
  "flate2",
  "fnv",
  "once_cell",
@@ -8103,12 +7982,6 @@ dependencies = [
  "serde_derive",
  "syntect",
 ]
-
-[[package]]
-name = "typed-path"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typenum"
@@ -10039,26 +9912,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zip"
-version = "9.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
-dependencies = [
- "constant_time_eq",
- "crc32fast",
- "flate2",
- "getrandom 0.4.3",
- "indexmap",
- "libc",
- "memchr",
- "nix 0.32.0",
- "typed-path",
- "windows-sys 0.61.2",
- "zeroize",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10069,18 +9922,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zruntime"

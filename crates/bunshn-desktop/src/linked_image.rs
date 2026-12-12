@@ -850,7 +850,11 @@ pub(crate) fn image_actions(image: &Arc<LinkedImage>, cx: &Context<BunshnApp>) -
             .ghost()
             .tooltip("Download image")
             .on_click(cx.listener(move |app, _, window, cx| {
-                let dir = dirs::download_dir().unwrap_or_else(|| app.data_dir.clone());
+                // Only the save dialog's starting folder.
+                let dir = std::env::home_dir()
+                    .map(|h| h.join("Downloads"))
+                    .filter(|d| d.is_dir())
+                    .unwrap_or_else(|| app.data_dir.clone());
                 save_image(save.clone(), &dir, window, cx);
             })),
     ]

@@ -1642,7 +1642,7 @@ impl BunshnApp {
                     row(
                         pal,
                         "Diagram font",
-                        Some("Mermaid and PlantUML diagrams in chat"),
+                        Some("Mermaid diagrams in chat"),
                         diagram_font,
                     ),
                     row(

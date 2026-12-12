@@ -44,7 +44,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 - Tokio is for the server only. The desktop uses quinn's `runtime-smol` (quinn still pulls `tokio` with only `sync`).
 - Kill a harness with its whole process tree (`job::contain`): npm harnesses run behind `cmd.exe` on Windows.
 - `anyhow` in binaries; `thiserror` if a library needs an error type.
-- Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, OFL for fonts); no GPL, no proprietary parts. Bunshn is `MIT OR Apache-2.0`.
+- Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, ISC, OFL for fonts) for everything linked or bundled, including assets a crate embeds; no GPL, MPL, EPL or other copyleft, no proprietary parts. Build-only crates (proc-macros, build scripts) are exempt. `scripts/release-notices.ps1` checks linked crates. Bunshn is `MIT OR Apache-2.0`.
 - Never commit personal paths, usernames or hostnames.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
 - Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. A worktree outside the main checkout needs the main `target/`, through a machine-local `.cargo/config.toml` in a parent folder or `CARGO_TARGET_DIR`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.

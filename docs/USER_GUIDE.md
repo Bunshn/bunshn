@@ -198,7 +198,7 @@ denies.
 - A failed or interrupted turn offers **Retry** and **Edit and resend**.
 - Hover a user message for **Edit from here** (rewind, then put the prompt back in the
   composer) and **Fork from here**.
-- **Diagrams:** ```` ```mermaid ```` and ```` ```plantuml ```` blocks render as images; so do
+- **Diagrams:** ```` ```mermaid ```` blocks render as images; so do
   ```` ```svg ```` blocks. Click one (or Maximise) to zoom: Ctrl+wheel, drag to pan, Esc to close.
 - **HTML** blocks (Windows only) render as a snapshot. "Interactive" opens the page in the
   Preview tab with scripts on and network off.

@@ -41,6 +41,10 @@ All notable changes to Bunshn are listed here. The format follows
 
 ### Changed
 
+- **PlantUML diagrams removed.** ```` ```plantuml ```` blocks show as code. The renderer embedded
+  a GPL-3+ theme and needed an EPL-2.0 layout engine, which Bunshn's permissive-only licence rule
+  does not allow. Mermaid diagrams are unchanged.
+
 - **Protocol version 3.** Desktop and server must both be this release or later: a 0.3.0
   desktop cannot talk to a newer server, nor a newer desktop to a 0.3.0 server. Update both
   sides together, including servers on remote machines. A mismatch now says "Server speaks
