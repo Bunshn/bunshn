@@ -587,7 +587,7 @@ impl BunshnApp {
                     v.exited = Some(code);
                 }
             }
-            EphemeralEvent::TextDelta { .. } => return,
+            EphemeralEvent::TextDelta { .. } | EphemeralEvent::ReasoningDelta { .. } => return,
         }
         cx.notify();
     }

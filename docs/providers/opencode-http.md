@@ -54,5 +54,6 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage`; context = the last step's input + output |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
 | `session.execution.succeeded` / `interrupted {reason}` / `failed` | `TurnCompleted` (a rejected permission ends `interrupted` and counts as ok) |
-| `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |
+| `session.reasoning.delta {assistantMessageID, delta}` | `ReasoningDelta` (fields assumed like `session.text.delta`, not verified live) |
+| other `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |
 | todos | none: opencode 2.0.6 has no todo tool or todo event (checked against a real `opencode serve`), so there is no plan |

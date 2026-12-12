@@ -136,10 +136,22 @@ pub struct Live {
     pub text: String,
 }
 
+/// One stretch of live reasoning, drawn as a collapsible row before item `at`.
+/// Reasoning is not stored, so these are gone after a reload.
+pub struct Thinking {
+    pub at: usize,
+    pub text: String,
+    pub started: i64,
+    /// Set when text, a tool or the turn end follows it.
+    pub ended: Option<i64>,
+    pub open: bool,
+}
+
 #[derive(Default)]
 pub struct TimelineState {
     pub items: Vec<Item>,
     pub live: Option<Live>,
+    pub thinking: Vec<Thinking>,
     /// Set when the last turn failed; cleared when the next one starts.
     pub turn_error: Option<String>,
     /// The agent's latest plan.
@@ -247,6 +259,9 @@ impl TimelineState {
         } else {
             self.plan_at.map(|i| i + n)
         };
+        for t in &mut self.thinking {
+            t.at += n;
+        }
         earlier.items.append(&mut self.items);
         self.items = earlier.items;
         self.more = more;
@@ -273,7 +288,29 @@ impl TimelineState {
         })
     }
 
+    pub fn reasoning(&mut self, text: &str) {
+        match self.thinking.last_mut() {
+            Some(t) if t.ended.is_none() => t.text.push_str(text),
+            _ => self.thinking.push(Thinking {
+                at: self.items.len(),
+                text: text.to_owned(),
+                started: now_ms(),
+                ended: None,
+                open: false,
+            }),
+        }
+    }
+
+    fn end_thinking(&mut self) {
+        if let Some(t) = self.thinking.last_mut()
+            && t.ended.is_none()
+        {
+            t.ended = Some(now_ms());
+        }
+    }
+
     pub fn delta(&mut self, message_id: &str, text: &str) {
+        self.end_thinking();
         match &mut self.live {
             Some(l) if l.message_id == message_id => l.text.push_str(text),
             _ => {
@@ -287,6 +324,15 @@ impl TimelineState {
 
     /// Apply a live event for this thread. Returns the token usage of a completed turn.
     pub fn apply(&mut self, ev: Event) {
+        if matches!(
+            ev,
+            Event::MessageAppended { .. }
+                | Event::ToolCallStarted { .. }
+                | Event::ApprovalRequested { .. }
+                | Event::TurnCompleted { .. }
+        ) {
+            self.end_thinking();
+        }
         match ev {
             Event::MessageAppended {
                 role,
@@ -381,6 +427,9 @@ impl TimelineState {
             }
             Event::TurnCompleted { ok, error, .. } => {
                 self.live = None;
+                for t in &mut self.thinking {
+                    t.open = false;
+                }
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
             Event::PlanUpdated { entries, .. } => {
@@ -523,7 +572,17 @@ impl BunshnApp {
             );
         }
         let mut ix = 0;
+        let thinking_at = |ix: usize| self.tl.thinking.iter().any(|t| t.at == ix);
         while ix < items.len() {
+            for (i, t) in self
+                .tl
+                .thinking
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.at == ix)
+            {
+                children.push(self.render_thinking(i, t, cx));
+            }
             if let Some(p) = plan
                 && !plan_done
                 && self.tl.plan_at == Some(ix)
@@ -534,7 +593,7 @@ impl BunshnApp {
             if matches!(items[ix], Item::Tool(_)) {
                 let start = ix;
                 while matches!(items.get(ix), Some(Item::Tool(_)))
-                    && (ix == start || self.tl.plan_at != Some(ix))
+                    && (ix == start || (self.tl.plan_at != Some(ix) && !thinking_at(ix)))
                 {
                     ix += 1;
                 }
@@ -630,6 +689,11 @@ impl BunshnApp {
                 Item::Tool(_) => unreachable!(),
             });
             ix += 1;
+        }
+        for (i, t) in self.tl.thinking.iter().enumerate() {
+            if t.at >= items.len() {
+                children.push(self.render_thinking(i, t, cx));
+            }
         }
         if let Some(live) = &self.tl.live {
             // Image markup is prepared after completion, once the full message is available.
@@ -920,6 +984,37 @@ mod tests {
         });
         assert!(st.live.is_none());
         assert_eq!(st.items.len(), 1);
+    }
+
+    #[core::prelude::v1::test]
+    fn reasoning_stretches_end_at_text_and_close_with_the_turn() {
+        let mut st = TimelineState::default();
+        st.reasoning("a");
+        st.reasoning("b");
+        st.thinking[0].open = true;
+        st.delta("m1", "hi");
+        st.apply(Event::MessageAppended {
+            thread_id: ThreadId("t".into()),
+            role: Role::Assistant,
+            text: "hi".into(),
+            message_id: Some("m1".into()),
+        });
+        st.reasoning("c");
+        let rows: Vec<_> = st
+            .thinking
+            .iter()
+            .map(|t| (t.at, t.text.as_str()))
+            .collect();
+        assert_eq!(rows, [(0, "ab"), (1, "c")]);
+        assert!(st.thinking[0].ended.is_some() && st.thinking[1].ended.is_none());
+        st.apply(Event::TurnCompleted {
+            thread_id: ThreadId("t".into()),
+            turn_id: bunshn_protocol::TurnId("u".into()),
+            ok: true,
+            error: None,
+            usage: None,
+        });
+        assert!(st.thinking.iter().all(|t| t.ended.is_some() && !t.open));
     }
 
     #[core::prelude::v1::test]

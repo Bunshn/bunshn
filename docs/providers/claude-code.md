@@ -6,7 +6,7 @@ Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/
 
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose \
-  --include-partial-messages --permission-prompt-tool stdio \
+  --include-partial-messages --thinking-display summarized --permission-prompt-tool stdio \
   --permission-mode <default|acceptEdits|plan|bypassPermissions> [--model <alias>] \
   [--effort <level>] [--agent <name>] \
   (--session-id <uuid> | --resume <session_id>)
@@ -28,7 +28,7 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 | `type` | Notes |
 |---|---|
 | `system` | `subtype`: `init` (has `session_id`, `model`, `permissionMode`, `tools`), `status`, `hook_started`/`hook_response`, `thinking_tokens`. Ignore all but `init`. |
-| `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). |
+| `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). Thinking streams as `thinking_delta` with `delta.thinking`: empty under the default display (`thinking_display:"updates"`, as in these transcripts), a prose summary with `--thinking-display summarized` (checked by hand on 2.1.345, haiku), which Bunshn passes. Bunshn sends `ReasoningDelta`: an empty one on each `thinking` `content_block_start` (so the row shows even when no text comes), then the text. |
 | `assistant` | One line per content block, not per message: `message.id`, `message.content[]` with `{type:"text",text}`, `{type:"tool_use",id,name,input}` or `{type:"thinking"}`. Text lines arrive after the deltas of that block. |
 | `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
 | `control_request` | Permission prompt, see below. |

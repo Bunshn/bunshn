@@ -377,6 +377,10 @@ struct Rig {
     /// Events seen so far, in order (live and replayed).
     events: Vec<(u64, Event)>,
     deltas: Vec<(String, String)>,
+    /// Reasoning text streamed since the last prompt.
+    thinking: String,
+    /// Reasoning events since the last prompt (Claude sends an empty one per thinking block).
+    reasoning_events: usize,
 }
 
 impl Rig {
@@ -397,6 +401,8 @@ impl Rig {
             pairing: pairing.clone(),
             events: Vec::new(),
             deltas: Vec::new(),
+            thinking: String::new(),
+            reasoning_events: 0,
         };
         let Response::Project(p) = rig
             .call(Request::AddProject {
@@ -425,6 +431,8 @@ impl Rig {
             pairing: pairing.clone(),
             events: Vec::new(),
             deltas: Vec::new(),
+            thinking: String::new(),
+            reasoning_events: 0,
         }
     }
 
@@ -460,6 +468,10 @@ impl Rig {
             ServerMsg::Ephemeral(EphemeralEvent::TextDelta {
                 message_id, text, ..
             }) => self.deltas.push((message_id, text)),
+            ServerMsg::Ephemeral(EphemeralEvent::ReasoningDelta { text, .. }) => {
+                self.reasoning_events += 1;
+                self.thinking.push_str(&text)
+            }
             ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
         }
     }
@@ -490,6 +502,8 @@ impl Rig {
     async fn prompt(&mut self, text: &str) {
         self.events.clear();
         self.deltas.clear();
+        self.thinking.clear();
+        self.reasoning_events = 0;
         let r = self
             .call(Request::SendPrompt {
                 thread_id: self.thread.clone(),
@@ -779,6 +793,9 @@ async fn approval_round_trips() {
         .await;
     let done = rig.wait_idle_after_turn().await;
     assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
+    // The recorded thinking block (display "updates", no text) still opens a reasoning row.
+    assert_eq!((rig.reasoning_events, rig.thinking.as_str()), (1, ""));
+    assert!(rig.fake_log().contains("--thinking-display summarized"));
     assert!(rig.events.iter().any(|(_, e)| matches!(
         e,
         Event::ApprovalResolved {
@@ -1467,6 +1484,13 @@ async fn opencode_streamed_and_tool_turns() {
     rig.prompt("[tool]").await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
+    // `agent_thought_chunk`s stream as reasoning.
+    assert!(
+        rig.thinking
+            .starts_with("The user asks to use a todo tool. I don't have a todo tool"),
+        "{}",
+        rig.thinking
+    );
     let started: Vec<_> = rig
         .events
         .iter()

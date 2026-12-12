@@ -51,7 +51,8 @@ Same ACP updates as OpenCode, with these differences:
 | `rawInput` | full on the first `tool_call` (`command`, `file_path`/`old_string`/`new_string`, `content`) |
 | cancel | `session/cancel` → `stopReason:"cancelled"`; the running tool stays `in_progress` (Bunshn closes it as failed) |
 | usage | not in `result.usage` but `result._meta.usage {inputTokens (includes cache reads), outputTokens, cachedReadTokens, cacheCreationTokens, costUsdTicks}`; 1 USD = 1e10 ticks |
-| extra | `agent_thought_chunk`, `current_mode_update`, `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
+| `agent_thought_chunk` | `ReasoningDelta` |
+| extra | `current_mode_update`, `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
 
 ## Not exposed
 

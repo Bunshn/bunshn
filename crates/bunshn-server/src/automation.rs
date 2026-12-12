@@ -509,7 +509,10 @@ pub async fn run(core: Arc<Core>) {
                 }
             }
             ev = eph.recv() => match ev {
-                Ok(EphemeralEvent::TextDelta { thread_id, .. }) => {
+                Ok(
+                    EphemeralEvent::TextDelta { thread_id, .. }
+                    | EphemeralEvent::ReasoningDelta { thread_id, .. },
+                ) => {
                     stalls.touch(&thread_id, 0, tokio::time::Instant::now());
                 }
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
