@@ -477,11 +477,12 @@ impl Core {
         if let Some((c, _)) = self.commands.cached(provider, &dir) {
             return Ok(c);
         }
-        let c = commands::probe(provider, &bin, &dir, &self.codex)
-            .await
-            .map_err(internal_err)?;
-        self.commands.store(provider, &dir, c.clone());
-        Ok(c)
+        let res = commands::probe(provider, &bin, &dir, &self.codex).await;
+        // A failure is cached as empty too, so waiters and repeat asks don't probe again
+        // until the background refresh retries it.
+        self.commands
+            .store(provider, &dir, res.as_ref().cloned().unwrap_or_default());
+        res.map_err(internal_err)
     }
 
     /// The executable the server runs for `provider`.

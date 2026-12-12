@@ -955,6 +955,30 @@ async fn claude_models_and_agents_are_listed_and_picked() {
     server.shutdown().await;
 }
 
+/// A failed Claude probe is cached as empty, so the next list does not start another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_failed_probe_is_cached() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_with(&data, Some(data.join("no-such-claude"))).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    let first = rig
+        .try_call(Request::ListModels {
+            thread_id: thread_id.clone(),
+        })
+        .await;
+    assert!(first.is_err(), "{first:?}");
+    let r = rig.call(Request::ListAgents { thread_id }).await;
+    assert_eq!(
+        r,
+        Response::Agents {
+            agents: Vec::new(),
+            current: None
+        }
+    );
+    server.shutdown().await;
+}
+
 /// A prompt left in the persisted queue of an idle thread (its turn end missed, or the server
 /// stopped) is sent by the resync the automation runner does at start and after a lag.
 #[tokio::test(flavor = "multi_thread")]
