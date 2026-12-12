@@ -396,6 +396,14 @@ impl Core {
                 self.terminals.close(&thread_id);
                 Ok(Response::Ok)
             }
+            Request::DeleteThread { thread_id } => {
+                let doomed = lock(&self.store).doom_thread(&thread_id)?;
+                self.delete(doomed).await
+            }
+            Request::RemoveProject { project_id } => {
+                let doomed = lock(&self.store).doom_project(&project_id)?;
+                self.delete(doomed).await
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await
@@ -466,6 +474,55 @@ impl Core {
             .ok_or_else(|| internal(format!("no executable for {provider:?}")))
     }
 
+    /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
+    /// branches), then their rows and checkpoints. The project folder itself is never touched.
+    async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
+        for id in &doomed.ids {
+            self.terminals.close(id);
+            self.claude.end_session(id).await;
+            self.opencode.end_session(id).await;
+            self.codex.end_session(id).await;
+            self.grok.end_session(id).await;
+        }
+        for (_, path, _) in &doomed.worktrees {
+            self.lsp.close_root(std::path::Path::new(path)).await;
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let (cp, data_dir) = {
+                let s = lock(&store);
+                (s.checkpoints(), s.data_dir().to_path_buf())
+            };
+            if let Err(e) = remove_worktrees(&doomed, &data_dir) {
+                lock(&store).release_doomed(&doomed);
+                return Err(bad(format!("{e:#}")));
+            }
+            lock(&store).delete_rows(&doomed)?;
+            let forgot = match &doomed.project {
+                Some(p) => {
+                    // The worktrees folder is per project folder name, so it may be shared.
+                    if let Some(name) = std::path::Path::new(&p.path).file_name() {
+                        let dir = data_dir
+                            .join("worktrees")
+                            .join(git::slugify(&name.to_string_lossy()));
+                        let _ = std::fs::remove_dir(dir);
+                    }
+                    cp.forget_project(&p.id.0)
+                }
+                None => doomed
+                    .checkpoints
+                    .iter()
+                    .try_for_each(|(p, t)| cp.forget_thread(p, t)),
+            };
+            if let Err(e) = forgot {
+                eprintln!("delete: checkpoints left behind: {e:#}");
+            }
+            Ok(Response::Ok)
+        })
+        .await
+        .map_err(internal)?
+    }
+
     /// Stop the agent processes and shells of archived threads: each agent holds hundreds of MB.
     async fn end_archived_sessions(&self) {
         let threads = lock(&self.store).threads().unwrap_or_default();
@@ -477,6 +534,24 @@ impl Core {
             self.grok.end_session(&t.id).await;
         }
     }
+}
+
+/// Remove doomed worktrees, deleting a branch only when Bunshn made it (`bunshn/…`).
+fn remove_worktrees(doomed: &store::Doomed, data_dir: &std::path::Path) -> Result<()> {
+    for (project, path, branch) in &doomed.worktrees {
+        let (project, path) = (std::path::Path::new(project), std::path::Path::new(path));
+        let ours = branch.starts_with("bunshn/");
+        match git::remove_worktree(project, path, branch, ours, true) {
+            Ok(Some(why)) => eprintln!("delete: branch {branch} kept: {why}"),
+            Ok(None) => {}
+            // A project folder that is gone cannot run git; the worktree lives under the data dir.
+            Err(_) if !project.exists() && path.starts_with(data_dir.join("worktrees")) => {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Server {

@@ -2527,13 +2527,16 @@ impl Rig {
     }
 
     async fn snapshot_thread(&mut self, thread: &ThreadId) -> bunshn_protocol::Thread {
+        self.snapshot_thread_opt(thread).await.unwrap()
+    }
+
+    async fn snapshot_thread_opt(&mut self, thread: &ThreadId) -> Option<bunshn_protocol::Thread> {
         let (_tx, _rx, w) = connect(&self.pairing, None).await.unwrap();
         w.snapshot
             .unwrap()
             .threads
             .into_iter()
             .find(|t| t.id == *thread)
-            .unwrap()
     }
 }
 
@@ -3060,6 +3063,243 @@ async fn worktree_shared_with_a_child_is_not_removed() {
         assert!(err.message.contains("another thread"), "{err:?}");
     }
     assert!(wt.exists());
+    server.shutdown().await;
+}
+
+// ---- Delete thread, remove project ----
+
+/// Rows left in `table` for any of `ids` (`col` is the thread column).
+fn rows_for(data: &Path, table: &str, col: &str, ids: &[&ThreadId]) -> i64 {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    ids.iter()
+        .map(|id| {
+            db.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {col} = ?1"),
+                [&id.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        })
+        .sum()
+}
+
+fn shadow_refs(data: &Path, project: &str, prefix: &str) -> String {
+    let git_dir = data.join("checkpoints").join(format!("{project}.git"));
+    let git_dir = git_dir.to_string_lossy();
+    git_in(
+        data,
+        &[
+            "--git-dir",
+            &git_dir,
+            "for-each-ref",
+            "--format=%(refname)",
+            prefix,
+        ],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_thread_removes_its_subtree_rows_worktree_and_refs() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let pid = rig.project.id.0.clone();
+    let keep = rig.new_thread("Keep").await;
+    turn_in(&mut rig, &keep, &dir.clone(), "[text]").await;
+    let t = rig.new_thread("Doomed").await;
+    let (wt, branch) = rig.worktree(&t, None).await;
+    turn_in(&mut rig, &t, &wt, "[fs write w.txt=1] [text]").await;
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: t.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let gone = [&t, &child.id];
+    assert!(rows_for(&data, "turns", "thread_id", &gone) > 0);
+    assert!(!shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", t.0)).is_empty());
+    let index = data
+        .join("checkpoints")
+        .join(format!("{pid}.git"))
+        .join(format!("bunshn-index-{}", t.0));
+    assert!(index.exists());
+
+    rig.events.clear();
+    let r = rig
+        .call(Request::DeleteThread {
+            thread_id: t.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    // Children first.
+    let deleted: Vec<ThreadId> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::ThreadDeleted { thread_id } => Some(thread_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deleted, [child.id.clone(), t.clone()]);
+    for (table, col) in [
+        ("threads", "id"),
+        ("messages", "thread_id"),
+        ("turns", "thread_id"),
+        ("plans", "thread_id"),
+        ("waits", "thread_id"),
+    ] {
+        assert_eq!(rows_for(&data, table, col, &gone), 0, "{table}");
+    }
+    assert!(rows_for(&data, "messages", "thread_id", &[&keep]) > 0);
+    assert!(rows_for(&data, "turns", "thread_id", &[&keep]) > 0);
+    assert!(!wt.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", &branch]), "");
+    assert_eq!(
+        shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", t.0)),
+        ""
+    );
+    assert!(!shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", keep.0)).is_empty());
+    assert!(!index.exists());
+    assert!(rig.snapshot_thread_opt(&t).await.is_none());
+    assert!(
+        rig.try_call(Request::GetTimeline { thread_id: t })
+            .await
+            .is_err()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_and_remove_are_refused_for_busy_default_and_orchestrator() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let default = rig.project.default_thread_id.clone();
+    let err = rig
+        .try_call(Request::DeleteThread { thread_id: default })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("default thread"), "{err:?}");
+    let Response::Thread(orch) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    assert!(
+        rig.try_call(Request::DeleteThread { thread_id: orch.id })
+            .await
+            .is_err()
+    );
+    assert!(
+        rig.try_call(Request::RemoveProject {
+            project_id: bunshn_protocol::ProjectId(bunshn_protocol::ORCHESTRATOR_PROJECT.into()),
+        })
+        .await
+        .is_err()
+    );
+
+    // A busy child blocks deleting its parent and removing the project.
+    let parent = rig.new_thread("Parent").await;
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = child.id.clone();
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let err = rig
+        .try_call(Request::DeleteThread {
+            thread_id: parent.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("stop the thread"), "{err:?}");
+    let remove = Request::RemoveProject {
+        project_id: rig.project.id.clone(),
+    };
+    assert!(rig.try_call(remove.clone()).await.is_err());
+    rig.call(Request::Interrupt {
+        thread_id: child.id.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    // Nothing was held back by the refusals.
+    assert_eq!(
+        rig.call(Request::DeleteThread { thread_id: parent }).await,
+        Response::Ok
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_project_keeps_the_folder_and_user_branches() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["branch", "mine"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let pid = rig.project.id.clone();
+    let t = rig.new_thread("Work").await;
+    let (wt, branch) = rig.worktree(&t, None).await;
+    turn_in(&mut rig, &t, &wt, "[fs write w.txt=1] [text]").await;
+    let main_turn = rig.new_thread("Main").await;
+    turn_in(
+        &mut rig,
+        &main_turn,
+        &dir.clone(),
+        "[fs write m.txt=1] [text]",
+    )
+    .await;
+    assert!(
+        data.join("checkpoints")
+            .join(format!("{}.git", pid.0))
+            .exists()
+    );
+
+    rig.events.clear();
+    let r = rig
+        .call(Request::RemoveProject {
+            project_id: pid.clone(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.wait_event(|e| matches!(e, Event::ProjectRemoved { project_id } if *project_id == pid))
+        .await;
+    // The user's folder, files and own branches stay; Bunshn's worktree, branch and repo go.
+    assert_eq!(read(&dir, "a.txt"), "one\n");
+    assert_eq!(read(&dir, "m.txt"), "1\n");
+    assert_eq!(git_in(&dir, &["branch", "--list", "mine"]), "mine");
+    assert_eq!(git_in(&dir, &["branch", "--list", &branch]), "");
+    assert!(!wt.exists());
+    assert!(
+        !data
+            .join("checkpoints")
+            .join(format!("{}.git", pid.0))
+            .exists()
+    );
+    assert_eq!(rows_for(&data, "threads", "id", &[&t, &main_turn]), 0);
+    let Response::Projects(ps) = rig.call(Request::ListProjects).await else {
+        panic!("expected projects")
+    };
+    assert!(ps.iter().all(|p| p.id != pid));
+    // The folder can be added again.
+    let r = rig
+        .call(Request::AddProject {
+            path: dir.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert!(matches!(r, Response::Project(p) if p.id != pid));
     server.shutdown().await;
 }
 

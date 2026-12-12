@@ -54,6 +54,8 @@ enum Act {
     Archive(ThreadId, bool),
     Settle(ThreadId, bool),
     ShowArchived,
+    DeleteThread(ThreadId),
+    RemoveProject(ProjectId),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -435,6 +437,22 @@ impl BunshnApp {
                                 Act::Archive(t.id.clone(), true),
                             );
                         }
+                        if t.status == bunshn_protocol::ThreadStatus::Idle {
+                            cmd(
+                                "Delete thread…",
+                                "trash-2",
+                                Right::None,
+                                Act::DeleteThread(t.id.clone()),
+                            );
+                        }
+                    }
+                    if let Some(t) = self.selected_thread().filter(|t| !t.projectless()) {
+                        cmd(
+                            "Remove project…",
+                            "trash-2",
+                            Right::None,
+                            Act::RemoveProject(t.project_id.clone()),
+                        );
                     }
                 }
                 cmd(
@@ -787,6 +805,8 @@ impl BunshnApp {
             Act::Archive(id, on) => self.archive(id, on, cx),
             Act::Settle(id, on) => self.settle(id, on, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,
+            Act::DeleteThread(id) => self.confirm_delete_thread(id, window, cx),
+            Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),
             Act::Pick(_) => {}
         }
     }

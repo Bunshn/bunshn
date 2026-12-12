@@ -293,6 +293,49 @@ impl Checkpoints {
         Ok(repo)
     }
 
+    /// Drop a deleted thread's checkpoint refs and private index (`refs/bunshn/head` still
+    /// chains through its commits).
+    pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
+        let lock = self.lock_for(project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let git_dir = self.root.join(format!("{project_id}.git"));
+        if !git_dir.join("HEAD").exists() {
+            return Ok(());
+        }
+        let repo = Repo {
+            index: git_dir.join(format!("bunshn-index-{thread_id}")),
+            work_tree: git_dir.clone(),
+            git_dir,
+        };
+        let refs = repo.ok(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/bunshn/{thread_id}/"),
+        ])?;
+        let delete: String = refs.lines().map(|r| format!("delete {r}\n")).collect();
+        if !delete.is_empty() {
+            let out = repo.git(&["update-ref", "--stdin"], Some(delete.as_bytes()))?;
+            if !out.ok {
+                bail!("git update-ref: {}", out.stderr.trim());
+            }
+        }
+        match std::fs::remove_file(&repo.index) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Delete a removed project's shadow repository.
+    pub fn forget_project(&self, project_id: &str) -> Result<()> {
+        let lock = self.lock_for(project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let git_dir = self.root.join(format!("{project_id}.git"));
+        match std::fs::remove_dir_all(git_dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// At most once a day per project: copy the objects borrowed from the user's repository into
     /// the shadow one (after a rebase and the user's own gc, old checkpoints would lose blobs) and
     /// pack loose objects and the per-turn refs. Slow on a big repository; run after a turn.
