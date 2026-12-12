@@ -877,6 +877,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "bunshn-brand"
+version = "0.1.1"
+source = "git+https://github.com/Bunshn/brand?tag=v0.1.1#4fcf920c92d6cbe018deedb9cee22ffebea2a8fe"
+
+[[package]]
 name = "bunshn-client"
 version = "0.3.0"
 dependencies = [
@@ -898,6 +903,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
+ "bunshn-brand",
  "bunshn-client",
  "bunshn-dictate",
  "bunshn-protocol",

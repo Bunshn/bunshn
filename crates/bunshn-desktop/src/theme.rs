@@ -1,4 +1,4 @@
-//! Catppuccin Latte/Mocha and a neutral light/dark pair: the design roles of `docs/design/tokens.js`,
+//! Catppuccin Latte/Mocha and a neutral light/dark pair: the design roles of the `bunshn-brand` crate,
 //! mapped onto gpui-kit's theme slots, plus fonts and the type scale.
 //!
 //! Components read gpui-kit's `cx.theme()`. Bunshn's own widgets that need a role gpui-kit has no
@@ -20,10 +20,8 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 
 use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
-
-pub const SANS: &str = "Inter";
-/// The bundled code font, used when no other is chosen.
-pub const MONO: &str = "JetBrains Mono";
+use bunshn_brand::{FONTS, LATTE, MOCHA, NEUTRAL_DARK, NEUTRAL_LIGHT, Roles};
+pub use bunshn_brand::{MONO, SANS};
 
 /// Layout scale (px).
 /// Text sizes: every UI text size is one of these (code views and the terminal have their own).
@@ -86,115 +84,6 @@ pub struct Palette {
     pub info_fg: Hsla,
     pub terminal_cursor: Hsla,
 }
-
-/// Hex values in `tokens.js` order, as `(role, hex)`; one source for the palette and the theme JSON.
-type Roles = [(&'static str, u32); 23];
-
-const LATTE: Roles = [
-    ("background", 0xEFF1F5),
-    ("foreground", 0x4C4F69),
-    ("card", 0xE6E9EF),
-    ("popover", 0xE6E9EF),
-    ("primary", 0x1E66F5),
-    ("primary-fg", 0xEFF1F5),
-    ("muted", 0xE6E9EF),
-    ("muted-fg", 0x6C6F85),
-    ("accent", 0xCCD0DA),
-    ("border", 0xCCD0DA),
-    ("input", 0xBCC0CC),
-    ("sidebar", 0xE6E9EF),
-    ("message-surface", 0xCCD0DA),
-    ("code-bg", 0xDCE0E8),
-    ("error", 0xD20F39),
-    ("error-fg", 0xD20F39),
-    ("success", 0x40A02B),
-    ("success-fg", 0x40A02B),
-    ("warning", 0xDF8E1D),
-    ("warning-fg", 0xFE640B),
-    ("info", 0x209FB5),
-    ("info-fg", 0x1E66F5),
-    ("terminal-cursor", 0xDC8A78),
-];
-
-const MOCHA: Roles = [
-    ("background", 0x1E1E2E),
-    ("foreground", 0xCDD6F4),
-    ("card", 0x181825),
-    ("popover", 0x181825),
-    ("primary", 0x89B4FA),
-    ("primary-fg", 0x11111B),
-    ("muted", 0x181825),
-    ("muted-fg", 0xA6ADC8),
-    ("accent", 0x313244),
-    ("border", 0x313244),
-    ("input", 0x45475A),
-    ("sidebar", 0x181825),
-    ("message-surface", 0x313244),
-    ("code-bg", 0x11111B),
-    ("error", 0xF38BA8),
-    ("error-fg", 0xF38BA8),
-    ("success", 0xA6E3A1),
-    ("success-fg", 0xA6E3A1),
-    ("warning", 0xF9E2AF),
-    ("warning-fg", 0xFAB387),
-    ("info", 0x74C7EC),
-    ("info-fg", 0x89B4FA),
-    ("terminal-cursor", 0xF5E0DC),
-];
-
-/// Neutral light: zinc greys with a blue accent.
-const NEUTRAL_LIGHT: Roles = [
-    ("background", 0xFFFFFF),
-    ("foreground", 0x09090B),
-    ("card", 0xFAFAFA),
-    ("popover", 0xFFFFFF),
-    ("primary", 0x2563EB),
-    ("primary-fg", 0xFFFFFF),
-    ("muted", 0xF4F4F5),
-    ("muted-fg", 0x71717A),
-    ("accent", 0xF4F4F5),
-    ("border", 0xE4E4E7),
-    ("input", 0xD4D4D8),
-    ("sidebar", 0xFAFAFA),
-    ("message-surface", 0xF4F4F5),
-    ("code-bg", 0xF4F4F5),
-    ("error", 0xDC2626),
-    ("error-fg", 0xDC2626),
-    ("success", 0x16A34A),
-    ("success-fg", 0x16A34A),
-    ("warning", 0xCA8A04),
-    ("warning-fg", 0xEA580C),
-    ("info", 0x0891B2),
-    ("info-fg", 0x2563EB),
-    ("terminal-cursor", 0x27272A),
-];
-
-/// Neutral dark.
-const NEUTRAL_DARK: Roles = [
-    ("background", 0x09090B),
-    ("foreground", 0xFAFAFA),
-    ("card", 0x0F0F12),
-    ("popover", 0x111114),
-    ("primary", 0x3B82F6),
-    ("primary-fg", 0xFAFAFA),
-    ("muted", 0x18181B),
-    ("muted-fg", 0xA1A1AA),
-    ("accent", 0x27272A),
-    ("border", 0x27272A),
-    ("input", 0x3F3F46),
-    ("sidebar", 0x0F0F12),
-    ("message-surface", 0x27272A),
-    ("code-bg", 0x111114),
-    ("error", 0xF87171),
-    ("error-fg", 0xF87171),
-    ("success", 0x4ADE80),
-    ("success-fg", 0x4ADE80),
-    ("warning", 0xFACC15),
-    ("warning-fg", 0xFB923C),
-    ("info", 0x38BDF8),
-    ("info-fg", 0x60A5FA),
-    ("terminal-cursor", 0xE4E4E7),
-];
 
 /// The palette family in use (0 Catppuccin, 1 Neutral).
 static FAMILY: AtomicU8 = AtomicU8::new(0);
@@ -495,8 +384,8 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "font.family": sans().to_string(),
         "mono_font.family": mono().to_string(),
         "mono_font.size": 13.,
-        "radius": 6,
-        "radius.lg": 8,
+        "radius": bunshn_brand::radius::MD,
+        "radius.lg": bunshn_brand::radius::LG,
         "shadow": false,
         "colors": colors,
         "highlight": highlight(dark),
@@ -515,9 +404,7 @@ impl AssetSource for Assets {
             "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[0]))),
             "fonts/lilex/Lilex-Regular.ttf" => Ok(Some(Cow::Borrowed(FONTS[3]))),
             // The app mark (16-24 px cut), drawn in colour as the sidebar badge.
-            "icons/bunshn.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/icon/bunshn-small.svg"
-            )))),
+            "icons/bunshn.svg" => Ok(Some(Cow::Borrowed(bunshn_brand::LOGO_SMALL))),
             // Harness marks (assets/harness/NOTICE.txt), drawn as icons like any other.
             "icons/harness-claude.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/harness/claude.svg"
@@ -539,15 +426,6 @@ impl AssetSource for Assets {
         assets::AllAssets.list(path)
     }
 }
-
-const FONTS: [&[u8]; 6] = [
-    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf"),
-];
 
 /// Register the bundled fonts and the light and dark themes of `family`, then apply `choice`.
 /// Empty font names are the bundled ones. Call after `init`.
