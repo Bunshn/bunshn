@@ -887,6 +887,22 @@ impl OpenCodeHttp {
                     st = s.state();
                 }
             }
+            // shortcut: fields assumed to mirror `session.text.delta`; not yet seen live.
+            "session.reasoning.delta" if is_root => {
+                let delta = d["delta"].as_str().unwrap_or_default();
+                if !delta.is_empty() {
+                    drop(st);
+                    lock(&self.0.store).ephemeral(EphemeralEvent::ReasoningDelta {
+                        thread_id: thread_id.clone(),
+                        message_id: d["assistantMessageID"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        text: delta.to_owned(),
+                    });
+                    st = s.state();
+                }
+            }
             "session.text.ended" if is_root => {
                 if let Some((_, text)) = st.msg.as_mut()
                     && let Some(full) = d["text"].as_str()

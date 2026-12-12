@@ -349,19 +349,37 @@ impl ClaudeAdapter {
                             s.state().stream_message = id.to_owned();
                         }
                     }
-                    Some("content_block_delta") if ev["delta"]["type"] == "text_delta" => {
-                        let text = ev["delta"]["text"].as_str().unwrap_or_default();
+                    Some("content_block_delta") => {
+                        let d = &ev["delta"];
+                        let thinking = d["type"] == "thinking_delta";
+                        let text = if thinking {
+                            d["thinking"].as_str()
+                        } else if d["type"] == "text_delta" {
+                            d["text"].as_str()
+                        } else {
+                            None
+                        };
+                        let Some(text) = text.filter(|t| !t.is_empty()) else {
+                            return;
+                        };
                         let message_id = v["api_message_id"]
                             .as_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| s.state().stream_message.clone());
-                        if !text.is_empty() {
-                            lock(&self.0.store).ephemeral(EphemeralEvent::TextDelta {
-                                thread_id: thread_id.clone(),
+                        let (thread_id, text) = (thread_id.clone(), text.to_owned());
+                        lock(&self.0.store).ephemeral(if thinking {
+                            EphemeralEvent::ReasoningDelta {
+                                thread_id,
                                 message_id,
-                                text: text.to_owned(),
-                            });
-                        }
+                                text,
+                            }
+                        } else {
+                            EphemeralEvent::TextDelta {
+                                thread_id,
+                                message_id,
+                                text,
+                            }
+                        });
                     }
                     _ => {}
                 }

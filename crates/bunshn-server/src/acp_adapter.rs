@@ -655,6 +655,19 @@ impl AcpAdapter {
                     st = s.state();
                 }
             }
+            Some("agent_thought_chunk") => {
+                let text = u["content"]["text"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    let message_id = u["messageId"].as_str().unwrap_or_default().to_owned();
+                    drop(st);
+                    lock(&self.0.store).ephemeral(EphemeralEvent::ReasoningDelta {
+                        thread_id: thread_id.clone(),
+                        message_id,
+                        text: text.to_owned(),
+                    });
+                    st = s.state();
+                }
+            }
             Some("tool_call") => {
                 events.extend(flush_msg(&mut st, thread_id));
                 if let Some(call_id) = u["toolCallId"].as_str() {

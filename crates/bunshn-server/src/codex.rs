@@ -574,6 +574,17 @@ impl CodexAdapter {
                     });
                 }
             }
+            // Reasoning summaries, or the raw reasoning where the model exposes it.
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let text = p["delta"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    delta = Some(EphemeralEvent::ReasoningDelta {
+                        thread_id: thread_id.clone(),
+                        message_id: p["itemId"].as_str().unwrap_or_default().to_owned(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
             "item/started" => {
                 let item = &p["item"];
                 if let Some(t) = describe(item) {

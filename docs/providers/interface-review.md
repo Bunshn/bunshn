@@ -23,7 +23,7 @@ From the Agent SDK's `sdk.d.ts` (0.3.335) and `claude-agent-sdk-python` `query.p
 - `initialize` after spawn: returns `commands` (slash commands, skills), `agents` (`.claude/agents`), `models` (with `supportedEffortLevels`), account. Fills `ListModels` and `ListAgents` for Claude.
 - Mid-session changes without a restart: `set_model`, `set_permission_mode`, `apply_flag_settings {effortLevel}` (not verified live), `set_max_thinking_tokens`.
 - Agents: `--agent NAME` runs the thread as a `.claude/agents` agent (process start only); `--agents JSON` adds agents.
-- Thinking deltas (`thinking_delta`) are ignored today; `get_context_usage`, `mcp_status`, `--strict-mcp-config` are available.
+- Thinking deltas (`thinking_delta`) stream as `ReasoningDelta`; `get_context_usage`, `mcp_status`, `--strict-mcp-config` are available.
 
 ## Codex: unused app-server methods
 

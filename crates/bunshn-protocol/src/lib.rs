@@ -1074,6 +1074,13 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         code: Option<i32>,
     },
+    // Reasoning (append-only).
+    /// Streaming reasoning ("thinking") text of the running turn. Live only: never stored.
+    ReasoningDelta {
+        thread_id: ThreadId,
+        message_id: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

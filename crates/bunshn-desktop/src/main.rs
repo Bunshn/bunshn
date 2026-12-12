@@ -1049,6 +1049,25 @@ impl BunshnApp {
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
+        if let EphemeralEvent::ReasoningDelta {
+            thread_id, text, ..
+        } = &ev
+        {
+            if !self.loading && self.selected.as_ref() == Some(thread_id) {
+                self.tl.reasoning(text);
+                // Collapsed, the row only changes when it first appears.
+                if self
+                    .tl
+                    .thinking
+                    .last()
+                    .is_some_and(|t| t.open || t.text == *text)
+                {
+                    self.timeline.scroll_to_bottom();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let EphemeralEvent::TextDelta {
             thread_id,
             message_id,

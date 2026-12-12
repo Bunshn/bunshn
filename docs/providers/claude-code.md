@@ -22,7 +22,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 | `type` | Notes |
 |---|---|
 | `system` | `subtype`: `init` (has `session_id`, `model`, `permissionMode`, `tools`), `status`, `hook_started`/`hook_response`, `thinking_tokens`. Ignore all but `init`. |
-| `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). |
+| `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). Thinking streams as `thinking_delta` with `delta.thinking` (empty in these haiku transcripts; the deny fixture has text added): Bunshn sends `ReasoningDelta`. |
 | `assistant` | One line per content block, not per message: `message.id`, `message.content[]` with `{type:"text",text}`, `{type:"tool_use",id,name,input}` or `{type:"thinking"}`. Text lines arrive after the deltas of that block. |
 | `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
 | `control_request` | Permission prompt, see below. |

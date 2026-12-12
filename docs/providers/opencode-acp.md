@@ -72,7 +72,7 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `k
 | kind | Notes | Bunshn |
 |---|---|---|
 | `agent_message_chunk` | `messageId` (`msg_..`), `content {type:"text", text}`; one id per assistant message | ephemeral `TextDelta`; a `MessageAppended` when the id changes, a tool/plan starts, or the turn ends |
-| `agent_thought_chunk` | `messageId` `msg_..:reasoning:0` | ignored |
+| `agent_thought_chunk` | `messageId` `msg_..:reasoning:0` | `ReasoningDelta` |
 | `tool_call` | `toolCallId`, `name` (OpenCode tool: `shell`, `write`, `read`, `execute`, ...), `title`, `kind` (`execute`/`edit`/`read`/`other`), `status:"pending"`, **empty `rawInput`** | tracked, not yet announced |
 | `tool_call_update` | `status` `in_progress` (full `rawInput`, real `title`, repeated) then `completed`/`failed`; `content` has the output as `[{type:"content",content:{type:"text",text}}]` or `diff` blocks | first `in_progress` (or permission request) emits `ToolCallStarted`; `completed`/`failed` emits `ToolCallFinished` |
 | `plan` | ACP spec: `entries:[{content,priority,status}]` | `PlanUpdated` (not observed; OpenCode here had no todo tool) |

@@ -438,6 +438,64 @@ impl BunshnApp {
             .unwrap_or_default()
     }
 
+    /// A "Thinking… Ns" row (`i` in `tl.thinking`) that opens to the streamed reasoning.
+    /// No animation: the elapsed time moves with the one-second working tick.
+    pub(crate) fn render_thinking(
+        &self,
+        i: usize,
+        t: &crate::timeline::Thinking,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let secs = fmt_secs((t.ended.unwrap_or_else(now_ms) - t.started).max(0) / 1000);
+        let title = match t.ended {
+            None => format!("Thinking… {secs}"),
+            Some(_) => format!("Thought for {secs}"),
+        };
+        let open = t.open;
+        let header = div()
+            .id(("thinking", i))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(22.))
+            .cursor_pointer()
+            .text_size(px(theme::text::SM))
+            .text_color(pal.muted_fg)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if let Some(t) = app.tl.thinking.get_mut(i) {
+                    t.open = !open;
+                }
+                cx.notify();
+            }))
+            .child(glyph(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                theme::glyph::MD,
+                pal.muted_fg,
+            ))
+            .child(div().font_weight(FontWeight::MEDIUM).child(title));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(header)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .pl(px(20.))
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .whitespace_normal()
+                        .child(t.text.clone()),
+                )
+            })
+            .into_any_element()
+    }
+
     /// One "Worked for Ns" row over the tool calls at `range` of the item list.
     pub(crate) fn render_work_group(
         &self,

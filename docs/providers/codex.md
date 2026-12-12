@@ -46,7 +46,8 @@ Notifications (all carry `threadId`; the adapter routes by it):
 | `thread/tokenUsage/updated {tokenUsage:{last,total}}` | `last` is one model call; their sum is the turn's `Usage` (cost unknown, 0) |
 | `error {error:{message}, willRetry}` | the turn's error text when not retried |
 | `serverRequest/resolved {requestId}` | an approval still open for that request is resolved as denied |
-| `userMessage`/`reasoning` items, `thread/status/changed`, `turn/diff/updated`, `item/commandExecution/outputDelta`, `item/reasoning/*` | ignored |
+| `item/reasoning/summaryTextDelta` / `item/reasoning/textDelta {itemId, delta}` | `ReasoningDelta` (not verified live) |
+| `userMessage`/`reasoning` items, `thread/status/changed`, `turn/diff/updated`, `item/commandExecution/outputDelta`, other `item/reasoning/*` | ignored |
 
 On Windows the model mostly writes files with shell commands (`Set-Content`), not `apply_patch`; ask it explicitly for the patch tool to see `fileChange`.
 
