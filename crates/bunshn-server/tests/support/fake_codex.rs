@@ -1,7 +1,7 @@
 //! Fake `codex app-server` for the integration tests.
 //!
 //! Replays the transcripts in `tests/fixtures/codex`, picking the scenario from a tag in the
-//! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[cancel]`, `[hang]` (ignores `turn/interrupt`;
+//! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
 //! the thread's next turn first gets late events of it), `[fail]` or `[crash]`; anything else
 //! is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
@@ -135,6 +135,7 @@ fn main() {
                     }
                     t if t.contains("[allow]") => "approval_allow",
                     t if t.contains("[question]") => "question",
+                    t if t.contains("[ask]") => "async_question",
                     t if t.contains("[edit_deny]") => "edit_deny",
                     t if t.contains("[deny]") => "approval_deny",
                     t if t.contains("[cancel]") => "interrupt",

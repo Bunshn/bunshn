@@ -144,6 +144,8 @@ impl Core {
         thread_id: bunshn_protocol::ThreadId,
         text: String,
     ) -> Result<(), ProtoError> {
+        // A prompt answers (and closes) Codex's open async question.
+        self.codex.dismiss_question(&thread_id);
         let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
         self.snapshot_before(&ctx, &turn_id).await;
         let text = match &ctx.rewind_note {
@@ -256,7 +258,11 @@ impl Core {
                 answers,
             } => {
                 if self.codex.has_approval(&approval_id) {
-                    self.codex.answer_question(&approval_id, answers).await?;
+                    if let Some((thread_id, text)) =
+                        self.codex.answer_question(&approval_id, answers).await?
+                    {
+                        self.send_prompt(thread_id, text).await?;
+                    }
                 } else {
                     self.claude.answer_question(&approval_id, answers)?;
                 }

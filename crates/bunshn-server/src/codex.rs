@@ -76,6 +76,10 @@ struct Run {
     pending: HashMap<ApprovalId, Value>,
     /// The `pending` entries that are `requestUserInput` questions, with their question ids.
     questions: HashMap<ApprovalId, Vec<String>>,
+    /// This turn's async questions (`agentMessage.questions`), asked once the turn ends.
+    asked: Vec<Question>,
+    /// The async question left open after its turn ended; its answer is the next prompt.
+    waiting: Option<(ApprovalId, Vec<Question>)>,
     usage: Option<Usage>,
     error: Option<String>,
     /// A Codex turn that ignored its interrupt and was given up; its late events are dropped.
@@ -429,8 +433,18 @@ impl CodexAdapter {
             error,
             usage: r.usage.take(),
         });
+        let asked = std::mem::take(&mut r.asked);
+        let mut status = ThreadStatus::Idle;
+        if ok && !asked.is_empty() {
+            let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+            r.waiting = Some((approval_id.clone(), asked.clone()));
+            lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
+            let json = serde_json::to_string(&asked).unwrap_or_default();
+            events.extend(question_events(thread_id, approval_id, asked, &json, None));
+            status = ThreadStatus::NeedsYou;
+        }
         drop(runs);
-        self.emit(thread_id, Some(ThreadStatus::Idle), events);
+        self.emit(thread_id, Some(status), events);
     }
 
     /// The app-server exited: every turn it was running fails, and the next turn starts a
@@ -622,6 +636,7 @@ impl CodexAdapter {
                             message_id: Some(id.to_owned()),
                         });
                     }
+                    r.asked.extend(parse_async_questions(item));
                 } else if let Some(t) = r.tools.get_mut(id)
                     && !t.finished
                 {
@@ -747,31 +762,46 @@ impl CodexAdapter {
         r.questions.insert(approval_id.clone(), ids);
         drop(runs);
         lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
-        let first = questions.first().map(|q| q.question.as_str()).unwrap_or("");
-        events.push(Event::ApprovalRequested {
-            thread_id: thread_id.clone(),
-            approval_id: approval_id.clone(),
-            tool_name: "request_user_input".to_owned(),
-            input_summary: truncate(first.lines().next().unwrap_or_default(), SUMMARY_MAX),
-            input_json: truncate(&p["questions"].to_string(), INPUT_JSON_MAX),
-            call_id: p["itemId"].as_str().map(str::to_owned),
-        });
-        events.push(Event::QuestionAsked {
-            thread_id: thread_id.clone(),
+        let (json, call_id) = (p["questions"].to_string(), p["itemId"].as_str());
+        events.extend(question_events(
+            thread_id,
             approval_id,
             questions,
-        });
+            &json,
+            call_id,
+        ));
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
     }
 
-    /// Answer a `requestUserInput` question approval.
+    /// Answer a question approval. An async question (asked after its turn ended) returns
+    /// the thread and the prompt that carries the answers; the caller sends it.
     pub async fn answer_question(
         &self,
         approval_id: &ApprovalId,
         answers: Vec<Vec<String>>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         self.resolve(approval_id, ApprovalDecision::AllowOnce, Some(answers))
             .await
+    }
+
+    /// Close the thread's open async question (the user wrote a prompt instead).
+    pub fn dismiss_question(&self, thread_id: &ThreadId) {
+        let Some((approval_id, _)) = lock(&self.0.runs)
+            .get_mut(thread_id)
+            .and_then(|r| r.waiting.take())
+        else {
+            return;
+        };
+        lock(&self.0.approvals).remove(&approval_id);
+        self.emit(
+            thread_id,
+            Some(ThreadStatus::Idle),
+            vec![Event::ApprovalResolved {
+                approval_id,
+                decision: ApprovalDecision::Deny,
+                thread_id: thread_id.clone(),
+            }],
+        );
     }
 
     async fn resolve(
@@ -779,11 +809,25 @@ impl CodexAdapter {
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
         answers: Option<Vec<Vec<String>>>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         let thread_id = lock(&self.0.approvals)
             .get(approval_id)
             .cloned()
             .ok_or_else(|| bad("no such pending approval"))?;
+        let waiting = self.run(&thread_id, |r| r.waiting.take_if(|(a, _)| a == approval_id));
+        if let Some((_, questions)) = waiting {
+            lock(&self.0.approvals).remove(approval_id);
+            self.emit(
+                &thread_id,
+                Some(ThreadStatus::Idle),
+                vec![Event::ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                    decision,
+                    thread_id: thread_id.clone(),
+                }],
+            );
+            return Ok(answers.map(|a| (thread_id, async_answer(&questions, &a))));
+        }
         if answers.is_some() && !self.run(&thread_id, |r| r.questions.contains_key(approval_id)) {
             return Err(bad("this approval is not a question"));
         }
@@ -826,8 +870,72 @@ impl CodexAdapter {
                 thread_id: thread_id.clone(),
             }],
         );
-        Ok(())
+        Ok(None)
     }
+}
+
+/// `ApprovalRequested` then `QuestionAsked` for a question approval.
+fn question_events(
+    thread_id: &ThreadId,
+    approval_id: ApprovalId,
+    questions: Vec<Question>,
+    input_json: &str,
+    call_id: Option<&str>,
+) -> [Event; 2] {
+    let first = questions.first().map(|q| q.question.as_str()).unwrap_or("");
+    [
+        Event::ApprovalRequested {
+            thread_id: thread_id.clone(),
+            approval_id: approval_id.clone(),
+            tool_name: "request_user_input".to_owned(),
+            input_summary: truncate(first.lines().next().unwrap_or_default(), SUMMARY_MAX),
+            input_json: truncate(input_json, INPUT_JSON_MAX),
+            call_id: call_id.map(str::to_owned),
+        },
+        Event::QuestionAsked {
+            thread_id: thread_id.clone(),
+            approval_id,
+            questions,
+        },
+    ]
+}
+
+/// A final `agentMessage`'s async questions (`delivery: "async"`, `questions: [{title,
+/// options: [string] | null}]`): how Codex asks in a normal turn. The turn ends with them;
+/// the answer is the next prompt, so free text is always allowed.
+fn parse_async_questions(item: &Value) -> Vec<Question> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    item["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| Question {
+            header: String::new(),
+            question: s(&q["title"]),
+            options: q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|o| QuestionOption {
+                    label: s(o),
+                    description: String::new(),
+                })
+                .collect(),
+            multi_select: false,
+            allow_other: true,
+        })
+        .collect()
+}
+
+/// The prompt that answers async questions: "question: answer" per answered question.
+fn async_answer(questions: &[Question], answers: &[Vec<String>]) -> String {
+    questions
+        .iter()
+        .zip(answers)
+        .filter(|(_, a)| !a.is_empty())
+        .map(|(q, a)| format!("{}: {}", q.question, a.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `requestUserInput` params `{questions: [{id, header, question, isOther, options:
@@ -1066,7 +1174,7 @@ impl ProviderAdapter for CodexAdapter {
         // The approval reply has only `decision`; Codex has no field for a deny message.
         _message: Option<String>,
     ) -> Result<(), ProtoError> {
-        self.resolve(approval_id, decision, None).await
+        self.resolve(approval_id, decision, None).await.map(|_| ())
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {

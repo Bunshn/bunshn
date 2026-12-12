@@ -1652,6 +1652,53 @@ async fn codex_turns_and_approvals() {
         "{log}"
     );
 
+    // Async questions (`agentMessage.questions`, what a real Codex sends): the turn ends, the
+    // thread needs you, and the answer is sent as the next prompt.
+    rig.prompt("[ask]").await;
+    let Event::QuestionAsked {
+        approval_id,
+        questions,
+        ..
+    } = rig
+        .wait_event(|e| matches!(e, Event::QuestionAsked { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(questions[0].question, "Which colour do you prefer?");
+    assert_eq!(questions[0].options[1].label, "Blue");
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    assert_eq!(rig.timeline().await.approvals[0].questions, questions);
+    rig.events.clear();
+    let r = rig
+        .call(Request::AnswerQuestion {
+            approval_id,
+            answers: vec![vec!["Blue".into()]],
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(rig.timeline().await.approvals.is_empty());
+    assert!(
+        rig.codex_log()
+            .contains("Which colour do you prefer?: Blue"),
+        "{}",
+        rig.codex_log()
+    );
+    // A typed prompt closes an open async question.
+    rig.prompt("[ask]").await;
+    rig.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::NeedsYou))
+        .await;
+    rig.prompt("plain").await;
+    rig.wait_event(|e| {
+        matches!(e, Event::ApprovalResolved { decision, .. } if *decision == ApprovalDecision::Deny)
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    assert!(rig.timeline().await.approvals.is_empty());
+
     // Models come from the app-server's model/list.
     let Response::Models { models, .. } = rig
         .call(Request::ListModels {

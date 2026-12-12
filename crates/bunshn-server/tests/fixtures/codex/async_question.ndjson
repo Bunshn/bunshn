@@ -1,0 +1,4 @@
+< {"method":"turn/started","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"inProgress","error":null}}}
+< {"method":"item/completed","params":{"item":{"type":"agentMessage","id":"call_0193e3d2","text":"Which colour do you prefer?\n- Red\n- Blue","phase":"final_answer","memoryCitation":null,"delivery":"async","questions":[{"title":"Which colour do you prefer?","options":["Red","Blue"]}]},"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE"}}
+< {"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_0d77859d","text":"","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null},"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE"}}
+< {"method":"turn/completed","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"completed","error":null}}}
