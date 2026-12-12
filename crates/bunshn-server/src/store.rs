@@ -45,8 +45,6 @@ pub struct Store {
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
     mcp: Option<crate::mcp::Launch>,
-    /// MCP token -> the thread whose agent holds it. Tokens live as long as the server.
-    mcp_tokens: std::collections::HashMap<String, ThreadId>,
     /// Threads whose checkout is being rewound or removed: no turn starts in it meanwhile.
     held: std::collections::HashSet<ThreadId>,
 }
@@ -453,7 +451,6 @@ impl Store {
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
-            mcp_tokens: Default::default(),
             held: Default::default(),
         };
         store.recover()?;
@@ -1786,11 +1783,27 @@ impl Store {
         if self.access(thread) == AgentAccess::Off {
             return None;
         }
-        let token = match self.mcp_tokens.iter().find(|(_, t)| **t == thread.id) {
-            Some((tok, _)) => tok.clone(),
+        // Kept in `config` as `mcp:<token>` -> thread, so a shim that reconnects after a server
+        // restart is still recognised.
+        let saved: Option<String> = self
+            .db
+            .query_row(
+                "SELECT substr(key, 5) FROM config WHERE key LIKE 'mcp:%' AND value = ?1",
+                [&thread.id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?;
+        let token = match saved {
+            Some(tok) => tok,
             None => {
                 let tok = format!("{}.{}", thread.id.0, uuid::Uuid::new_v4().simple());
-                self.mcp_tokens.insert(tok.clone(), thread.id.clone());
+                self.db
+                    .execute(
+                        "INSERT INTO config(key, value) VALUES (?1, ?2)",
+                        params![format!("mcp:{tok}"), thread.id.0],
+                    )
+                    .ok()?;
                 tok
             }
         };
@@ -1798,7 +1811,14 @@ impl Store {
     }
 
     pub fn mcp_thread(&self, token: &str) -> Option<ThreadId> {
-        self.mcp_tokens.get(token).cloned()
+        self.db
+            .query_row(
+                "SELECT value FROM config WHERE key = ?1",
+                [format!("mcp:{token}")],
+                |r| r.get(0),
+            )
+            .ok()
+            .map(ThreadId)
     }
 
     fn set_thread_flag(
