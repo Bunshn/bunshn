@@ -1033,16 +1033,11 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id.clone(), ApprovalDecision::AllowOnce, None, cx)
             }));
+        // Claude's rule is kept in server memory; Codex, OpenCode and Grok keep it per session.
         let always = Button::new("always")
             .outline()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child("Always allow\u{2026}")
-                    .child(glyph("chevron-down", 13., pal.muted_fg)),
-            )
+            .label("Always allow")
+            .tooltip("Until this thread's harness session ends or the server restarts")
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));

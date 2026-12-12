@@ -2,7 +2,7 @@
 //! (`filterable(false)`), highlighted matches, grouped rows and a hint footer. Sub-pickers
 //! (model, harness, grouping) replace the list in the same palette; Esc goes back, then closes.
 
-use bunshn_protocol::{ProjectId, Provider, ThreadId};
+use bunshn_protocol::{ProjectId, Provider, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -519,6 +519,18 @@ impl BunshnApp {
                     if self.agent_label().is_some() {
                         cmd("Switch agent…", "bot", Right::None, Act::Pick(Mode::Agents));
                     }
+                    cmd(
+                        "Open model picker",
+                        "cpu",
+                        key(Cmd::PickModel),
+                        Act::Run(Cmd::PickModel),
+                    );
+                }
+                if self
+                    .selected_thread()
+                    .is_some_and(|t| t.status != ThreadStatus::Idle)
+                {
+                    cmd("Stop", "square", key(Cmd::Stop), Act::Run(Cmd::Stop));
                 }
                 let thread = self.selected_thread();
                 let has_git = thread.is_some_and(|t| self.git.contains_key(&t.id));

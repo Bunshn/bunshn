@@ -1706,6 +1706,15 @@ impl BunshnApp {
                     self.open_overview(cx);
                 }
             }
+            Key::Stop => {
+                if self
+                    .selected_thread()
+                    .is_some_and(|t| t.status != ThreadStatus::Idle)
+                {
+                    self.interrupt(cx);
+                }
+            }
+            Key::PickModel => self.open_model_pick(window, cx),
         }
     }
 

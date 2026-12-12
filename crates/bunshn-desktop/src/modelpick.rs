@@ -8,7 +8,7 @@ use bunshn_protocol::{Effort, Provider, Request, Response, ThreadStatus};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputState},
+    input::{Enter, Escape, Input, InputState, MoveDown, MoveUp},
     popover::Popover,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -53,6 +53,36 @@ pub struct PickState {
     /// Harness whose models are listed; `None` is the view's own.
     browse: Option<Provider>,
     search: Entity<InputState>,
+    /// Keyboard row (into `rows`), valid while the search is `query`.
+    cursor: Option<usize>,
+    query: String,
+    /// The open picker's selectable rows, in order, as last rendered.
+    rows: Vec<PickRow>,
+    models_scroll: ScrollHandle,
+}
+
+/// A row the keyboard can select: a harness to browse, or a model of the browsed harness.
+#[derive(Clone, PartialEq, Debug)]
+enum PickRow {
+    Harness(Provider),
+    Model(Option<String>),
+}
+
+/// The row after a key press: Up/Down wrap; the first Down lands on the first model.
+fn step(rows: &[PickRow], cursor: Option<usize>, down: bool) -> Option<usize> {
+    let n = rows.len();
+    if n == 0 {
+        return None;
+    }
+    Some(match (cursor, down) {
+        (None, true) => rows
+            .iter()
+            .position(|r| matches!(r, PickRow::Model(_)))
+            .unwrap_or(0),
+        (None, false) => n - 1,
+        (Some(i), true) => (i + 1) % n,
+        (Some(i), false) => (i + n - 1) % n,
+    })
 }
 
 impl PickState {
@@ -63,6 +93,10 @@ impl PickState {
             open: None,
             browse: None,
             search,
+            cursor: None,
+            query: String::new(),
+            rows: Vec::new(),
+            models_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -277,6 +311,80 @@ impl BunshnApp {
         }
     }
 
+    fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick.open = Some(target);
+        self.pick.browse = None;
+        self.pick.cursor = None;
+        self.pick
+            .search
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Open the composer's picker from the keyboard.
+    pub(crate) fn open_model_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cview().is_none() || !self.connected() {
+            return;
+        }
+        self.view = crate::View::Chat;
+        self.reset_pick(PickTarget::View, window, cx);
+        cx.notify();
+    }
+
+    /// Up/Down move over the rows, Enter browses a harness or picks a model, Esc closes.
+    fn pick_key(
+        &mut self,
+        target: PickTarget,
+        key: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        match key {
+            Some(down) => {
+                self.pick.cursor = step(&self.pick.rows, self.pick.cursor, down);
+                let models = self
+                    .pick
+                    .rows
+                    .iter()
+                    .take(self.pick.cursor.map_or(0, |i| i + 1))
+                    .filter(|r| matches!(r, PickRow::Model(_)))
+                    .count();
+                // Child 0 of the model column is its heading.
+                if models > 0 {
+                    self.pick.models_scroll.scroll_to_item(models);
+                }
+            }
+            None => {
+                // With no row chosen, Enter takes the first match of a search.
+                let row = match self.pick.cursor {
+                    Some(i) => self.pick.rows.get(i).cloned(),
+                    None if !self.pick.query.trim().is_empty() => self
+                        .pick
+                        .rows
+                        .iter()
+                        .find(|r| matches!(r, PickRow::Model(_)))
+                        .cloned(),
+                    None => None,
+                };
+                let own = self.target_values(target).0;
+                let browse = self.pick.browse.unwrap_or(own);
+                match row {
+                    Some(PickRow::Harness(p)) => self.pick.browse = Some(p),
+                    Some(PickRow::Model(id)) => {
+                        self.pick.open = None;
+                        if target == PickTarget::View {
+                            self.pick_harness_model(browse, id, window, cx);
+                        } else {
+                            self.pick_setting(target, browse, id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn pick_popover(
         &self,
         target: PickTarget,
@@ -294,11 +402,7 @@ impl BunshnApp {
                 let open = *open;
                 toggle.update(cx, |a, cx| {
                     if open {
-                        a.pick.open = Some(target);
-                        a.pick.browse = None;
-                        a.pick
-                            .search
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        a.reset_pick(target, window, cx);
                     } else if a.pick.open == Some(target) {
                         a.pick.open = None;
                     }
@@ -307,6 +411,8 @@ impl BunshnApp {
             })
             .trigger_style(StyleRefinement::default().max_w(px(width)))
             .trigger(trigger)
+            // Typing goes straight to the search.
+            .track_focus(&self.pick.search.read(cx).focus_handle(cx))
             .content(move |_, window, cx| {
                 app.update(cx, |a, cx| a.render_pick_body(target, window, cx))
             })
@@ -362,12 +468,18 @@ impl BunshnApp {
                 .as_ref()
                 .is_some_and(|v| v.status == ThreadStatus::Working);
         let browse = self.pick.browse.unwrap_or(own);
+        let query = self.pick.search.read(cx).value().to_string();
+        if query != self.pick.query {
+            self.pick.query = query.clone();
+            self.pick.cursor = None;
+        }
+        let cursor = self.pick.cursor;
         // Threads run in their project's environment; dictation rewrites on this computer.
         let env = match &view {
             Some(v) if in_view => self.env_of_project(&v.project_id),
             _ => &self.envs[0],
         };
-        let query = self.pick.search.read(cx).value().to_string();
+        let mut rows = Vec::new();
         self.ask_default(&env.cfg.id.clone(), browse, cx);
 
         let harnesses = match target {
@@ -377,6 +489,11 @@ impl BunshnApp {
         .into_iter()
         .map(|(name, p)| {
             let missing = p != own && env.has(p) == Some(false);
+            let clickable = !missing && (p == own || (live && !working));
+            let keyed = clickable && {
+                rows.push(PickRow::Harness(p));
+                cursor == Some(rows.len() - 1)
+            };
             let on = p == browse;
             div()
                 .id(SharedString::from(format!("pick-h-{name}")))
@@ -388,6 +505,7 @@ impl BunshnApp {
                 .rounded(px(6.))
                 .text_size(px(theme::text::MD))
                 .when(on, |d| d.bg(pal.accent))
+                .when(keyed && !on, |d| d.bg(pal.accent.opacity(0.5)))
                 .when(!on && !missing, |d| {
                     d.hover(|s| s.bg(pal.accent.opacity(0.5)))
                 })
@@ -400,7 +518,7 @@ impl BunshnApp {
                 .when(missing, |d| {
                     d.child(div().text_size(px(theme::text::XS)).child("not installed"))
                 })
-                .when(!missing && (p == own || (live && !working)), |d| {
+                .when(clickable, |d| {
                     d.on_click(cx.listener(move |a, _, _, cx| {
                         a.pick.browse = Some(p);
                         cx.notify();
@@ -438,6 +556,10 @@ impl BunshnApp {
             .enumerate()
             .map(|(i, (label, id))| {
                 let on = current.as_ref() == Some(&id);
+                let keyed = live && {
+                    rows.push(PickRow::Model(id.clone()));
+                    cursor == Some(rows.len() - 1)
+                };
                 div()
                     .id(("pick-m", i))
                     .flex()
@@ -447,6 +569,7 @@ impl BunshnApp {
                     .px(px(8.))
                     .rounded(px(6.))
                     .text_size(px(theme::text::MD))
+                    .when(keyed, |d| d.bg(pal.accent))
                     .hover(|s| s.bg(pal.accent.opacity(0.5)))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when(on, |d| {
@@ -467,8 +590,8 @@ impl BunshnApp {
             })
             .collect::<Vec<_>>();
         let empty = model_rows.is_empty();
-
         let default_effort = env.default_effort(own);
+        self.pick.rows = rows;
         let efforts = EFFORTS.iter().enumerate().map(|(i, (label, e))| {
             let e = *e;
             let label = match (&default_effort, e) {
@@ -512,6 +635,18 @@ impl BunshnApp {
             .w(px(w))
             .max_w(px(w))
             .gap(px(8.))
+            .capture_action(
+                cx.listener(move |a, _: &MoveUp, w, cx| a.pick_key(target, Some(false), w, cx)),
+            )
+            .capture_action(
+                cx.listener(move |a, _: &MoveDown, w, cx| a.pick_key(target, Some(true), w, cx)),
+            )
+            .capture_action(cx.listener(move |a, _: &Enter, w, cx| a.pick_key(target, None, w, cx)))
+            .capture_action(cx.listener(|a, _: &Escape, _, cx| {
+                cx.stop_propagation();
+                a.pick.open = None;
+                cx.notify();
+            }))
             .child(Input::new(&self.pick.search).small().cleanable(true))
             .child(
                 div()
@@ -544,6 +679,7 @@ impl BunshnApp {
                             .flex_col()
                             .gap(px(1.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.pick.models_scroll)
                             .child(section(&pal, "Model"))
                             .children(model_rows)
                             .when(empty, |d| {
@@ -640,8 +776,24 @@ fn row_label(pal: &Palette, text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{effort_label, matches};
-    use bunshn_protocol::Effort;
+    use super::{PickRow, effort_label, matches, step};
+    use bunshn_protocol::{Effort, Provider};
+
+    #[test]
+    fn keys_step_over_rows() {
+        let rows = [
+            PickRow::Harness(Provider::ClaudeCode),
+            PickRow::Harness(Provider::Codex),
+            PickRow::Model(None),
+            PickRow::Model(Some("m".into())),
+        ];
+        assert_eq!(step(&rows, None, true), Some(2));
+        assert_eq!(step(&rows, None, false), Some(3));
+        assert_eq!(step(&rows, Some(3), true), Some(0));
+        assert_eq!(step(&rows, Some(0), false), Some(3));
+        assert_eq!(step(&rows[..2], None, true), Some(0));
+        assert_eq!(step(&[], None, true), None);
+    }
 
     #[test]
     fn search_and_labels() {
