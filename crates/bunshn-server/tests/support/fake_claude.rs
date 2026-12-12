@@ -6,7 +6,8 @@
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
-//! session Claude no longer has.
+//! session Claude no longer has. Started without a session (a probe) it answers `initialize`
+//! control requests from `initialize.ndjson` and nothing else.
 
 use std::{
     fs,
@@ -149,11 +150,32 @@ fn apply_fs_ops(text: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
-    let session_id = args
+    let session = args
         .windows(2)
         .find(|w| w[0] == "--resume" || w[0] == "--session-id")
-        .map(|w| w[1].clone())
-        .expect("--resume or --session-id");
+        .map(|w| w[1].clone());
+    let Some(session_id) = session else {
+        let mut fake = Fake {
+            session_id: String::new(),
+            stdin: Box::leak(Box::new(std::io::stdin())).lock(),
+        };
+        while let Some(req) = fake.wait_for("control_request") {
+            if req["request"]["subtype"] == "initialize" {
+                let id = req["request_id"].as_str().unwrap_or_default();
+                let lines: Vec<String> = fixture("initialize")
+                    .iter()
+                    .map(|l| {
+                        l.replace(
+                            "\"request_id\":\"init\"",
+                            &format!("\"request_id\":\"{id}\""),
+                        )
+                    })
+                    .collect();
+                fake.emit(&lines);
+            }
+        }
+        return;
+    };
     if args.iter().any(|a| a == "--resume") && fs::metadata("fake-claude-forget").is_ok() {
         eprintln!("No conversation found with session ID: {session_id}");
         std::process::exit(1);
