@@ -3082,6 +3082,48 @@ async fn terminal_until(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn archiving_a_thread_ends_its_shell() {
+    let (data, work) = (temp_dir("term"), temp_dir("term-work"));
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let add = Request::AddProject {
+        path: work.to_string_lossy().into_owned(),
+    };
+    let Response::Project(p) = call(&mut tx, &mut rx, 1, add, 0).await.0 else {
+        panic!()
+    };
+    let create = Request::CreateThread {
+        project_id: p.id,
+        title: "t".into(),
+        provider: Provider::ClaudeCode,
+        model: None,
+        permission_mode: PermissionMode::Default,
+    };
+    let Response::Thread(t) = call(&mut tx, &mut rx, 2, create, 0).await.0 else {
+        panic!()
+    };
+    let open = Request::OpenTerminal {
+        thread_id: t.id.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    assert!(matches!(
+        call(&mut tx, &mut rx, 3, open, 0).await.0,
+        Response::Terminal { .. }
+    ));
+    let archive = Request::ArchiveThread {
+        thread_id: t.id.clone(),
+        archived: true,
+    };
+    assert_eq!(call(&mut tx, &mut rx, 4, archive, 0).await.0, Response::Ok);
+    terminal_until(&mut rx, 0, &mut Vec::new(), |ev, _| {
+        matches!(ev, EphemeralEvent::TerminalExited { thread_id, .. } if *thread_id == t.id)
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_runs_reattaches_and_closes() {
     let data = temp_dir("term");
     let work = temp_dir("term-work");
@@ -3478,6 +3520,44 @@ async fn agent_tools_stay_inside_their_access_scope() {
     // All reaches it.
     assert_eq!(rig.call(set(All)).await, Response::Ok);
     assert!(mcp.tool("read_thread", id(&foreign)).await.is_ok());
+    server.shutdown().await;
+}
+
+/// The shim outlives a server restart: calls meanwhile get an error, then it reconnects.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_shim_reconnects_after_server_restart() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let list = serde_json::json!({});
+    assert!(mcp.rpc("tools/list", list.clone()).await["result"].is_object());
+    drop(rig);
+    server.shutdown().await;
+
+    let v = mcp.rpc("tools/list", list.clone()).await;
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("reconnecting")),
+        "{v}"
+    );
+
+    let server = start_fake(&data).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = mcp.rpc("tools/list", list.clone()).await;
+        if v["result"].is_object() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never reconnected: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     server.shutdown().await;
 }
 

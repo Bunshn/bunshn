@@ -146,72 +146,142 @@ impl Spec {
 
 // ---- the shim --------------------------------------------------------------------------------
 
-/// `bunshn-server mcp`: stdio MCP on one side, the local Bunshn server on the other.
-pub async fn shim(data_dir: PathBuf) -> Result<()> {
-    let token = std::env::var("BUNSHN_MCP_TOKEN").context("BUNSHN_MCP_TOKEN is not set")?;
-    let pairing = bunshn_client::load_pairing(&data_dir)
-        .context("no pairing.json; is bunshn-server running?")?;
-    let (mut tx, mut rx, _) = bunshn_client::connect(&pairing, None).await?;
+/// What a tool call gets while the shim has no server connection.
+const RECONNECTING: &str = "Bunshn is reconnecting to its server; try again in a few seconds";
 
-    // Request id -> JSON-RPC id, to answer with an error if the server refuses the request.
-    let pending = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<u64, Value>::new()));
-    let down = {
-        let pending = pending.clone();
-        async move {
-            let mut out = tokio::io::stdout();
-            loop {
-                let ServerMsg::Response { id, result } = rx.recv().await? else {
-                    continue;
-                };
-                let rpc_id = pending.lock().expect("pending").remove(&id);
-                let line = match result {
-                    Ok(Response::Mcp(s)) => s,
-                    Ok(_) => continue,
-                    Err(e) => match rpc_id {
-                        Some(rpc_id) => rpc_error(rpc_id, -32603, &e.message).to_string(),
-                        None => continue,
-                    },
-                };
-                if line.is_empty() {
+/// A live server connection: requests go out on `tx`, server messages arrive on `rx`.
+struct Link {
+    tx: bunshn_client::ClientTx,
+    rx: tokio::sync::mpsc::Receiver<ServerMsg>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// Connect to the server `pairing.json` names now (it changes when the server restarts).
+async fn link(data_dir: &Path) -> Result<Link> {
+    let pairing = bunshn_client::load_pairing(data_dir)
+        .context("no pairing.json; is bunshn-server running?")?;
+    let (tx, mut rx, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        bunshn_client::connect(&pairing, None),
+    )
+    .await
+    .context("connecting timed out")??;
+    // `ClientRx::recv` is not cancel safe, so it runs on its own task; the channel closes when
+    // the connection drops.
+    let (send, recv) = tokio::sync::mpsc::channel(64);
+    let reader = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if send.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Link {
+        tx,
+        rx: recv,
+        reader,
+    })
+}
+
+/// `bunshn-server mcp`: stdio MCP on one side, the local Bunshn server on the other. When the
+/// server goes away the shim keeps the harness's stdio open, answers tool calls with an error
+/// and reconnects with backoff.
+pub async fn shim(data_dir: PathBuf) -> Result<()> {
+    const FIRST_RETRY: Duration = Duration::from_millis(200);
+    const MAX_RETRY: Duration = Duration::from_secs(5);
+    let token = std::env::var("BUNSHN_MCP_TOKEN").context("BUNSHN_MCP_TOKEN is not set")?;
+    // The first connection must work: a harness should hear at once that there is no server.
+    let mut conn = Some(link(&data_dir).await?);
+    let mut connecting: Option<std::pin::Pin<Box<dyn Future<Output = Result<Link>> + Send>>> = None;
+    let mut backoff = FIRST_RETRY;
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    // Request id -> JSON-RPC id, to answer with an error if the request gets no reply.
+    let mut pending = HashMap::<u64, Value>::new();
+    let mut next = 0u64;
+    loop {
+        let mut reply = None;
+        let mut lost = false;
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else { return Ok(()) };
+                if line.trim().is_empty() {
                     continue;
                 }
-                out.write_all(line.as_bytes()).await?;
-                out.write_all(b"\n").await?;
-                out.flush().await?;
+                let rpc_id = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                match &mut conn {
+                    Some(c) => {
+                        next += 1;
+                        if let Some(id) = rpc_id {
+                            pending.insert(next, id);
+                        }
+                        let msg = ClientMsg::Request {
+                            id: next,
+                            req: Request::Mcp { token: token.clone(), message: line },
+                        };
+                        lost = c.tx.send(&msg).await.is_err();
+                    }
+                    None => reply = rpc_id.map(|id| rpc_error(id, -32603, RECONNECTING).to_string()),
+                }
             }
-            #[allow(unreachable_code)]
-            Ok::<_, anyhow::Error>(())
+            msg = async { conn.as_mut().expect("guarded").rx.recv().await }, if conn.is_some() => {
+                match msg {
+                    Some(ServerMsg::Response { id, result }) => {
+                        let rpc_id = pending.remove(&id);
+                        reply = match result {
+                            Ok(Response::Mcp(s)) => Some(s),
+                            Ok(_) => None,
+                            Err(e) => rpc_id.map(|id| rpc_error(id, -32603, &e.message).to_string()),
+                        };
+                    }
+                    Some(_) => {}
+                    None => lost = true,
+                }
+            }
+            r = async { connecting.as_mut().expect("guarded").await }, if connecting.is_some() => {
+                connecting = None;
+                match r {
+                    Ok(c) => {
+                        conn = Some(c);
+                        backoff = FIRST_RETRY;
+                    }
+                    Err(_) => {
+                        backoff = (backoff * 2).min(MAX_RETRY);
+                        lost = true;
+                    }
+                }
+            }
         }
-    };
-    let up = async move {
-        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-        let mut next = 0u64;
-        while let Some(line) = lines.next_line().await? {
-            if line.trim().is_empty() {
-                continue;
+        if lost {
+            conn = None;
+            for (_, id) in pending.drain() {
+                write_line(&mut out, &rpc_error(id, -32603, RECONNECTING).to_string()).await?;
             }
-            next += 1;
-            if let Some(id) = serde_json::from_str::<Value>(&line)
-                .ok()
-                .and_then(|v| v.get("id").cloned())
-            {
-                pending.lock().expect("pending").insert(next, id);
-            }
-            tx.send(&ClientMsg::Request {
-                id: next,
-                req: Request::Mcp {
-                    token: token.clone(),
-                    message: line,
-                },
-            })
-            .await?;
+            let (dir, wait) = (data_dir.clone(), backoff);
+            connecting = Some(Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                link(&dir).await
+            }));
         }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::select! {
-        r = up => r,
-        r = down => r,
+        if let Some(line) = reply.filter(|l| !l.is_empty()) {
+            write_line(&mut out, &line).await?;
+        }
     }
+}
+
+async fn write_line(out: &mut tokio::io::Stdout, line: &str) -> Result<()> {
+    out.write_all(line.as_bytes()).await?;
+    out.write_all(b"\n").await?;
+    out.flush().await?;
+    Ok(())
 }
 
 // ---- JSON-RPC ----------------------------------------------------------------------------------
