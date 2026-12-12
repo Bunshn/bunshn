@@ -20,6 +20,7 @@ use bunshn_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
 
+use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
 
 pub type SeqEvent = (u64, Event);
@@ -156,6 +157,9 @@ CREATE TABLE IF NOT EXISTS waits(
     ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS waits_ended ON waits(ended_at);
 CREATE INDEX IF NOT EXISTS turns_finished ON turns(finished_at);
+CREATE TABLE IF NOT EXISTS prompt_queue(
+    seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -2182,6 +2186,114 @@ impl Store {
         })
     }
 
+    /// Queue `text` for `thread`: at the back, or at the front to put a popped prompt back.
+    pub fn queue_prompt(
+        &self,
+        thread: &ThreadId,
+        text: &str,
+        front: bool,
+    ) -> Result<(), ProtoError> {
+        let sql = if front {
+            "INSERT INTO prompt_queue(seq, thread_id, text)
+             VALUES ((SELECT COALESCE(MIN(seq), 1) - 1 FROM prompt_queue), ?1, ?2)"
+        } else {
+            "INSERT INTO prompt_queue(thread_id, text) VALUES (?1, ?2)"
+        };
+        self.db
+            .execute(sql, params![thread.0, text])
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// Take `thread`'s oldest queued prompt.
+    pub fn pop_prompt(&self, thread: &ThreadId) -> Result<Option<String>, ProtoError> {
+        let row: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT seq, text FROM prompt_queue WHERE thread_id = ?1 ORDER BY seq LIMIT 1",
+                [&thread.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((seq, text)) = row else {
+            return Ok(None);
+        };
+        self.db
+            .execute("DELETE FROM prompt_queue WHERE seq = ?1", [seq])
+            .map_err(internal)?;
+        Ok(Some(text))
+    }
+
+    pub fn has_queued(&self, thread: &ThreadId) -> bool {
+        self.db
+            .prepare_cached("SELECT 1 FROM prompt_queue WHERE thread_id = ?1")
+            .and_then(|mut s| s.exists([&thread.0]))
+            .unwrap_or(false)
+    }
+
+    /// Threads with prompts waiting.
+    pub fn queued_threads(&self) -> Result<Vec<ThreadId>, ProtoError> {
+        self.db
+            .prepare("SELECT DISTINCT thread_id FROM prompt_queue")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok(ThreadId(r.get(0)?)))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(internal)
+    }
+
+    fn auto_turns(&self, thread: &ThreadId) -> Result<Option<u32>, ProtoError> {
+        self.db
+            .query_row(
+                "SELECT n FROM auto_turns WHERE thread_id = ?1",
+                [&thread.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)
+    }
+
+    fn set_auto_turns(&self, thread: &ThreadId, n: u32) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "INSERT INTO auto_turns(thread_id, n) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET n = excluded.n",
+                params![thread.0, n],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// The user wrote to `thread`: its automatic-turn budget starts again.
+    pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .execute("DELETE FROM auto_turns WHERE thread_id = ?1", [&thread.0])
+            .map(drop)
+            .map_err(internal)
+    }
+
+    /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
+    pub fn charge_auto(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        let n = self.auto_turns(thread)?.unwrap_or(0);
+        if n >= MAX_AUTO_TURNS {
+            return Err(bad(format!(
+                "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
+                 wrote to it; it takes no more until they do"
+            )));
+        }
+        self.set_auto_turns(thread, n + 1)
+    }
+
+    /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
+    /// chain of new threads (each one's turn end making the next) still stops.
+    pub fn carry_auto(&self, from: &ThreadId, to: &ThreadId) -> Result<(), ProtoError> {
+        match self.auto_turns(from)? {
+            Some(n) => self.set_auto_turns(to, n),
+            None => Ok(()),
+        }
+    }
+
     pub fn delete_automation(&mut self, id: &str) -> Result<Response, ProtoError> {
         self.mutate(|tx, events| {
             let n = tx
@@ -2836,6 +2948,56 @@ mod tests {
         })
         .ok();
         assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn prompt_queue_and_auto_turns_survive_a_reopen() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (ThreadId("a".into()), ThreadId("b".into()));
+        {
+            let s = Store::open(&dir.join("t.db")).unwrap();
+            s.queue_prompt(&a, "one", false).unwrap();
+            s.queue_prompt(&a, "two", false).unwrap();
+            s.queue_prompt(&b, "other", false).unwrap();
+            s.charge_auto(&a).unwrap();
+            s.charge_auto(&a).unwrap();
+        }
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let mut queued = s.queued_threads().unwrap();
+        queued.sort_by(|x, y| x.0.cmp(&y.0));
+        assert_eq!(queued, [a.clone(), b.clone()]);
+        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("one"));
+        // A prompt put back goes before the rest.
+        s.queue_prompt(&a, "one", true).unwrap();
+        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("one"));
+        assert_eq!(s.pop_prompt(&a).unwrap().as_deref(), Some("two"));
+        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert!(!s.has_queued(&a) && s.has_queued(&b));
+        assert_eq!(s.auto_turns(&a).unwrap(), Some(2));
+        s.user_wrote(&a).unwrap();
+        assert_eq!(s.auto_turns(&a).unwrap(), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_chain_of_new_threads_spends_one_budget() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let mut from = ThreadId("start".into());
+        let mut sent = 0;
+        for i in 0..100 {
+            let next = ThreadId(format!("child-{i}"));
+            s.carry_auto(&from, &next).unwrap();
+            if s.charge_auto(&next).is_err() {
+                break;
+            }
+            sent += 1;
+            from = next;
+        }
+        assert_eq!(sent, MAX_AUTO_TURNS);
         std::fs::remove_dir_all(dir).ok();
     }
 }
