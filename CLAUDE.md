@@ -61,6 +61,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 | | |
 |---|---|
 | `docs/STATUS.md` | what is built, feature by feature, with file names |
+| `docs/PROTOCOL.md` | the wire protocol: transports, framing, handshake, evolution rules, every request and event |
 | `docs/providers/` | the verified protocol of each harness |
 | `docs/agent-tools.md` | MCP tools agents get, automations |
 | `docs/TESTING.md` | hands-on test script, measured RAM and CPU |

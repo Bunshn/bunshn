@@ -1,0 +1,286 @@
+# Bunshn wire protocol
+
+The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
+
+Current version: `PROTOCOL_VERSION = 3`.
+
+## Transports
+
+| Transport | How | Auth |
+|---|---|---|
+| QUIC | UDP, default `127.0.0.1:7878` (`DEFAULT_ADDR`), TLS 1.3, ALPN `bunshn/1`. The client opens **one bidirectional stream** per connection and everything flows on it. | The client pins the server's self-signed certificate by lowercase hex SHA-256 of its DER, then sends the token in `Hello`. Both come from `pairing.json` (`{addr, cert_sha256, token}`) in the server's data dir. |
+| SSH | `ssh host bunshn-server --stdio`: the same frames on stdin/stdout. | SSH has authenticated the user. The proxy replaces the client's token with the local one and forwards to the server running on that machine (found through `pairing.json`), or starts one on a loopback port for the session. |
+
+Client QUIC settings: keep-alive every 2 s, idle timeout 8 s, so a vanished server shows as disconnected within seconds. `bunshn_client::probe(addr)` runs only the TLS handshake and returns the certificate fingerprint, for pairing a remote server before pinning it.
+
+## Framing
+
+```
+[ length: u32 little-endian, 4 bytes ][ payload: `length` bytes of postcard ]
+```
+
+- The prefix is a fixed 4-byte little-endian `u32`; the payload is one `ClientMsg` (client to server) or `ServerMsg` (server to client) in `postcard`.
+- postcard writes enum variants as their index and struct fields in declaration order, with no names. This is why the evolution rules below exist.
+- `MAX_FRAME` is 16 MiB of payload.
+
+What happens over the cap:
+
+| Where | Result |
+|---|---|
+| `encode` / `write_frame` | `FrameError::TooLarge`; nothing is written. |
+| Reading a prefix over 16 MiB | `FrameError::TooLarge` before any payload is read. The reader allocates only as bytes arrive, so a peer that just *claims* a big frame reserves nothing. A short frame is an `UnexpectedEof`. |
+| Server response too large | `response_frame` replaces it with `Err(ProtoError{Internal, "response of N bytes is over the … frame limit"})`; the connection lives. |
+| Server event too large, or any read error | The connection ends; the client reconnects. |
+
+## Messages
+
+```rust
+enum ClientMsg { Hello { protocol_version, token, last_seq: Option<u64> }, Request { id: u64, req: Request } }
+enum ServerMsg {
+    Welcome { server_version: String, protocol_version, seq: u64, snapshot: Option<Snapshot> },
+    Response { id: u64, result: Result<Response, ProtoError> },
+    Event { seq: u64, event: Event },
+    Ephemeral(EphemeralEvent),
+}
+```
+
+`ProtoError { code: BadRequest | NotFound | Internal, message }`.
+
+## Handshake
+
+1. The client sends `Hello` as its first frame. The server waits up to 10 s for it.
+2. The server checks, in this order:
+   - not a `Hello`, or no frame in time: close code `BAD_HELLO` (3), reason `expected hello`;
+   - `protocol_version != PROTOCOL_VERSION`: close code `VERSION_MISMATCH` (2), reason from `version_mismatch()`, e.g. "Server speaks protocol 3, this app 2: update this app". Version comes first, so an old client with a stale token is told to update, not to re-pair;
+   - token differs (compared in constant time): close code `UNAUTHORIZED` (1), reason `bad token`.
+3. The server sends `Welcome`. `seq` is the event log head. Then either:
+   - **Replay** (`snapshot: None`): the missed events follow as `Event` frames, oldest first. Chosen when `last_seq` is at most the head, no more than 5,000 events behind, and every event after it is still stored (the log keeps the newest 20,000) and decodes.
+   - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
+4. After that, frames flow both ways until either side closes. A second `Hello` closes with `BAD_HELLO` (`unexpected hello`).
+
+Over `--stdio` there are no close codes. A version mismatch, or an upstream server that closed before its `Welcome`, is answered with one frame in place of the `Welcome`: `ServerMsg::Response { id: 0, result: Err(BadRequest, reason) }`. Every protocol version decodes it. Nothing is written to stderr, which the desktop would show instead.
+
+The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cannot decode it, `welcome_protocol()` still reads its version. A version refusal, from any transport, comes back as `bunshn_client::Refused`: retrying cannot help, so the desktop shows the reason and retries every 60 s. A bad token is not `Refused`; re-pairing fixes it.
+
+### Close codes
+
+| Code | Name | When |
+|---|---|---|
+| 0 | none | Normal close (`bye`, `shutdown`, `probe`). |
+| 1 | `UNAUTHORIZED` | Wrong token. |
+| 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
+| 3 | `BAD_HELLO` | First frame missing, late or not a `Hello`; or a second `Hello`. |
+| 4 | `LAGGED` | The client fell more than 1,024 events behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
+
+## Connect and a turn with an approval
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as bunshn-server
+    participant A as Agent (harness)
+    C->>S: QUIC connect (ALPN bunshn/1, pinned cert), open bi stream
+    C->>S: Hello { protocol_version: 3, token, last_seq }
+    alt last_seq replayable
+        S-->>C: Welcome { seq, snapshot: None }
+        S-->>C: Event { seq, … } × missed
+    else
+        S-->>C: Welcome { seq, snapshot: Some(…) }
+    end
+    C->>S: Request { id: 1, SendPrompt }
+    S-->>C: Event MessageAppended (User), TurnStarted, ThreadUpdated (Working)
+    S-->>C: Response { id: 1, Ok }
+    S->>A: prompt
+    A-->>S: text, tool call
+    S-->>C: Ephemeral TextDelta …
+    S-->>C: Event ApprovalRequested, ThreadUpdated (NeedsYou)
+    C->>S: Request { id: 2, AnswerApproval { AllowOnce } }
+    S->>A: allow
+    S-->>C: Event ApprovalResolved, ThreadUpdated (Working)
+    S-->>C: Response { id: 2, Ok }
+    A-->>S: tool result, final text, result
+    S-->>C: Event ToolCallStarted / ToolCallFinished, MessageAppended (Assistant)
+    S-->>C: Event TurnCompleted, TurnCheckpointed, ThreadUpdated (Idle)
+    S-->>C: Event GitStatusChanged (git repos only)
+```
+
+`AnswerApproval` is answered out of band (see below), so its `Response` may come before or after its events.
+
+## Requests and responses
+
+- The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
+- Most requests run in order on the connection. Before writing their `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
+- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
+- `Commit`, `Push`, `CreatePullRequest` and `GetGitStatus` share one queue per connection: out of band, but in order among themselves.
+- `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
+
+## Events
+
+| Kind | Logged | `seq` | Replayed | Dropped when slow |
+|---|---|---|---|---|
+| `Event` | Yes, in the `events` table, in the same transaction as the change | Yes | Yes | Never: the connection closes with `LAGGED` instead |
+| `EphemeralEvent` | No | No | No | Yes, silently; the final logged event covers it (e.g. `MessageAppended` supersedes `TextDelta`) |
+
+Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
+
+## Evolution rules
+
+postcard has no field names or tags, so a change in position changes meaning.
+
+- **Append only.** New variants go at the end of their enum; new fields at the end of their struct or variant. Never reorder, rename, remove or change a type. No internally tagged enums (`#[serde(tag = …)]`): postcard cannot encode them.
+- **Appending does not bump `PROTOCOL_VERSION`.** A server and client with the same version may still differ by appended items:
+  - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
+  - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
+  - Old stored events that no longer decode make `attach` fall back to a snapshot.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3 renumbered turns from the page start). Server and client must then match exactly; the handshake refuses any other version.
+- Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
+
+### Golden bytes
+
+`crates/bunshn-protocol/tests/golden.rs` encodes one sample per variant of `ClientMsg`, `ServerMsg`, `Request`, `Response`, `Event` and `EphemeralEvent`, plus one per variant of every nested enum (lines such as `ServerMsg::Response>Result::Err`), and compares the hex with `tests/golden.txt`. Each leaf value is derived from its field name, so swapping two fields of the same type fails too. A reorder or mid-struct insert changes existing lines; an append adds lines or changes only the lines that carry the new field.
+
+After a deliberate change, regenerate and review the diff:
+
+```sh
+BUNSHN_UPDATE_GOLDEN=1 cargo test -p bunshn-protocol --test golden
+git diff crates/bunshn-protocol/tests/golden.txt   # only added lines, or lines with the new field at the end
+```
+
+## Reference
+
+Each request lists its `Response` and the events it causes. "`ThreadUpdated`" means the thread's new state is broadcast (status, title, settings or `updated_at`). Any request can fail with `Err(ProtoError)` instead.
+
+### Projects and threads
+
+| Request | Response | Events |
+|---|---|---|
+| `ListProjects` | `Projects` | none |
+| `AddProject{path}` | `Project` | `ProjectAdded`, `ThreadCreated` (its default thread) |
+| `RemoveProject{project_id}` | `Ok` | `ThreadDeleted` per thread, `AutomationDeleted` per automation, `ProjectRemoved`. Never touches the folder. Refused for the orchestrator's project |
+| `CreateThread{project_id, title, provider, model, permission_mode}` | `Thread` | `ThreadCreated` |
+| `SpawnThread{parent_id, title, worktree, base}` | `Thread` | `ThreadCreated`, `MessageAppended` (System note); with `worktree`, then `ThreadUpdated`, `GitStatusChanged` |
+| `ForkThread{thread_id, before_user_message, title}` | `Thread` | `ThreadCreated`, `MessageAppended` (System note) |
+| `Orchestrator` | `Thread` | `ThreadCreated` on first ask only |
+| `RenameThread{thread_id, title}` | `Ok` | `ThreadUpdated` |
+| `SetThreadOptions{thread_id, model, permission_mode}` | `Ok` | `ThreadUpdated` |
+| `SetThreadProvider{thread_id, provider, model}` | `Ok` | `MessageAppended` ("Switched to X") and `ThreadUpdated`; same provider: as `SetThreadOptions`. Refused while not Idle |
+| `SetThreadAgent{thread_id, agent}` | `Ok` | `ThreadUpdated` |
+| `SetThreadEffort{thread_id, effort}` | `Ok` | `ThreadUpdated` |
+| `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
+| `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree |
+| `SetAutoArchive{days}` | `Ok` | none (a server setting; later archivals send `ThreadUpdated`) |
+| `DeleteThread{thread_id}` | `Ok` | `ThreadDeleted` per thread, children first |
+| `GetMessages{thread_id}` | `Messages` | none |
+| `GetTimeline{thread_id}` | `Timeline` | none |
+| `GetTimelinePage{thread_id, before, limit}` | `TimelinePage{timeline, more, users_before}` | none |
+| `Overview{since}` | `Overview` | none |
+
+### Turns, approvals and questions
+
+| Request | Response | Events |
+|---|---|---|
+| `SendPrompt{thread_id, text}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
+| `QueuePrompt{thread_id, text}` | `Ok` | Idle: as `SendPrompt`; busy: `QueueChanged` |
+| `CancelQueuedPrompt{thread_id, id}` | `Ok` (`NotFound` once sent) | `QueueChanged` |
+| `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
+| `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
+| `AnswerQuestion{approval_id, answers}` | `Ok` | `ApprovalResolved`, `ThreadUpdated`; for a Codex question asked after its turn, the answers start a new turn |
+| `GetTurns{thread_id}` | `Turns` | none |
+| `GetDiff{thread_id, scope}` | `Diff` | none |
+| `RevertFile{thread_id, scope, path}` | `Ok` | `FilesReverted` |
+| `RewindToTurn{thread_id, turn_id}` | `Ok` | `ThreadRewound`. Refused while Working |
+
+A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when a Codex question follows the turn). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
+
+### Git and worktrees
+
+| Request | Response | Events |
+|---|---|---|
+| `GetGitStatus{thread_id}` | `GitStatus` | `ThreadUpdated` if the branch changed (no `GitStatusChanged`) |
+| `ListBranches{thread_id}` | `Branches` | none |
+| `CreateWorktree{thread_id, base}` | `Thread` | `ThreadUpdated`, `GitStatusChanged`. Idle threads with no turns only |
+| `RemoveWorktree{thread_id, delete_branch, force}` | `Ok` (error if the branch was kept) | `MessageAppended` (System note), `ThreadUpdated`, `GitStatusChanged` |
+| `Commit{thread_id, message, paths}` | `Ok` | `GitStatusChanged` (`ThreadUpdated` if the branch changed) |
+| `Push{thread_id}` | `Ok` | `GitStatusChanged` |
+| `CreatePullRequest{thread_id, title, body, base, draft}` | `PullRequest{url, number}` | `PullRequestCreated`, `ThreadUpdated`; none when the reply is only a compare link to open |
+| `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
+
+### Files, code and language servers
+
+| Request | Response | Events |
+|---|---|---|
+| `ListDir{thread_id, path}` | `Dir` | none |
+| `ReadFile{thread_id, path}` | `File` | none |
+| `BrowseFolders{path}` | `Folders` | none |
+| `LspDiagnostics{thread_id, path}` | `Diagnostics{diagnostics, pending}` | none |
+| `LspHover{thread_id, path, line, column}` | `Text` | none |
+| `CodeOutline{thread_id, path}` | `Symbols` | none |
+| `CodeSearch{thread_id, query}` | `Symbols` | none |
+| `CodeMap{thread_id}` | `CodeMap` | none |
+
+### Terminal
+
+| Request | Response | Events |
+|---|---|---|
+| `OpenTerminal{thread_id, cols, rows}` | `Terminal{scrollback, end, fresh}` | then `TerminalOutput` from byte `end` (drop anything before it) |
+| `TerminalInput{thread_id, data}` | `Ok` | `TerminalOutput` (the shell's echo) |
+| `ResizeTerminal{thread_id, cols, rows}` | `Ok` | none |
+| `CloseTerminal{thread_id}` | `Ok` | `TerminalExited` |
+
+### Automations and MCP
+
+| Request | Response | Events |
+|---|---|---|
+| `SaveAutomation(Automation)` (empty `id`: new) | `Automation` | `AutomationSaved` |
+| `DeleteAutomation{id}` | `Ok` | `AutomationDeleted` |
+| `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
+| `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |
+| `SetAutoContinue{thread_id, on}` | `Ok` | `ThreadUpdated` |
+| `Mcp{token, message}` | `Mcp` (JSON-RPC reply; empty for a notification) | whatever the tool does. Sent by the `bunshn-server mcp` shim; `token` names the calling thread |
+
+### Harnesses and misc
+
+| Request | Response | Events |
+|---|---|---|
+| `ListHarnesses` | `Harnesses` | none |
+| `HarnessDefault{provider}` | `DefaultModel{model, effort}` | none |
+| `ListModels{thread_id}` | `Models{models, current}` | none |
+| `ListAgents{thread_id}` | `Agents{agents, current}` | none |
+| `ListCommands{project_id, provider}` | `Commands` | none |
+| `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
+
+### Events
+
+| Event | Meaning |
+|---|---|
+| `ProjectAdded(Project)` | A project was added. |
+| `ProjectRemoved{project_id}` | A project and everything Bunshn kept for it are gone. |
+| `ThreadCreated(Thread)` | A new thread. |
+| `ThreadUpdated(Thread)` | The thread's full new state. |
+| `ThreadDeleted{thread_id}` | Gone for good. |
+| `MessageAppended{thread_id, role, text, message_id}` | A stored message; replaces streamed text with the same `message_id`. |
+| `TurnStarted{thread_id, turn_id}` | A turn began. |
+| `ToolCallStarted{thread_id, call_id, name, input_summary, input_json}` | `input_json` is cut when very large. |
+| `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
+| `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. |
+| `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
+| `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
+| `PlanUpdated{thread_id, entries}` | The agent's plan, replacing the last one. |
+| `TurnCompleted{thread_id, turn_id, ok, error, usage}` | The turn ended. |
+| `TurnCheckpointed{thread_id, turn}` | Follows `TurnCompleted`: the turn's files and line counts; `has_checkpoint` false if the snapshot failed. |
+| `FilesReverted{thread_id, paths}` | `RevertFile` restored these paths. |
+| `ThreadRewound{thread_id, turn_id}` | The work tree is back before `turn_id`. |
+| `GitStatusChanged{thread_id, status}` | After a turn, commit, push or worktree change, in git repos. |
+| `PullRequestCreated{thread_id, url, number}` | A PR was opened; also on `Thread.pr`. |
+| `AutomationSaved(Automation)` | Created, edited or run. |
+| `AutomationDeleted{id}` | Removed. |
+| `QueueChanged{thread_id, prompts}` | The thread's whole queue, oldest first. |
+
+### Ephemeral events
+
+| Event | Meaning |
+|---|---|
+| `TextDelta{thread_id, message_id, text}` | Streaming assistant text. |
+| `ReasoningDelta{thread_id, message_id, text}` | Streaming reasoning text; never stored. |
+| `TerminalOutput{thread_id, offset, data}` | Terminal bytes; `offset` is where `data` starts in the terminal's whole output. Reads are gathered into chunks of about 16 KiB. |
+| `TerminalExited{thread_id, code}` | The terminal's shell ended. |
