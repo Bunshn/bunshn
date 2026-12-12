@@ -8,6 +8,7 @@
 //! - `[hang]`: runs until `/interrupt`
 //! - `[fail]`: the step fails with "model exploded"
 //! - `[crash]`: exits with "boom" on stderr
+//! - `[die]`: streams "working", then exits silently
 //!
 //! Requests that matter are appended to `fake-opencode.log` in the working directory.
 
@@ -99,6 +100,12 @@ impl Fake {
         if text.contains("[crash]") {
             eprintln!("boom");
             std::process::exit(1);
+        }
+        if text.contains("[die]") {
+            say("working");
+            // Let the event stream send it, so the process dies mid-turn.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            std::process::exit(3);
         }
         if text.contains("[hang]") {
             say("working");

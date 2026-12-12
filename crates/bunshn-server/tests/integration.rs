@@ -5292,3 +5292,371 @@ async fn pull_request_state_is_polled() {
     );
     server.shutdown().await;
 }
+
+/// A new effort restarts Claude with `--effort`, still resuming the same session; the next
+/// turn with unchanged options reuses that process.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_effort_change_restarts_and_resumes() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let session = log
+        .split("--session-id ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("first run uses --session-id")
+        .to_owned();
+
+    let r = rig
+        .call(Request::SetThreadEffort {
+            thread_id: rig.thread.clone(),
+            effort: Some(bunshn_protocol::Effort::High),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[resume]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.fake_log();
+    let runs: Vec<&str> = log.lines().filter(|l| l.starts_with("args:")).collect();
+    assert_eq!(runs.len(), 2, "{log}");
+    assert!(runs[1].contains("--effort high"), "{}", runs[1]);
+    assert!(
+        runs[1].contains(&format!("--resume {session}")),
+        "{}",
+        runs[1]
+    );
+
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    assert_eq!(log.lines().filter(|l| l.starts_with("args:")).count(), 2);
+    server.shutdown().await;
+}
+
+/// After a server restart the stored OpenCode session is re-attached, not recreated; a failed
+/// step and a process that dies mid-turn both end the turn with `ok: false`.
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_resume_failure_and_death() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    let server = start_http(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("again").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = http_log(&rig);
+    assert_eq!(log.matches("args: serve").count(), 2, "{log}");
+    assert_eq!(log.matches("create ").count(), 1, "{log}");
+    assert!(log.contains("resume ses_fake1"), "{log}");
+    assert!(log.contains(r#"prompt ses_fake1 {"#) && !log.contains("ses_fake2"));
+
+    rig.prompt("[fail]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("model exploded".into())));
+
+    // The server process exits without a word mid-turn: the turn ends instead of hanging.
+    rig.prompt("[die]").await;
+    let done = rig.wait_idle_after_turn().await;
+    let (ok, error) = completed(&done);
+    assert!(
+        !ok && error.as_deref().is_some_and(|e| e.contains("exited")),
+        "{error:?}"
+    );
+    // The next turn starts a new server and resumes the same session there.
+    rig.prompt("hello").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = http_log(&rig);
+    assert_eq!(log.matches("args: serve").count(), 3, "{log}");
+    assert_eq!(log.matches("create ").count(), 1, "{log}");
+    server.shutdown().await;
+}
+
+fn automation(
+    rig: &Rig,
+    prompt: &str,
+    trigger: bunshn_protocol::Trigger,
+    target: ThreadId,
+) -> Request {
+    Request::SaveAutomation(Box::new(bunshn_protocol::Automation {
+        id: String::new(),
+        project_id: rig.project.id.clone(),
+        name: "Test".into(),
+        prompt: prompt.into(),
+        trigger,
+        target: bunshn_protocol::AutomationTarget::Thread(target),
+        enabled: true,
+        created_by: None,
+        last_run: None,
+        next_run: None,
+        last_error: None,
+    }))
+}
+
+/// Auto-continue hands a spawned child's reply to its parent as a prompt once the child's turn
+/// ends; a `NeedsApproval` automation fires when a thread asks for approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn automations_auto_continue_and_needs_approval() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+
+    let r = rig
+        .call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: true,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Worker".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let r = rig
+        .call(Request::SendPrompt {
+            thread_id: child.id.clone(),
+            text: "child work [text]".into(),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    let follow_up = rig
+        .wait_event(|e| matches!(e, Event::MessageAppended { thread_id, role: Role::User, .. } if *thread_id == parent))
+        .await;
+    let Event::MessageAppended { text, .. } = follow_up else {
+        unreachable!()
+    };
+    assert!(
+        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.ends_with("pong"),
+        "{text}"
+    );
+    let done = rig
+        .wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == parent))
+        .await;
+    assert_eq!(completed(&done), (true, None));
+    let r = rig
+        .call(Request::SetAutoContinue {
+            thread_id: parent.clone(),
+            on: false,
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+
+    // NeedsApproval: the watcher thread is told while the source waits on the user.
+    let watcher = rig.new_thread("Watcher").await;
+    let trigger = bunshn_protocol::Trigger::NeedsApproval {
+        source: parent.clone(),
+        children: false,
+    };
+    let req = automation(&rig, "approve {title} [text]", trigger, watcher.clone());
+    let Response::Automation(a) = rig.call(req).await else {
+        panic!("expected automation")
+    };
+    rig.prompt("[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let want = format!("approve {} [text]", rig.project.name);
+    rig.wait_event(|e| matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. } if *thread_id == watcher && *text == want))
+        .await;
+    rig.wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.id == a.id && x.last_run.is_some() && x.last_error.is_none()))
+        .await;
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    for t in [&parent, &watcher] {
+        let done = rig
+            .wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if thread_id == t))
+            .await;
+        assert_eq!(completed(&done), (true, None));
+    }
+    server.shutdown().await;
+}
+
+/// A thread that prompts itself on every turn end stops after `MAX_AUTO_TURNS` automatic
+/// prompts, and the automation records why.
+#[tokio::test(flavor = "multi_thread")]
+async fn automation_loop_guard_stops_a_chain() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let trigger = bunshn_protocol::Trigger::TurnEnded {
+        source: me.clone(),
+        children: false,
+        ok: None,
+    };
+    let req = automation(&rig, "again [text]", trigger, me.clone());
+    let Response::Automation(a) = rig.call(req).await else {
+        panic!("expected automation")
+    };
+    rig.prompt("go [text]").await;
+    let failed = rig
+        .wait_event(
+            |e| matches!(e, Event::AutomationSaved(x) if x.id == a.id && x.last_error.is_some()),
+        )
+        .await;
+    let Event::AutomationSaved(failed) = failed else {
+        unreachable!()
+    };
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("25 automatic prompts")),
+        "{failed:?}"
+    );
+    let prompts: Vec<&str> = rig
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::MessageAppended {
+                thread_id,
+                role: Role::User,
+                text,
+                ..
+            } if *thread_id == me => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts.len(), 26, "{prompts:?}");
+    assert!(prompts[1..].iter().all(|t| *t == "again [text]"));
+    // The chain has stopped: the thread is idle and nothing more is sent.
+    let tl = rig.timeline().await;
+    let users = tl.messages.iter().filter(|m| m.role == Role::User).count();
+    assert_eq!(users, 26);
+    server.shutdown().await;
+}
+
+/// `--owned`: the server exits once its stdin (the desktop) closes, releasing the data dir.
+#[tokio::test(flavor = "multi_thread")]
+async fn owned_server_exits_when_stdin_closes() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let data = temp_dir("owned");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--addr", "127.0.0.1:0", "--owned"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    // Keep reading stdout to the end: the server prints while it shuts down.
+    let (ready_tx, ready) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("listening") {
+                ready_tx.take().map(|tx| tx.send(()));
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), ready)
+        .await
+        .expect("server never started")
+        .expect("server exited before listening");
+    let held = Server::start(Config {
+        mcp_bin: None,
+        lsp_bin: None,
+        ..config(&data)
+    })
+    .await;
+    assert!(held.is_err(), "the running server holds server.lock");
+
+    drop(child.stdin.take());
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("the owned server outlived its stdin")
+    .unwrap()
+    .unwrap();
+    assert!(status.success(), "{status}");
+    start(&data).await.shutdown().await;
+}
+
+/// A client that stops reading falls behind the event bus and is closed with `close::LAGGED`;
+/// it then reconnects from its last seq (or with a snapshot) and catches up.
+#[tokio::test(flavor = "multi_thread")]
+async fn lagging_client_is_closed_and_catches_up() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (lag_tx, mut lag_rx, w) = welcome(server.pairing(), None).await;
+    let mut last_seq = w.seq;
+
+    // Big events fill the laggard's stream window, so its connection stops reading the bus;
+    // then more than the bus holds (1024) go by.
+    const RENAMES: usize = 1500;
+    let pad = "x".repeat(8000);
+    for i in 0..RENAMES {
+        let r = rig
+            .call(Request::RenameThread {
+                thread_id: rig.thread.clone(),
+                title: format!("{i} {pad}"),
+            })
+            .await;
+        assert_eq!(r, Response::Ok);
+        rig.events.clear();
+    }
+    let read = async {
+        loop {
+            match lag_rx.recv().await {
+                Ok(ServerMsg::Event { seq, .. }) => last_seq = seq,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), read)
+        .await
+        .expect("the lagging client was never closed");
+    assert_eq!(lag_tx.close_reason().as_deref(), Some("lagged"));
+    let last_title = format!("{} {pad}", RENAMES - 1);
+
+    // Resume from the last seq seen: the missed events are replayed up to the head.
+    let (_tx, mut rx, w) = welcome(server.pairing(), Some(last_seq)).await;
+    assert!(w.snapshot.is_none());
+    let mut title = None;
+    while last_seq < w.seq {
+        let ServerMsg::Event { seq, event } = rx.recv().await.unwrap() else {
+            continue;
+        };
+        last_seq = seq;
+        if let Event::ThreadUpdated(t) = event {
+            title = Some(t.title);
+        }
+    }
+    assert_eq!(title.as_deref(), Some(last_title.as_str()));
+
+    // Or start over from a snapshot.
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    let snap = w.snapshot.expect("snapshot");
+    assert!(snap.threads.iter().any(|t| t.title == last_title));
+    server.shutdown().await;
+}
