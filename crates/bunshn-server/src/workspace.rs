@@ -5,12 +5,13 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
 use bunshn_protocol::{
-    ErrorCode, GitStatus, ProtoError, Request, Response, Thread, ThreadId, ThreadStatus, Workspace,
+    ErrorCode, GitStatus, PrState, ProtoError, Request, Response, Thread, ThreadId, ThreadStatus,
+    Workspace,
 };
 
 use crate::{
@@ -117,6 +118,9 @@ impl Core {
                 .await
             }
             Request::GetGitStatus { thread_id } => {
+                // shortcut: no per-thread throttle, as clients ask this on open and connect;
+                // add one if a client starts asking often.
+                drop(self.poll_pr(thread_id.clone()));
                 self.blocking_ok(move |store| {
                     let ctx = ctx(store, &thread_id)?;
                     let cwd = repo_cwd(&ctx)?;
@@ -430,6 +434,73 @@ fn clean_message(s: &str) -> String {
         .join("\n")
         .trim()
         .to_owned()
+}
+
+// ---- pull request state polling ----
+
+/// How often open pull requests are re-read while a client is connected.
+const PR_POLL: Duration = Duration::from_secs(300);
+
+/// Re-read the thread's open pull request and store a changed state. Silent on every miss: no
+/// open PR or number, no checkout, a non-GitHub remote, no `gh` and no token.
+fn poll_pr(store: &Arc<Mutex<Store>>, gh: &OsString, api: &str, thread_id: &ThreadId) {
+    let Ok(ctx) = ctx(store, thread_id) else {
+        return;
+    };
+    let Some(number) = ctx
+        .thread
+        .pr
+        .filter(|p| p.state == PrState::Open)
+        .and_then(|p| p.number)
+    else {
+        return;
+    };
+    let cwd = PathBuf::from(&ctx.cwd);
+    let Some(repo) = git::remote_url(&cwd).and_then(|u| git::parse_github_remote(&u)) else {
+        return;
+    };
+    let state = git::gh_pr_state(gh, &cwd, number).or_else(|| {
+        let token = (!api.is_empty())
+            .then(|| git::github_token(&cwd))
+            .flatten()?;
+        git::api_pr_state(&cwd, api, &repo, number, &token)
+    });
+    if let Some(state) = state
+        && let Err(e) = lock(store).set_pr_state(thread_id, state)
+    {
+        eprintln!("git: failed to store pull request state: {}", e.message);
+    }
+}
+
+impl Core {
+    /// `poll_pr` on a blocking thread.
+    pub(crate) fn poll_pr(&self, thread_id: ThreadId) -> tokio::task::JoinHandle<()> {
+        let (store, gh, api) = (
+            self.store.clone(),
+            self.pr.gh_bin.clone(),
+            self.pr.github_api.clone(),
+        );
+        tokio::task::spawn_blocking(move || poll_pr(&store, &gh, &api, &thread_id))
+    }
+
+    /// Every [`PR_POLL`], while a client is connected, re-read every open pull request.
+    pub(crate) async fn poll_prs(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(PR_POLL);
+        loop {
+            tick.tick().await;
+            if self.clients.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let Ok(threads) = lock(&self.store).threads() else {
+                continue;
+            };
+            for t in threads {
+                if t.pr.is_some_and(|p| p.state == PrState::Open) {
+                    let _ = self.poll_pr(t.id).await;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

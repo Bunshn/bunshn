@@ -31,7 +31,10 @@ mod workspace;
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -105,6 +108,8 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
+    /// Connected clients; open pull requests are polled only while there is one.
+    clients: AtomicUsize,
 }
 
 impl Core {
@@ -627,6 +632,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
+            clients: AtomicUsize::new(0),
             store,
         });
         let mcp_bin = match config.mcp_bin {
@@ -638,6 +644,7 @@ impl Server {
         }
         tokio::spawn(automation::run(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
+        tokio::spawn(core.clone().poll_prs());
         let ep = endpoint.clone();
         let accept_core = core.clone();
         tokio::spawn(async move {
@@ -706,6 +713,22 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Counts a connected client in `Core.clients` while held.
+struct ClientGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ClientGuard<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for ClientGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn serve_connection(
     incoming: quinn::Incoming,
     core: Arc<Core>,
@@ -738,6 +761,7 @@ async fn serve_connection(
         return Ok(());
     }
 
+    let _client = ClientGuard::new(&core.clients);
     let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",

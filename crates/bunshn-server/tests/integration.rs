@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
-    FileStatus, Pairing, PermissionMode, Project, Provider, Request, Response, Role, ServerMsg,
-    ThreadId, ThreadOrigin, ThreadStatus,
+    FileStatus, Pairing, PermissionMode, PrState, Project, Provider, Request, Response, Role,
+    ServerMsg, ThreadId, ThreadOrigin, ThreadStatus,
 };
 use bunshn_server::{Config, Server};
 
@@ -4660,5 +4660,60 @@ async fn opencode_http_agents_subagents_and_interrupt() {
     rig.prompt("hello").await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn pull_request_state_is_polled() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    repo_with_origin(&dir);
+    git_in(&dir, &["checkout", "-qb", "feature"]);
+    std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+    git_in(&dir, &["add", "."]);
+    git_in(&dir, &["commit", "-qm", "feature"]);
+    git_in(&dir, &["push", "-q", "-u", "origin", "feature"]);
+    // Only the remote URL is GitHub's: nothing in this test talks to it.
+    git_in(
+        &dir,
+        &["remote", "set-url", "origin", "https://github.com/o/r.git"],
+    );
+    let server = Server::start(Config {
+        gh_bin: Some(env!("CARGO_BIN_EXE_fake-gh").into()),
+        github_api: Some(String::new()),
+        ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let Response::PullRequest { number, .. } = rig
+        .call(Request::CreatePullRequest {
+            thread_id: thread.clone(),
+            title: "Feature".into(),
+            body: String::new(),
+            base: Some("main".into()),
+            draft: false,
+        })
+        .await
+    else {
+        panic!("expected pull request")
+    };
+    assert_eq!(number, Some(7));
+    assert_eq!(
+        rig.snapshot_thread(&thread).await.pr.map(|p| p.state),
+        Some(PrState::Open)
+    );
+
+    // Asking for the status re-reads the pull request: fake-gh says it was merged.
+    rig.git_status(&thread).await;
+    rig.wait_event(|e| {
+        matches!(e, Event::ThreadUpdated(t)
+            if t.pr.as_ref().is_some_and(|p| p.state == PrState::Merged))
+    })
+    .await;
+    assert_eq!(
+        rig.snapshot_thread(&thread).await.pr.map(|p| p.state),
+        Some(PrState::Merged)
+    );
     server.shutdown().await;
 }

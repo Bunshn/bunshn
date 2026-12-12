@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus};
+use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, PrState};
 
 use crate::checkpoint::{Output, run_with};
 
@@ -638,15 +638,14 @@ fn curl_quote(s: &str) -> String {
     out
 }
 
-/// A curl config for `req`. It goes to curl's stdin (`-K -`), so the token never appears in
-/// the process list.
+/// A curl config for `req` (a GET when its body is null). It goes to curl's stdin (`-K -`), so
+/// the token never appears in the process list.
 pub fn curl_config(req: &PrRequest, token: &str) -> String {
-    let lines = [
+    let mut lines = vec![
         "silent".to_owned(),
         "show-error".to_owned(),
         "max-time = 30".to_owned(),
         format!("url = {}", curl_quote(&req.url)),
-        "request = \"POST\"".to_owned(),
         format!(
             "header = {}",
             curl_quote(&format!("Authorization: Bearer {token}"))
@@ -654,10 +653,13 @@ pub fn curl_config(req: &PrRequest, token: &str) -> String {
         "header = \"Accept: application/vnd.github+json\"".to_owned(),
         "header = \"X-GitHub-Api-Version: 2022-11-28\"".to_owned(),
         "header = \"User-Agent: bunshn\"".to_owned(),
-        "header = \"Content-Type: application/json\"".to_owned(),
-        format!("data = {}", curl_quote(&req.body.to_string())),
         "write-out = \"\\n%{http_code}\"".to_owned(),
     ];
+    if !req.body.is_null() {
+        lines.push("request = \"POST\"".to_owned());
+        lines.push("header = \"Content-Type: application/json\"".to_owned());
+        lines.push(format!("data = {}", curl_quote(&req.body.to_string())));
+    }
     lines.join("\n") + "\n"
 }
 
@@ -727,17 +729,84 @@ pub fn github_token(cwd: &Path) -> Option<String> {
 
 /// Create the pull request through the REST API using `curl`.
 pub fn api_create_pr(cwd: &Path, req: &PrRequest, token: &str) -> ApiOutcome {
+    match curl(cwd, req, token) {
+        Some(out) => parse_api_response(&out),
+        // No curl, or the network is down: the user can still open the compare page.
+        None => ApiOutcome::Unauthorized,
+    }
+}
+
+/// Send `req` with `curl`: the response body, a newline, then the HTTP status.
+fn curl(cwd: &Path, req: &PrRequest, token: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
     cmd.args(["-K", "-"]).current_dir(cwd);
-    match run_with(
+    run_with(
         cmd,
         Some(curl_config(req, token).as_bytes()),
         Duration::from_secs(45),
-    ) {
-        Ok(out) if out.ok => parse_api_response(&String::from_utf8_lossy(&out.stdout)),
-        // No curl, or the network is down: the user can still open the compare page.
-        Ok(_) | Err(_) => ApiOutcome::Unauthorized,
+    )
+    .ok()
+    .filter(|out| out.ok)
+    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A pull request's state from `gh pr view --json state,mergedAt` or the REST `pulls/<n>`
+/// object (`state` open/closed plus `merged_at`).
+pub fn parse_pr_state(json: &serde_json::Value) -> Option<PrState> {
+    let merged = ["mergedAt", "merged_at"]
+        .iter()
+        .any(|k| json[*k].as_str().is_some_and(|s| !s.is_empty()));
+    match json["state"].as_str()?.to_ascii_lowercase().as_str() {
+        "merged" => Some(PrState::Merged),
+        "closed" if merged => Some(PrState::Merged),
+        "closed" => Some(PrState::Closed),
+        "open" => Some(PrState::Open),
+        _ => None,
     }
+}
+
+/// Pull request `number`'s state through `gh`; `None` if gh is missing or fails.
+pub fn gh_pr_state(gh: &std::ffi::OsStr, cwd: &Path, number: u64) -> Option<PrState> {
+    let mut cmd = Command::new(gh);
+    cmd.args([
+        "pr",
+        "view",
+        &number.to_string(),
+        "--json",
+        "state,mergedAt",
+    ])
+    .current_dir(cwd)
+    .env("GH_PROMPT_DISABLED", "1")
+    .env("GH_NO_UPDATE_NOTIFIER", "1")
+    .env("NO_COLOR", "1")
+    .env("GIT_TERMINAL_PROMPT", "0");
+    let out = run_with(cmd, None, NETWORK).ok().filter(|o| o.ok)?;
+    parse_pr_state(&serde_json::from_slice(&out.stdout).ok()?)
+}
+
+/// Pull request `number`'s state through the REST API; `None` on any failure.
+pub fn api_pr_state(
+    cwd: &Path,
+    api_base: &str,
+    repo: &GithubRepo,
+    number: u64,
+    token: &str,
+) -> Option<PrState> {
+    let req = PrRequest {
+        url: format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            api_base.trim_end_matches('/'),
+            repo.owner,
+            repo.repo
+        ),
+        body: serde_json::Value::Null,
+    };
+    let out = curl(cwd, &req, token)?;
+    let (body, code) = out.trim_end().rsplit_once('\n')?;
+    if code.trim() != "200" {
+        return None;
+    }
+    parse_pr_state(&serde_json::from_str(body).ok()?)
 }
 
 /// Result of trying `gh pr create`.
@@ -955,5 +1024,37 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             panic!()
         };
         assert!(m.contains("422") && m.contains("already exists"), "{m}");
+    }
+
+    #[test]
+    fn reads_pr_states() {
+        let st = |j: &str| parse_pr_state(&serde_json::from_str(j).unwrap());
+        assert_eq!(
+            st(r#"{"state":"OPEN","mergedAt":null}"#),
+            Some(PrState::Open)
+        );
+        assert_eq!(
+            st(r#"{"state":"MERGED","mergedAt":"2026-01-01T00:00:00Z"}"#),
+            Some(PrState::Merged)
+        );
+        assert_eq!(
+            st(r#"{"state":"CLOSED","mergedAt":null}"#),
+            Some(PrState::Closed)
+        );
+        assert_eq!(
+            st(r#"{"state":"closed","merged_at":"2026-01-01T00:00:00Z"}"#),
+            Some(PrState::Merged)
+        );
+        assert_eq!(
+            st(r#"{"state":"closed","merged_at":null}"#),
+            Some(PrState::Closed)
+        );
+        assert_eq!(st(r#"{"message":"Not Found"}"#), None);
+        let get = PrRequest {
+            url: "u".into(),
+            body: serde_json::Value::Null,
+        };
+        let cfg = curl_config(&get, "t");
+        assert!(!cfg.contains("POST") && !cfg.contains("data ="), "{cfg}");
     }
 }
