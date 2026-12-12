@@ -1,0 +1,365 @@
+# Bunshn user guide
+
+How to use the Bunshn desktop app. For building and contributing, see [DEVELOPING.md](DEVELOPING.md).
+
+## Contents
+
+- [Install and run](#install-and-run)
+- [The window](#the-window)
+- [Environments](#environments)
+- [Projects and threads](#projects-and-threads)
+- [The composer](#the-composer)
+- [Approvals and questions](#approvals-and-questions)
+- [The chat](#the-chat)
+- [Tool panel](#tool-panel)
+- [Diff, revert and rewind](#diff-revert-and-rewind)
+- [Git: worktrees, commit, push, pull requests](#git-worktrees-commit-push-pull-requests)
+- [Terminal](#terminal)
+- [Overview](#overview)
+- [Notifications and tray](#notifications-and-tray)
+- [Settings](#settings)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Platform support](#platform-support)
+
+## Install and run
+
+Bunshn has two programs: `bunshn-desktop` (the window) and `bunshn-server` (runs the agents and
+holds all state). Keep them in the same folder. You only start the desktop.
+
+```mermaid
+flowchart LR
+  D[bunshn-desktop] --> Q{local server running?}
+  Q -->|yes| C[connect]
+  Q -->|no| S[start bunshn-server beside it, windowless] --> C
+  C --> A[agents: claude, codex, opencode, grok]
+```
+
+- If no local server is running, the desktop starts `bunshn-server --owned` from its own folder.
+  That server stops when the desktop quits, and logs to `server.log` in the data folder.
+- The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
+  `grok`) and `git` on `PATH`. `gh` is optional (pull requests). Language servers are optional
+  (diagnostics and hover).
+- Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
+  Pass `--data-dir DIR` to use another one.
+- On Windows a second launch shows the window that is already running.
+
+## The window
+
+```
+┌───────────────┬──────────────────────────────────┬─────────────────────────┐
+│ Sidebar       │ Header: title · project · branch │ Tool panel tabs + ⤢ hide│
+│  search, +    ├──────────────────────────────────┼─────────────────────────┤
+│  filter chips │                                  │ Context | Activity |    │
+│  projects     │  Chat timeline                   │ Diff | Files | Code |   │
+│   threads     │                                  │ Automations | Preview   │
+│    children   ├──────────────────────────────────┤                         │
+│               │  Composer                        │                         │
+│               ├──────────────────────────────────┤                         │
+│               │  Terminal drawer (Ctrl+J)        │                         │
+├───────────────┴──────────────────────────────────┴─────────────────────────┤
+│ Status bar                                                                 │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Sidebar** (Ctrl+B): threads, grouped by Inbox, Projects, Environment or None. Filter chips:
+  All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
+  project and settings.
+- **Tool panel** (Ctrl+Shift+D): one tabbed panel on the right. Drag its edge to resize.
+- **Command palette** (Ctrl+K or Ctrl+P): threads, commands and projects, with fuzzy search.
+
+## Environments
+
+An environment is a machine that runs a `bunshn-server`. Agents run on that machine, in its
+folders. Add one from the composer's environment menu ("Add environment…") or Settings >
+Environments.
+
+| Kind | How it connects | What you need |
+|---|---|---|
+| This computer | Local QUIC, started for you | nothing |
+| QUIC (paired) | Direct QUIC to `host:7878`, certificate pinned | On that machine: `bunshn-server --addr 0.0.0.0:7878`, then `bunshn-server pair` |
+| SSH | `ssh <host> bunshn-server --stdio` | `bunshn-server` on that machine's `PATH`; SSH keys or an agent (no password prompts) |
+
+**Pairing over QUIC.** `bunshn-server pair` prints the address, a pairing token and the
+certificate fingerprint. Enter the address and token in Bunshn, then check that the certificate
+Bunshn shows matches the printed one before you press "Trust and add".
+
+**SSH.** Bunshn suggests hosts from `~/.ssh/config`. The remote command defaults to
+`bunshn-server --stdio`; it uses the server already running there, or starts one.
+
+Removing an environment only removes its projects from the sidebar. Nothing on that machine is
+deleted. A paired server needs its token again to come back.
+
+## Projects and threads
+
+A **project** is a folder on one environment. A **thread** is one conversation with one agent
+in that project.
+
+- **Add project:** a folder browser that lists folders on the chosen machine (git repositories
+  are marked). Works for remote environments too.
+- **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
+- **Default thread:** each project has one, pinned at the top. Per project you can choose
+  whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
+- **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
+  titled from the first line of its first prompt (up to 60 characters).
+
+### Child threads
+
+```mermaid
+flowchart TD
+  P[Parent thread] -->|New child thread| C1[Child]
+  P -->|Fork thread / Fork from here| F[Fork: starts with the parent's history]
+  P -->|agent calls spawn_thread| C2[Child started by an agent]
+  C1 -. report when its turn ends .-> P
+```
+
+- **New child thread** (palette): a draft under the current thread. It can use a new worktree,
+  based on the parent's current commit.
+- **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
+  with the conversation so far.
+- **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
+  tools. What a thread's agent may reach is set in Context > Agent tools: Off, Its own children
+  (default), Threads in this project (default for default threads) or All threads.
+- Children report back to the parent when they finish a turn; the report shows as a card in
+  the parent.
+
+### Archive, settle, delete
+
+| Action | Where | Effect | Not allowed on |
+|---|---|---|---|
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its children as done. A new turn reopens it. | |
+| Archive / Restore | hover button on a row, palette | Hides the thread and its children from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
+| Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread and its children, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
+| Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
+
+Delete never touches your project folder or your own branches.
+
+### Global orchestrator
+
+Settings > Appearance > Sidebar > "Global orchestrator thread". This adds a thread with no
+project, pinned above everything, whose agent can see all threads and projects. It can start
+children in any project. It cannot be archived or deleted.
+
+## The composer
+
+```
+┌────────────────────────────────────────────────────────────┐
+│ Ask anything, / for commands, @ for agents, $ for skills   │
+│                                                            │
+│ [env] [project] [Harness · model · effort · agent] [mode]  │
+│ [Local checkout ▾]                     🎤  [queue] (send)  │
+└────────────────────────────────────────────────────────────┘
+```
+
+- **Picker** (Ctrl+Shift+M): one button labelled "Harness · model · effort · agent". It lists
+  the harnesses (ones not installed on that machine are marked), the models of the browsed
+  harness with search, an Effort row (Default, Low, Medium, High, Extra high, Max) and Agent
+  and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
+  Up/Down/Enter/Esc move through it.
+- **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
+- **Permission mode:** Default, Accept edits, Plan, Bypass.
+- **Workspace** (new threads): Local checkout, or New worktree with a base branch.
+- **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
+  prompts show as chips above the composer: click one to edit it, × to cancel. They run in
+  order. After a failed turn, queued prompts wait until you write again.
+- **Stop:** the Stop button or Ctrl+. stops the running turn.
+- **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
+  harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
+- **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
+  to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
+  the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
+  a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
+  harness (with no tools) to rewrite the text; if that fails you get the raw transcript.
+
+## Approvals and questions
+
+When an agent asks to run a tool, an approval card appears and the thread shows **Needs you**.
+
+| You do | Result |
+|---|---|
+| Enter (composer empty) or "Allow once" | allow this call |
+| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends) |
+| Esc (in the chat or composer) or "Deny" | deny |
+| Type a reply, then Enter | deny, and send your reply to the agent as feedback |
+
+**Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
+requests), a question card shows the options: radio buttons, check boxes for multi-select, and
+an "Other" field where allowed. Submit (or Enter with an empty composer) answers; Decline
+denies.
+
+## The chat
+
+- Replies stream in. Tool calls are grouped into a work log; click a row to see input and
+  output.
+- **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
+  shares it. They are not kept after a reload.
+- **Plans** (to-do lists) show as a plan card.
+- Each turn that changed files ends with "Changed N files · View diff".
+- A failed or interrupted turn offers **Retry** and **Edit and resend**.
+- Hover a user message for **Edit from here** (rewind, then put the prompt back in the
+  composer) and **Fork from here**.
+- **Diagrams:** ```` ```mermaid ```` and ```` ```plantuml ```` blocks render as images; so do
+  ```` ```svg ```` blocks. Click one (or Maximise) to zoom: Ctrl+wheel, drag to pan, Esc to close.
+- **HTML** blocks (Windows only) render as a snapshot. "Interactive" opens the page in the
+  Preview tab with scripts on and network off.
+- **Images** linked in a message show inline, several as a gallery.
+
+## Tool panel
+
+Open tabs from the "+" menu in the panel header. The selected tab has a ×; middle-click closes
+any tab. The maximise button lets the panel take the chat's place.
+
+| Tab | Shows |
+|---|---|
+| Context | harness, model, workspace, branch, status, changes this turn, cost, context usage, Agent tools access |
+| Activity | tool calls: totals, by tool, a waterfall per turn, slowest calls |
+| Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
+| Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline |
+| Code | the most important files and their definitions, plus symbol search |
+| Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a child finishes a turn, When a child needs approval) |
+| Preview | a live HTML page opened from a chat card (Windows only) |
+
+The "+" menu also toggles the terminal and has a Git submenu.
+
+## Diff, revert and rewind
+
+Bunshn checkpoints the workspace before and after every turn, so changes can be undone even
+without git.
+
+```mermaid
+flowchart LR
+  T1[Turn 1] --> T2[Turn 2] --> T3[Turn 3]
+  T2 -. Rewind to this turn .-> R[Files back to before turn 2; chat continues]
+```
+
+- **This turn / All changes:** switch the diff scope. Unified or split view.
+- **Revert file:** restores one file to before the turn (under All changes: to before the
+  thread's first turn; a file the agent added is deleted). A reverted file stays listed with a
+  "Reverted" tag.
+- **Rewind to this turn:** after a confirmation, restores every file changed in this and later
+  turns. The conversation is kept.
+
+## Git: worktrees, commit, push, pull requests
+
+**New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
+The thread then works in its own worktree on branch `bunshn/<thread>`. Only offered for a draft,
+or an idle thread with no messages that is still in the main checkout.
+
+The header shows the branch; its menu (and the palette, and the panel's Git submenu) has:
+
+| Command | What it does |
+|---|---|
+| Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
+| Push | pushes the branch |
+| Create pull request… | title, description, base branch, draft. Uses `gh`, else the GitHub API with your git credentials, else opens the compare page |
+| Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+
+Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
+sidebar badge follows their state.
+
+## Terminal
+
+Ctrl+J or Ctrl+` opens a shell drawer under the chat, one shell per thread, started in the
+thread's workspace.
+
+- Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+- Drag to select (Shift+drag when a program uses the mouse). Ctrl+Shift+C, or Ctrl+C with a
+  selection, copies. Ctrl+Shift+V pastes.
+- Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
+  one.
+
+## Overview
+
+Ctrl+Shift+O (or the chart button in the sidebar) replaces the chat with an overview of every
+agent.
+
+| Lens | Shows |
+|---|---|
+| Timeline | one lane per thread: turns, cost/token/time beads, waits on you in red, spawn and report links |
+| Breakdown | project › thread › child blocks sized by Cost, Tokens or Time |
+| Workload | how many agents were working (above the line) or waiting on you (below) |
+
+Ctrl+wheel zooms, drag or Shift+wheel pans, drag across the activity strip picks a window and
+Fit (or double-click the strip) resets. Click a bead to open that turn's diff. Esc goes back.
+
+## Notifications and tray
+
+Windows only.
+
+- **Close button:** hides Bunshn to the tray (default). The server and its agents keep running.
+  Settings > General > Close button can make it quit instead.
+- **Tray menu:** Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Notifications:** while the window is hidden or not focused, Bunshn shows a tray balloon and
+  flashes the taskbar. Needs you only (default): approvals and questions. All: also finished or
+  failed turns on top-level threads. Off. Click the balloon to open that thread.
+
+## Settings
+
+Ctrl+, opens settings. Esc closes them.
+
+| Page | Contains |
+|---|---|
+| General | sidebar, details panel, close button and notifications (Windows), archive settled threads, connection, data folder, shortcuts |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Catppuccin, Neutral), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, Inbox mode, global orchestrator, "New thread opens" per project |
+| Providers | each harness per environment: installed version or "not found", on or off |
+| Models | default model per harness |
+| Dictation | speech model, rewrite mode and custom instruction |
+| Keybindings | the shortcuts below (read-only) |
+| Environments | add, test and remove environments; this computer's address, certificate and data folder |
+| Git & worktrees | where worktrees and branches go, commits, pull requests, checkpoints |
+| Advanced | versions, data folder, reset desktop settings |
+
+Desktop settings are saved in `desktop.json` in the data folder.
+
+## Keyboard shortcuts
+
+App shortcuts, from `crates/bunshn-desktop/src/keymap.rs`. On macOS the zoom keys also work
+with Cmd.
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+N | New thread |
+| Ctrl+K, Ctrl+P | Command palette |
+| Ctrl+, | Settings |
+| Ctrl+Shift+L | Toggle light/dark theme |
+| Ctrl+B | Toggle sidebar |
+| Ctrl+Shift+D | Toggle tool panel |
+| Ctrl+Shift+G | Toggle Diff tab |
+| Ctrl+J, Ctrl+` | Toggle terminal |
+| Ctrl+Shift+Space | Dictate (Windows) |
+| Ctrl+=, Ctrl++ | Zoom in (Windows) |
+| Ctrl+- | Zoom out (Windows) |
+| Ctrl+0 | Reset zoom (Windows) |
+| Ctrl+Shift+O | Overview |
+| Ctrl+. | Stop the running turn |
+| Ctrl+Shift+M | Harness and model picker |
+
+Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+
+In context:
+
+| Where | Key | Action |
+|---|---|---|
+| Composer | Enter / Shift+Enter | send (or queue) / new line |
+| Composer, approval pending | Enter (empty) | allow once, or submit a question's answers |
+| Composer, approval pending | type, then Enter | deny with feedback |
+| Chat or composer, approval pending | Esc | deny |
+| Completions, picker | Up, Down, Enter (Tab in completions), Esc | move, pick, close |
+| Anywhere | Esc | close diagram viewer, rename, search, settings or overview |
+| Header | double-click title | rename |
+| Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
+| Overview, diagram viewer | Ctrl+wheel | zoom |
+| Tool panel | middle-click a tab | close it |
+
+## Platform support
+
+Windows is the primary platform: it is the only one built and tested in CI. The code is
+written to build on macOS and Linux too, but these features are Windows-only today:
+
+| Feature | Off Windows |
+|---|---|
+| Dictation (microphone capture) | not available |
+| HTML snapshots and the Preview tab (WebView2) | shows an error card |
+| Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
+| OS notifications | none |
+| Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |

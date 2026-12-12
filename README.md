@@ -19,20 +19,30 @@ interface, so it starts fast and stays light on memory and CPU.
   other threads and set up automations.
 - **Understands your code:** syntax highlighting, language-server diagnostics and hover, a code
   map and symbol search, all also available to agents.
-- **Tools beside the chat:** context, activity, diffs, files, code and automations panels, plus a
-  terminal per thread.
-- **Rich chat:** Markdown, Mermaid and PlantUML diagrams, SVG and HTML previews.
+- **Tools beside the chat:** context, activity, diff, files, code, automations and preview tabs,
+  plus a terminal per thread.
+- **Rich chat:** Markdown, Mermaid and PlantUML diagrams, SVG and HTML previews, images.
 - **Overview:** see every agent's activity, cost and waits on one timeline.
 - **Remote machines:** pair another machine over QUIC, or reach it over SSH.
 - **Dictation:** local speech to text, optionally tidied into a prompt.
+
+New to Bunshn? Read the [user guide](docs/USER_GUIDE.md).
+
+## Platforms
+
+Windows comes first: it is the only platform built and tested in CI. The code also targets
+macOS and Linux, but there these features are missing: dictation (microphone capture), HTML
+snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
+window zoom.
 
 ## Build
 
 1. Install [Rust](https://rustup.rs) (the pinned toolchain installs itself) and, on Windows,
    the Visual Studio C++ Build Tools with the Windows SDK, plus CMake.
 2. `cargo build --release`
-3. Run `target/release/bunshn-desktop`. It starts its own server; you need the agent CLIs you
-   want to use (`claude`, `codex`, `opencode`, `grok`) and `git` on `PATH`.
+3. Run `target/release/bunshn-desktop`. It starts `bunshn-server` from the same folder when none
+   is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`)
+   and `git` on `PATH`; `gh` is optional, for pull requests.
 
 Or hand it to a coding agent:
 
@@ -42,7 +52,7 @@ Or hand it to a coding agent:
 
 ## More
 
-[Developing](docs/DEVELOPING.md) · [Wire protocol](docs/PROTOCOL.md) · [Contributing](CONTRIBUTING.md) · [Help](SUPPORT.md) · [About and acknowledgements](docs/ABOUT.md) ·
+[User guide](docs/USER_GUIDE.md) · [Developing](docs/DEVELOPING.md) · [Wire protocol](docs/PROTOCOL.md) · [Contributing](CONTRIBUTING.md) · [Help](SUPPORT.md) · [About and acknowledgements](docs/ABOUT.md) ·
 [Security](SECURITY.md)
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
