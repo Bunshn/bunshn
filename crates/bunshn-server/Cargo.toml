@@ -72,5 +72,11 @@ name = "fake-ssh"
 path = "tests/support/fake_ssh.rs"
 test = false
 
+# Test double for `gh` (`Config::gh_bin`): opens pull request 7, then reports it merged.
+[[bin]]
+name = "fake-gh"
+path = "tests/support/fake_gh.rs"
+test = false
+
 [dev-dependencies]
 futures-lite = "2.6.1"

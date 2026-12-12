@@ -1847,6 +1847,27 @@ impl Store {
         })
     }
 
+    /// Store a polled pull request state; on a change broadcast `ThreadUpdated`.
+    pub fn set_pr_state(&mut self, thread_id: &ThreadId, state: PrState) -> Result<(), ProtoError> {
+        let pr = self.ctx(thread_id)?.thread.pr;
+        if pr.is_none_or(|p| p.state == state) {
+            return Ok(());
+        }
+        let n = match state {
+            PrState::Open => 0,
+            PrState::Merged => 1,
+            PrState::Closed => 2,
+        };
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET pr_state = ?2 WHERE id = ?1",
+                params![thread_id.0, n],
+            )
+            .map_err(internal)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
     pub fn set_session_id(&mut self, thread_id: &ThreadId, session_id: &str) -> Result<()> {
         self.db.execute(
             "UPDATE threads SET session_id = ?2 WHERE id = ?1",
