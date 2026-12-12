@@ -26,32 +26,52 @@ Real-harness smokes (cost money, need logins): `cargo test -p bunshn-server --te
 
 ## Part 1 · Hands-on script
 
-Tick each step; note anything odd with the time, so it can be found in the logs
-(`bunshn-server` logs to stderr).
+Tick each step; note anything odd with the time, so it can be found in the logs. Logs (the first two
+are in the data folder, `%APPDATA%\bunshn` on Windows):
+
+| File | Written by |
+|---|---|
+| `server.log` (previous run: `server.log.1`) | the server the desktop starts itself |
+| `desktop.log` | desktop panics, with a backtrace |
+| stderr | a `bunshn-server` you start by hand |
 
 ### 0. Setup
 
 - [ ] Build release: `cargo build --release -p bunshn-server -p bunshn-desktop`.
-- [ ] On this computer: `bunshn-server` (leave running), then `bunshn-desktop`.
-- [ ] First run with no projects shows **Connect to an environment**; once the server is up it moves to **Add a project**.
+- [ ] Run `bunshn-desktop`. With no server running it starts `bunshn-server --owned` from beside its exe and connects in well under a second. (Starting `bunshn-server` first by hand also works; the desktop then uses that one.)
+- [ ] First run with no projects shows **Connect to an environment**; once the server is up it moves to **Add a project**, which opens the folder browser.
 
 ### 1. Each harness (one short task per harness, in a scratch git repo)
 
 For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] Settings › Providers shows the harness as installed, with a version, under **Local**.
-- [ ] New thread (Ctrl+N), pick the harness and a cheap model, ask: "Create hello.txt containing hi, then run `git status`".
-- [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies.
-- [ ] **Stop** mid-turn ends the turn within ~5 s, even if the harness ignores it.
-- [ ] The details panel shows tokens, cost and (except Grok) the **context bar**.
+- [ ] New thread (Ctrl+N), open the picker (the "Harness · model · effort · agent" button, or Ctrl+Shift+M), pick the harness and a cheap model, ask: "Create hello.txt containing hi, then run `git status`".
+- [ ] Picker by keyboard: Ctrl+Shift+M focuses its search; typing filters, Up/Down move across harness and model rows, Enter opens a harness or picks a model, Esc closes.
+- [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies (Esc only while the chat or composer has focus).
+- [ ] With an approval waiting, type a reason in the composer and press Enter: the approval is denied with that text as feedback.
+- [ ] **Stop** (button or **Ctrl+.**) mid-turn ends the turn within ~5 s, even if the harness ignores it.
+- [ ] The **Context** tab shows provider, workspace, status, cost per turn and (except Grok) the **context bar** ("Context 18.9k / 1M").
 - [ ] Restart the server mid-thread; the desktop reconnects within ~10 s and the next prompt **resumes** the same conversation.
-- [ ] Switch harness mid-thread from the composer: a "Switched to …" note, and the next turn runs on the new harness.
-- [ ] OpenCode / Grok: the **Agent** select lists the harness's agents and switching works.
+- [ ] Switch harness mid-thread from the picker: a "Switched to …" note, and the next turn runs on the new harness.
+- [ ] Claude / OpenCode / Grok: the picker's **Agent** row lists the harness's agents (OpenCode also a **Subagent** row of `@name`s) and switching works.
+- [ ] **Thinking row**: with a reasoning model, a collapsed "Thinking… Ns" row appears and becomes "Thought for Ns"; a click opens the text. It does not animate, and it is gone after a reload.
+- [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
+- [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes.
+
+### 1a. Queue, retry and questions
+
+- [ ] While a turn runs, type a prompt and press Enter (or **Queue** beside Stop): it becomes a chip above the composer and runs after the turn. Queue two: they run in order.
+- [ ] Click a chip: it leaves the queue and its text goes back into the composer. The chip's x cancels it.
+- [ ] Restart the server with prompts queued: they are still queued afterwards.
+- [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
+- [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
+- [ ] Codex (when subscribed): a question asked during a turn is answered in place and the turn continues; a question in the final message appears when the turn ends, and the answer goes out as the next prompt.
 
 ### 2. Changes, diff and rewind
 
-- [ ] After a turn that edits files: "Changed N files · View diff" under it; the diff panel (Ctrl+Shift+G) shows the files.
-- [ ] Toggle **unified / split** in the diff header; line numbers on both sides; the choice is remembered.
+- [ ] After a turn that edits files: "Changed N files · View diff" under it; it opens the **Diff** tab of the tool panel (Ctrl+Shift+G toggles it) on that turn.
+- [ ] Toggle **unified / split** in the Diff toolbar; line numbers on both sides; the choice is remembered.
 - [ ] Revert one file from the diff; the file on disk returns to its pre-turn state.
 - [ ] **Rewind** to an earlier turn (confirm dialog); files return; later turns show "Reverted".
 - [ ] "Edit from here" on a user message: rewinds and puts the prompt back in the composer.
@@ -61,6 +81,9 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] New thread with **New worktree** (pick a base branch) → the first prompt runs in `<data>/worktrees/...` on branch `bunshn/<slug>`.
 - [ ] Header git menu: **Commit…** with Generate, choose files, Commit & push.
 - [ ] **Create pull request…**: with `gh` logged in a PR is opened; without `gh`, the GitHub API with your git credentials; without either, a compare link opens.
+- [ ] The thread's sidebar row and header show a green **PR badge** (open).
+- [ ] Merge the PR on GitHub: within 5 minutes (or at once when you select another thread and come back) the badge turns to merged; close another PR unmerged: it turns grey (closed).
+- [ ] **Commit… › Generate** writes the message with the thread's own harness and model.
 - [ ] **Remove worktree…** (with Delete branch): the thread returns to the main checkout with a note.
 
 ### 4. Terminal
@@ -102,16 +125,28 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 7. Settings
 
 - [ ] Appearance: Latte / Mocha / System, font size, reduce motion, density.
+- [ ] Appearance › Palette: Catppuccin or Neutral; both follow Light / Dark / System.
 - [ ] Sidebar grouping in the sidebar and in Settings stay in step.
-- [ ] Advanced: versions per environment, Open data folder, **Reset desktop settings** keeps paired environments.
+- [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
+- [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
-- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows Latte/Mocha.
+- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Catppuccin, or GitHub for Neutral) and light/dark.
 
 ### 8. Threads: settle, archive, children
 
 - [ ] Hover tick settles a finished thread (chip **Settled**); a new prompt reopens it.
 - [ ] Archive a thread (hover button or palette); the header toggle shows archived threads muted; restore works.
 - [ ] Palette **New child thread** and **Fork from here** on a user message: the child appears nested and reports back when done.
+- [ ] New child thread with **New worktree** chosen in the composer: the child runs in its own worktree, based on the parent's HEAD (or the base you pick).
+- [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its children leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
+- [ ] **Remove project…** (hover trash on the project header or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
+
+### 8a. Notifications (Windows)
+
+- [ ] Settings › General › Notifications is **Needs you only** by default.
+- [ ] Close the window (it hides to the tray), start a turn that needs an approval: a tray balloon appears and the taskbar button flashes. Clicking the balloon opens the window on that thread, in the chat view (also from Overview).
+- [ ] With **All**, a finished or failed turn on a top-level thread also notifies; child threads do not. Several events within 5 s give one balloon with a count.
+- [ ] With the window focused, or with **Off**, nothing appears.
 
 ### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
 
@@ -122,6 +157,42 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Type in **Find a symbol**: results by name with path:line; clear it to return to the map.
 - [ ] After an agent turn that edits code, the map refreshes.
 - [ ] Ask an agent "use code_map, then lsp_diagnostics on a file you change": both tools run without an approval.
+
+### 10. Tool panel: Context, Activity, Automations
+
+- [ ] "+" lists the tabs to open; open tabs show in the header, the selected one has an x, middle-click closes any; closing the last hides the panel. Maximise makes the panel take the chat's place.
+- [ ] **Context**: Branch, Provider, Workspace, Status, "Changes this turn", **Cost** (total, tokens, a column per turn; hover a column for that turn) and **Agent tools** (access Off / Its own children / Threads in this project / All threads, and "Continue when a child finishes").
+- [ ] **Activity**: tiles Tool calls, Failed, Tool time; By tool; a waterfall per turn; Slowest calls. On a long thread, turn numbers still match the whole thread after "Load earlier messages".
+- [ ] **Automations**: **New automation** with a name, a prompt and each trigger (Every N minutes, at least 5; Daily at HH:MM; When a child finishes a turn; When a child needs approval) and target (this thread, a new child, a new thread). The row shows Next / Last times; **Run now** runs it; Delete removes it.
+- [ ] With access set to Its own children, ask the agent to "spawn a child thread that lists the files here and wait for it": the child appears nested and the parent continues with its report. A runaway loop stops after 25 automatic turns.
+- [ ] Restart the server while the agent waits on a child: the agent's Bunshn tools reconnect and keep working.
+
+### 11. Global orchestrator
+
+- [ ] Settings › Appearance › **Global orchestrator thread** on: one thread with no project is pinned above every sidebar group.
+- [ ] Ask it to "list my projects, then start a thread in <project> that prints the git log": it uses `list_projects` and `spawn_thread`; the child runs in that project's main checkout.
+- [ ] It cannot be archived or deleted. Turning the setting off unpins it; its children stand on their own.
+
+### 12. Overview
+
+- [ ] The sidebar chart button, Ctrl+Shift+O or palette **Overview** replaces the chat and tool panel; the same key goes back.
+- [ ] **Timeline**: a lane per thread with turn bars, approval waits in red, beads sized by **Cost / Tokens / Time**, spawn and report curves, a "now" line. Hover shows a card; clicking a bead opens that thread at that turn's diff.
+- [ ] Ctrl+wheel zooms about the pointer; drag or Shift+wheel pans; drag across the activity strip picks a window; double-click it or **Fit** resets.
+- [ ] **Breakdown** (project › thread › child blocks) and **Workload** (agents working at once above the line, waiting on you below) follow the chosen measure.
+- [ ] With nothing running it does not redraw (CPU near 0 in Task Manager).
+
+### 13. Chat content
+
+- [ ] A ```` ```mermaid ```` and a ```` ```plantuml ```` fence in a reply render as diagrams; a broken one shows the error and the source. Maximise (or click) opens the viewer: zoom, 1:1, drag, copy source, Esc closes.
+- [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tab with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
+- [ ] A linked image in a reply shows a preview; several show as a gallery.
+- [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
+
+### 14. Dictation (Windows)
+
+- [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.
+- [ ] Press again: the text is inserted at the cursor (7 s of speech in about 1–2 s).
+- [ ] Settings › Dictation: Verbatim inserts the raw text; Clean up, Agent prompt, Concise and Custom rewrite it with the chosen harness. If the rewrite fails the raw text is inserted.
 
 ---
 
@@ -137,25 +208,29 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 | Harness detection | `bunshn-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
 | Desktop UX | `chrome.rs`, `shell.rs`, `sidebar.rs`, `composer.rs`, `diff.rs`, `prefs.rs`, `timeline.rs` | Frameless window, settings pages (all built), split diff, sidebar naming, plan card kept in place in history (`Timeline.plan_after_message_id`), no idle redraws. |
 | Since (0.1.3–0.1.8) | `bunshn-server/src/{mcp,automation,lsp,code,polish}.rs`, `bunshn-desktop/src/{diagram,html,preview,files,codemap,zoom}.rs` | Agent tools and automations, orchestrator, archive/settle, diagrams and HTML previews, dictation polish, syntax highlighting, language servers, tree-sitter code index, fonts and zoom (patched `gpui-pre-windows` in `vendor/`). |
+| Since 0.3.0 | `bunshn-server/src/{automation,store,workspace,claude,codex}.rs`, `bunshn-protocol/tests/golden.rs`, `bunshn-desktop/src/{timeline,delete,notify,modelpick,cards}.rs` | Protocol v3, prompt queue, agent questions, reasoning stream, delete thread / remove project, child worktrees, PR state polling, tray notifications, paged and virtualised chat timeline. |
 
 ### Where the risk is (look here hardest)
 
 1. **Pairing security** (`remote.rs` `AddEnvView`, `bunshn-client` `probe`/`SeenCert`). The token must never be sent before the user trusts the certificate; `SeenCert` accepts any certificate but still checks the handshake signature. Tokens are stored in `desktop.json` (owner-only on Unix; on Windows it relies on the profile folder's ACL).
 2. **`--stdio` proxy** (`bunshn-server/src/stdio.rs`). It replaces the hello token with the server's own, i.e. anyone who can run `bunshn-server --stdio` as that user gets full access. That is intended (SSH did the auth) but worth a second opinion. It also starts an in-process server when none answers within 3 s.
-3. **Request routing** (`main.rs` `route`, `Request::thread_id()`). A request routed to the wrong environment acts on the wrong machine. `AnswerApproval` has no thread id and goes to the *current* environment; check that an approval card can only be answered while its thread is selected.
+3. **Request routing** (`main.rs` `route`, `Request::thread_id()`). A request routed to the wrong environment acts on the wrong machine. `AnswerApproval` and `AnswerQuestion` have no thread id and go to the *current* environment; check that an approval card can only be answered while its thread is selected.
 4. **Terminal** (`terminal.rs` both sides). Shell lifetime (waiter thread, ConPTY close ordering), the 256 KiB scrollback and 16 KiB chunks, input written on a blocking thread, the re-attach-on-gap path. Keys: app shortcuts win over the terminal except Ctrl+N/P/B/K.
 5. **Codex adapter**: never run against the real service in this period (no subscription); the sandbox issue in `docs/providers/codex.md` is open.
-6. **Append-only protocol**: new variants and fields (`HarnessInfo`, terminal requests, `Usage.context_*`, `Thread.agent`) were appended; confirm none were inserted mid-enum.
+6. **Append-only protocol**: new variants and fields must be appended, never inserted mid-enum. `crates/bunshn-protocol/tests/golden.rs` encodes a sample of every variant against `tests/golden.txt`; review any diff after `BUNSHN_UPDATE_GOLDEN=1`. Version 3 was a deliberate bump (the desktop needs `GetTimelinePage`): a mismatch must fail fast with "Server speaks protocol X, this app Y".
 7. **Concurrency in the desktop**: per-environment network loops end when their command channel closes (environment removed); confirm no task leaks and no events from a removed environment are applied.
 8. **Language servers run workspace code** (`lsp.rs`): rust-analyzer runs build scripts and proc macros, and gopls runs `go list`, as soon as a file is viewed or an agent calls an `lsp_*` tool. That is normal for an editor, but viewing a file from an untrusted repo now has that effect too.
 9. **Workspace escapes** (`files.rs` `resolve`, used by Files, LSP and the code index): `..`, absolute paths, `.git` and symlinks out of the workspace must be refused for every request that takes a path.
 10. **HTML previews** (`html.rs`, `preview.rs`): CSP, scripts off in snapshots, navigation refused; the live preview turns inline scripts on but keeps the network off.
+11. **Delete and remove** (`store.rs` `doom_thread`/`doom_project`/`delete_rows`, `lib.rs` `Core::delete`): must refuse busy subtrees, default threads and the orchestrator, never touch the project folder or branches outside `bunshn/`, and leave no turn, child or new thread starting in a doomed thread. Old `events` rows keep deleted text until they are pruned.
+12. **Prompt queue** (`automation.rs`, `store.rs`): order, the hold after a failed turn (persisted in `queue_hold`), and that automation prompts still run past held user prompts.
 
 ### Known gaps (not bugs)
 
 - Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture is Windows-only; zoom works on Windows only.
+- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture, zoom and notifications are Windows-only.
+- OpenCode over HTTP shows no plan card (it has no todo event). Question cards are not yet checked against real Claude.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 
 ---

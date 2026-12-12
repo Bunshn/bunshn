@@ -98,3 +98,4 @@ Genuinely open, roughly by weight:
 | Threads | Search inside thread content; export a thread |
 | Automations | Cost guard (the loop guard counts turns, not spend) |
 - Harness guide: `docs/ADDING_A_HARNESS.md` (adapter choice, server and desktop wiring, tests, checklist).
+- Release housekeeping: `CHANGELOG.md` (Keep a Changelog; `Unreleased` moves under the version at release), `scripts/release-notices.ps1` gathers the licence notices (Bunshn, bundled fonts OFL, harness marks NOTICE, vendored gpui-pre-windows Apache-2.0, a `cargo license` dependency summary) into the release folder's `licences/` (the dependency list is a summary; full texts need cargo-about, by hand for now) (`docs/RELEASING.md` "Licence notices"). `docs/TESTING.md` covers the features through protocol v3.
