@@ -1624,6 +1624,9 @@ fn main() {
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if diagram::catching_panic() {
+            return;
+        }
         let bt = std::backtrace::Backtrace::force_capture();
         let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
         default_hook(info);
