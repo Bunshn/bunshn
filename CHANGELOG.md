@@ -1,0 +1,174 @@
+# Changelog
+
+All notable changes to Bunshn are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Bunshn uses
+[Semantic Versioning](https://semver.org) (see `docs/RELEASING.md`).
+
+## [Unreleased]
+
+### Added
+
+- **Queue prompts while a turn runs.** Enter (or the Queue button beside Stop) queues the
+  prompt; queued prompts show as chips above the composer. Click a chip to edit it, or x to
+  cancel it. After a failed turn your queued prompts wait until you write again.
+- **Agents can ask you questions.** Claude's `AskUserQuestion` and Codex's questions open a
+  question card with choices, multi-select and an "Other" field. The thread shows as Needs you.
+- **Thinking row.** Agent reasoning streams into a collapsed "Thinking…" row that becomes
+  "Thought for Ns"; click it to read the text. Works for Claude, Codex, OpenCode and Grok.
+- **Delete threads and remove projects** from a hover button or the palette, behind a
+  confirmation. Bunshn's own data, worktrees and checkpoints go; the project folder and your
+  branches are never touched.
+- **Child threads in their own worktree.** "New child thread" follows the composer's
+  Local checkout / New worktree choice; agents can ask for one through `spawn_thread`.
+- **Notifications (Windows).** While the window is hidden or unfocused, approvals (and, with
+  "All", finished turns) show a tray balloon and flash the taskbar. Clicking opens that thread.
+  Settings › General › Notifications: All, Needs you only (default), Off.
+- **Retry** and **Edit and resend** on a failed or interrupted turn.
+- **Ctrl+.** stops the running turn; **Ctrl+Shift+M** opens the model picker, which now works
+  from the keyboard (type to search, Up/Down, Enter, Esc).
+- **Pull request badges update by themselves.** Open pull requests are re-read every 5 minutes
+  while a desktop is connected, so the badge turns merged or closed.
+- **Claude plans.** Claude's `TodoWrite` list shows as a plan card.
+- **Claude models and agents** are listed live from Claude Code; picking an agent runs Claude
+  with `--agent`.
+- **Deny with a reason.** Typing in the composer and pressing Enter while an approval waits
+  denies it with that text as feedback.
+- **Long threads load in pages.** The chat opens on the newest 200 messages; scrolling to the
+  top loads older ones and keeps your place. The chat list is virtualised, so only visible rows
+  are built.
+- Crash logs: the desktop appends panics to `desktop.log` in the data folder.
+
+### Changed
+
+- **Protocol version 3.** Desktop and server must both be this release or later: a 0.3.0
+  desktop cannot talk to a newer server, nor a newer desktop to a 0.3.0 server. Update both
+  sides together, including servers on remote machines. A mismatch now says "Server speaks
+  protocol X, this app Y: update …" instead of failing silently, the version is checked before
+  the token (so you are told to update, not to re-pair), and the desktop retries every 60 s.
+- Generated commit messages use the thread's own harness, model and effort.
+- One-shot harness calls (commit messages, dictation rewrites) run with every tool disabled.
+- Esc denies an approval only when the chat or composer has focus.
+- `server.log` is kept as `server.log.1` when the desktop starts a new server.
+- Palettes, fonts and the logo come from the shared `bunshn-brand` crate.
+
+### Fixed
+
+- Very long threads no longer drop the connection in a reconnect loop.
+- A prompt that fails to send goes back into the composer (or into an error notification if you
+  have moved to another thread).
+- The agent tools reconnect after a server restart instead of failing for the rest of the session.
+- Automation queues and the automatic-turn limit survive a server restart.
+- Claude starts a new session when `--resume` finds no conversation; Claude and Codex turns that
+  ignore Stop end after a short grace period.
+- Codex questions (sent at the end of a turn) are shown instead of being lost.
+- Real Claude now shows its thinking (it needs `--thinking-display summarized`).
+- A failing harness listing no longer starts `claude` again for every request.
+- The dictation model's SHA-256 is checked after download; a bad or oversized file is deleted.
+- Diagram render errors are no longer logged as crashes; failed settings saves are reported.
+
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- Image previews and galleries in chat.
+- Open-source release: dual MIT/Apache-2.0 licence, security policy, code of conduct, CI.
+
+### Changed
+
+- Renamed from Tern to Bunshn, with a new app icon.
+- Faster answers on large data: messages, turns and child threads are indexed.
+
+### Fixed
+
+- Approval bypasses: OpenCode code-mode `execute` always asks; Claude's "Always allow" for Bash
+  covers only that exact command.
+- Reverting a file whose name has brackets (such as `[id].tsx`) no longer touches other files.
+- A wedged agent or slow git write no longer freezes a connection.
+- Harness probes no longer leak processes; Codex turns no longer get stuck; OpenCode approvals
+  are no longer lost.
+- Errors no longer flash briefly while connecting; forced worktree removal is reliable on Windows.
+
+## [0.2.0] - 2026-12-03
+
+### Changed
+
+- Releases are made with cargo-release, one version for the whole workspace.
+
+### Fixed
+
+- Hardening: the pairing token is compared in constant time; Windows `.git` aliases are refused
+  in the Files tab; the data folder and secret files are owner-only on Unix; `desktop.json` is
+  saved atomically; the dictation model download is pinned.
+- An agent's whole process tree is killed on Windows, and agents stop when their thread is
+  archived.
+- The event log is pruned, checkpoint repos are repacked daily, and unused code indexes and
+  language servers are dropped.
+
+## [0.1.11] - 2026-12-03
+
+- Composer completions for `/` commands, `@` agents and `$` skills from each harness.
+- Overview: timeline, breakdown and workload of every thread's activity.
+
+## [0.1.10] - 2026-12-03
+
+- OpenCode over its HTTP API, a unified model picker, a full-window diagram viewer and harness
+  icons. The picker shows what harness defaults resolve to.
+
+## [0.1.9] - 2026-12-03
+
+- The desktop connects in about 160 ms on start (was about 8 s).
+
+## [0.1.8] - 2026-12-03
+
+- Syntax highlighting in chat and Files, language servers and a tree-sitter code index.
+
+## [0.1.7] - 2026-12-03
+
+- Virtualised diff, font settings, window zoom and settling threads.
+
+## [0.1.6] - 2026-12-03
+
+- Global orchestrator thread, archive, and a Close button setting.
+
+## [0.1.5] - 2026-12-03
+
+- Tool panel tabs open from "+" and close one by one.
+
+## [0.1.4] - 2026-12-03
+
+- Mermaid, PlantUML, SVG and HTML in chat; chat width setting.
+
+## [0.1.3] - 2026-12-03
+
+- Add project opens a folder browser.
+
+## [0.1.2] - 2026-12-02
+
+- Dictation: local speech to text, with rewrite modes.
+
+## [0.1.1] - 2026-12-02
+
+- The desktop starts its own server when none answers, has no console window, hides to the
+  tray on close, and has an app icon.
+
+## [0.1.0] - 2026-12-02
+
+- First tagged version: QUIC client and server, Claude Code, OpenCode, Codex and Grok Build,
+  approvals, checkpoints with diff and rewind, worktrees with commit, push and pull requests,
+  remote environments over QUIC or SSH, a terminal, child threads, agent tools and automations.
+
+[Unreleased]: https://github.com/Bunshn/bunshn/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Bunshn/bunshn/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/Bunshn/bunshn/compare/v0.1.11...v0.2.0
+[0.1.11]: https://github.com/Bunshn/bunshn/compare/v0.1.10...v0.1.11
+[0.1.10]: https://github.com/Bunshn/bunshn/compare/v0.1.9...v0.1.10
+[0.1.9]: https://github.com/Bunshn/bunshn/compare/v0.1.8...v0.1.9
+[0.1.8]: https://github.com/Bunshn/bunshn/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/Bunshn/bunshn/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/Bunshn/bunshn/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/Bunshn/bunshn/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/Bunshn/bunshn/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/Bunshn/bunshn/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/Bunshn/bunshn/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/Bunshn/bunshn/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Bunshn/bunshn/releases/tag/v0.1.0
