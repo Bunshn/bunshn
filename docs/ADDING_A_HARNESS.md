@@ -26,7 +26,8 @@ Most `match`es on `Provider` are exhaustive, so `cargo build --workspace` lists 
 | `store.rs` `provider_from_i` (wildcard) | `4 => Provider::Foo` (and `provider_to_i` gives `Foo => 4`). Without it a stored Foo thread loads as Claude Code. |
 | `polish.rs` `effort_word` (wildcard) | Foo's words for `XHigh` and `Max` if it has them; otherwise everything above medium is `"high"`. |
 | `lib.rs` `AnswerApproval` | An `else if self.foo.has_approval(..)` branch. Anything unclaimed goes to Claude. |
-| `lib.rs` `self.<adapter>.end_session(..)` lists (two places) | `self.foo.end_session(..)`, so deleting a thread or moving its workspace stops Foo. |
+| `lib.rs` `AnswerQuestion` | A branch if Foo asks questions (only Claude and Codex do now). Unclaimed answers go to Claude. |
+| `end_session` lists (three places): `lib.rs` `delete` and `end_archived_sessions`, `workspace.rs` `RemoveWorktree` | `self.foo.end_session(..)`, so deleting or archiving a thread stops Foo, and so does removing its worktree (Windows will not delete a folder Foo holds open). |
 | `lib.rs` `Server::shutdown` | `self.core.foo.shutdown().await`. |
 
 ## 2. Choose the adapter
@@ -83,7 +84,7 @@ All in `crates/bunshn-server/src/`, guided by the compiler:
 | `lib.rs` `Server::start` | Build the spec or adapter, and push `(Provider::Foo, bin)` into `bins`. `bins` feeds harness detection, defaults, commands and one-shot calls. |
 | `lib.rs` `Core` | A `foo` field; `send_prompt`, `Interrupt`, `ListAgents`, `ListModels`, `HarnessDefault` arms; and the hand-checked spots in step 1. |
 | `store.rs` | `provider_name` ("Foo"), `provider_to_i` / `provider_from_i` (next free integer). |
-| `mcp.rs` | `harness_str` and `spawn_thread`'s `harness` argument (`"foo"`). |
+| `mcp.rs` | `harness_str`; the `harness` enum in the `spawn_thread` tool schema and the `Some("foo")` match in `spawn_thread` (neither breaks the build if missed). |
 | `defaults.rs` | `key` (`"foo"`), plus a `foo(bin)` probe (below). |
 
 ### Executable override
@@ -96,11 +97,11 @@ Nothing to write. `harness::list` runs `<bin> --version` for every entry in `bin
 
 ### Defaults (`defaults.rs`)
 
-`Request::HarnessDefault` asks the harness which model and effort it uses when none is picked. Write `pub async fn foo(bin) -> anyhow::Result<Default>`, where `Default = (Option<ModelInfo>, Option<String>)` and the effort is Foo's own word. Use `defaults::command(bin)` (temp dir, no stdin, no window) and `PROBE_TIMEOUT`. Results are cached for 10 minutes. Add a case to the ignored `real_defaults` test.
+`Request::HarnessDefault` asks the harness which model and effort it uses when none is picked. Write `pub async fn foo(bin) -> anyhow::Result<Default>`, where `Default = (Option<ModelInfo>, Option<String>)` and the effort is Foo's own word. Use `defaults::command(bin)` (temp dir, no stdin, no window) and `PROBE_TIMEOUT`. Results are cached for 10 minutes. An adapter that keeps a shared process (like Codex) can answer from that process instead: call it from the `HarnessDefault` arm in `lib.rs` (Codex uses `self.codex.default_model()`). Add a case to the ignored `real_defaults` test.
 
 ### Commands (`commands.rs`)
 
-`Request::ListCommands` fills the composer's `/`, `@` and `$` completions. Add a `Provider::Foo` arm in `probe` that asks Foo in the project folder and returns `CommandInfo`s built with `item(kind, sigil, name, description)`. `text` is what gets inserted, sigil included. If Foo cannot list anything, return an empty list. Add a case to the ignored `real_commands` test.
+`Request::ListCommands` fills the composer's `/`, `@` and `$` completions. Add a `Provider::Foo` arm in `probe` that asks Foo in the project folder and returns a `Listing`: usually a `Vec<CommandInfo>` built with `item(kind, sigil, name, description)`, then `.into()`. (Claude's `Listing` also carries the agents and models that `ListAgents` and `ListModels` read through `Core::listing`.) A shared-process adapter can answer from that process: Codex's arm calls `codex.list_skills`. `text` is what gets inserted, sigil included. If Foo cannot list anything, return an empty list. Add a case to the ignored `real_commands` test.
 
 ### One-shot calls (`polish.rs`)
 
@@ -108,7 +109,9 @@ Dictation clean-up (`PolishText`) and commit messages (`GenerateCommitMessage`, 
 
 - no tools, no MCP servers from the user's config, no web search;
 - the prompt on stdin, or in a file as Grok's `--prompt-file`; never on the command line;
-- `--model` and effort flags when given.
+- Foo's model and effort flags when given (Claude `--model`/`--effort`, Codex `-m` and `-c model_reasoning_effort`, OpenCode `-m model#variant`).
+
+If Foo reads the prompt from a file, extend the `p == Provider::Grok` checks in `one_shot` that write `file` and skip stdin; an `args` arm alone is not enough. If Foo writes its reply to a file, pass `out` (as Codex's `-o` does); `one_shot` reads `out` before stdout.
 
 Extend the `harness_args` test. If Foo needs config through the environment (as OpenCode's `OPENCODE_DENY`), set it in `one_shot`.
 
@@ -152,6 +155,7 @@ Unit tests never run the real harness. A fake binary replays recorded transcript
 | Scenario pick | a tag in the prompt, such as `[allow]` or `[cancel]` | see the header of `fake_acp.rs` |
 | Log | the fake appends what the client sent to `fake-foo.log` in the thread's cwd (`common::append`) | tests assert on it |
 | Config | `foo_bin: Some(env!("CARGO_BIN_EXE_fake-foo").into())` in `fake_config` in `tests/integration.rs`; `foo_bin: None` in `config` | |
+| Missing executable | a case in `opencode_failures_complete_the_turn`: `foo_bin: Some(dir.join("no-such-foo"))` | it builds `Config` with `..config`, so the compiler will not flag a missing entry |
 | Real smoke | an `#[ignore]` test that runs the real CLI | `real_grok_smoke` calls `real_provider_smoke(Provider::Grok, model)`: text turn, an approved file write, resume after a server restart |
 | Real agent tools | `#[ignore]` `real_foo_agent_tools` calling `real_agent_tools` | spawns a child through the Bunshn tools |
 
@@ -169,14 +173,15 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 - [ ] `foo.rs` with an `AcpSpec`, or an adapter implementing `ProviderAdapter`
 - [ ] `Config.foo_bin`, `BUNSHN_FOO_BIN` via `resolve_program`, `main.rs` sets `None`
 - [ ] `Core` field, every `Provider` match in `lib.rs`, `(Provider::Foo, bin)` in `bins`
-- [ ] `lib.rs` by hand: `AnswerApproval` branch, both `end_session` lists, `Server::shutdown`
+- [ ] `lib.rs` by hand: `AnswerApproval` and `AnswerQuestion` branches, `end_session` in `delete` and `end_archived_sessions`, `Server::shutdown`
+- [ ] `workspace.rs` `RemoveWorktree`: `end_session` before the worktree is removed
 - [ ] `store.rs` `provider_name`, `provider_to_i`, `provider_from_i` (wildcard: easy to miss)
-- [ ] `mcp.rs` `harness_str` and `spawn_thread` harness name; `bunshn_tool` prefix if new
+- [ ] `mcp.rs` `harness_str`, `spawn_thread` schema enum and name match; `bunshn_tool` prefix if new
 - [ ] MCP spec passed to Foo; permission policy asks for Bunshn tools
 - [ ] `harness.rs` `parse_version` copes with Foo's `--version`
 - [ ] `defaults.rs` `key` and `foo()` probe
 - [ ] `commands.rs` `probe` arm
-- [ ] `polish.rs` `args` arm (no tools, prompt on stdin) and `effort_word`
+- [ ] `polish.rs` `args` arm (no tools, prompt on stdin), `effort_word`, and the Grok checks in `one_shot` if the prompt goes in a file
 - [ ] Desktop: `HARNESSES`, `glyph`, `theme.rs` asset, `assets/harness/foo.svg`, `NOTICE.txt`, `models_for`, `has_agents`, `overview.rs` colours and `PROVIDERS`
 - [ ] `drive.rs` `--provider foo`
 - [ ] Fake binary, fixtures, integration tests, ignored `real_foo_smoke` and `real_foo_agent_tools`
