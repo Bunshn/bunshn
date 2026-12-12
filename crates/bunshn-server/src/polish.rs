@@ -138,6 +138,20 @@ pub fn run(
     if text.trim().is_empty() {
         return Ok(Response::Text(String::new()));
     }
+    let full = prompt(instruction, text);
+    one_shot(dir, bin, p, model, effort, &full, TIMEOUT).map(Response::Text)
+}
+
+/// One tool-less harness call with `full` as the whole prompt; returns the cleaned reply.
+pub fn one_shot(
+    dir: &Path,
+    bin: &OsString,
+    p: Provider,
+    model: Option<&str>,
+    effort: Option<Effort>,
+    full: &str,
+    timeout: Duration,
+) -> Result<String, ProtoError> {
     // A directory with no project for the harness to read. In the data dir, not the shared
     // temp dir, where another user could plant harness config (hooks, plugins) first.
     let dir = dir.join("polish");
@@ -147,15 +161,14 @@ pub fn run(
         .map_or(0, |d| d.as_nanos());
     let file = dir.join(format!("prompt-{n}.txt"));
     let out = dir.join(format!("reply-{n}.txt"));
-    let full = prompt(instruction, text);
     if p == Provider::Grok {
-        std::fs::write(&file, &full).map_err(|e| bad(e.to_string()))?;
+        std::fs::write(&file, full).map_err(|e| bad(e.to_string()))?;
     }
     let mut cmd = Command::new(bin);
     cmd.args(args(p, model, effort, &file, &out))
         .current_dir(&dir);
     let stdin = (p != Provider::Grok).then_some(full.as_bytes());
-    let res = run_harness(cmd, stdin, TIMEOUT);
+    let res = run_harness(cmd, stdin, timeout);
     let reply = std::fs::read_to_string(&out).ok();
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(&out);
@@ -163,7 +176,7 @@ pub fn run(
     if !o.ok {
         let err = o.stderr.trim();
         return Err(bad(if err.is_empty() {
-            "the harness failed to rewrite the text".to_owned()
+            "the harness call failed".to_owned()
         } else {
             err.chars().take(400).collect()
         }));
@@ -172,7 +185,7 @@ pub fn run(
     if text.is_empty() {
         return Err(bad("the harness returned no text"));
     }
-    Ok(Response::Text(text))
+    Ok(text)
 }
 
 #[cfg(test)]

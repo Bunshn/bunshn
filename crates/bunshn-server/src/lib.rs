@@ -95,7 +95,6 @@ struct Core {
     opencode: opencode::OpenCode,
     codex: CodexAdapter,
     grok: AcpAdapter,
-    claude_bin: std::ffi::OsString,
     pr: workspace::PrTools,
     terminals: terminal::Terminals,
     /// The executable of each harness, for `ListHarnesses`.
@@ -534,7 +533,6 @@ impl Server {
                     .unwrap_or_else(|| "https://api.github.com".to_owned()),
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
-            claude_bin,
             opencode: if config.opencode_acp {
                 opencode::OpenCode::Acp(AcpAdapter::new(store.clone(), opencode_spec))
             } else {

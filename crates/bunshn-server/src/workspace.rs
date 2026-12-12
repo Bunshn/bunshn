@@ -4,19 +4,20 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use bunshn_protocol::{
-    ErrorCode, GitStatus, ProtoError, Request, Response, Thread, ThreadId, ThreadStatus, Workspace,
+    Effort, ErrorCode, GitStatus, HarnessInfo, ProtoError, Provider, Request, Response, Thread,
+    ThreadId, ThreadStatus, Workspace,
 };
 
 use crate::{
     Core,
-    checkpoint::{clean_path, run_harness},
+    checkpoint::clean_path,
     git::{self, ApiOutcome, GhOutcome},
+    polish,
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, internal, lock},
 };
@@ -205,10 +206,23 @@ impl Core {
                 res
             }
             Request::GenerateCommitMessage { thread_id } => {
-                let claude = self.claude_bin.clone();
+                let c = self
+                    .blocking_ok(move |store| ctx(store, &thread_id))
+                    .await?;
+                let cwd = repo_cwd(&c)?;
+                let installed = crate::harness::list(&self.bins).await;
+                let p = pick_harness(c.thread.provider, &installed)
+                    .ok_or_else(|| bad("no harness is installed"))?;
+                // Another harness's model and effort mean nothing to the fallback.
+                let (model, effort) = if p == c.thread.provider {
+                    (c.thread.model.clone(), c.thread.effort)
+                } else {
+                    (None, None)
+                };
+                let bin = self.bin(p)?;
                 self.blocking_ok(move |store| {
-                    let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
-                    generate_commit_message(&claude, &cwd)
+                    let data = lock(store).data_dir().to_path_buf();
+                    generate_commit_message(&data, &bin, p, model.as_deref(), effort, &cwd)
                 })
                 .await
             }
@@ -393,43 +407,32 @@ fn create_pr(
     })
 }
 
-fn generate_commit_message(claude: &OsString, cwd: &Path) -> Result<Response, ProtoError> {
+/// The thread's own harness if it is installed, else the first installed one.
+fn pick_harness(own: Provider, installed: &[HarnessInfo]) -> Option<Provider> {
+    let mut ok = installed.iter().filter(|h| h.version.is_some());
+    let first = ok.clone().next()?.provider;
+    Some(if ok.any(|h| h.provider == own) {
+        own
+    } else {
+        first
+    })
+}
+
+fn generate_commit_message(
+    data: &Path,
+    bin: &OsString,
+    p: Provider,
+    model: Option<&str>,
+    effort: Option<Effort>,
+    cwd: &Path,
+) -> Result<Response, ProtoError> {
     let diff = git::diff_for_message(cwd, 30_000).map_err(git_err)?;
     if diff.trim().is_empty() {
         return Err(bad("there are no changes to describe"));
     }
-    let mut cmd = Command::new(claude);
-    cmd.args(["-p", COMMIT_PROMPT, "--model", "haiku", "--tools", ""])
-        .args(["--no-session-persistence", "--output-format", "text"])
-        .current_dir(cwd);
-    let out = run_harness(cmd, Some(diff.as_bytes()), Duration::from_secs(90)).map_err(|e| {
-        let missing = e
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if missing {
-            bad("claude is not available")
-        } else {
-            bad(format!("{e:#}"))
-        }
-    })?;
-    if !out.ok {
-        return Err(bad(format!("claude failed: {}", out.stderr.trim())));
-    }
-    let text = clean_message(&out.text());
-    if text.is_empty() {
-        return Err(bad("claude returned no message"));
-    }
+    let full = format!("{COMMIT_PROMPT}\n\n{diff}");
+    let text = polish::one_shot(data, bin, p, model, effort, &full, Duration::from_secs(60))?;
     Ok(Response::CommitMessage(text))
-}
-
-/// Drop code fences a model may wrap the message in.
-fn clean_message(s: &str) -> String {
-    s.lines()
-        .filter(|l| !l.trim_start().starts_with("```"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
 }
 
 #[cfg(test)]
@@ -437,10 +440,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_code_fences() {
+    fn picks_thread_harness_or_first_installed() {
+        let h = |provider, v: bool| HarnessInfo {
+            provider,
+            path: String::new(),
+            version: v.then(|| "1.0".into()),
+        };
+        let all = [
+            h(Provider::ClaudeCode, false),
+            h(Provider::Codex, true),
+            h(Provider::Grok, true),
+        ];
+        assert_eq!(pick_harness(Provider::Grok, &all), Some(Provider::Grok));
         assert_eq!(
-            clean_message("```\nfeat: add x\n\nbody\n```\n"),
-            "feat: add x\n\nbody"
+            pick_harness(Provider::ClaudeCode, &all),
+            Some(Provider::Codex)
         );
+        assert_eq!(
+            pick_harness(Provider::OpenCode, &all),
+            Some(Provider::Codex)
+        );
+        assert_eq!(pick_harness(Provider::Grok, &all[..1]), None);
     }
 }
