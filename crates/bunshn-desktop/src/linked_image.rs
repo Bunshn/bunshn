@@ -15,7 +15,7 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     notification::Notification,
-    text::TextView,
+    text::{TextView, TextViewState},
 };
 use gpui_kit::*;
 use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReader, Limits};
@@ -687,7 +687,7 @@ impl BunshnApp {
         id: &str,
         text: &str,
         pal: &theme::Palette,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> TextView {
         let app = cx.weak_entity();
         let root = self.image_workspace();
@@ -698,8 +698,16 @@ impl BunshnApp {
         // GPUI caches tooltips by URL. A relative path can point to a different file
         // in another workspace.
         let scope = hash(&(self.selected.as_ref(), root.as_deref()));
-        let id = ElementId::Name(format!("chat-{scope}-{id}").into());
-        crate::timeline::markdown(id, text, pal)
+        // The parsed text outlives its row, so scrolling back does not parse it again.
+        let state = self
+            .tl
+            .md
+            .borrow_mut()
+            .entry(format!("chat-{scope}-{id}").into())
+            .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)))
+            .clone();
+        state.update(cx, |s, cx| s.set_text(text, cx));
+        crate::timeline::styled(TextView::new(&state), pal)
             .image_source(move |uri| {
                 let source = Source::from_link(uri.as_ref(), inline_root.as_deref());
                 let cache = inline_cache.clone();

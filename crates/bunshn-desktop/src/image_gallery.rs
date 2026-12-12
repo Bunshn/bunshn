@@ -266,8 +266,8 @@ impl PreparedMessage {
     }
 }
 
-/// Collect the images inside the timeline's scroll area during layout.
-#[derive(Default)]
+/// Collect the images inside the timeline's scroll area during layout (clones share one list).
+#[derive(Clone, Default)]
 pub(crate) struct Visibility(Rc<RefCell<Vec<Source>>>);
 
 impl Visibility {

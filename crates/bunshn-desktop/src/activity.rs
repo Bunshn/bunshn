@@ -389,6 +389,7 @@ mod tests {
             text: String::new(),
             at,
             prepared: Default::default(),
+            key: 0,
         }
     }
 

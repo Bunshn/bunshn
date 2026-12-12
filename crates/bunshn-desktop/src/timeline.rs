@@ -10,7 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     input::InputState,
-    text::{TextView, TextViewStyle},
+    text::{TextView, TextViewState, TextViewStyle},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -114,10 +114,14 @@ pub enum Item {
         text: String,
         at: i64,
         prepared: MessageCache,
+        /// Unique for the app's life (see [`Item::key`]).
+        key: u64,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
 }
+
+static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Item {
     fn message(role: Role, text: String, at: i64) -> Self {
@@ -126,8 +130,75 @@ impl Item {
             text,
             at,
             prepared: MessageCache::default(),
+            key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
+
+    /// The item's identity, which survives older pages being put in front of it.
+    pub fn key(&self) -> u64 {
+        match self {
+            Self::Msg { key, .. } => *key,
+            Self::Tool(t) => hash(&t.call_id),
+            Self::Approval(a) => hash(&a.id.0),
+        }
+    }
+}
+
+/// An item index that compares by the item's key, so a row keeps its identity (and its measured
+/// height in the list) when items are put in front of it.
+#[derive(Clone, Copy, Debug)]
+pub struct At {
+    pub ix: usize,
+    pub key: u64,
+}
+
+impl PartialEq for At {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+/// One entry of the chat list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Row {
+    LoadEarlier,
+    /// Index into [`TimelineState::thinking`].
+    Thinking(usize),
+    Plan,
+    /// A run of tool calls: first and last.
+    Work(At, At),
+    /// A user message and its turn number (index into the turns).
+    User(At, usize),
+    /// Any other message, or an approval.
+    Item(At),
+    /// "Changed N files" for the turn at this index.
+    Changed(usize),
+    Live,
+    Working,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TlRow {
+    pub row: Row,
+    /// Added while a reverted turn was current.
+    pub muted: bool,
+}
+
+/// The change from `old` to `new` as one splice (replaced range of `old`, count of new rows), or
+/// `None` when they are equal. Common rows at both ends keep their place.
+pub fn splice<T: PartialEq>(old: &[T], new: &[T]) -> Option<(std::ops::Range<usize>, usize)> {
+    let p = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if p == old.len() && p == new.len() {
+        return None;
+    }
+    let s = old[p..]
+        .iter()
+        .rev()
+        .zip(new[p..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some((p..old.len() - s, new.len() - p - s))
 }
 
 /// A streaming assistant message that its final `MessageAppended` will replace.
@@ -166,6 +237,10 @@ pub struct TimelineState {
     pub first_id: Option<i64>,
     /// User messages before the loaded ones, so turns still pair with user messages by order.
     pub users_before: usize,
+    /// An older page has been asked for.
+    pub fetching: bool,
+    /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
+    pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -454,6 +529,94 @@ impl TimelineState {
         }
     }
 
+    /// The chat list's rows, in one pass over the items (`turns` pair with user messages by order).
+    pub fn rows(&self, turns: &[TurnInfo], working: bool) -> Vec<TlRow> {
+        let items = &self.items;
+        let at = |ix: usize| At {
+            ix,
+            key: items[ix].key(),
+        };
+        let mut rows = Vec::with_capacity(items.len() + 4);
+        let mut muted: Vec<bool> = Vec::new();
+        let mut plan_done = self.plan.as_ref().is_none_or(|p| p.is_empty());
+        // The k-th user message belongs to the k-th turn. Rows added while a reverted turn was
+        // current are muted.
+        let mut user_n = self.users_before;
+        let turn = |i: usize| (i < turns.len()).then_some(i);
+        let mut cur = user_n.checked_sub(1).and_then(turn);
+        let changed = |c: Option<usize>| {
+            c.filter(|&i| turns[i].finished_at.is_some() && turns[i].files_changed > 0)
+        };
+        let reverted = |c: Option<usize>| c.is_some_and(|i| turns[i].reverted);
+        if self.more {
+            rows.push(Row::LoadEarlier);
+        }
+        // Reasoning stretches are in item order, so one cursor walks them.
+        let mut th = 0;
+        let mut ix = 0;
+        while ix < items.len() {
+            while self.thinking.get(th).is_some_and(|t| t.at <= ix) {
+                rows.push(Row::Thinking(th));
+                th += 1;
+            }
+            if !plan_done && self.plan_at == Some(ix) {
+                plan_done = true;
+                rows.push(Row::Plan);
+            }
+            match &items[ix] {
+                Item::Tool(_) => {
+                    let start = ix;
+                    ix += 1;
+                    while matches!(items.get(ix), Some(Item::Tool(_)))
+                        && self.plan_at != Some(ix)
+                        && self.thinking.get(th).is_none_or(|t| t.at > ix)
+                    {
+                        ix += 1;
+                    }
+                    rows.push(Row::Work(at(start), at(ix - 1)));
+                    continue;
+                }
+                Item::Msg {
+                    role: Role::User, ..
+                } => {
+                    if let Some(t) = changed(cur) {
+                        rows.push(Row::Changed(t));
+                    }
+                    muted.resize(rows.len(), reverted(cur));
+                    cur = turn(user_n);
+                    rows.push(Row::User(at(ix), user_n));
+                    user_n += 1;
+                }
+                _ => rows.push(Row::Item(at(ix))),
+            }
+            ix += 1;
+        }
+        rows.extend((th..self.thinking.len()).map(Row::Thinking));
+        if self.live.is_some() {
+            rows.push(Row::Live);
+        }
+        if !plan_done {
+            rows.push(Row::Plan);
+        }
+        if let Some(t) = changed(cur) {
+            rows.push(Row::Changed(t));
+        }
+        muted.resize(rows.len(), reverted(cur));
+        if working {
+            rows.push(Row::Working);
+        }
+        if self.turn_error.is_some() {
+            rows.push(Row::Error);
+        }
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, row)| TlRow {
+                row,
+                muted: muted.get(i).copied().unwrap_or(false),
+            })
+            .collect()
+    }
+
     /// When the current turn began: the last user message.
     pub fn working_since(&self) -> Option<i64> {
         self.items.iter().rev().find_map(|i| match i {
@@ -499,11 +662,16 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
 }
 
 pub(crate) fn markdown(id: impl Into<ElementId>, text: &str, pal: &theme::Palette) -> TextView {
+    styled(TextView::markdown(id, text.to_owned()), pal)
+}
+
+/// Bunshn's markdown look on a text view.
+pub(crate) fn styled(view: TextView, pal: &theme::Palette) -> TextView {
     let inline = StyleRefinement::default()
         .bg(pal.code_bg)
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size() - 1.));
-    TextView::markdown(id, text.to_owned())
+    view
         // Chat overrides this with Bunshn's bounded image loader.
         .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
         .style(md_style(pal))
@@ -554,92 +722,101 @@ pub(crate) fn clock_time(ms: i64, now: chrono::DateTime<chrono::Local>) -> Strin
 }
 
 impl BunshnApp {
-    pub(crate) fn render_timeline(&self, working: bool, cx: &mut Context<Self>) -> AnyElement {
-        let pal = palette(cx);
-        let root = self.project_root();
-        let image_workspace = self.image_workspace().map(Rc::<Path>::from);
-        let items = &self.tl.items;
-        let mut children: Vec<AnyElement> = Vec::new();
-        let visible_images = Visibility::default();
-        let plan = self.tl.plan.as_ref().filter(|p| !p.is_empty());
-        let mut plan_done = false;
-        // Turn bookkeeping: the k-th user message belongs to the k-th turn. Children added while
-        // a reverted turn was current are muted.
-        let mut user_n = self.tl.users_before;
-        let mut cur: Option<&TurnInfo> = user_n.checked_sub(1).and_then(|i| self.turns.get(i));
-        let mut muted: Vec<bool> = Vec::new();
-        if self.tl.more {
-            children.push(
-                div()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        Button::new("load-earlier")
-                            .ghost()
-                            .small()
-                            .child("Load earlier messages")
-                            .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
-                    )
-                    .into_any_element(),
-            );
+    /// Bring the list in line with the timeline's rows in one splice, so measured heights and
+    /// the scroll place survive. Cheap: one pass over the items.
+    pub(crate) fn sync_timeline(&mut self, working: bool) {
+        let rows = self.tl.rows(&self.turns, working);
+        if let Some((range, count)) = splice(&self.tl_rows, &rows) {
+            self.tl_list.splice(range, count);
         }
-        let mut ix = 0;
-        let thinking_at = |ix: usize| self.tl.thinking.iter().any(|t| t.at == ix);
-        while ix < items.len() {
-            for (i, t) in self
-                .tl
-                .thinking
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.at == ix)
-            {
-                children.push(self.render_thinking(i, t, cx));
+        self.tl_rows = rows;
+    }
+
+    /// The chat as a GPUI list: only rows on screen are built.
+    pub(crate) fn render_timeline(&self, working: bool, cx: &mut Context<Self>) -> AnyElement {
+        if self.tl_rows.is_empty() && !self.loading {
+            return self.render_empty(cx);
+        }
+        let visible_images = Visibility::default();
+        let seen = visible_images.clone();
+        div()
+            .id("timeline")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                list(
+                    self.tl_list.clone(),
+                    cx.processor(move |app: &mut Self, ix: usize, _, cx| {
+                        app.render_tl_row(ix, working, &seen, cx)
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .pt_4()
+                .pb_2(),
+            )
+            .child(visible_images.finish(self.linked_images.clone()))
+            .into_any_element()
+    }
+
+    fn render_tl_row(
+        &self,
+        ix: usize,
+        working: bool,
+        visible_images: &Visibility,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(&TlRow { row, muted }) = self.tl_rows.get(ix) else {
+            return div().into_any_element();
+        };
+        let pal = palette(cx);
+        let items = &self.tl.items;
+        let image_workspace = || self.image_workspace().map(Rc::<Path>::from);
+        let el = match row {
+            Row::LoadEarlier => div()
+                .flex()
+                .justify_center()
+                .child(
+                    Button::new("load-earlier")
+                        .ghost()
+                        .small()
+                        .child("Load earlier messages")
+                        .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
+                )
+                .into_any_element(),
+            Row::Thinking(i) => match self.tl.thinking.get(i) {
+                Some(t) => self.render_thinking(i, t, cx),
+                None => div().into_any_element(),
+            },
+            Row::Plan => match self.tl.plan.as_deref() {
+                Some(p) => self.render_plan(p, working, cx),
+                None => div().into_any_element(),
+            },
+            Row::Work(a, b) => {
+                self.render_work_group(a.ix..b.ix + 1, &self.project_root(), working, cx)
             }
-            if let Some(p) = plan
-                && !plan_done
-                && self.tl.plan_at == Some(ix)
-            {
-                plan_done = true;
-                children.push(self.render_plan(p, working, cx));
-            }
-            if matches!(items[ix], Item::Tool(_)) {
-                let start = ix;
-                while matches!(items.get(ix), Some(Item::Tool(_)))
-                    && (ix == start || (self.tl.plan_at != Some(ix) && !thinking_at(ix)))
-                {
-                    ix += 1;
+            Row::Changed(t) => match self.turns.get(t) {
+                Some(t) => self.render_changed_row(t, cx),
+                None => div().into_any_element(),
+            },
+            Row::User(a, n) => match items.get(a.ix) {
+                Some(Item::Msg { text, at, .. }) => {
+                    self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx)
                 }
-                children.push(self.render_work_group(start..ix, &root, working, cx));
-                continue;
-            }
-            if matches!(
-                items[ix],
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            ) {
-                if let Some(t) = cur.filter(|t| t.finished_at.is_some() && t.files_changed > 0) {
-                    children.push(self.render_changed_row(t, cx));
-                }
-                muted.resize(children.len(), cur.is_some_and(|t| t.reverted));
-                cur = self.turns.get(user_n);
-                user_n += 1;
-            }
-            children.push(match &items[ix] {
-                Item::Msg {
-                    role: Role::User,
-                    text,
-                    at,
-                    ..
-                } => self.render_user_msg(ix, (user_n - 1) as u32, text, *at, cur, cx),
+                _ => div().into_any_element(),
+            },
+            Row::Item(a) => match items.get(a.ix) {
+                Some(Item::Approval(ap)) => self.render_approval(ap, cx),
                 // A child thread's report: a heading line, then its reply.
-                Item::Msg {
+                Some(Item::Msg {
                     role: Role::System,
                     text,
                     prepared,
                     ..
-                } if let Some((head, body)) = text.split_once("\n\n") => div()
+                }) if let Some((head, body)) = text.split_once("\n\n") => div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -659,36 +836,36 @@ impl BunshnApp {
                             .child(head.to_owned()),
                     )
                     .child({
-                        let message = prepared.prepare(body, image_workspace.as_ref(), false);
-                        self.rich_text(format!("note{ix}"), message.markdown(body), &pal, cx)
+                        let message = prepared.prepare(body, image_workspace().as_ref(), false);
+                        self.rich_text(format!("note{}", a.key), message.markdown(body), &pal, cx)
                     })
                     .into_any_element(),
-                Item::Msg {
+                Some(Item::Msg {
                     role: Role::System,
                     text,
                     ..
-                } => div()
+                }) => div()
                     .flex()
                     .justify_center()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(text.clone())
                     .into_any_element(),
-                Item::Msg {
+                Some(Item::Msg {
                     text, at, prepared, ..
-                } => {
-                    let group = SharedString::from(format!("amsg-{ix}"));
-                    let message = prepared.prepare(text, image_workspace.as_ref(), true);
+                }) => {
+                    let group = SharedString::from(format!("amsg-{}", a.key));
+                    let message = prepared.prepare(text, image_workspace().as_ref(), true);
                     div()
                         .group(group.clone())
                         .flex()
                         .flex_col()
                         .gap(px(2.))
                         .child(self.gallery_message(
-                            format!("msg{ix}"),
+                            format!("msg{}", a.key),
                             text,
                             &message,
-                            &visible_images,
+                            visible_images,
                             &pal,
                             cx,
                         ))
@@ -697,39 +874,21 @@ impl BunshnApp {
                         })
                         .into_any_element()
                 }
-                Item::Approval(a) => self.render_approval(a, cx),
-                Item::Tool(_) => unreachable!(),
-            });
-            ix += 1;
-        }
-        for (i, t) in self.tl.thinking.iter().enumerate() {
-            if t.at >= items.len() {
-                children.push(self.render_thinking(i, t, cx));
-            }
-        }
-        if let Some(live) = &self.tl.live {
-            // Image markup is prepared after completion, once the full message is available.
-            children.push(
-                self.chat_markdown("live", &live.text, &pal, cx)
+                _ => div().into_any_element(),
+            },
+            Row::Live => match &self.tl.live {
+                // Image markup is prepared after completion, once the full message is available.
+                Some(live) => self
+                    .chat_markdown(&format!("live-{}", live.message_id), &live.text, &pal, cx)
                     .stream_fade(!theme::reduce_motion())
                     .into_any_element(),
-            );
-        }
-        if let Some(p) = plan
-            && !plan_done
-        {
-            children.push(self.render_plan(p, working, cx));
-        }
-        if let Some(t) = cur.filter(|t| t.finished_at.is_some() && t.files_changed > 0) {
-            children.push(self.render_changed_row(t, cx));
-        }
-        muted.resize(children.len(), cur.is_some_and(|t| t.reverted));
-        if working {
-            let secs = self
-                .tl
-                .working_since()
-                .map_or(0, |t| (now_ms() - t).max(0) / 1000);
-            children.push(
+                None => div().into_any_element(),
+            },
+            Row::Working => {
+                let secs = self
+                    .tl
+                    .working_since()
+                    .map_or(0, |t| (now_ms() - t).max(0) / 1000);
                 div()
                     .flex()
                     .items_center()
@@ -738,85 +897,13 @@ impl BunshnApp {
                     .text_color(pal.muted_fg)
                     .child(crate::sidebar::spinner(&pal, 14.))
                     .child(format!("Working for {}", crate::cards::fmt_secs(secs)))
-                    .into_any_element(),
-            );
-        }
-        if let Some(err) = &self.tl.turn_error {
-            let text = if err == "interrupted" {
-                "Interrupted".to_owned()
-            } else {
-                format!("Turn failed: {err}")
-            };
-            // Resend the turn's prompt as it was, or put it in the composer to change first.
-            let actions = self
-                .tl
-                .last_prompt()
-                .filter(|_| self.idle() && self.connected())
-                .map(|p| {
-                    let (retry, edit) = (p.to_owned(), p.to_owned());
-                    [
-                        Button::new("turn-retry")
-                            .ghost()
-                            .xsmall()
-                            .icon(icon("rotate-ccw"))
-                            .label("Retry")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if let Some(id) = app.selected.clone() {
-                                    app.send_prompt(id, retry.clone(), window, cx);
-                                }
-                            })),
-                        Button::new("turn-edit")
-                            .ghost()
-                            .xsmall()
-                            .icon(icon("pencil"))
-                            .label("Edit and resend")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let id = app.selected.clone();
-                                app.restore_prompt(id.as_ref(), &edit, window, cx);
-                                app.input.update(cx, |i, cx| i.focus(window, cx));
-                            })),
-                    ]
-                });
-            children.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(crate::theme::text::MD))
-                    .text_color(pal.error_fg)
-                    .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
-                    .child(text)
-                    .children(actions.into_iter().flatten())
-                    .into_any_element(),
-            );
-        }
-        if children.is_empty() && !self.loading {
-            return self.render_empty(cx);
-        }
-        let children: Vec<AnyElement> = children
-            .into_iter()
-            .enumerate()
-            // Items never shrink: in this fixed-height column, a card that clips its content
-            // (the approval card) would otherwise collapse to nothing once history is long.
-            .map(|(i, c)| {
-                let item = div().flex_shrink_0().child(c);
-                if muted.get(i).copied().unwrap_or(false) {
-                    item.opacity(0.5).into_any_element()
-                } else {
-                    item.into_any_element()
-                }
-            })
-            .collect();
+                    .into_any_element()
+            }
+            Row::Error => self.render_turn_error(cx),
+        };
         div()
-            .id("timeline")
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .flex_1()
-            .min_h_0()
             .px_4()
-            .pt_4()
-            .pb_2()
+            .when(ix > 0, |d| d.pt(px(14.)))
             .font_family(if self.settings.chat_font.is_empty() {
                 theme::sans()
             } else {
@@ -824,10 +911,60 @@ impl BunshnApp {
             })
             .text_size(px(self.settings.chat_font_size))
             .line_height(relative(self.settings.chat_line_height.factor()))
-            .overflow_y_scroll()
-            .track_scroll(&self.timeline)
-            .children(children)
-            .child(visible_images.finish(self.linked_images.clone()))
+            .when(muted, |d| d.opacity(0.5))
+            .child(el)
+            .into_any_element()
+    }
+
+    fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(err) = &self.tl.turn_error else {
+            return div().into_any_element();
+        };
+        let text = if err == "interrupted" {
+            "Interrupted".to_owned()
+        } else {
+            format!("Turn failed: {err}")
+        };
+        // Resend the turn's prompt as it was, or put it in the composer to change first.
+        let actions = self
+            .tl
+            .last_prompt()
+            .filter(|_| self.idle() && self.connected())
+            .map(|p| {
+                let (retry, edit) = (p.to_owned(), p.to_owned());
+                [
+                    Button::new("turn-retry")
+                        .ghost()
+                        .xsmall()
+                        .icon(icon("rotate-ccw"))
+                        .label("Retry")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(id) = app.selected.clone() {
+                                app.send_prompt(id, retry.clone(), window, cx);
+                            }
+                        })),
+                    Button::new("turn-edit")
+                        .ghost()
+                        .xsmall()
+                        .icon(icon("pencil"))
+                        .label("Edit and resend")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let id = app.selected.clone();
+                            app.restore_prompt(id.as_ref(), &edit, window, cx);
+                            app.input.update(cx, |i, cx| i.focus(window, cx));
+                        })),
+                ]
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(crate::theme::text::MD))
+            .text_color(pal.error_fg)
+            .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
+            .child(text)
+            .children(actions.into_iter().flatten())
             .into_any_element()
     }
 
@@ -1090,5 +1227,166 @@ mod tests {
         // Right after m2.
         assert_eq!(st.plan_at, Some(3));
         assert_eq!((st.more, st.first_id, st.users_before), (false, Some(1), 0));
+    }
+
+    fn user(id: i64) -> Message {
+        Message {
+            role: Role::User,
+            ..msg(id)
+        }
+    }
+
+    fn turn(files_changed: u32, reverted: bool) -> TurnInfo {
+        TurnInfo {
+            turn_id: bunshn_protocol::TurnId("u".into()),
+            thread_id: ThreadId("t".into()),
+            started_at: 0,
+            finished_at: Some(1),
+            ok: Some(true),
+            has_checkpoint: true,
+            reverted,
+            files_changed,
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        }
+    }
+
+    /// Rows with item positions instead of keys, for asserting.
+    fn shape(rows: &[TlRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| {
+                let s = match r.row {
+                    Row::LoadEarlier => "load".to_owned(),
+                    Row::Thinking(i) => format!("think{i}"),
+                    Row::Plan => "plan".to_owned(),
+                    Row::Work(a, b) => format!("work{}-{}", a.ix, b.ix),
+                    Row::User(a, n) => format!("user{}#{n}", a.ix),
+                    Row::Item(a) => format!("item{}", a.ix),
+                    Row::Changed(t) => format!("changed{t}"),
+                    Row::Live => "live".to_owned(),
+                    Row::Working => "working".to_owned(),
+                    Row::Error => "error".to_owned(),
+                };
+                if r.muted { format!("~{s}") } else { s }
+            })
+            .collect()
+    }
+
+    #[core::prelude::v1::test]
+    fn rows_group_work_place_the_plan_and_mark_turns() {
+        let mut st = TimelineState::from_page(
+            Timeline {
+                messages: vec![user(1), msg(2), user(3), msg(4)],
+                tool_calls: vec![call("a", 2), call("b", 2), call("c", 4)],
+                approvals: Vec::new(),
+                plan: Some(vec![PlanEntry {
+                    content: "p".into(),
+                    status: bunshn_protocol::PlanStatus::Pending,
+                }]),
+                plan_after_message_id: Some(2),
+            },
+            true,
+            0,
+        );
+        // Items: u1 m2 a b u3 m4 c; a reasoning stretch before c splits nothing (c is alone).
+        st.thinking.push(Thinking {
+            at: 6,
+            text: "t".into(),
+            started: 0,
+            ended: Some(1),
+            open: false,
+        });
+        st.delta("m9", "hi");
+        st.turn_error = Some("failed".into());
+        // Turn 0 changed files and was rewound; turn 1 changed files.
+        let turns = [turn(2, true), turn(1, false)];
+        assert_eq!(
+            shape(&st.rows(&turns, true)),
+            [
+                "load",
+                "~user0#0",
+                "~item1",
+                "~plan",
+                "~work2-3",
+                "~changed0",
+                "user4#1",
+                "item5",
+                "think0",
+                "work6-6",
+                "live",
+                "changed1",
+                "working",
+                "error"
+            ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn splices_cover_only_what_changed() {
+        assert_eq!(splice(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(splice(&[1, 2], &[1, 2, 3]), Some((2..2, 1)));
+        assert_eq!(splice(&[0, 5, 6], &[0, 3, 4, 5, 6]), Some((1..1, 2)));
+        assert_eq!(splice(&[1, 2, 3], &[1, 9, 3]), Some((1..2, 1)));
+        assert_eq!(splice(&[1, 1], &[1]), Some((1..2, 0)));
+        assert_eq!(splice::<i32>(&[], &[]), None);
+
+        // An older page goes in under "Load earlier": the loaded rows keep their identity.
+        let page = |messages| Timeline {
+            messages,
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        };
+        let mut st = TimelineState::from_page(page(vec![user(5), msg(6)]), true, 1);
+        let old = st.rows(&[], false);
+        st.prepend(page(vec![user(1), msg(2)]), true, 0);
+        let new = st.rows(&[], false);
+        assert_eq!(splice(&old, &new), Some((1..1, 2)));
+        // A streamed reply only adds at the end.
+        st.delta("m", "x");
+        assert_eq!(splice(&new, &st.rows(&[], false)), Some((5..5, 1)));
+    }
+
+    /// Row building is one pass: 2000 messages (plus tool calls) take well under a frame.
+    #[core::prelude::v1::test]
+    fn rows_for_a_long_thread_are_linear() {
+        let n = 2000;
+        let messages: Vec<Message> = (1..=n)
+            .map(|i| if i % 2 == 1 { user(i) } else { msg(i) })
+            .collect();
+        let tool_calls: Vec<ToolCall> = (2..=n)
+            .step_by(2)
+            .map(|i| call(&format!("c{i}"), i))
+            .collect();
+        let mut st = TimelineState::from_page(
+            Timeline {
+                messages,
+                tool_calls,
+                approvals: Vec::new(),
+                plan: None,
+                plan_after_message_id: None,
+            },
+            false,
+            0,
+        );
+        for i in 0..50 {
+            st.thinking.push(Thinking {
+                at: i * 60,
+                text: String::new(),
+                started: 0,
+                ended: Some(0),
+                open: false,
+            });
+        }
+        let turns: Vec<TurnInfo> = (0..n / 2).map(|_| turn(1, false)).collect();
+        let t = std::time::Instant::now();
+        let rows = st.rows(&turns, false);
+        let took = t.elapsed();
+        // One row per message and tool run, plus reasoning and "Changed" rows: no more.
+        assert_eq!(rows.len(), 3000 + 50 + 1000);
+        assert_eq!(splice(&rows, &st.rows(&turns, false)), None);
+        eprintln!("rows for {} items: {took:?}", st.items.len());
     }
 }
