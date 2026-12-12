@@ -5,6 +5,9 @@ use bunshn_protocol::{ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Reque
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    input::{Input, InputState},
+    radio::Radio,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -730,10 +733,13 @@ impl BunshnApp {
         let lower = a.tool_name.to_ascii_lowercase();
         let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
         let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
+        let asks = !a.questions.is_empty();
         if let Some(decision) = a.resolved {
             let (name, color, label) = match decision {
+                ApprovalDecision::AllowOnce if asks => ("circle-check", pal.success_fg, "Answered"),
                 ApprovalDecision::AllowOnce => ("circle-check", pal.success_fg, "Allowed"),
                 ApprovalDecision::AllowAlways => ("circle-check", pal.success_fg, "Always allowed"),
+                ApprovalDecision::Deny if asks => ("circle-x", pal.error_fg, "Declined"),
                 ApprovalDecision::Deny => ("circle-x", pal.error_fg, "Denied"),
             };
             return div()
@@ -755,6 +761,9 @@ impl BunshnApp {
                     None => mono(shorten(&a.summary, &root), 12.).min_w_0().truncate(),
                 })
                 .into_any_element();
+        }
+        if asks {
+            return self.render_question(a, cx);
         }
         let (glyph_name, title) = match (&bunshn, lower.as_str()) {
             (Some(c), _) => (c.glyph, c.ask.to_owned()),
@@ -1153,6 +1162,191 @@ impl BunshnApp {
                     .children(rows),
             )
             .into_any_element()
+    }
+
+    /// A pending question approval: each question with its options (radio buttons, or
+    /// checkboxes for multi-select) and an "Other" field, then Submit and Decline.
+    fn render_question(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let label_el = |label: &str| {
+            div()
+                .text_size(px(theme::text::XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.muted_fg)
+                .child(label.to_uppercase())
+        };
+        let mut body = div().flex().flex_col().gap(px(12.)).px(px(14.)).pt(px(10.));
+        for (qi, q) in a.questions.iter().enumerate() {
+            let picks = a.picks.get(qi).cloned().unwrap_or_default();
+            let mut block = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .when(!q.header.is_empty(), |b| b.child(label_el(&q.header)))
+                .child(
+                    div()
+                        .text_size(px(theme::text::MD))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(q.question.clone()),
+                );
+            for (oi, o) in q.options.iter().enumerate() {
+                let on = picks.contains(&o.label);
+                let (id, label, multi) = (a.id.clone(), o.label.clone(), q.multi_select);
+                let pick = cx.listener(move |app, _: &bool, _, cx| {
+                    app.toggle_pick(&id, qi, &label, multi, cx)
+                });
+                let key = SharedString::from(format!("q-{}-{qi}-{oi}", a.id.0));
+                let control = if multi {
+                    Checkbox::new(key)
+                        .checked(on)
+                        .label(o.label.clone())
+                        .on_click(pick)
+                        .into_any_element()
+                } else {
+                    Radio::new(key)
+                        .checked(on)
+                        .label(o.label.clone())
+                        .on_click(pick)
+                        .into_any_element()
+                };
+                block = block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(theme::text::SM))
+                        .child(control)
+                        .when(!o.description.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(pal.muted_fg)
+                                    .child(o.description.clone()),
+                            )
+                        }),
+                );
+            }
+            if let Some(Some(other)) = a.other.get(qi) {
+                block = block.child(Input::new(other).small());
+            }
+            body = body.child(block);
+        }
+        let (id, id2) = (a.id.clone(), a.id.clone());
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.warning_fg)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .child(glyph(
+                        "message-circle-question-mark",
+                        theme::glyph::MD,
+                        pal.warning_fg,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(theme::text::LG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("The agent asks"),
+                    ),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(12.))
+                    .child(Button::new("q-submit").primary().label("Submit").on_click(
+                        cx.listener(move |app, _, _, cx| app.submit_question(id.clone(), cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(Button::new("q-decline").ghost().label("Decline").on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            app.answer(id2.clone(), ApprovalDecision::Deny, None, cx)
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
+        self.tl.items.iter_mut().find_map(|i| match i {
+            Item::Approval(a) if &a.id == id && a.resolved.is_none() => Some(a),
+            _ => None,
+        })
+    }
+
+    fn toggle_pick(
+        &mut self,
+        id: &ApprovalId,
+        q: usize,
+        label: &str,
+        multi: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picks) = self.question_mut(id).and_then(|a| a.picks.get_mut(q)) {
+            let had = picks.iter().any(|p| p == label);
+            if !multi {
+                picks.clear();
+            }
+            if had {
+                picks.retain(|p| p != label);
+            } else {
+                picks.push(label.to_owned());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Give pending questions that take free text their "Other" field.
+    pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for i in &mut self.tl.items {
+            if let Item::Approval(a) = i
+                && a.resolved.is_none()
+                && a.other.len() != a.questions.len()
+            {
+                a.other = a
+                    .questions
+                    .iter()
+                    .map(|q| {
+                        q.allow_other.then(|| {
+                            let hint = if q.options.is_empty() {
+                                "Your answer"
+                            } else {
+                                "Other"
+                            };
+                            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+                        })
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    pub(crate) fn submit_question(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        let Some(answers) = self.question_mut(&approval_id).map(|a| a.answers(cx)) else {
+            return;
+        };
+        self.fire(
+            Request::AnswerQuestion {
+                approval_id,
+                answers,
+            },
+            cx,
+        );
     }
 
     pub(crate) fn answer(

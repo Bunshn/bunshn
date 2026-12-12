@@ -2,7 +2,7 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
-//! `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]` or
+//! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]` or
 //! `[crash-after-approval]` (fails the turn once the approval is answered). `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
@@ -184,6 +184,7 @@ fn main() {
             }
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
             t if t.contains("[hang]") => fake.hang(),

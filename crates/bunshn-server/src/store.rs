@@ -209,6 +209,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "effort", "INTEGER"),
     // 1 when the user queued the prompt (`Request::QueuePrompt`).
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
+    // An agent question approval's `Vec<Question>` (postcard).
+    ("approvals", "questions", "BLOB"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -733,6 +735,7 @@ impl Store {
             | Request::QueuePrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
+            | Request::AnswerQuestion { .. }
             | Request::GetDiff { .. }
             | Request::RevertFile { .. }
             | Request::RewindToTurn { .. }
@@ -1194,7 +1197,7 @@ impl Store {
         } else {
             self.db
                 .prepare(
-                    "SELECT approval_id, call_id, tool_name, input_summary, input_json
+                    "SELECT approval_id, call_id, tool_name, input_summary, input_json, questions
                  FROM approvals WHERE thread_id = ?1 ORDER BY rowid",
                 )
                 .map_err(internal)?
@@ -1206,6 +1209,10 @@ impl Store {
                         tool_name: r.get(2)?,
                         input_summary: r.get(3)?,
                         input_json: r.get(4)?,
+                        questions: r
+                            .get::<_, Option<Vec<u8>>>(5)?
+                            .and_then(|b| postcard::from_bytes(&b).ok())
+                            .unwrap_or_default(),
                     })
                 })
                 .map_err(internal)?
@@ -2897,6 +2904,20 @@ fn record(
             tx.execute(
                 "INSERT OR IGNORE INTO waits(approval_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
                 params![approval_id.0, thread_id.0, now_ms()],
+            )
+            .map_err(internal)?;
+        }
+        Event::QuestionAsked {
+            approval_id,
+            questions,
+            ..
+        } => {
+            tx.execute(
+                "UPDATE approvals SET questions = ?2 WHERE approval_id = ?1",
+                params![
+                    approval_id.0,
+                    postcard::to_stdvec(questions).map_err(internal)?
+                ],
             )
             .map_err(internal)?;
         }

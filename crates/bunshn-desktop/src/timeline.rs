@@ -2,11 +2,14 @@
 
 use std::{path::Path, rc::Rc};
 
-use bunshn_protocol::{ApprovalDecision, ApprovalId, Event, PlanEntry, Role, Timeline, TurnInfo};
+use bunshn_protocol::{
+    ApprovalDecision, ApprovalId, Event, PlanEntry, Question, Role, Timeline, TurnInfo,
+};
 use gpui_kit::component::{
     Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
+    input::InputState,
     text::{TextView, TextViewStyle},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -45,6 +48,64 @@ pub struct ApprovalItem {
     pub summary: String,
     pub input_json: String,
     pub resolved: Option<ApprovalDecision>,
+    /// The agent's questions; empty for a tool approval.
+    pub questions: Vec<Question>,
+    /// Picked option labels, per question.
+    pub picks: Vec<Vec<String>>,
+    /// "Other" text field per question that allows one; made on first render.
+    pub other: Vec<Option<Entity<InputState>>>,
+}
+
+impl ApprovalItem {
+    fn new(
+        id: ApprovalId,
+        call_id: Option<String>,
+        tool_name: String,
+        summary: String,
+        input_json: String,
+    ) -> Self {
+        Self {
+            id,
+            call_id,
+            tool_name,
+            summary,
+            input_json,
+            resolved: None,
+            questions: Vec::new(),
+            picks: Vec::new(),
+            other: Vec::new(),
+        }
+    }
+
+    fn ask(&mut self, questions: Vec<Question>) {
+        self.picks = vec![Vec::new(); questions.len()];
+        self.questions = questions;
+    }
+
+    /// One answer list per question: the picks, then any typed "Other" text (which replaces
+    /// the pick of a single-choice question).
+    pub fn answers(&self, cx: &App) -> Vec<Vec<String>> {
+        self.questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let mut a = self.picks.get(i).cloned().unwrap_or_default();
+                let typed = self
+                    .other
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map(|e| e.read(cx).value().trim().to_owned())
+                    .unwrap_or_default();
+                if !typed.is_empty() {
+                    if !q.multi_select {
+                        a.clear();
+                    }
+                    a.push(typed);
+                }
+                a
+            })
+            .collect()
+    }
 }
 
 pub enum Item {
@@ -142,14 +203,15 @@ impl TimelineState {
             }
         }
         for a in t.approvals {
-            st.add_approval(ApprovalItem {
-                id: a.approval_id,
-                call_id: a.call_id,
-                tool_name: a.tool_name,
-                summary: a.input_summary,
-                input_json: a.input_json,
-                resolved: None,
-            });
+            let mut item = ApprovalItem::new(
+                a.approval_id,
+                a.call_id,
+                a.tool_name,
+                a.input_summary,
+                a.input_json,
+            );
+            item.ask(a.questions);
+            st.add_approval(item);
         }
         st.plan = t.plan;
         st
@@ -284,14 +346,26 @@ impl TimelineState {
                 input_json,
                 call_id,
                 ..
-            } => self.add_approval(ApprovalItem {
-                id: approval_id,
+            } => self.add_approval(ApprovalItem::new(
+                approval_id,
                 call_id,
                 tool_name,
-                summary: input_summary,
+                input_summary,
                 input_json,
-                resolved: None,
-            }),
+            )),
+            Event::QuestionAsked {
+                approval_id,
+                questions,
+                ..
+            } => {
+                for i in &mut self.items {
+                    if let Item::Approval(a) = i
+                        && a.id == approval_id
+                    {
+                        a.ask(questions.clone());
+                    }
+                }
+            }
             Event::ApprovalResolved {
                 approval_id,
                 decision,
@@ -814,6 +888,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 input_summary: String::new(),
                 input_json: String::new(),
+                questions: Vec::new(),
             }],
             plan: None,
             plan_after_message_id: None,

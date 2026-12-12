@@ -9,8 +9,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Role,
-    ThreadId, ThreadStatus, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Question,
+    QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -466,7 +466,8 @@ impl ClaudeAdapter {
         let always = lock(&self.0.threads)
             .get(&s.thread_id)
             .is_some_and(|t| t.always.contains(&always_key(&tool_name, &input)));
-        if always {
+        // A question always waits for the user, even if its tool was once allowed for good.
+        if always && tool_name != ASK_USER {
             s.send(allow_response(&request_id, &input));
             return;
         }
@@ -481,18 +482,109 @@ impl ClaudeAdapter {
             },
         );
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
-        self.emit(
-            &s.thread_id,
-            Some(ThreadStatus::NeedsYou),
-            vec![Event::ApprovalRequested {
+        let questions = if tool_name == ASK_USER {
+            parse_questions(&input)
+        } else {
+            Vec::new()
+        };
+        let mut events = vec![Event::ApprovalRequested {
+            thread_id: s.thread_id.clone(),
+            approval_id: approval_id.clone(),
+            input_summary: summarize(&tool_name, &input),
+            input_json: input_json(&input),
+            tool_name,
+            call_id: req["tool_use_id"].as_str().map(str::to_owned),
+        }];
+        if !questions.is_empty() {
+            events.push(Event::QuestionAsked {
                 thread_id: s.thread_id.clone(),
                 approval_id,
-                input_summary: summarize(&tool_name, &input),
-                input_json: input_json(&input),
-                tool_name,
-                call_id: req["tool_use_id"].as_str().map(str::to_owned),
+                questions,
+            });
+        }
+        self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
+    }
+
+    /// Answer an `AskUserQuestion` approval: allow it with the answers in its input.
+    pub fn answer_question(
+        &self,
+        approval_id: &ApprovalId,
+        answers: Vec<Vec<String>>,
+    ) -> Result<(), ProtoError> {
+        self.resolve(
+            approval_id,
+            ApprovalDecision::AllowOnce,
+            None,
+            Some(answers),
+        )
+    }
+
+    fn resolve(
+        &self,
+        approval_id: &ApprovalId,
+        decision: ApprovalDecision,
+        message: Option<String>,
+        answers: Option<Vec<Vec<String>>>,
+    ) -> Result<(), ProtoError> {
+        let thread_id = lock(&self.0.approvals)
+            .get(approval_id)
+            .cloned()
+            .ok_or_else(|| bad("no such pending approval"))?;
+        let session = lock(&self.0.threads)
+            .get(&thread_id)
+            .and_then(|t| t.session.clone());
+        let is_question = session.as_ref().is_some_and(|s| {
+            s.state()
+                .pending
+                .get(approval_id)
+                .is_some_and(|p| p.tool_name == ASK_USER)
+        });
+        if answers.is_some() && !is_question {
+            return Err(bad("this approval is not a question"));
+        }
+        lock(&self.0.approvals).remove(approval_id);
+        let session = session.ok_or_else(|| bad("approval is no longer pending"))?;
+        let (pending, remaining) = {
+            let mut st = session.state();
+            let p = st
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| bad("approval is no longer pending"))?;
+            (p, st.pending.len())
+        };
+        if decision == ApprovalDecision::AllowAlways {
+            lock(&self.0.threads)
+                .entry(thread_id.clone())
+                .or_default()
+                .always
+                .insert(always_key(&pending.tool_name, &pending.input));
+        }
+        session.send(match (decision, answers) {
+            (_, Some(answers)) => {
+                allow_response(&pending.request_id, &with_answers(&pending.input, &answers))
+            }
+            (ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways, None) => {
+                allow_response(&pending.request_id, &pending.input)
+            }
+            (ApprovalDecision::Deny, None) => json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": pending.request_id,
+                "response": {"behavior": "deny",
+                             "message": message.as_deref().unwrap_or("User denied")}}}),
+        });
+        self.emit(
+            &thread_id,
+            Some(if remaining == 0 {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::NeedsYou
+            }),
+            vec![Event::ApprovalResolved {
+                approval_id: approval_id.clone(),
+                decision,
+                thread_id: thread_id.clone(),
             }],
         );
+        Ok(())
     }
 
     fn handle_result(&self, s: &Arc<Session>, v: &Value) {
@@ -655,51 +747,7 @@ impl ProviderAdapter for ClaudeAdapter {
         decision: ApprovalDecision,
         message: Option<String>,
     ) -> Result<(), ProtoError> {
-        let thread_id = lock(&self.0.approvals)
-            .remove(approval_id)
-            .ok_or_else(|| bad("no such pending approval"))?;
-        let session = lock(&self.0.threads)
-            .get(&thread_id)
-            .and_then(|t| t.session.clone())
-            .ok_or_else(|| bad("approval is no longer pending"))?;
-        let (pending, remaining) = {
-            let mut st = session.state();
-            let p = st
-                .pending
-                .remove(approval_id)
-                .ok_or_else(|| bad("approval is no longer pending"))?;
-            (p, st.pending.len())
-        };
-        if decision == ApprovalDecision::AllowAlways {
-            lock(&self.0.threads)
-                .entry(thread_id.clone())
-                .or_default()
-                .always
-                .insert(always_key(&pending.tool_name, &pending.input));
-        }
-        session.send(match decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways => {
-                allow_response(&pending.request_id, &pending.input)
-            }
-            ApprovalDecision::Deny => json!({"type": "control_response", "response": {
-                "subtype": "success", "request_id": pending.request_id,
-                "response": {"behavior": "deny",
-                             "message": message.as_deref().unwrap_or("User denied")}}}),
-        });
-        self.emit(
-            &thread_id,
-            Some(if remaining == 0 {
-                ThreadStatus::Working
-            } else {
-                ThreadStatus::NeedsYou
-            }),
-            vec![Event::ApprovalResolved {
-                approval_id: approval_id.clone(),
-                decision,
-                thread_id: thread_id.clone(),
-            }],
-        );
-        Ok(())
+        self.resolve(approval_id, decision, message, None)
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
@@ -752,6 +800,51 @@ fn allow_response(request_id: &str, input: &Value) -> Value {
         "response": {"behavior": "allow", "updatedInput": input}}})
 }
 
+/// Claude's tool for asking the user questions; its approval carries the answers back.
+const ASK_USER: &str = "AskUserQuestion";
+
+/// `AskUserQuestion` input `{questions: [{question, header, options: [{label, description}],
+/// multiSelect}]}`. The CLI always offers its own "Other", so free text is allowed.
+fn parse_questions(input: &Value) -> Vec<Question> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| Question {
+            header: s(&q["header"]),
+            question: s(&q["question"]),
+            options: q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|o| QuestionOption {
+                    label: s(&o["label"]),
+                    description: s(&o["description"]),
+                })
+                .collect(),
+            multi_select: q["multiSelect"].as_bool().unwrap_or(false),
+            allow_other: true,
+        })
+        .collect()
+}
+
+/// The `AskUserQuestion` input with the user's `answers` (question text -> answer, several
+/// picks joined by ", "), as the Agent SDK returns them in `updatedInput`. Unanswered
+/// questions are left out.
+fn with_answers(input: &Value, answers: &[Vec<String>]) -> Value {
+    let mut map = serde_json::Map::new();
+    let questions = input["questions"].as_array().map_or(&[][..], Vec::as_slice);
+    for (q, a) in questions.iter().zip(answers) {
+        if let (Some(text), false) = (q["question"].as_str(), a.is_empty()) {
+            map.insert(text.to_owned(), a.join(", ").into());
+        }
+    }
+    let mut out = input.clone();
+    out["answers"] = Value::Object(map);
+    out
+}
+
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -777,6 +870,9 @@ fn summarize(tool: &str, input: &Value) -> String {
         "WebFetch" => field("url"),
         "WebSearch" => field("query"),
         "Task" | "Agent" => field("description"),
+        ASK_USER => input
+            .pointer("/questions/0/question")
+            .and_then(Value::as_str),
         _ => None,
     };
     let text = text.map_or_else(|| input.to_string(), str::to_owned);
@@ -799,6 +895,22 @@ mod tests {
         assert_eq!(summarize("Bash", &json!({"command": "ls\nmore"})), "ls");
         assert_eq!(summarize("Edit", &json!({"file_path": "a.rs"})), "a.rs");
         assert_eq!(summarize("Other", &json!({"x": 1})), r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn questions_and_answers() {
+        let input = json!({"questions": [
+            {"question": "Which?", "header": "Lib", "multiSelect": false,
+             "options": [{"label": "a", "description": "A"}, {"label": "b", "description": "B"}]},
+            {"question": "Features?", "header": "Feat", "multiSelect": true, "options": []},
+            {"question": "Skipped?", "header": "S", "options": []}]});
+        let qs = parse_questions(&input);
+        assert_eq!(qs.len(), 3);
+        assert_eq!(qs[0].options[1].label, "b");
+        assert!(qs[1].multi_select && qs[0].allow_other);
+        let out = with_answers(&input, &[vec!["a".into()], vec!["x".into(), "y".into()]]);
+        assert_eq!(out["answers"], json!({"Which?": "a", "Features?": "x, y"}));
+        assert_eq!(out["questions"], input["questions"]);
     }
 
     #[test]

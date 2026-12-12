@@ -419,6 +419,28 @@ pub struct Approval {
     pub tool_name: String,
     pub input_summary: String,
     pub input_json: String,
+    /// The agent's questions when this approval asks the user something (see
+    /// `Event::QuestionAsked`); empty for tool approvals.
+    pub questions: Vec<Question>,
+}
+
+/// One question an agent asks the user (Claude `AskUserQuestion`, Codex `requestUserInput`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// Short chip label, e.g. "Library".
+    pub header: String,
+    pub question: String,
+    /// Empty: answer with free text.
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+    /// The user may type their own answer instead of picking an option.
+    pub allow_other: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
 }
 
 /// Everything needed to render a thread: messages, tool calls, and approvals still pending.
@@ -780,6 +802,13 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    // Agent questions.
+    /// Answer a question approval (`Event::QuestionAsked`): one list of picked labels or typed
+    /// text per question, in order. Responds `Ok`. Decline with `AnswerApproval` `Deny`.
+    AnswerQuestion {
+        approval_id: ApprovalId,
+        answers: Vec<Vec<String>>,
+    },
 }
 
 /// What one thread did over a period (`Response::Overview`).
@@ -916,7 +945,8 @@ impl Request {
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
-            | Request::RemoveProject { .. } => None,
+            | Request::RemoveProject { .. }
+            | Request::AnswerQuestion { .. } => None,
         }
     }
 }
@@ -1106,6 +1136,14 @@ pub enum Event {
     QueueChanged {
         thread_id: ThreadId,
         prompts: Vec<QueuedPrompt>,
+    },
+    // Agent questions.
+    /// Follows the `ApprovalRequested` (same id) of an approval that asks the user questions;
+    /// the thread stays `NeedsYou` until its `ApprovalResolved`.
+    QuestionAsked {
+        thread_id: ThreadId,
+        approval_id: ApprovalId,
+        questions: Vec<Question>,
     },
 }
 
