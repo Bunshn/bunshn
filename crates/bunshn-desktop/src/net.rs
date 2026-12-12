@@ -264,7 +264,10 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
         return Ok(false);
     };
     std::fs::create_dir_all(data_dir).ok();
-    let log = std::fs::File::create(data_dir.join("server.log")).context("server.log")?;
+    let log_path = data_dir.join("server.log");
+    // Keep the last run's log (it may hold the panic that ended it).
+    let _ = std::fs::rename(&log_path, data_dir.join("server.log.1"));
+    let log = std::fs::File::create(&log_path).context("server.log")?;
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("--data-dir")
         .arg(data_dir)

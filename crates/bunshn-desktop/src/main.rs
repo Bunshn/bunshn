@@ -137,6 +137,9 @@ struct BunshnApp {
     last_model: Option<String>,
     settings: Settings,
     data_dir: PathBuf,
+    /// A failed `desktop.json` write waiting to be shown, and whether this failure run was shown.
+    settings_err: std::cell::Cell<Option<String>>,
+    settings_err_shown: std::cell::Cell<bool>,
     collapsed: HashSet<ThreadId>,
     collapsed_projects: HashSet<ProjectId>,
     filter: Filter,
@@ -434,6 +437,8 @@ impl BunshnApp {
             dictation: Default::default(),
             settings,
             data_dir,
+            settings_err: Default::default(),
+            settings_err_shown: Default::default(),
             collapsed: HashSet::new(),
             collapsed_projects: HashSet::new(),
             filter: Filter::All,
@@ -1191,6 +1196,16 @@ fn tokens(n: u64) -> String {
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(e) = self.settings_err.take() {
+            cx.defer_in(window, move |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(format!(
+                        "Could not save settings (desktop.json): {e}"
+                    )),
+                    cx,
+                );
+            });
+        }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
         // Only when nothing has focus: a select's open list lives in an overlay outside the root,
         // and pulling focus from it closed the select at once.
@@ -1428,7 +1443,14 @@ impl BunshnApp {
     fn save_settings(&self) {
         #[cfg(windows)]
         tray::set_close_to_tray(self.settings.close_to_tray);
-        self.settings.save(&self.data_dir);
+        match self.settings.save(&self.data_dir) {
+            Ok(()) => self.settings_err_shown.set(false),
+            // Shown once per run of failures (next render), not on every save.
+            Err(e) if !self.settings_err_shown.replace(true) => {
+                self.settings_err.set(Some(e.to_string()))
+            }
+            Err(_) => {}
+        }
     }
 
     /// Run a keymap command (from a shortcut or the palette).
@@ -1530,6 +1552,24 @@ impl BunshnApp {
     }
 }
 
+/// Append to `path`, first moving it to `<path>.1` once it has reached `max` bytes.
+fn append_log(path: &std::path::Path, text: &str, max: u64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= max) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        std::fs::rename(path, old)?;
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
 fn data_dir() -> PathBuf {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1580,6 +1620,17 @@ fn main() {
         return;
     }
     let dir = data_dir();
+    // Release builds have no console, so panics go to `<data>/desktop.log`.
+    let log = dir.join("desktop.log");
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if diagram::catching_panic() {
+            return;
+        }
+        let bt = std::backtrace::Backtrace::force_capture();
+        let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
+        default_hook(info);
+    }));
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
@@ -1626,6 +1677,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[core::prelude::v1::test]
+    fn log_rotates_at_the_cap() {
+        let dir = std::env::temp_dir().join(format!("bunshn-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("desktop.log");
+        super::append_log(&log, "aaaa", 8).unwrap();
+        super::append_log(&log, "bbbb", 8).unwrap();
+        super::append_log(&log, "cc", 8).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "cc");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("desktop.log.1")).unwrap(),
+            "aaaabbbb"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[core::prelude::v1::test]
     fn token_counts() {
         assert_eq!(super::tokens(950), "950");

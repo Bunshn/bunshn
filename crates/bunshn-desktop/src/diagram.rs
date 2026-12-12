@@ -376,9 +376,22 @@ fn view_box(svg: &str) -> Option<(f32, f32)> {
 /// Biggest bitmap a diagram may take (bytes, RGBA) before it is rasterised at 1x.
 const MAX_BITMAP: f32 = 16. * 1024. * 1024.;
 
+thread_local! {
+    /// Set while `svg` runs a renderer that is expected to panic on bad input.
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a panic on this thread is caught on purpose (the panic hook skips logging it).
+pub fn catching_panic() -> bool {
+    CATCHING.with(|c| c.get())
+}
+
 /// The diagram as SVG.
 fn svg(kind: Kind, src: &str, colours: &Colours) -> Result<String, String> {
-    match std::panic::catch_unwind(|| to_svg(kind, src, colours)) {
+    CATCHING.with(|c| c.set(true));
+    let r = std::panic::catch_unwind(|| to_svg(kind, src, colours));
+    CATCHING.with(|c| c.set(false));
+    match r {
         Ok(r) => r,
         Err(_) => Err("the renderer crashed on this diagram".into()),
     }
@@ -929,6 +942,14 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::{Colours, Kind, Segment, hi_scale, is_svg, split, svg, view_box};
+
+    #[test]
+    fn catching_flag_cleared_after_render() {
+        // The panic hook must log panics again once a diagram render is over.
+        assert!(!super::catching_panic());
+        let _ = svg(Kind::Mermaid, "graph TD\n  A -->", &test_colours());
+        assert!(!super::catching_panic());
+    }
 
     #[test]
     fn viewer_hi_scale() {
