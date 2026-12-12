@@ -889,50 +889,23 @@ impl BunshnApp {
             (self.ws.new_worktree && self.can_new_worktree()).then(|| self.ws.base.clone());
         if let Some(d) = &self.draft {
             // Create the thread now, then send the first message into it.
-            let title = title_from_prompt(&text);
-            let req = match d.child.clone() {
-                None => Request::CreateThread {
-                    project_id: d.project_id.clone(),
-                    title,
-                    provider: d.provider,
-                    model: d.model.clone(),
-                    permission_mode: d.mode,
-                },
-                // The server creates a spawned child's worktree from the parent's HEAD.
-                Some(children::ChildOf::Spawn(parent_id)) => Request::SpawnThread {
-                    parent_id,
-                    title,
-                    worktree: wt.is_some(),
-                    base: wt.take().flatten(),
-                },
-                Some(children::ChildOf::Fork(thread_id, before)) => Request::ForkThread {
-                    thread_id,
-                    before_user_message: before,
-                    title,
-                },
-            };
+            let req = draft_create(d, title_from_prompt(&text), &mut wt);
             let wanted = (d.provider, d.model.clone(), d.mode);
             let effort = d.effort;
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
             self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
                 Some(Ok(Response::Thread(t))) => {
                     let id = t.id.clone();
-                    // A child starts with its parent's settings; apply the draft's if changed.
-                    let mut changes: Vec<Request> =
-                        children::settings_change(&t, wanted).into_iter().collect();
-                    if t.effort != effort {
-                        changes.push(Request::SetThreadEffort {
-                            thread_id: id.clone(),
-                            effort,
-                        });
-                    }
+                    let changes = draft_changes(&t, wanted, effort);
                     upsert(&mut app.threads, t, |t| &t.id);
                     app.select(id.clone(), window, cx);
-                    app.apply_then_turn(changes, id, wt, text, window, cx);
+                    app.run_steps(send_steps(changes, wt), id, text, window, cx);
                 }
                 other => {
                     app.on_reply(other, cx);
-                    app.restore_prompt(None, &text, window, cx);
+                    if failed(&Step::Create) == Next::Restore {
+                        app.restore_prompt(None, &text, window, cx);
+                    }
                 }
             });
             return;
@@ -942,7 +915,7 @@ impl BunshnApp {
         };
         let thread_id = thread.id.clone();
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.start_turn(thread_id, wt, text, window, cx);
+        self.run_steps(send_steps(Vec::new(), wt), thread_id, text, window, cx);
     }
 
     /// Queue a request whose only interesting reply is an error.
@@ -957,59 +930,56 @@ impl BunshnApp {
         }
     }
 
-    /// Send `changes` one after another (a new thread's settings), then start the turn.
-    fn apply_then_turn(
+    /// Run a send's steps in order (`send_steps`); after a failed step `failed` says whether
+    /// the send carries on or the text goes back into the composer.
+    fn run_steps(
         &mut self,
-        mut changes: Vec<Request>,
+        mut steps: Vec<Step>,
         thread_id: ThreadId,
-        worktree: Option<Option<String>>,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if changes.is_empty() {
-            return self.start_turn(thread_id, worktree, text, window, cx);
+        if steps.is_empty() {
+            return;
         }
-        let req = changes.remove(0);
+        let step = steps.remove(0);
+        let req = match &step {
+            Step::Create => unreachable!("create runs before the thread exists"),
+            Step::Prompt => return self.send_prompt(thread_id, text, window, cx),
+            Step::Change(req) => req.clone(),
+            Step::Worktree(base) => Request::CreateWorktree {
+                thread_id: thread_id.clone(),
+                base: base.clone(),
+            },
+        };
         self.request_in(req, window, cx, move |app, reply, window, cx| {
-            app.on_reply(reply, cx);
-            app.apply_then_turn(changes, thread_id, worktree, text, window, cx);
-        });
-    }
-
-    /// Send the prompt, first moving the thread to a new worktree when asked to. If that fails,
-    /// the text goes back into the composer.
-    fn start_turn(
-        &mut self,
-        thread_id: ThreadId,
-        worktree: Option<Option<String>>,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(base) = worktree else {
-            return self.send_prompt(thread_id, text, window, cx);
-        };
-        let req = Request::CreateWorktree {
-            thread_id: thread_id.clone(),
-            base,
-        };
-        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(Response::Thread(t))) => {
-                upsert(&mut app.threads, t, |t| &t.id);
-                app.sync_selects(window, cx);
-                app.send_prompt(thread_id, text, window, cx);
+            let ok = match (&step, reply) {
+                (Step::Worktree(_), Some(Ok(Response::Thread(t)))) => {
+                    upsert(&mut app.threads, t, |t| &t.id);
+                    app.sync_selects(window, cx);
+                    true
+                }
+                (Step::Worktree(_), Some(Err(e))) => {
+                    window.push_notification(
+                        gpui_kit::component::notification::Notification::error(format!(
+                            "Could not create the worktree: {e}"
+                        )),
+                        cx,
+                    );
+                    false
+                }
+                (Step::Worktree(_), _) => false,
+                (_, Some(Ok(_))) => true,
+                (_, other) => {
+                    app.on_reply(other, cx);
+                    false
+                }
+            };
+            match if ok { Next::Continue } else { failed(&step) } {
+                Next::Continue => app.run_steps(steps, thread_id, text, window, cx),
+                Next::Restore => app.restore_prompt(Some(&thread_id), &text, window, cx),
             }
-            Some(Err(e)) => {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(format!(
-                        "Could not create the worktree: {e}"
-                    )),
-                    cx,
-                );
-                app.restore_prompt(Some(&thread_id), &text, window, cx);
-            }
-            _ => app.restore_prompt(Some(&thread_id), &text, window, cx),
         });
     }
 
@@ -1026,17 +996,7 @@ impl BunshnApp {
             .threads
             .iter()
             .any(|t| t.id == thread_id && t.status != ThreadStatus::Idle);
-        let req = if busy {
-            Request::QueuePrompt {
-                thread_id: thread_id.clone(),
-                text: text.clone(),
-            }
-        } else {
-            Request::SendPrompt {
-                thread_id: thread_id.clone(),
-                text: text.clone(),
-            }
-        };
+        let req = prompt_request(busy, &thread_id, &text);
         let Some(rx) = self.dispatch(req) else {
             return self.restore_prompt(Some(&thread_id), &text, window, cx);
         };
@@ -1385,6 +1345,95 @@ fn title_from_prompt(text: &str) -> String {
     }
     let cut: String = line.chars().take(MAX).collect();
     format!("{}…", cut.trim_end())
+}
+
+/// One step of a send. A draft runs `Create` (`draft_create`) first; `send_steps` gives the rest.
+#[derive(Debug, Clone, PartialEq)]
+enum Step {
+    Create,
+    /// A setting the new thread still lacks (`draft_changes`).
+    Change(Request),
+    /// Move the thread to a new worktree from this base.
+    Worktree(Option<String>),
+    /// `prompt_request`.
+    Prompt,
+}
+
+/// What a send does after a failed step.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Continue,
+    Restore,
+}
+
+/// The steps once the thread exists: its missing settings, then the worktree when `wt` is set,
+/// then the prompt.
+fn send_steps(changes: Vec<Request>, wt: Option<Option<String>>) -> Vec<Step> {
+    let mut steps: Vec<Step> = changes.into_iter().map(Step::Change).collect();
+    steps.extend(wt.map(Step::Worktree));
+    steps.push(Step::Prompt);
+    steps
+}
+
+/// After a failed step: a setting only shows its error and the send carries on; a failed
+/// create, worktree or prompt puts the text back into the composer.
+fn failed(step: &Step) -> Next {
+    match step {
+        Step::Change(_) => Next::Continue,
+        Step::Create | Step::Worktree(_) | Step::Prompt => Next::Restore,
+    }
+}
+
+/// The request that creates a draft's thread. A spawned child takes the worktree choice `wt`
+/// (the server creates it from the parent's HEAD); otherwise `wt` is left for after creation.
+fn draft_create(d: &Draft, title: String, wt: &mut Option<Option<String>>) -> Request {
+    match d.child.clone() {
+        None => Request::CreateThread {
+            project_id: d.project_id.clone(),
+            title,
+            provider: d.provider,
+            model: d.model.clone(),
+            permission_mode: d.mode,
+        },
+        Some(children::ChildOf::Spawn(parent_id)) => Request::SpawnThread {
+            parent_id,
+            title,
+            worktree: wt.is_some(),
+            base: wt.take().flatten(),
+        },
+        Some(children::ChildOf::Fork(thread_id, before)) => Request::ForkThread {
+            thread_id,
+            before_user_message: before,
+            title,
+        },
+    }
+}
+
+/// The settings a new thread `t` still lacks from its draft, in order. A child starts with its
+/// parent's settings.
+fn draft_changes(
+    t: &Thread,
+    wanted: (Provider, Option<String>, PermissionMode),
+    effort: Option<bunshn_protocol::Effort>,
+) -> Vec<Request> {
+    let mut changes: Vec<Request> = children::settings_change(t, wanted).into_iter().collect();
+    if t.effort != effort {
+        changes.push(Request::SetThreadEffort {
+            thread_id: t.id.clone(),
+            effort,
+        });
+    }
+    changes
+}
+
+/// Send the prompt now, or queue it while a turn runs.
+fn prompt_request(busy: bool, thread_id: &ThreadId, text: &str) -> Request {
+    let (thread_id, text) = (thread_id.clone(), text.to_owned());
+    if busy {
+        Request::QueuePrompt { thread_id, text }
+    } else {
+        Request::SendPrompt { thread_id, text }
+    }
 }
 
 /// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
@@ -1928,6 +1977,195 @@ mod tests {
             "aaaabbbb"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod draft_send {
+        use super::super::{
+            Draft, Next, Step, children::ChildOf, draft_changes, draft_create, failed,
+            prompt_request, send_steps,
+        };
+        use bunshn_protocol::{
+            Effort, PermissionMode, ProjectId, Provider, Request, Thread, ThreadId, ThreadStatus,
+            Workspace,
+        };
+
+        fn id(s: &str) -> ThreadId {
+            ThreadId(s.into())
+        }
+
+        fn draft(child: Option<ChildOf>) -> Draft {
+            Draft {
+                project_id: ProjectId("p".into()),
+                provider: Provider::Codex,
+                model: Some("m".into()),
+                mode: PermissionMode::Plan,
+                effort: Some(Effort::High),
+                child,
+            }
+        }
+
+        /// The thread the server made: Claude, no model, default mode and effort.
+        fn made() -> Thread {
+            Thread {
+                id: id("t"),
+                project_id: ProjectId("p".into()),
+                title: "t".into(),
+                created_at: 0,
+                updated_at: 0,
+                status: ThreadStatus::Idle,
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+                parent_id: None,
+                origin: None,
+                workspace: Workspace::Main,
+                branch: None,
+                pr: None,
+                agent: None,
+                agent_access: None,
+                auto_continue: false,
+                archived: false,
+                settled_at: None,
+                effort: None,
+            }
+        }
+
+        #[core::prelude::v1::test]
+        fn top_level_draft_creates_with_its_settings_and_keeps_the_worktree() {
+            let mut wt = Some(Some("main".into()));
+            let req = draft_create(&draft(None), "fix".into(), &mut wt);
+            assert_eq!(
+                req,
+                Request::CreateThread {
+                    project_id: ProjectId("p".into()),
+                    title: "fix".into(),
+                    provider: Provider::Codex,
+                    model: Some("m".into()),
+                    permission_mode: PermissionMode::Plan,
+                }
+            );
+            // Created after the thread exists, before the prompt.
+            assert_eq!(wt, Some(Some("main".into())));
+        }
+
+        #[core::prelude::v1::test]
+        fn spawned_child_takes_the_worktree_choice() {
+            let d = draft(Some(ChildOf::Spawn(id("parent"))));
+            let mut wt = Some(None);
+            let req = draft_create(&d, "fix".into(), &mut wt);
+            assert_eq!(
+                req,
+                Request::SpawnThread {
+                    parent_id: id("parent"),
+                    title: "fix".into(),
+                    worktree: true,
+                    base: None,
+                }
+            );
+            assert_eq!(wt, None);
+            let mut wt = None;
+            assert!(matches!(
+                draft_create(&d, "fix".into(), &mut wt),
+                Request::SpawnThread {
+                    worktree: false,
+                    ..
+                }
+            ));
+        }
+
+        #[core::prelude::v1::test]
+        fn fork_leaves_the_worktree_for_after_creation() {
+            let d = draft(Some(ChildOf::Fork(id("parent"), Some(2))));
+            let mut wt = Some(Some("dev".into()));
+            assert_eq!(
+                draft_create(&d, "fix".into(), &mut wt),
+                Request::ForkThread {
+                    thread_id: id("parent"),
+                    before_user_message: Some(2),
+                    title: "fix".into(),
+                }
+            );
+            assert_eq!(wt, Some(Some("dev".into())));
+        }
+
+        #[core::prelude::v1::test]
+        fn changes_apply_provider_then_effort() {
+            let d = draft(None);
+            let wanted = (d.provider, d.model.clone(), d.mode);
+            assert_eq!(
+                draft_changes(&made(), wanted.clone(), d.effort),
+                [
+                    Request::SetThreadProvider {
+                        thread_id: id("t"),
+                        provider: Provider::Codex,
+                        model: Some("m".into()),
+                    },
+                    Request::SetThreadEffort {
+                        thread_id: id("t"),
+                        effort: Some(Effort::High),
+                    },
+                ]
+            );
+            // Same harness: model and mode in one request.
+            let mut t = made();
+            t.provider = Provider::Codex;
+            t.effort = Some(Effort::High);
+            assert_eq!(
+                draft_changes(&t, wanted.clone(), d.effort),
+                [Request::SetThreadOptions {
+                    thread_id: id("t"),
+                    model: Some("m".into()),
+                    permission_mode: PermissionMode::Plan,
+                }]
+            );
+            // Nothing to change: straight to the prompt.
+            t.model = Some("m".into());
+            t.permission_mode = PermissionMode::Plan;
+            assert_eq!(draft_changes(&t, wanted, d.effort), []);
+        }
+
+        #[core::prelude::v1::test]
+        fn prompt_queues_while_busy() {
+            let send = Request::SendPrompt {
+                thread_id: id("t"),
+                text: "go".into(),
+            };
+            let queue = Request::QueuePrompt {
+                thread_id: id("t"),
+                text: "go".into(),
+            };
+            assert_eq!(prompt_request(false, &id("t"), "go"), send);
+            assert_eq!(prompt_request(true, &id("t"), "go"), queue);
+        }
+
+        #[core::prelude::v1::test]
+        fn steps_run_settings_then_worktree_then_prompt() {
+            let d = draft(None);
+            let changes = draft_changes(&made(), (d.provider, d.model.clone(), d.mode), d.effort);
+            let mut want: Vec<Step> = changes.iter().cloned().map(Step::Change).collect();
+            assert_eq!(want.len(), 2);
+            want.push(Step::Worktree(Some("main".into())));
+            want.push(Step::Prompt);
+            assert_eq!(send_steps(changes, Some(Some("main".into()))), want);
+            // No worktree asked for: settings then the prompt; nothing at all: just the prompt.
+            assert_eq!(
+                send_steps(Vec::new(), Some(None)),
+                [Step::Worktree(None), Step::Prompt]
+            );
+            assert_eq!(send_steps(Vec::new(), None), [Step::Prompt]);
+        }
+
+        #[core::prelude::v1::test]
+        fn only_a_failed_setting_carries_on() {
+            let change = Step::Change(Request::SetThreadEffort {
+                thread_id: id("t"),
+                effort: None,
+            });
+            assert_eq!(failed(&change), Next::Continue);
+            for step in [Step::Create, Step::Worktree(None), Step::Prompt] {
+                assert_eq!(failed(&step), Next::Restore, "{step:?}");
+            }
+        }
     }
 
     #[core::prelude::v1::test]
