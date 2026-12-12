@@ -724,6 +724,13 @@ pub enum Request {
     Overview {
         since: i64,
     },
+    /// The latest `limit` messages before message id `before` (`None`: the newest), with their
+    /// tool calls. Pending approvals come only with the newest page. Responds `TimelinePage`.
+    GetTimelinePage {
+        thread_id: ThreadId,
+        before: Option<i64>,
+        limit: u32,
+    },
 }
 
 /// What one thread did over a period (`Response::Overview`).
@@ -838,7 +845,8 @@ impl Request {
             | Request::CodeOutline { thread_id, .. }
             | Request::CodeSearch { thread_id, .. }
             | Request::CodeMap { thread_id }
-            | Request::SetThreadEffort { thread_id, .. } => Some(thread_id),
+            | Request::SetThreadEffort { thread_id, .. }
+            | Request::GetTimelinePage { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -920,6 +928,14 @@ pub enum Response {
     },
     Commands(Vec<CommandInfo>),
     Overview(Vec<ThreadActivity>),
+    /// One page of a thread's timeline. `more`: older messages exist (ask again with `before`
+    /// set to the first message's id). `users_before`: user messages older than this page, so
+    /// turns still pair with user messages by order.
+    TimelinePage {
+        timeline: Timeline,
+        more: bool,
+        users_before: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

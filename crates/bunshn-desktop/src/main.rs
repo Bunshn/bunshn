@@ -72,6 +72,8 @@ const PANEL_MIN: f32 = 360.;
 const PANEL_MAX: f32 = 1200.;
 /// Narrower than this, the panel's tabs show icons only.
 const PANEL_LABELS: f32 = 560.;
+/// Messages per timeline page: the newest on open, older ones on "Load earlier messages".
+const TIMELINE_PAGE: u32 = 200;
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
@@ -782,8 +784,10 @@ impl BunshnApp {
         };
         self.loading = true;
         self.request(
-            Request::GetTimeline {
+            Request::GetTimelinePage {
                 thread_id: id.clone(),
+                before: None,
+                limit: TIMELINE_PAGE,
             },
             cx,
             move |app, reply, cx| {
@@ -791,7 +795,11 @@ impl BunshnApp {
                     return;
                 }
                 match reply {
-                    Some(Ok(Response::Timeline(t))) => app.tl = TimelineState::from_timeline(t),
+                    Some(Ok(Response::TimelinePage {
+                        timeline,
+                        more,
+                        users_before,
+                    })) => app.tl = TimelineState::from_page(timeline, more, users_before),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => app.error = Some(e),
                     // Connection dropped; the reconnect reloads.
@@ -799,6 +807,37 @@ impl BunshnApp {
                 }
                 app.loading = false;
                 app.stick_bottom(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    /// Fetch the page before the oldest loaded message and put it on top.
+    fn load_earlier(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(before)) = (self.selected.clone(), self.tl.first_id) else {
+            return;
+        };
+        self.request(
+            Request::GetTimelinePage {
+                thread_id: id.clone(),
+                before: Some(before),
+                limit: TIMELINE_PAGE,
+            },
+            cx,
+            move |app, reply, cx| {
+                // A reload or an earlier click may have moved the cursor since.
+                if app.selected.as_ref() != Some(&id) || app.tl.first_id != Some(before) {
+                    return;
+                }
+                match reply {
+                    Some(Ok(Response::TimelinePage {
+                        timeline,
+                        more,
+                        users_before,
+                    })) => app.tl.prepend(timeline, more, users_before),
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => app.error = Some(e),
+                }
                 cx.notify();
             },
         );

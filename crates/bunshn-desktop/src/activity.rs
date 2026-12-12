@@ -138,7 +138,10 @@ impl BunshnApp {
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let root = self.project_root();
-        let turns = turns_of(&self.tl.items);
+        let mut turns = turns_of(&self.tl.items);
+        for t in &mut turns {
+            t.n += self.tl.users_before;
+        }
         let calls: Vec<&Call> = turns.iter().flat_map(|t| &t.calls).collect();
         if calls.is_empty() {
             return div()

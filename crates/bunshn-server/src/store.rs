@@ -664,6 +664,11 @@ impl Store {
             }
             Request::GetMessages { thread_id } => self.get_messages(thread_id),
             Request::GetTimeline { thread_id } => self.get_timeline(thread_id),
+            Request::GetTimelinePage {
+                thread_id,
+                before,
+                limit,
+            } => self.get_timeline_page(thread_id, before, limit),
             Request::SetThreadOptions {
                 thread_id,
                 model,
@@ -1056,17 +1061,84 @@ impl Store {
     }
 
     fn get_timeline(&self, thread_id: ThreadId) -> Result<Response, ProtoError> {
+        self.timeline(thread_id, None)
+            .map(|(t, ..)| Response::Timeline(t))
+    }
+
+    fn get_timeline_page(
+        &self,
+        thread_id: ThreadId,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Response, ProtoError> {
+        let (timeline, more, users_before) = self.timeline(thread_id, Some((before, limit)))?;
+        Ok(Response::TimelinePage {
+            timeline,
+            more,
+            users_before,
+        })
+    }
+
+    /// The whole timeline, or with `page = (before, limit)` the latest `limit` messages before
+    /// `before` and the tool calls placed after them. Also returns whether older messages exist
+    /// and how many of them are user messages.
+    fn timeline(
+        &self,
+        thread_id: ThreadId,
+        page: Option<(Option<i64>, u32)>,
+    ) -> Result<(Timeline, bool, u32), ProtoError> {
         self.thread_exists(&thread_id)?;
-        let messages = self.messages(&thread_id)?;
+        let before = page.and_then(|p| p.0);
+        let (messages, more) = match page {
+            None => (self.messages(&thread_id)?, false),
+            Some((_, limit)) => {
+                let limit = limit.max(1) as usize;
+                let mut m: Vec<Message> = self
+                    .db
+                    .prepare(
+                        "SELECT id, role, text, created_at, message_id FROM messages
+                         WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+                    )
+                    .map_err(internal)?
+                    .query_map(
+                        params![thread_id.0, before.unwrap_or(i64::MAX), limit as i64 + 1],
+                        |r| message_row(r, &thread_id),
+                    )
+                    .map_err(internal)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(internal)?;
+                let more = m.len() > limit;
+                m.truncate(limit);
+                m.reverse();
+                (m, more)
+            }
+        };
+        // A page holds the calls placed after its messages; the oldest page also those placed
+        // before any message (0) or after one that no longer exists.
+        let lo = if more { messages[0].id } else { i64::MIN };
+        let hi = before.unwrap_or(i64::MAX);
+        let users_before: u32 = if more {
+            self.db
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND role = ?2 AND id < ?3",
+                    params![thread_id.0, role_to_i(Role::User), lo],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?
+        } else {
+            0
+        };
         let tool_calls = self
             .db
             .prepare(
                 "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id,
                         started_at, finished_at
-                 FROM tool_calls WHERE thread_id = ?1 ORDER BY rowid",
+                 FROM tool_calls
+                 WHERE thread_id = ?1 AND after_message_id >= ?2 AND after_message_id < ?3
+                 ORDER BY rowid",
             )
             .map_err(internal)?
-            .query_map([&thread_id.0], |r| {
+            .query_map(params![thread_id.0, lo, hi], |r| {
                 Ok(ToolCall {
                     thread_id: thread_id.clone(),
                     call_id: r.get(0)?,
@@ -1083,26 +1155,30 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
-        let approvals = self
-            .db
-            .prepare(
-                "SELECT approval_id, call_id, tool_name, input_summary, input_json
+        // Pending approvals belong to the newest page only.
+        let approvals = if before.is_some() {
+            Vec::new()
+        } else {
+            self.db
+                .prepare(
+                    "SELECT approval_id, call_id, tool_name, input_summary, input_json
                  FROM approvals WHERE thread_id = ?1 ORDER BY rowid",
-            )
-            .map_err(internal)?
-            .query_map([&thread_id.0], |r| {
-                Ok(Approval {
-                    approval_id: ApprovalId(r.get(0)?),
-                    thread_id: thread_id.clone(),
-                    call_id: r.get(1)?,
-                    tool_name: r.get(2)?,
-                    input_summary: r.get(3)?,
-                    input_json: r.get(4)?,
+                )
+                .map_err(internal)?
+                .query_map([&thread_id.0], |r| {
+                    Ok(Approval {
+                        approval_id: ApprovalId(r.get(0)?),
+                        thread_id: thread_id.clone(),
+                        call_id: r.get(1)?,
+                        tool_name: r.get(2)?,
+                        input_summary: r.get(3)?,
+                        input_json: r.get(4)?,
+                    })
                 })
-            })
-            .map_err(internal)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(internal)?;
+                .map_err(internal)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(internal)?
+        };
         let row = self
             .db
             .query_row(
@@ -1114,13 +1190,17 @@ impl Store {
             .map_err(internal)?;
         let plan_after_message_id = row.as_ref().and_then(|r| r.1);
         let plan = row.and_then(|(b, _)| postcard::from_bytes(&b).ok());
-        Ok(Response::Timeline(Timeline {
-            messages,
-            tool_calls,
-            approvals,
-            plan,
-            plan_after_message_id,
-        }))
+        Ok((
+            Timeline {
+                messages,
+                tool_calls,
+                approvals,
+                plan,
+                plan_after_message_id,
+            },
+            more,
+            users_before,
+        ))
     }
 
     fn set_options(
@@ -2590,6 +2670,96 @@ mod tests {
         let _ = entries;
         let c = &tl.tool_calls[0];
         assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn timeline_pages_back_from_the_newest() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let msg = |role, text: &str| Event::MessageAppended {
+            thread_id: t.clone(),
+            role,
+            text: text.into(),
+            message_id: None,
+        };
+        let call = |id: &str| Event::ToolCallStarted {
+            thread_id: t.clone(),
+            call_id: id.into(),
+            name: "Bash".into(),
+            input_summary: String::new(),
+            input_json: String::new(),
+        };
+        let events = vec![
+            call("c0"),
+            msg(Role::User, "u1"),
+            call("c1"),
+            msg(Role::Assistant, "a1"),
+            msg(Role::User, "u2"),
+            call("c2"),
+            msg(Role::Assistant, "a2"),
+        ];
+        s.emit(&t, None, events).unwrap();
+        let page = |s: &mut Store, before, limit| {
+            let Response::TimelinePage {
+                timeline,
+                more,
+                users_before,
+            } = s
+                .handle(Request::GetTimelinePage {
+                    thread_id: t.clone(),
+                    before,
+                    limit,
+                })
+                .unwrap()
+            else {
+                panic!("page")
+            };
+            let texts: Vec<String> = timeline.messages.iter().map(|m| m.text.clone()).collect();
+            let calls: Vec<String> = timeline
+                .tool_calls
+                .iter()
+                .map(|c| c.call_id.clone())
+                .collect();
+            (
+                texts,
+                calls,
+                more,
+                users_before,
+                timeline.messages.first().map(|m| m.id),
+            )
+        };
+        let (texts, calls, more, users, first) = page(&mut s, None, 2);
+        assert_eq!(
+            (texts, calls, more, users),
+            (vec!["u2".into(), "a2".into()], vec!["c2".into()], true, 1)
+        );
+        let (texts, calls, more, users, _) = page(&mut s, first, 1);
+        assert_eq!(
+            (texts, calls, more, users),
+            (vec!["a1".into()], vec![], true, 1)
+        );
+        // The oldest page also holds calls made before any message.
+        let (texts, calls, more, users, _) = page(&mut s, first, 2);
+        assert_eq!(
+            (texts, calls, more, users),
+            (
+                vec!["u1".into(), "a1".into()],
+                vec!["c0".into(), "c1".into()],
+                false,
+                0
+            )
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
