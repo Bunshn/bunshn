@@ -401,7 +401,19 @@ impl BunshnApp {
                             .child(self.render_panel_toggle(cx)),
                     ),
             )
-            .child(div().flex().flex_col().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&self.panel_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        crate::click_focus(|app| &app.panel_focus, cx),
+                    )
+                    .child(body),
+            )
             .into_any_element()
     }
 }

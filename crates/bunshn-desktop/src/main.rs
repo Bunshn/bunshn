@@ -155,6 +155,9 @@ struct BunshnApp {
     opens_project: Option<ProjectId>,
     /// Keeps keyboard focus inside the window so shortcuts always reach the root.
     focus: FocusHandle,
+    /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
+    chat_focus: FocusHandle,
+    panel_focus: FocusHandle,
     renaming: bool,
     focus_rename: bool,
     rename_input: Entity<InputState>,
@@ -432,6 +435,8 @@ impl BunshnApp {
             terms: HashMap::new(),
             term_open: false,
             term_focus: cx.focus_handle(),
+            chat_focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
@@ -857,7 +862,7 @@ impl BunshnApp {
                 }
                 other => {
                     app.on_reply(other, cx);
-                    app.restore_prompt(&text, window, cx);
+                    app.restore_prompt(None, &text, window, cx);
                 }
             });
             return;
@@ -935,9 +940,9 @@ impl BunshnApp {
                     )),
                     cx,
                 );
-                app.restore_prompt(&text, window, cx);
+                app.restore_prompt(Some(&thread_id), &text, window, cx);
             }
-            _ => app.restore_prompt(&text, window, cx),
+            _ => app.restore_prompt(Some(&thread_id), &text, window, cx),
         });
     }
 
@@ -950,11 +955,11 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let req = Request::SendPrompt {
-            thread_id,
+            thread_id: thread_id.clone(),
             text: text.clone(),
         };
         let Some(rx) = self.dispatch(req) else {
-            return self.restore_prompt(&text, window, cx);
+            return self.restore_prompt(Some(&thread_id), &text, window, cx);
         };
         cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
@@ -962,7 +967,7 @@ impl BunshnApp {
                 Some(Ok(_)) => {}
                 other => {
                     app.on_reply(other, cx);
-                    app.restore_prompt(&text, window, cx);
+                    app.restore_prompt(Some(&thread_id), &text, window, cx);
                 }
             })
             .ok();
@@ -970,8 +975,28 @@ impl BunshnApp {
         .detach();
     }
 
-    /// Put an unsent prompt back, keeping anything typed since.
-    fn restore_prompt(&mut self, lost: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Put an unsent prompt for thread `to` (`None`: a draft) back, keeping anything typed since.
+    /// If the user has moved to another thread or draft, it goes into a notification instead.
+    fn restore_prompt(
+        &mut self,
+        to: Option<&ThreadId>,
+        lost: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = match to {
+            Some(id) => self.selected.as_ref() == Some(id),
+            None => self.selected.is_none() && self.draft.is_some(),
+        };
+        if !shown {
+            window.push_notification(
+                gpui_kit::component::notification::Notification::error(format!(
+                    "Prompt not sent: {lost}"
+                )),
+                cx,
+            );
+            return;
+        }
         let now = self.input.read(cx).value().to_string();
         let text = restored_prompt(lost, &now);
         if text != now {
@@ -1204,13 +1229,25 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     }
 }
 
+/// A mouse-down listener that focuses `handle` unless something inside it already took focus
+/// (children see the event first, so an editor keeps the focus it just took).
+fn click_focus(
+    handle: fn(&BunshnApp) -> &FocusHandle,
+    cx: &mut Context<BunshnApp>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |app, _: &MouseDownEvent, window, cx| {
+        let h = handle(app);
+        if !h.contains_focused(window, cx) {
+            window.focus(h, cx);
+        }
+    })
+}
+
 /// The composer text after an unsent prompt `lost` comes back while `now` is in the box:
-/// an empty box gets the prompt, typed text stays after it, and a prompt already there is kept once.
+/// an empty box gets the prompt, and typed text stays after it.
 fn restored_prompt(lost: &str, now: &str) -> String {
     if now.trim().is_empty() {
         lost.to_owned()
-    } else if now.contains(lost) {
-        now.to_owned()
     } else {
         format!("{lost}\n{now}")
     }
@@ -1318,6 +1355,11 @@ impl Render for BunshnApp {
                             .flex_col()
                             .size_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                            .track_focus(&self.chat_focus)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                click_focus(|app| &app.chat_focus, cx),
+                            )
                             .child(self.render_timeline(view.status == ThreadStatus::Working, cx)),
                     ),
                 )
@@ -1441,9 +1483,8 @@ impl Render for BunshnApp {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
-                    // Only from the chat: Esc in the editor, diff or terminal is theirs.
-                    && (window.focused(cx).is_none()
-                        || app.focus.is_focused(window)
+                    // Only from the chat: Esc elsewhere (editor, diff, terminal, root) is not a deny.
+                    && (app.chat_focus.contains_focused(window, cx)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                 {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
@@ -1696,7 +1737,11 @@ mod tests {
             super::restored_prompt("fix it", "and test"),
             "fix it\nand test"
         );
-        assert_eq!(super::restored_prompt("fix it", "fix it"), "fix it");
+        // A lost prompt that is part of the new text is still put back.
+        assert_eq!(
+            super::restored_prompt("fix", "fix the tests too"),
+            "fix\nfix the tests too"
+        );
     }
 
     #[core::prelude::v1::test]
