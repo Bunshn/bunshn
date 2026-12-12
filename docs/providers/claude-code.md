@@ -96,7 +96,7 @@ stdout: `{"type":"control_response","response":{"subtype":"success","request_id"
 | prompt sent | `MessageAppended(User)`, `TurnStarted`, thread `Working` |
 | `text_delta` | `EphemeralEvent::TextDelta` (not logged) |
 | `assistant` text block | `MessageAppended(Assistant)` with `message_id` = `message.id` |
-| `assistant` `tool_use` block | `ToolCallStarted` |
+| `assistant` `tool_use` block | `ToolCallStarted`; a `TodoWrite` block (`input.todos[{content, status: pending, in_progress or completed, activeForm}]`) also gives `PlanUpdated` |
 | `user` `tool_result` | `ToolCallFinished` (output cut to 4 KB) |
 | `control_request` `can_use_tool` | `ApprovalRequested`, thread `NeedsYou` |
 | `AnswerApproval` | `control_response`, `ApprovalResolved`, thread `Working` |

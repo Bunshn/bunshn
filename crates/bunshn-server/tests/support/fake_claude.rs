@@ -1,7 +1,7 @@
 //! Fake `claude` CLI for the integration tests.
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
-//! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
+//! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
 //! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]` or
 //! `[crash-after-approval]` (fails the turn once the approval is answered). `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
@@ -183,6 +183,7 @@ fn main() {
                 std::process::exit(1);
             }
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
+            t if t.contains("[todo]") => fake.emit(&fixture("todo_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
             t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),

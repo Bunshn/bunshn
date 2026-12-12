@@ -9,8 +9,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Question,
-    QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, PlanEntry, PlanStatus,
+    ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -382,16 +382,25 @@ impl ClaudeAdapter {
                                 });
                             }
                         }
-                        Some("tool_use") => events.push(Event::ToolCallStarted {
-                            thread_id: thread_id.clone(),
-                            call_id: block["id"].as_str().unwrap_or_default().to_owned(),
-                            name: block["name"].as_str().unwrap_or_default().to_owned(),
-                            input_summary: summarize(
-                                block["name"].as_str().unwrap_or_default(),
-                                &block["input"],
-                            ),
-                            input_json: input_json(&block["input"]),
-                        }),
+                        Some("tool_use") => {
+                            events.push(Event::ToolCallStarted {
+                                thread_id: thread_id.clone(),
+                                call_id: block["id"].as_str().unwrap_or_default().to_owned(),
+                                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                                input_summary: summarize(
+                                    block["name"].as_str().unwrap_or_default(),
+                                    &block["input"],
+                                ),
+                                input_json: input_json(&block["input"]),
+                            });
+                            // The tool row stays, as for ACP agents; the plan card shows the list.
+                            if block["name"] == "TodoWrite" {
+                                events.push(Event::PlanUpdated {
+                                    thread_id: thread_id.clone(),
+                                    entries: todo_plan(&block["input"]),
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -856,6 +865,23 @@ fn tool_result_text(content: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// `TodoWrite` input `{todos: [{content, status, activeForm}]}` as plan entries.
+fn todo_plan(input: &Value) -> Vec<PlanEntry> {
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| PlanEntry {
+            content: t["content"].as_str().unwrap_or_default().to_owned(),
+            status: match t["status"].as_str() {
+                Some("completed") => PlanStatus::Completed,
+                Some("in_progress") => PlanStatus::InProgress,
+                _ => PlanStatus::Pending,
+            },
+        })
+        .collect()
 }
 
 /// One-line description of a tool call for cards and approval prompts.
