@@ -1761,7 +1761,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                     }
                     // A notification balloon was clicked: show its thread.
                     tray::TrayEvent::Open(id) => {
-                        view.update_in(cx, |app, window, cx| app.select(id, window, cx))
+                        view.update_in(cx, |app, window, cx| app.open_thread(id, window, cx))
                             .ok();
                     }
                 }
