@@ -50,6 +50,8 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Reply>>>>;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// Retry interval after the server refused this app (protocol version or token).
+const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a handshake with the local server may take before it counts as not running.
 const LOCAL_HANDSHAKE: Duration = Duration::from_millis(500);
 
@@ -63,12 +65,16 @@ pub async fn run(
 ) {
     let mut last_seq = None;
     let mut backoff = MIN_BACKOFF;
+    let mut refused = false;
     let send = |ev| ui.send((env.clone(), ev));
     loop {
-        if cmds.is_closed() || send(NetEvent::Status(Status::Connecting)).await.is_err() {
+        // After a refusal the reason stays on screen while the retry runs.
+        if cmds.is_closed()
+            || (!refused && send(NetEvent::Status(Status::Connecting)).await.is_err())
+        {
             return;
         }
-        let reason = match session(
+        let res = session(
             &kind,
             &data_dir,
             &mut last_seq,
@@ -77,8 +83,11 @@ pub async fn run(
             &ui,
             &cmds,
         )
-        .await
-        {
+        .await;
+        refused = res
+            .as_ref()
+            .is_err_and(|e| e.is::<bunshn_client::Refused>());
+        let reason = match res {
             Ok(()) => "connection closed".to_owned(),
             Err(e) => format!("{e:#}"),
         };
@@ -89,7 +98,8 @@ pub async fn run(
         {
             return;
         }
-        smol::Timer::after(backoff).await;
+        // A refused version or token fails the same way until someone updates or re-pairs.
+        smol::Timer::after(if refused { REFUSED_BACKOFF } else { backoff }).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -323,6 +333,8 @@ async fn connect(
     } = open(kind, data_dir).await?;
     match handshake(&mut tx, &mut rx, &token, last_seq).await {
         Ok(w) => Ok((tx, rx, stderr, w)),
+        // The server's own reason beats whatever `ssh` printed.
+        Err(e) if e.is::<bunshn_client::Refused>() => Err(e),
         Err(e) => {
             drop((tx, rx));
             match ssh_reason(stderr).await {

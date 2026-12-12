@@ -295,6 +295,72 @@ async fn rejects_bad_credentials() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn version_mismatch_fails_fast_with_both_versions() {
+    let data = temp_dir("version");
+    let server = start(&data).await;
+    let p = bunshn_protocol::PROTOCOL_VERSION;
+    let (mut tx, mut rx) = bunshn_client::open_quic(server.pairing()).await.unwrap();
+    tx.send(&ClientMsg::Hello {
+        protocol_version: p + 1,
+        token: server.pairing().token.clone(),
+        last_seq: None,
+    })
+    .await
+    .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert!(matches!(res, Ok(Err(_))), "the server must close at once");
+    assert_eq!(
+        tx.close_reason().unwrap(),
+        format!(
+            "Server speaks protocol {p}, this app {}: update bunshn-server",
+            p + 1
+        )
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_refuses_another_version_with_a_readable_reply() {
+    use std::io::{Read, Write};
+    let data = temp_dir("stdio-version");
+    let p = bunshn_protocol::PROTOCOL_VERSION;
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+            .args(["--stdio", "--data-dir"])
+            .arg(&data)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let hello = bunshn_protocol::encode(&ClientMsg::Hello {
+            protocol_version: p - 1,
+            token: String::new(),
+            last_seq: None,
+        })
+        .unwrap();
+        child.stdin.as_mut().unwrap().write_all(&hello).unwrap();
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        let _ = child.wait();
+        out
+    })
+    .await
+    .unwrap();
+    let msg: ServerMsg = bunshn_protocol::decode(&reply).unwrap();
+    let ServerMsg::Response { result: Err(e), .. } = msg else {
+        panic!("expected a refusal, got {msg:?}")
+    };
+    assert_eq!(
+        e.message,
+        format!(
+            "Server speaks protocol {p}, this app {}: update this app",
+            p - 1
+        )
+    );
+}
+
 // ---- Claude Code adapter, against the fake `claude` (tests/support/fake_claude.rs) ----
 
 use std::time::Duration;

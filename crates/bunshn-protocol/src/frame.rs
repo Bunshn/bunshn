@@ -94,6 +94,15 @@ pub fn response_id(payload: &[u8]) -> Option<u64> {
     }
 }
 
+/// The protocol version in a `ServerMsg::Welcome` payload this build cannot decode in full.
+pub fn welcome_protocol(payload: &[u8]) -> Option<u32> {
+    // `Welcome` is variant 0: `server_version`, then `protocol_version`.
+    match postcard::take_from_bytes::<(u32, String, u32)>(payload) {
+        Ok(((0, _, v), _)) => Some(v),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

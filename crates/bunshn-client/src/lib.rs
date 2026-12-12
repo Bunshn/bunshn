@@ -226,23 +226,55 @@ impl ClientTx {
 
     /// Why the server closed the QUIC connection, in words, if it did.
     pub fn close_reason(&self) -> Option<String> {
+        self.closed().map(|(_, why)| why)
+    }
+
+    /// The server's close reason, and whether it refused this client for good (token or
+    /// protocol version), so retrying the same way cannot help.
+    fn closed(&self) -> Option<(bool, String)> {
         let Keep::Quic(conn, _) = &self.keep else {
             return None;
         };
         match conn.close_reason()? {
-            quinn::ConnectionError::ApplicationClosed(c) => Some(
-                match u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX) {
-                    close::UNAUTHORIZED => "the server rejected the pairing token".to_owned(),
-                    close::VERSION_MISMATCH => {
-                        "the server speaks a different protocol version".to_owned()
-                    }
-                    _ => String::from_utf8_lossy(&c.reason).into_owned(),
-                },
-            ),
-            e => Some(e.to_string()),
+            quinn::ConnectionError::ApplicationClosed(c) => {
+                let reason = String::from_utf8_lossy(&c.reason);
+                Some(
+                    match u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX) {
+                        close::UNAUTHORIZED => {
+                            (true, "the server rejected the pairing token".to_owned())
+                        }
+                        // Servers before protocol 3 give no version in the reason.
+                        close::VERSION_MISMATCH if reason.starts_with("Server speaks") => {
+                            (true, reason.into_owned())
+                        }
+                        close::VERSION_MISMATCH => (
+                            true,
+                            format!(
+                                "Server speaks another protocol, this app {PROTOCOL_VERSION}: \
+                                 update bunshn-server"
+                            ),
+                        ),
+                        _ => (false, reason.into_owned()),
+                    },
+                )
+            }
+            e => Some((false, e.to_string())),
         }
     }
 }
+
+/// The server refused this client for good: another protocol version, or a bad token.
+/// Reconnecting the same way fails the same way, so callers should back off.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 impl ClientRx {
     pub async fn recv(&mut self) -> Result<ServerMsg> {
@@ -355,23 +387,54 @@ pub async fn handshake(
         })
         .await
         .context("sending hello")?;
-        match rx.recv().await.context("waiting for welcome")? {
+        // Not `rx.recv()`: it skips what it cannot read, and the handshake would then wait for
+        // a Welcome that never comes.
+        let payload = bunshn_protocol::read_payload(&mut rx.recv)
+            .await
+            .context("waiting for welcome")?;
+        let msg = match bunshn_protocol::decode_payload::<ServerMsg>(&payload) {
+            Ok(msg) => msg,
+            Err(e) => match bunshn_protocol::welcome_protocol(&payload) {
+                Some(v) if v != PROTOCOL_VERSION => {
+                    return Err(
+                        Refused(bunshn_protocol::version_mismatch(v, PROTOCOL_VERSION)).into(),
+                    );
+                }
+                Some(_) => {
+                    bail!("the server's welcome is from a newer Bunshn: update this app ({e})")
+                }
+                None => return Err(e).context("reading welcome"),
+            },
+        };
+        match msg {
             ServerMsg::Welcome {
                 server_version,
+                protocol_version,
                 seq,
                 snapshot,
-                ..
-            } => Ok(Welcome {
-                server_version,
-                seq,
-                snapshot,
-            }),
+            } => {
+                if protocol_version != PROTOCOL_VERSION {
+                    return Err(Refused(bunshn_protocol::version_mismatch(
+                        protocol_version,
+                        PROTOCOL_VERSION,
+                    ))
+                    .into());
+                }
+                Ok(Welcome {
+                    server_version,
+                    seq,
+                    snapshot,
+                })
+            }
+            // A refusal sent in place of the Welcome (`bunshn-server --stdio`).
+            ServerMsg::Response { result: Err(e), .. } => Err(Refused(e.message).into()),
             other => bail!("expected Welcome, got {other:?}"),
         }
     }
     .await;
-    match (res, tx.close_reason()) {
-        (Err(_), Some(why)) => bail!("{why}"),
+    match (res, tx.closed()) {
+        (Err(_), Some((true, why))) => Err(Refused(why).into()),
+        (Err(_), Some((false, why))) => bail!("{why}"),
         (res, _) => res,
     }
 }
@@ -432,5 +495,50 @@ mod tests {
         );
         let msg = futures_lite::future::block_on(rx.recv()).unwrap();
         assert!(matches!(msg, ServerMsg::Ephemeral(_)));
+    }
+
+    /// Run the handshake against canned server bytes.
+    fn handshake_with(bytes: Vec<u8>) -> anyhow::Result<super::Welcome> {
+        let (mut tx, mut rx) = super::from_stream(
+            futures_lite::io::Cursor::new(bytes),
+            futures_lite::io::sink(),
+            (),
+        );
+        futures_lite::future::block_on(super::handshake(&mut tx, &mut rx, "", None))
+    }
+
+    #[test]
+    fn version_refusals_name_both_versions() {
+        let p = bunshn_protocol::PROTOCOL_VERSION;
+        // A newer server's Welcome this build cannot read in full. Variant 0, "9.9.9", protocol, seq 7, Some(snapshot) of bytes that do not decode.
+        let mut payload = vec![0, 5];
+        payload.extend(b"9.9.9");
+        payload.extend([p as u8 + 1, 7, 1, 0xff]);
+        let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(payload);
+        let e = handshake_with(bytes).unwrap_err();
+        assert!(e.is::<super::Refused>(), "{e:#}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "Server speaks protocol {}, this app {p}: update this app",
+                p + 1
+            )
+        );
+
+        // The `--stdio` proxy's refusal frame.
+        let why = bunshn_protocol::version_mismatch(p - 1, p);
+        let bytes = encode(&ServerMsg::Response {
+            id: 0,
+            result: Err(bunshn_protocol::ProtoError {
+                code: bunshn_protocol::ErrorCode::BadRequest,
+                message: why.clone(),
+            }),
+        })
+        .unwrap();
+        let e = handshake_with(bytes).unwrap_err();
+        assert!(e.is::<super::Refused>());
+        assert_eq!(e.to_string(), why);
+        assert!(why.ends_with("update bunshn-server"), "{why}");
     }
 }

@@ -656,10 +656,10 @@ async fn serve_connection(
         return Ok(());
     }
     if protocol_version != PROTOCOL_VERSION {
-        conn.close(
-            close::VERSION_MISMATCH.into(),
-            b"unsupported protocol version",
-        );
+        // The code alone tells any client; the reason names both versions for newer ones.
+        let why = bunshn_protocol::version_mismatch(PROTOCOL_VERSION, protocol_version);
+        eprintln!("refused a client: {why}");
+        conn.close(close::VERSION_MISMATCH.into(), why.as_bytes());
         return Ok(());
     }
 

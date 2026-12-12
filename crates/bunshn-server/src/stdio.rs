@@ -9,7 +9,9 @@ use std::{net::SocketAddr, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use bunshn_client::{ClientRx, ClientTx};
-use bunshn_protocol::{ClientMsg, MAX_FRAME, decode, encode};
+use bunshn_protocol::{
+    ClientMsg, ErrorCode, MAX_FRAME, PROTOCOL_VERSION, ProtoError, ServerMsg, decode, encode,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Config, Server};
@@ -42,6 +44,10 @@ pub async fn run(config: Config) -> Result<()> {
     else {
         bail!("expected hello");
     };
+    if protocol_version != PROTOCOL_VERSION {
+        let why = bunshn_protocol::version_mismatch(PROTOCOL_VERSION, protocol_version);
+        return refuse(&mut stdout, why).await;
+    }
 
     let (mut tx, mut rx, _own) = upstream(&config).await?;
     let pairing = bunshn_client::load_pairing(&config.data_dir)?;
@@ -62,6 +68,7 @@ pub async fn run(config: Config) -> Result<()> {
             tx.write_raw(&buf[..n]).await?;
         }
     };
+    let mut sent = false;
     let down = async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -69,14 +76,37 @@ pub async fn run(config: Config) -> Result<()> {
             if n == 0 {
                 return Ok::<_, anyhow::Error>(());
             }
+            sent = true;
             stdout.write_all(&buf[..n]).await?;
             stdout.flush().await?;
         }
     };
-    tokio::select! {
+    let res = tokio::select! {
         r = up => r,
         r = down => r,
+    };
+    // The server closed before its Welcome (it runs another version than this proxy, say):
+    // tell the client why instead of ending in silence.
+    if !sent && let Some(why) = tx.close_reason() {
+        return refuse(&mut stdout, why).await;
     }
+    res
+}
+
+/// Answer the hello with an error reply instead of a Welcome. Clients of every version decode
+/// it: `ServerMsg::Response` and `ProtoError` have not changed since protocol 1.
+async fn refuse(stdout: &mut tokio::io::Stdout, why: String) -> Result<()> {
+    let frame = encode(&ServerMsg::Response {
+        id: 0,
+        result: Err(ProtoError {
+            code: ErrorCode::BadRequest,
+            message: why,
+        }),
+    })?;
+    stdout.write_all(&frame).await?;
+    stdout.flush().await?;
+    // Nothing on stderr: the desktop would show `ssh`'s stderr in place of this reason.
+    Ok(())
 }
 
 /// A stream to the running local server, or to one started here (returned to keep it alive).

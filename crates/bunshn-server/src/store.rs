@@ -1190,7 +1190,12 @@ impl Store {
             .optional()
             .map_err(internal)?;
         let plan_after_message_id = row.as_ref().and_then(|r| r.1);
-        let plan = row.and_then(|(b, _)| postcard::from_bytes(&b).ok());
+        // A plan this build cannot read (written by a newer one, say) is left out, not fatal.
+        let plan = row.and_then(|(b, _)| {
+            postcard::from_bytes(&b)
+                .inspect_err(|e| eprintln!("skipped the unreadable plan of {}: {e}", thread_id.0))
+                .ok()
+        });
         Ok((
             Timeline {
                 messages,
@@ -2801,7 +2806,11 @@ mod tests {
             }],
         )
         .unwrap();
-        let Response::Timeline(tl) = s.handle(Request::GetTimeline { thread_id: t }).unwrap()
+        let Response::Timeline(tl) = s
+            .handle(Request::GetTimeline {
+                thread_id: t.clone(),
+            })
+            .unwrap()
         else {
             panic!("timeline")
         };
@@ -2810,6 +2819,15 @@ mod tests {
         let _ = entries;
         let c = &tl.tool_calls[0];
         assert!(c.started_at > 0 && c.finished_at.is_some_and(|f| f >= c.started_at));
+        // An unreadable plan row is left out; the timeline still loads.
+        s.db.execute("UPDATE plans SET entries = x'ff'", [])
+            .unwrap();
+        let Response::Timeline(tl) = s.handle(Request::GetTimeline { thread_id: t }).unwrap()
+        else {
+            panic!("timeline")
+        };
+        assert_eq!(tl.plan, None);
+        assert_eq!(tl.tool_calls.len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 

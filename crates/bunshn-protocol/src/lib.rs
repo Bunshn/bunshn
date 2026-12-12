@@ -9,7 +9,7 @@ mod frame;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_payload, response_id,
-    write_frame,
+    welcome_protocol, write_frame,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,17 @@ pub mod close {
     pub const VERSION_MISMATCH: u32 = 2;
     pub const BAD_HELLO: u32 = 3;
     pub const LAGGED: u32 = 4;
+}
+
+/// Why a server of protocol `server` refuses a client of protocol `client`, in words for the
+/// client's user. Sent as the QUIC close reason and in the `--stdio` refusal frame.
+pub fn version_mismatch(server: u32, client: u32) -> String {
+    let fix = if server > client {
+        "update this app"
+    } else {
+        "update bunshn-server"
+    };
+    format!("Server speaks protocol {server}, this app {client}: {fix}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
