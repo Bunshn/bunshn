@@ -33,6 +33,8 @@ url = "2"
 # Mermaid and PlantUML fences in chat (diagram.rs): pure Rust SVG renderers.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 plantuml-core = "0.6.0"
+# Checks the dictation weights (dictate.rs); already a dependency of bunshn-client.
+sha2 = "0.11.3"
 
 [target.'cfg(windows)'.dependencies]
 # Window zoom (`zoom.rs`): the patched GPUI Windows backend (vendor/README.md).
