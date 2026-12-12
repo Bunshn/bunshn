@@ -126,6 +126,9 @@ impl ClaudeAdapter {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            // Without it thinking deltas arrive empty (display "updates").
+            "--thinking-display",
+            "summarized",
             "--permission-prompt-tool",
             "stdio",
             "--permission-mode",
@@ -348,6 +351,18 @@ impl ClaudeAdapter {
                         if let Some(id) = ev["message"]["id"].as_str() {
                             s.state().stream_message = id.to_owned();
                         }
+                    }
+                    // An empty delta still opens the "Thinking…" row when the summary is omitted.
+                    Some("content_block_start") if ev["content_block"]["type"] == "thinking" => {
+                        let message_id = v["api_message_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| s.state().stream_message.clone());
+                        lock(&self.0.store).ephemeral(EphemeralEvent::ReasoningDelta {
+                            thread_id: thread_id.clone(),
+                            message_id,
+                            text: String::new(),
+                        });
                     }
                     Some("content_block_delta") => {
                         let d = &ev["delta"];
