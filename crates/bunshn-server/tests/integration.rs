@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
-    FileStatus, Pairing, PermissionMode, Project, Provider, Request, Response, Role, ServerMsg,
-    ThreadId, ThreadOrigin, ThreadStatus,
+    FileStatus, Pairing, PermissionMode, PlanEntry, PlanStatus, Project, Provider, Request,
+    Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadStatus,
 };
 use bunshn_server::{Config, Server};
 
@@ -623,6 +623,36 @@ async fn tool_call_turn() {
     assert_eq!(tl.tool_calls[0].output_excerpt.as_deref(), Some("hi"));
     let last_user = tl.messages.iter().rfind(|m| m.role == Role::User).unwrap();
     assert!(tl.tool_calls[0].after_message_id >= last_user.id);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_todo_write_updates_plan() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let plan = vec![
+        PlanEntry {
+            content: "Read file".into(),
+            status: PlanStatus::Completed,
+        },
+        PlanEntry {
+            content: "Write summary".into(),
+            status: PlanStatus::InProgress,
+        },
+        PlanEntry {
+            content: "Run tests".into(),
+            status: PlanStatus::Pending,
+        },
+    ];
+    assert!(rig.events.iter().any(|(_, e)| matches!(e,
+        Event::PlanUpdated { entries, .. } if *entries == plan)));
+    let tl = rig.timeline().await;
+    assert_eq!(tl.plan, Some(plan));
+    assert_eq!(tl.tool_calls.len(), 1);
+    assert_eq!(tl.tool_calls[0].name, "TodoWrite");
     server.shutdown().await;
 }
 
