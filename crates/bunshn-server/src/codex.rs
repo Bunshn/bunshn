@@ -22,7 +22,9 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming},
-    acp_adapter::{INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_program, truncate},
+    acp_adapter::{
+        CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_program, truncate,
+    },
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, lock},
 };
@@ -74,6 +76,8 @@ struct Run {
     pending: HashMap<ApprovalId, Value>,
     usage: Option<Usage>,
     error: Option<String>,
+    /// A Codex turn that ignored its interrupt and was given up; its late events are dropped.
+    abandoned: Option<String>,
 }
 
 struct Inner {
@@ -308,6 +312,8 @@ impl CodexAdapter {
                 // An interrupt that came in before Codex named the turn is sent now.
                 let late = self.run(&thread_id, |r| {
                     if r.turn.as_ref() != Some(&turn_id) {
+                        // Given up before Codex named it: drop what it still sends.
+                        r.abandoned = id.clone();
                         return false;
                     }
                     r.codex_turn = id.clone();
@@ -448,6 +454,42 @@ impl CodexAdapter {
         lock(&self.0.by_codex).get(codex).cloned()
     }
 
+    /// The message belongs to a turn given up after an ignored interrupt.
+    fn is_abandoned(&self, thread_id: &ThreadId, params: &Value) -> bool {
+        let turn = params["turnId"].as_str().or(params["turn"]["id"].as_str());
+        turn.is_some_and(|t| {
+            lock(&self.0.runs)
+                .get(thread_id)
+                .is_some_and(|r| r.abandoned.as_deref() == Some(t))
+        })
+    }
+
+    /// The interrupt of `turn_id` went unanswered: end that turn as interrupted, decline its
+    /// open approvals and ignore what it still sends. The shared process keeps running.
+    async fn abandon(&self, thread_id: &ThreadId, turn_id: &TurnId) {
+        let found = self.run(thread_id, |r| {
+            if r.turn.as_ref() != Some(turn_id) || !r.interrupting {
+                return None;
+            }
+            r.abandoned = r.codex_turn.clone();
+            Some((
+                r.generation,
+                r.pending.values().cloned().collect::<Vec<_>>(),
+            ))
+        });
+        let Some((generation, pending)) = found else {
+            return;
+        };
+        if let Some(p) = self.0.proc.lock().await.clone()
+            && p.generation == generation
+        {
+            for id in pending {
+                p.rpc.respond(&id, json!({"decision": "decline"}));
+            }
+        }
+        self.finish_turn(thread_id, Some(turn_id), "interrupted", None);
+    }
+
     fn handle_incoming(&self, rpc: &OnceLock<Arc<AcpProcess>>, generation: u64, inc: Incoming) {
         match inc {
             Incoming::Closed => {
@@ -455,12 +497,22 @@ impl CodexAdapter {
                 self.on_exit(generation, tail);
             }
             Incoming::Notification { method, params } => {
-                if let Some(t) = self.thread_of(&params) {
+                if let Some(t) = self.thread_of(&params)
+                    && !self.is_abandoned(&t, &params)
+                {
                     self.handle_notification(&t, &method, &params);
                 }
             }
             Incoming::Request { id, method, params } => {
                 let thread = self.thread_of(&params);
+                if let Some(t) = &thread
+                    && self.is_abandoned(t, &params)
+                {
+                    if let Some(r) = rpc.get() {
+                        r.respond(&id, json!({"decision": "decline"}));
+                    }
+                    return;
+                }
                 match (method.as_str(), thread) {
                     (
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
@@ -842,15 +894,25 @@ impl ProviderAdapter for CodexAdapter {
                 r.interrupt_requested = true;
                 return None;
             }
-            r.turn.as_ref()?;
+            let turn = r.turn.clone()?;
             r.interrupting = true;
-            Some((r.codex_thread.clone()?, r.codex_turn.clone()?))
+            Some((turn, r.codex_thread.clone().zip(r.codex_turn.clone())))
         });
-        if let Some((thread, turn)) = target
+        let Some((turn_id, known)) = target else {
+            return Ok(());
+        };
+        if let Some((thread, turn)) = known
             && let Some(p) = self.0.proc.lock().await.clone()
         {
             self.send_interrupt(&p, &thread, &turn);
         }
+        // Codex may never end the turn; the process serves other threads, so only this turn
+        // is given up.
+        let (this, thread_id) = (self.clone(), thread_id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_GRACE).await;
+            this.abandon(&thread_id, &turn_id).await;
+        });
         Ok(())
     }
 
@@ -858,6 +920,7 @@ impl ProviderAdapter for CodexAdapter {
         &self,
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
+        // The approval reply has only `decision`; Codex has no field for a deny message.
         _message: Option<String>,
     ) -> Result<(), ProtoError> {
         let thread_id = lock(&self.0.approvals)

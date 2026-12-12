@@ -769,6 +769,74 @@ async fn interrupt_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claude_ignored_interrupt_is_killed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[hang]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    // A new process takes the next turn.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(rig.fake_log().matches("args:").count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_failed_resume_starts_a_new_session() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    // Claude has lost the session: the turn runs in a new one.
+    std::fs::write(dir.join("fake-claude-forget"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.fake_log();
+    let args: Vec<&str> = log.lines().filter(|l| l.starts_with("args:")).collect();
+    assert_eq!(args.len(), 3, "{log}");
+    assert!(args[1].contains("--resume "));
+    let fresh = args[2]
+        .split("--session-id ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("the retry starts a new session")
+        .to_owned();
+    drop(rig);
+    server.shutdown().await;
+
+    // The new session is the one resumed from now on.
+    std::fs::remove_file(dir.join("fake-claude-forget")).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    rig.prompt("[resume]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    let log = rig.fake_log();
+    let last = log.lines().rev().find(|l| l.starts_with("args:")).unwrap();
+    assert!(last.contains(&format!("--resume {fresh}")), "{last}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resume_after_restart_and_option_changes() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
@@ -1554,6 +1622,35 @@ async fn codex_interrupt_failures_and_resume() {
     let done = rig.wait_idle_after_turn().await;
     let (ok, error) = completed(&done);
     assert!(!ok && error.unwrap().contains("failed to start codex"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_ignored_interrupt_ends_only_that_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.prompt("[hang]").await;
+    while !rig.codex_log().contains("[hang]") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+
+    // The shared process lives on; the given-up turn's late events are dropped.
+    rig.prompt("[text]").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert!(
+        !rig.events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::MessageAppended { text, .. } if text == "LATE"))
+    );
+    assert_eq!(rig.codex_log().matches("args:").count(), 1);
     server.shutdown().await;
 }
 

@@ -2,9 +2,11 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[allow]`, `[deny]`,
-//! `[slow]`, `[resume]` or `[crash]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
+//! `[slow]`, `[hang]` (ignores the interrupt), `[resume]` or `[crash]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
+//! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
+//! session Claude no longer has.
 
 use std::{
     fs,
@@ -95,6 +97,17 @@ impl Fake {
         let rest: Vec<String> = lines[at..].iter().map(|l| l.replace("int-1", id)).collect();
         self.emit(&rest);
     }
+
+    /// Stream like `[slow]`, then ignore the interrupt until killed.
+    fn hang(&mut self) {
+        let lines = fixture("interrupt");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("\"control_response\""))
+            .unwrap();
+        self.emit(&lines[..at]);
+        while self.wait_for("control_request").is_some() {}
+    }
 }
 
 /// Apply `[fs op; op]` from the prompt to the working directory: `write P=TEXT`, `rm P`,
@@ -141,6 +154,10 @@ fn main() {
         .find(|w| w[0] == "--resume" || w[0] == "--session-id")
         .map(|w| w[1].clone())
         .expect("--resume or --session-id");
+    if args.iter().any(|a| a == "--resume") && fs::metadata("fake-claude-forget").is_ok() {
+        eprintln!("No conversation found with session ID: {session_id}");
+        std::process::exit(1);
+    }
     let mut fake = Fake {
         session_id,
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
@@ -157,6 +174,7 @@ fn main() {
             t if t.contains("[allow]") => fake.approval("approval_allow"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),
             t if t.contains("[slow]") => fake.slow(),
+            t if t.contains("[hang]") => fake.hang(),
             t if t.contains("[resume]") => fake.emit(&fixture("resume_turn")),
             _ => fake.emit(&fixture("text_turn")),
         }
