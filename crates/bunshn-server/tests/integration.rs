@@ -891,10 +891,16 @@ async fn question_round_trips() {
     assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
     assert!(rig.timeline().await.approvals.is_empty());
     let log = rig.fake_log();
-    assert!(
-        log.contains(r#""answers":{"Which features do you want?":"Parsing, Formatting","Which library should we use for dates?":"chrono"}"#),
-        "{log}"
-    );
+    // Key order depends on serde_json's `preserve_order` (feature unification), so check each.
+    for pair in [
+        r#""Which features do you want?":"Parsing, Formatting""#,
+        r#""Which library should we use for dates?":"chrono""#,
+    ] {
+        assert!(
+            log.contains(r#""answers":{"#) && log.contains(pair),
+            "{log}"
+        );
+    }
     assert!(log.contains(r#""behavior":"allow""#));
     server.shutdown().await;
 }
