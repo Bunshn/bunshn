@@ -513,13 +513,17 @@ impl BunshnApp {
                 list.set_follow_mode(FollowMode::Tail);
                 let app = cx.weak_entity();
                 // Scrolling to the top loads the page before it.
-                list.set_scroll_handler(move |ev, window, cx| {
-                    if ev.visible_range.start == 0 {
-                        let app = app.clone();
-                        window.defer(cx, move |_, cx| {
-                            app.update(cx, |app, cx| app.load_earlier(cx)).ok();
-                        });
-                    }
+                // `visible_range` is from before this scroll, so read the new top after it.
+                list.set_scroll_handler(move |_, window, cx| {
+                    let app = app.clone();
+                    window.defer(cx, move |_, cx| {
+                        app.update(cx, |app, cx| {
+                            if app.tl_list.logical_scroll_top().item_ix == 0 {
+                                app.load_earlier(cx);
+                            }
+                        })
+                        .ok();
+                    });
                 });
                 list
             },
@@ -1744,6 +1748,8 @@ impl BunshnApp {
     }
 
     fn save_settings(&self) {
+        // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
+        self.tl_list.remeasure();
         #[cfg(windows)]
         tray::set_close_to_tray(self.settings.close_to_tray);
         match self.settings.save(&self.data_dir) {

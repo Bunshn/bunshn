@@ -432,7 +432,11 @@ impl TimelineState {
                     .as_ref()
                     .is_some_and(|l| message_id.as_ref().is_none_or(|m| m == &l.message_id))
                 {
-                    self.live = None;
+                    // The final message is parsed under its own key: drop the streamed copy.
+                    if let Some(l) = self.live.take() {
+                        let tail = format!("-live-{}", l.message_id);
+                        self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
+                    }
                 }
                 self.items.push(Item::message(role, text, now_ms()));
             }
