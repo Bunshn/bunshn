@@ -1,31 +1,53 @@
 //! Composer completions (`Request::ListCommands`): each harness's slash commands, skills and
 //! agents, asked of the harness itself in the project folder and cached for a while. Claude
 //! `initialize`, Codex `skills/list`, a short-lived `opencode serve`, `grok inspect --json`.
+//! Claude's `initialize` also gives its models and agents (`ListModels`, `ListAgents`).
 
 use std::{
     collections::HashMap,
     ffi::OsString,
     process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use bunshn_protocol::{CommandInfo, CommandKind, Provider};
+use bunshn_protocol::{AgentInfo, CommandInfo, CommandKind, ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP: Duration = Duration::from_secs(300);
 
-type Cache = HashMap<(&'static str, String), (Instant, Vec<CommandInfo>)>;
+type Key = (&'static str, String);
+type Cache = HashMap<Key, (Instant, Listing)>;
+
+/// What a harness lists in a folder: completions, and (Claude only) its models and agents.
+#[derive(Clone, Default)]
+pub struct Listing {
+    pub commands: Vec<CommandInfo>,
+    pub models: Vec<ModelInfo>,
+    pub agents: Vec<AgentInfo>,
+}
+
+impl From<Vec<CommandInfo>> for Listing {
+    fn from(commands: Vec<CommandInfo>) -> Self {
+        Self {
+            commands,
+            ..Self::default()
+        }
+    }
+}
 
 #[derive(Default)]
-pub struct Commands(Mutex<Cache>);
+pub struct Commands(
+    Mutex<Cache>,
+    Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+);
 
 impl Commands {
     /// The last list, and whether it is due a refresh (older than `KEEP`). A stale entry is
     /// marked fresh here so only one caller refreshes it.
-    pub fn cached(&self, p: Provider, dir: &str) -> Option<(Vec<CommandInfo>, bool)> {
+    pub fn cached(&self, p: Provider, dir: &str) -> Option<(Listing, bool)> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (at, c) = map.get_mut(&(crate::defaults::key(p), dir.to_owned()))?;
         let stale = at.elapsed() >= KEEP;
@@ -35,12 +57,21 @@ impl Commands {
         Some((c.clone(), stale))
     }
 
-    pub fn store(&self, p: Provider, dir: &str, c: Vec<CommandInfo>) {
+    pub fn store(&self, p: Provider, dir: &str, c: Listing) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             (crate::defaults::key(p), dir.to_owned()),
             (Instant::now(), c),
         );
+    }
+
+    /// One lock per harness and folder, held while probing, so requests that miss the cache
+    /// together start one harness, not one each.
+    pub fn gate(&self, p: Provider, dir: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry((crate::defaults::key(p), dir.to_owned()))
+            .or_default()
+            .clone()
     }
 }
 
@@ -50,18 +81,19 @@ pub async fn probe(
     bin: &OsString,
     dir: &str,
     codex: &crate::codex::CodexAdapter,
-) -> anyhow::Result<Vec<CommandInfo>> {
-    match p {
-        Provider::ClaudeCode => claude(bin, dir).await,
-        Provider::OpenCode => opencode(bin, dir).await,
-        Provider::Codex => Ok(codex
+) -> anyhow::Result<Listing> {
+    Ok(match p {
+        Provider::ClaudeCode => claude(bin, dir).await?,
+        Provider::OpenCode => opencode(bin, dir).await?.into(),
+        Provider::Codex => codex
             .list_skills(dir)
             .await?
             .into_iter()
             .map(|(c, _)| c)
-            .collect()),
-        Provider::Grok => grok(bin, dir).await,
-    }
+            .collect::<Vec<_>>()
+            .into(),
+        Provider::Grok => grok(bin, dir).await?.into(),
+    })
 }
 
 fn item(kind: CommandKind, sigil: &str, name: &str, description: Option<&str>) -> CommandInfo {
@@ -99,8 +131,8 @@ pub fn mentions(text: &str, sigil: char) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Claude Code: `initialize`'s `commands` (slash commands and skills) and `agents`.
-pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
+/// Claude Code: `initialize`'s `commands` (slash commands and skills), `agents` and `models`.
+pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     let mut cmd = crate::defaults::command(bin);
     cmd.current_dir(dir)
         .args([
@@ -136,8 +168,33 @@ pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo
     res?
 }
 
-fn parse_claude(init: &Value) -> Vec<CommandInfo> {
+fn parse_claude(init: &Value) -> Listing {
     let list = |k: &str| init[k].as_array().cloned().unwrap_or_default();
+    // "default" is the desktop's own first row (no `--model`).
+    let models = list("models")
+        .into_iter()
+        .filter(|m| m["value"] != "default")
+        .filter_map(|m| {
+            let id = m["value"].as_str()?.to_owned();
+            let name = m["displayName"]
+                .as_str()
+                .map_or_else(|| id.clone(), str::to_owned);
+            Some(ModelInfo { id, name })
+        })
+        .collect();
+    // Each can run the whole session (`--agent`), so none is a subagent here.
+    let agents = list("agents")
+        .into_iter()
+        .filter_map(|a| {
+            let name = a["name"].as_str()?.to_owned();
+            Some(AgentInfo {
+                id: name.clone(),
+                name,
+                description: a["description"].as_str().map(str::to_owned),
+                subagent: false,
+            })
+        })
+        .collect();
     let commands = list("commands").into_iter().filter_map(|c| {
         let desc = c["description"].as_str().map(|d| {
             d.strip_suffix(c["descriptionEnding"].as_str().unwrap_or("\0"))
@@ -145,7 +202,7 @@ fn parse_claude(init: &Value) -> Vec<CommandInfo> {
         });
         Some(item(CommandKind::Command, "/", c["name"].as_str()?, desc))
     });
-    let agents = list("agents").into_iter().filter_map(|a| {
+    let mentions = list("agents").into_iter().filter_map(|a| {
         let name = a["name"].as_str()?;
         Some(item(
             CommandKind::Agent,
@@ -154,7 +211,11 @@ fn parse_claude(init: &Value) -> Vec<CommandInfo> {
             a["description"].as_str(),
         ))
     });
-    commands.chain(agents).collect()
+    Listing {
+        commands: commands.chain(mentions).collect(),
+        models,
+        agents,
+    }
 }
 
 /// Codex `skills/list` for one folder: enabled skills, mentioned as `$name`.
@@ -265,7 +326,12 @@ mod real {
             ),
             Err(e) => println!("{name}: {e:#}"),
         };
-        show("claude", super::claude(&"claude".into(), dir).await);
+        show(
+            "claude",
+            super::claude(&"claude".into(), dir)
+                .await
+                .map(|l| l.commands),
+        );
         show("grok", super::grok(&"grok".into(), dir).await);
         show("opencode", super::opencode(&"opencode".into(), dir).await);
     }
@@ -293,8 +359,19 @@ mod tests {
         let init = json!({
             "commands": [{"name": "review", "description": "Review (user)", "descriptionEnding": " (user)"}],
             "agents": [{"name": "explore", "description": "Find code"}],
+            "models": [
+                {"value": "default", "displayName": "Default (recommended)"},
+                {"value": "opus", "displayName": "Opus 5.5"},
+            ],
         });
-        let c = parse_claude(&init);
+        let l = parse_claude(&init);
+        assert_eq!((l.models.len(), l.models[0].id.as_str()), (1, "opus"));
+        assert_eq!(l.models[0].name, "Opus 5.5");
+        assert_eq!(
+            (l.agents[0].id.as_str(), l.agents[0].subagent),
+            ("explore", false)
+        );
+        let c = l.commands;
         assert_eq!(c[0].text, "/review");
         assert_eq!(c[0].description.as_deref(), Some("Review"));
         assert_eq!(

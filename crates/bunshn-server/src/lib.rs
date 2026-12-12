@@ -286,7 +286,13 @@ impl Core {
                         .await
                         .map_err(internal_err)?,
                     Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
-                    Provider::ClaudeCode | Provider::Codex => (Vec::new(), None),
+                    Provider::ClaudeCode => (
+                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                            .await?
+                            .agents,
+                        None,
+                    ),
+                    Provider::Codex => (Vec::new(), None),
                 };
                 Ok(Response::Agents { agents, current })
             }
@@ -302,7 +308,12 @@ impl Core {
                     Provider::Codex => {
                         (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
-                    Provider::ClaudeCode => (Vec::new(), None),
+                    Provider::ClaudeCode => (
+                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                            .await?
+                            .models,
+                        None,
+                    ),
                 };
                 Ok(Response::Models { models, current })
             }
@@ -333,24 +344,9 @@ impl Core {
                     .find(|p| p.id == project_id)
                     .map(|p| p.path)
                     .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
-                let bin = self.bin(provider)?;
-                // Answer from cache at once; an old list is refreshed in the background.
-                if let Some((c, stale)) = self.commands.cached(provider, &dir) {
-                    if stale {
-                        let (cache, codex) = (self.commands.clone(), self.codex.clone());
-                        tokio::spawn(async move {
-                            if let Ok(c) = commands::probe(provider, &bin, &dir, &codex).await {
-                                cache.store(provider, &dir, c);
-                            }
-                        });
-                    }
-                    return Ok(Response::Commands(c));
-                }
-                let c = commands::probe(provider, &bin, &dir, &self.codex)
-                    .await
-                    .map_err(internal_err)?;
-                self.commands.store(provider, &dir, c.clone());
-                Ok(Response::Commands(c))
+                Ok(Response::Commands(
+                    self.listing(provider, dir).await?.commands,
+                ))
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
@@ -490,6 +486,38 @@ impl Core {
                 res
             }
         }
+    }
+
+    /// The harness's completions (and Claude's models and agents) in `dir`, from cache at once;
+    /// an old list is refreshed in the background.
+    async fn listing(
+        &self,
+        provider: Provider,
+        dir: String,
+    ) -> Result<commands::Listing, ProtoError> {
+        let bin = self.bin(provider)?;
+        if let Some((c, stale)) = self.commands.cached(provider, &dir) {
+            if stale {
+                let (cache, codex) = (self.commands.clone(), self.codex.clone());
+                tokio::spawn(async move {
+                    if let Ok(c) = commands::probe(provider, &bin, &dir, &codex).await {
+                        cache.store(provider, &dir, c);
+                    }
+                });
+            }
+            return Ok(c);
+        }
+        let gate = self.commands.gate(provider, &dir);
+        let _probing = gate.lock().await;
+        if let Some((c, _)) = self.commands.cached(provider, &dir) {
+            return Ok(c);
+        }
+        let res = commands::probe(provider, &bin, &dir, &self.codex).await;
+        // A failure is cached as empty too, so waiters and repeat asks don't probe again
+        // until the background refresh retries it.
+        self.commands
+            .store(provider, &dir, res.as_ref().cloned().unwrap_or_default());
+        res.map_err(internal_err)
     }
 
     /// The executable the server runs for `provider`.

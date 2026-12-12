@@ -60,6 +60,7 @@ struct Session {
     model: Option<String>,
     permission_mode: PermissionMode,
     effort: Option<bunshn_protocol::Effort>,
+    agent: Option<String>,
     /// Started with `--resume`.
     resumed: bool,
     stdin: mpsc::UnboundedSender<String>,
@@ -145,6 +146,9 @@ impl ClaudeAdapter {
                 crate::polish::effort_word(bunshn_protocol::Provider::ClaudeCode, e),
             ]);
         }
+        if let Some(agent) = &ctx.thread.agent {
+            cmd.args(["--agent", agent]);
+        }
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Read-only tools run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
@@ -201,6 +205,7 @@ impl ClaudeAdapter {
             model: ctx.thread.model.clone(),
             permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
+            agent: ctx.thread.agent.clone(),
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
@@ -702,7 +707,8 @@ impl ProviderAdapter for ClaudeAdapter {
             Some(s)
                 if s.model == ctx.thread.model
                     && s.permission_mode == ctx.thread.permission_mode
-                    && s.effort == ctx.thread.effort =>
+                    && s.effort == ctx.thread.effort
+                    && s.agent == ctx.thread.agent =>
             {
                 begin(&s, turn_id, text);
             }

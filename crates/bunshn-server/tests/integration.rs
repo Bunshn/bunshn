@@ -1047,6 +1047,94 @@ async fn resume_after_restart_and_option_changes() {
     server.shutdown().await;
 }
 
+/// Claude's models and agents come from one cached `initialize` probe; a picked agent is
+/// passed as `--agent` and restarts the session on the next turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_models_and_agents_are_listed_and_picked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    let Response::Models { models, .. } = rig
+        .call(Request::ListModels {
+            thread_id: thread_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected models")
+    };
+    let ids: Vec<_> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(ids, [("opus", "Opus 5.5"), ("haiku", "Haiku 5.5")]);
+    let Response::Agents { agents, current } = rig
+        .call(Request::ListAgents {
+            thread_id: thread_id.clone(),
+        })
+        .await
+    else {
+        panic!("expected agents")
+    };
+    let names: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!((names, current), (vec!["claude", "Explore"], None));
+    let probes = |log: &str| {
+        log.lines()
+            .filter(|l| l.starts_with("args:") && !l.contains("--session-id"))
+            .count()
+    };
+    assert_eq!(probes(&rig.fake_log()), 1, "one probe answers both lists");
+
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let r = rig
+        .call(Request::SetThreadAgent {
+            thread_id,
+            agent: Some("Explore".into()),
+        })
+        .await;
+    assert_eq!(r, Response::Ok);
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.fake_log();
+    let runs: Vec<_> = log
+        .lines()
+        .filter(|l| l.starts_with("args:") && l.contains("--permission-prompt-tool"))
+        .collect();
+    assert_eq!(runs.len(), 2, "{log}");
+    assert!(!runs[0].contains("--agent"));
+    assert!(
+        runs[1].contains("--agent Explore") && runs[1].contains("--resume"),
+        "{}",
+        runs[1]
+    );
+    server.shutdown().await;
+}
+
+/// A failed Claude probe is cached as empty, so the next list does not start another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_failed_probe_is_cached() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_with(&data, Some(data.join("no-such-claude"))).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    let first = rig
+        .try_call(Request::ListModels {
+            thread_id: thread_id.clone(),
+        })
+        .await;
+    assert!(first.is_err(), "{first:?}");
+    let r = rig.call(Request::ListAgents { thread_id }).await;
+    assert_eq!(
+        r,
+        Response::Agents {
+            agents: Vec::new(),
+            current: None
+        }
+    );
+    server.shutdown().await;
+}
+
 /// A prompt left in the persisted queue of an idle thread (its turn end missed, or the server
 /// stopped) is sent by the resync the automation runner does at start and after a lag.
 #[tokio::test(flavor = "multi_thread")]
@@ -1538,13 +1626,13 @@ async fn opencode_agents_are_listed_and_picked() {
     let r = rig
         .call(Request::SetThreadProvider {
             thread_id: rig.thread.clone(),
-            provider: Provider::ClaudeCode,
+            provider: Provider::Codex,
             model: None,
         })
         .await;
     assert_eq!(r, Response::Ok);
     rig.wait_event(|e| {
-        matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::ClaudeCode && t.agent.is_none())
+        matches!(e, Event::ThreadUpdated(t) if t.provider == Provider::Codex && t.agent.is_none())
     })
     .await;
     let r = rig

@@ -76,9 +76,12 @@ pub(crate) fn model_list(
     }
 }
 
-/// Harnesses whose sessions report agents (ACP session modes).
+/// Harnesses that report agents (ACP session modes, Claude's `initialize` agents).
 fn has_agents(p: Provider) -> bool {
-    matches!(p, Provider::OpenCode | Provider::Grok)
+    matches!(
+        p,
+        Provider::OpenCode | Provider::Grok | Provider::ClaudeCode
+    )
 }
 pub const MODES: [(&str, PermissionMode); 4] = [
     ("Default", PermissionMode::Default),
@@ -287,11 +290,10 @@ impl BunshnApp {
         else {
             return;
         };
-        if t.provider == Provider::ClaudeCode
-            || self
-                .models
-                .get(&t.id)
-                .is_some_and(|m| m.provider == t.provider)
+        if self
+            .models
+            .get(&t.id)
+            .is_some_and(|m| m.provider == t.provider)
             || self.models_loading.as_ref() == Some(&t.id)
             || !self.connected()
         {

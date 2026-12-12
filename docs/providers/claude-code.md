@@ -8,6 +8,7 @@ Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/
 claude -p --input-format stream-json --output-format stream-json --verbose \
   --include-partial-messages --permission-prompt-tool stdio \
   --permission-mode <default|acceptEdits|plan|bypassPermissions> [--model <alias>] \
+  [--effort <level>] [--agent <name>] \
   (--session-id <uuid> | --resume <session_id>)
 ```
 
@@ -15,7 +16,12 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
 - Nothing is printed until the first user message arrives. `system`/`init` is printed again at the start of every turn.
 - `--permission-prompt-tool stdio` is what turns permission prompts into `control_request` messages. Without a prompt-worthy tool call nothing is asked: read-only/benign commands such as `echo hi` run without a request, `touch x` asks.
-- Model and permission mode are fixed at spawn. Bunshn restarts the process (with `--resume`) on the next turn after `SetThreadOptions`.
+- Model, permission mode, effort and agent are fixed at spawn. Bunshn restarts the process (with `--resume`) on the next turn after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`.
+- `--agent <name>` runs the whole session as that agent (`claude --help`: "Agent for the current session").
+
+## Models and agents
+
+A probe (`claude -p --input-format stream-json --output-format stream-json --verbose` in the project folder, no session) answers the `initialize` control request (`{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}`) with `commands`, `agents` (`{name, description, model?}`) and `models` (`{value, resolvedModel, displayName, description, supportedEffortLevels, ...}`; `value` is what `--model` takes, `"default"` is the harness default). Server `commands.rs` caches one probe per project folder (5 min, then refreshed in the background) and answers `ListCommands`, `ListModels` (every model but `default`) and `ListAgents` (every agent, none current) from it.
 
 ## stdout (NDJSON, one object per line)
 
