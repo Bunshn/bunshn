@@ -156,7 +156,9 @@ struct BunshnApp {
     searching: bool,
     /// The sidebar also lists archived threads.
     show_archived: bool,
-    timeline: ScrollHandle,
+    /// The chat list and the rows it was last given (`timeline.rs`).
+    tl_list: ListState,
+    tl_rows: Vec<timeline::TlRow>,
     view: View,
     overview: overview::OverviewState,
     page: prefs::Page,
@@ -506,25 +508,28 @@ impl BunshnApp {
             draft: None,
             last_provider: Provider::ClaudeCode,
             last_model: None,
-            timeline: ScrollHandle::new(),
+            tl_list: {
+                let list = ListState::new(0, ListAlignment::Top, px(600.));
+                list.set_follow_mode(FollowMode::Tail);
+                let app = cx.weak_entity();
+                // Scrolling to the top loads the page before it.
+                list.set_scroll_handler(move |ev, window, cx| {
+                    if ev.visible_range.start == 0 {
+                        let app = app.clone();
+                        window.defer(cx, move |_, cx| {
+                            app.update(cx, |app, cx| app.load_earlier(cx)).ok();
+                        });
+                    }
+                });
+                list
+            },
+            tl_rows: Vec::new(),
         }
     }
 
-    /// Scroll to the newest content. The offset is computed from the previous layout, so scroll
-    /// again once the new content has been laid out.
-    fn stick_bottom(&self, cx: &mut Context<Self>) {
-        self.timeline.scroll_to_bottom();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(80))
-                .await;
-            this.update(cx, |app, cx| {
-                app.timeline.scroll_to_bottom();
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    /// Scroll to the newest content and follow it as it grows, until the user scrolls up.
+    fn stick_bottom(&self) {
+        self.tl_list.set_follow_mode(FollowMode::Tail);
     }
 
     /// The environment the chat view is in: the selected thread's or the draft's, else the
@@ -842,7 +847,7 @@ impl BunshnApp {
                     None => return,
                 }
                 app.loading = false;
-                app.stick_bottom(cx);
+                app.stick_bottom();
                 cx.notify();
             },
         );
@@ -853,6 +858,10 @@ impl BunshnApp {
         let (Some(id), Some(before)) = (self.selected.clone(), self.tl.first_id) else {
             return;
         };
+        if self.tl.fetching || !self.tl.more {
+            return;
+        }
+        self.tl.fetching = true;
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -865,12 +874,36 @@ impl BunshnApp {
                 if app.selected.as_ref() != Some(&id) || app.tl.first_id != Some(before) {
                     return;
                 }
+                app.tl.fetching = false;
                 match reply {
                     Some(Ok(Response::TimelinePage {
                         timeline,
                         more,
                         users_before,
-                    })) => app.tl.prepend(timeline, more, users_before),
+                    })) => {
+                        // Keep the row at the top where it is ("Load earlier" stays on top, so
+                        // keep the one under it).
+                        let top = app.tl_list.logical_scroll_top();
+                        let (keep, offset) = match app.tl_rows.get(top.item_ix) {
+                            Some(r) if r.row == timeline::Row::LoadEarlier => {
+                                (app.tl_rows.get(top.item_ix + 1).copied(), px(0.))
+                            }
+                            r => (r.copied(), top.offset_in_item),
+                        };
+                        app.tl.prepend(timeline, more, users_before);
+                        let working = app
+                            .selected_thread()
+                            .is_some_and(|t| t.status == ThreadStatus::Working);
+                        app.sync_timeline(working);
+                        if let Some(ix) =
+                            keep.and_then(|k| app.tl_rows.iter().position(|r| r.row == k.row))
+                        {
+                            app.tl_list.scroll_to(ListOffset {
+                                item_ix: ix,
+                                offset_in_item: offset,
+                            });
+                        }
+                    }
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => app.error = Some(e),
                 }
@@ -1097,7 +1130,6 @@ impl BunshnApp {
                     .last()
                     .is_some_and(|t| t.open || t.text == *text)
                 {
-                    self.timeline.scroll_to_bottom();
                     cx.notify();
                 }
             }
@@ -1113,7 +1145,6 @@ impl BunshnApp {
         };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
-            self.timeline.scroll_to_bottom();
             cx.notify();
         }
     }
@@ -1304,9 +1335,11 @@ impl BunshnApp {
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
                         self.fetch_turns(window, cx);
+                        // A new turn brings the view down; otherwise the list follows the end
+                        // unless the user scrolled up.
+                        self.stick_bottom();
                     }
                     self.tl.apply(ev);
-                    self.stick_bottom(cx);
                 }
             }
         }
@@ -1470,6 +1503,9 @@ impl Render for BunshnApp {
             (None, None) => None,
         };
         let view = self.cview();
+        if let Some(v) = &view {
+            self.sync_timeline(v.status == ThreadStatus::Working);
+        }
         let main: AnyElement = match (title, view) {
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
