@@ -4,7 +4,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -113,6 +113,15 @@ impl Core {
                     let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
                     crate::files::read_file(&root, &path)
                         .map(Response::File)
+                        .map_err(git_err)
+                })
+                .await
+            }
+            Request::ReadImage { thread_id, path } => {
+                self.blocking_ok(move |store| {
+                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
+                    crate::files::read_image(&root, &path)
+                        .map(Response::Image)
                         .map_err(git_err)
                 })
                 .await
@@ -547,7 +556,7 @@ impl Core {
         let mut tick = tokio::time::interval(PR_POLL);
         loop {
             tick.tick().await;
-            if self.clients.load(Ordering::Relaxed) == 0 {
+            if lock(&self.clients).is_empty() {
                 continue;
             }
             let Ok(threads) = lock(&self.store).threads() else {

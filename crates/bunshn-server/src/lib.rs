@@ -9,6 +9,7 @@ mod code;
 mod codex;
 mod commands;
 mod defaults;
+mod devices;
 mod files;
 mod folders;
 mod git;
@@ -33,10 +34,7 @@ mod workspace;
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -109,8 +107,9 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
-    /// Connected clients; open pull requests are polled only while there is one.
-    clients: AtomicUsize,
+    /// The connections past their hello, by quinn's id, for `ListClients`. Open pull requests
+    /// are polled only while there is one.
+    clients: Mutex<std::collections::HashMap<usize, bunshn_protocol::ClientInfo>>,
 }
 
 impl Core {
@@ -385,6 +384,13 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
             }
+            // Answered per connection (`pair_token`): it depends on how the client got in.
+            Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
+            Request::ListClients => {
+                let mut list: Vec<_> = lock(&self.clients).values().cloned().collect();
+                list.sort_by_key(|c| c.since);
+                Ok(Response::Clients(list))
+            }
             Request::Speak { text, voice } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
                 tokio::task::spawn_blocking(move || speak::run(&data, &text, &voice))
@@ -468,7 +474,8 @@ impl Core {
             | Request::RemoveWorktree { .. }
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
-            | Request::ReadFile { .. }) => {
+            | Request::ReadFile { .. }
+            | Request::ReadImage { .. }) => {
                 // A terminal keeps its old directory; end it when the workspace moves.
                 let moved = match &req {
                     Request::CreateWorktree { thread_id, .. }
@@ -696,7 +703,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
-            clients: AtomicUsize::new(0),
+            clients: Default::default(),
             store,
         });
         let mcp_bin = match config.mcp_bin {
@@ -777,20 +784,53 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Counts a connected client in `Core.clients` while held.
-struct ClientGuard<'a>(&'a AtomicUsize);
+/// Keeps a connection in `Core::clients` for as long as it is served.
+struct Listed(Arc<Core>, usize);
 
-impl<'a> ClientGuard<'a> {
-    fn new(n: &'a AtomicUsize) -> Self {
-        n.fetch_add(1, Ordering::Relaxed);
-        Self(n)
+impl Listed {
+    fn new(core: &Arc<Core>, conn: &quinn::Connection, local: bool) -> Self {
+        let info = bunshn_protocol::ClientInfo {
+            addr: conn.remote_address().to_string(),
+            local,
+            since: devices::now(),
+        };
+        lock(&core.clients).insert(conn.stable_id(), info);
+        Listed(core.clone(), conn.stable_id())
     }
 }
 
-impl Drop for ClientGuard<'_> {
+impl Drop for Listed {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        lock(&self.0.clients).remove(&self.1);
     }
+}
+
+/// How a connection proved itself at its hello.
+enum Who {
+    Local,
+    /// A pairing code: the client becomes a device when it asks for its token.
+    Code,
+    Device(i64),
+}
+
+/// `Request::PairToken`: the token this client presents from now on. A pairing code is
+/// swapped for a new device's token, a device's old token for a fresh one; otherwise it is
+/// the one it came with.
+fn pair_token(core: &Core, who: &mut Who, presented: &str) -> Result<Response, ProtoError> {
+    let store = lock(&core.store);
+    let now = devices::now();
+    let token = match *who {
+        Who::Local => None,
+        Who::Code => {
+            let (id, token) = devices::issue(store.db(), now).map_err(internal_err)?;
+            *who = Who::Device(id);
+            Some(token)
+        }
+        Who::Device(id) => devices::renew(store.db(), id, now).map_err(internal_err)?,
+    };
+    Ok(Response::Text(
+        token.unwrap_or_else(|| presented.to_owned()),
+    ))
 }
 
 async fn serve_connection(
@@ -822,12 +862,23 @@ async fn serve_connection(
         conn.close(close::VERSION_MISMATCH.into(), why.as_bytes());
         return Ok(());
     }
-    if !same_secret(&client_token, &token) {
+    // Three ways in: the local token (this machine only), a pairing code (once), or a paired
+    // device's own token.
+    let local = conn.remote_address().ip().to_canonical().is_loopback();
+    let who = if local && same_secret(&client_token, &token) {
+        Some(Who::Local)
+    } else if client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) {
+        let data = lock(&core.store).data_dir().to_path_buf();
+        bunshn_client::take_pair_code(&data, &client_token).then_some(Who::Code)
+    } else {
+        devices::check(lock(&core.store).db(), &client_token, devices::now())?.map(Who::Device)
+    };
+    let Some(mut who) = who else {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
-    }
+    };
 
-    let _client = ClientGuard::new(&core.clients);
+    let _listed = Listed::new(&core, &conn, matches!(who, Who::Local));
     let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",
@@ -929,7 +980,11 @@ async fn serve_connection(
                     });
                     continue;
                 }
-                let result = core.handle(req).await;
+                let result = if matches!(req, Request::PairToken) {
+                    pair_token(&core, &mut who, &client_token)
+                } else {
+                    core.handle(req).await
+                };
                 // Anything the response reflects was broadcast before the store lock was
                 // released, so flush those events first: a client can then treat events that
                 // arrive before a response as already covered by it.

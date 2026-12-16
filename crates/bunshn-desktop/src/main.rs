@@ -26,6 +26,7 @@ mod modelpick;
 mod net;
 mod notify;
 mod overview;
+mod pairphone;
 mod palette;
 mod panel;
 mod picker;
@@ -148,6 +149,7 @@ struct BunshnApp {
     settings_err_shown: std::cell::Cell<bool>,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
+    pair_phone: pairphone::PairPhone,
     collapsed: HashSet<ThreadId>,
     collapsed_projects: HashSet<ProjectId>,
     filter: Filter,
@@ -471,6 +473,7 @@ impl BunshnApp {
             settings_err: Default::default(),
             settings_err_shown: Default::default(),
             notes: Default::default(),
+            pair_phone: Default::default(),
             collapsed: HashSet::new(),
             collapsed_projects: HashSet::new(),
             filter: Filter::All,
@@ -1129,6 +1132,17 @@ impl BunshnApp {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                 }
+            }
+            NetEvent::Token(new) => {
+                // Both copies: the live environment and the one saved in `desktop.json`.
+                let saved = self.settings.environments.iter_mut();
+                let live = self.envs.iter_mut().map(|e| &mut e.cfg);
+                for cfg in saved.chain(live).filter(|c| c.id == env_id) {
+                    if let env::Kind::Quic { token, .. } = &mut cfg.kind {
+                        token.clone_from(&new);
+                    }
+                }
+                self.save_settings();
             }
             NetEvent::Status(s) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1962,6 +1976,7 @@ fn main() {
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
+    net::set_listen_public(settings.listen_public);
     application().with_assets(theme::Assets).run(move |cx| {
         init(cx);
         theme::install(&settings, cx);

@@ -111,9 +111,71 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
     })
 }
 
+/// Largest image `read_image` sends.
+pub const IMAGE_MAX: u64 = 8 << 20;
+
+/// The bytes of an image a reply points to, for a client that cannot open the server's files
+/// (the phone). `path` is absolute or relative to `root`. Unlike `read_file` it may lie outside
+/// the workspace, as agents save screenshots in temp folders, so only images are served: the
+/// name and the first bytes must both say image, and the file is at most `IMAGE_MAX`.
+pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let named = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+    );
+    if !named {
+        bail!("not an image: {path}");
+    }
+    // Joining an absolute path replaces `root`.
+    let full = root.join(path);
+    let meta = std::fs::metadata(&full).with_context(|| format!("reading {path}"))?;
+    if !meta.is_file() || meta.len() > IMAGE_MAX {
+        bail!("not a file, or over 8 MiB: {path}");
+    }
+    let bytes = std::fs::read(&full).with_context(|| format!("reading {path}"))?;
+    let looks = match ext.as_str() {
+        "svg" => String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).contains("<svg"),
+        _ => {
+            bytes.starts_with(b"\x89PNG")
+                || bytes.starts_with(&[0xFF, 0xD8])
+                || bytes.starts_with(b"GIF8")
+                || bytes.starts_with(b"BM")
+                || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+        }
+    };
+    if !looks {
+        bail!("not an image: {path}");
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_real_images_are_served_by_read_image() {
+        let d = tmp();
+        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        std::fs::write(d.join("shot.png"), png).unwrap();
+        std::fs::write(d.join("fake.png"), "secret").unwrap();
+        assert_eq!(read_image(&d, "shot.png").unwrap(), png);
+        // Absolute paths work: screenshots live outside the workspace.
+        let abs = d.join("shot.png");
+        assert_eq!(read_image(&tmp(), abs.to_str().unwrap()).unwrap(), png);
+        assert!(
+            read_image(&d, "fake.png").is_err(),
+            "content is not an image"
+        );
+        assert!(read_image(&d, "README.md").is_err(), "name is not an image");
+        assert!(read_image(&d, "none.png").is_err());
+        std::fs::remove_dir_all(d).ok();
+    }
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("bunshn-files-{}", uuid::Uuid::new_v4()));
