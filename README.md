@@ -1,11 +1,15 @@
-# Bunshn
+<p align="center">
+  <a href="https://bunshn.dev"><img src="./crates/bunshn-desktop/assets/icon/bunshn-256.png" alt="wssh" width="140"></a><br />
+  Bunshn - the desktop app for your coding agents.<br />
+  <a href="https://bunshn.dev/docs/">View the docs at our website.</a>
+</p>
 
-Bunshn is a desktop app for running coding agents. Start threads with Claude Code, Codex, OpenCode
-or Grok Build, watch them work, approve what they do, and review every change, on this machine
+---
+
+Start threads with Claude Code, Codex, OpenCode or Grok Build, watch them work, approve what they do, and review every change, on your machine
 or on another one over the network.
 
-It is written entirely in Rust with a native GPU-drawn UI: no Electron, no web view for the
-interface, so it starts fast and stays light on memory and CPU.
+Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast and stays light on memory and CPU.
 
 ## What it does
 
