@@ -1,6 +1,7 @@
 //! Local dictation: NVIDIA Parakeet TDT 0.6B v3 (the official q8_0 GGUF) run on the CPU in
 //! plain Rust, no ML runtime. The only download is the weights file.
 
+pub mod download;
 mod gguf;
 mod math;
 mod mel;
@@ -28,6 +29,16 @@ pub enum Error {
     Mic(String),
     #[error("microphone capture is only built for Windows so far")]
     Unsupported,
+    #[error("could not run curl to download the model: {0}")]
+    Curl(std::io::Error),
+    /// MB downloaded, MB expected.
+    #[error("the speech model download stopped at {0} of {1} MB")]
+    Incomplete(u64, u64),
+    #[error("could not check the speech model: {0}")]
+    Check(std::io::Error),
+    /// SHA-256 found, expected.
+    #[error("the downloaded speech model is corrupt (SHA-256 {0}, expected {1}) and was deleted")]
+    Corrupt(String, String),
 }
 
 /// 16-bit PCM WAV at 16 kHz to samples (other rates are refused; channels are averaged).

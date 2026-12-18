@@ -821,8 +821,9 @@ pub enum Request {
     },
 }
 
-/// Longest `Request::Transcribe` clip: 5 minutes at 16 kHz.
-pub const MAX_TRANSCRIBE_SAMPLES: usize = 5 * 60 * 16_000;
+/// Longest `Request::Transcribe` clip: 60 seconds at 16 kHz. Attention memory grows with the
+/// square of the clip, so longer ones would need gigabytes.
+pub const MAX_TRANSCRIBE_SAMPLES: usize = 60 * 16_000;
 
 /// What one thread did over a period (`Response::Overview`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

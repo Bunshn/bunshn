@@ -8,6 +8,8 @@ description = "Local speech to text: NVIDIA Parakeet TDT (q8_0 GGUF) in plain Ru
 
 [dependencies]
 thiserror = "2.0.21"
+# Checks the downloaded weights (download.rs); already in the lock file through bunshn-client.
+sha2 = "0.11.3"
 
 [target.'cfg(windows)'.dependencies]
 # waveIn microphone capture (mic.rs); already in the lock file through gpui.

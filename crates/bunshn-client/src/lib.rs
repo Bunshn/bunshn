@@ -49,7 +49,6 @@ pub fn load_pairing(dir: &Path) -> Result<Pairing> {
     serde_json::from_slice(&bytes).context("parsing pairing.json")
 }
 
-/// Lowercase hex SHA-256.
 /// The one-line form of a pairing, for clients that take it by paste (the phone app):
 /// `bunshn://pair?addr=HOST:PORT&fp=<cert sha256>&token=<token>`. `addr` replaces the
 /// pairing's own address, which is loopback in the server's `pairing.json`.
@@ -61,23 +60,33 @@ pub fn pair_link(addr: &str, p: &Pairing) -> String {
 }
 
 /// Read a `pair_link`. Values are taken as they are: addresses, hex and tokens need no
-/// escaping.
-pub fn parse_pair_link(link: &str) -> Option<Pairing> {
-    let query = link.trim().strip_prefix("bunshn://pair?")?;
-    let get = |key: &str| {
-        query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+/// escaping. Refuses missing, empty or repeated keys and an `fp` that is not 64 hex digits.
+pub fn parse_pair_link(link: &str) -> Result<Pairing> {
+    let Some(query) = link.trim().strip_prefix("bunshn://pair?") else {
+        bail!("invalid pair link: it must start with bunshn://pair?");
     };
-    Some(Pairing {
+    let get = |key: &str| -> Result<String> {
+        let mut found = query
+            .split('&')
+            .filter_map(|kv| kv.strip_prefix(key)?.strip_prefix('='));
+        match (found.next(), found.next()) {
+            (Some(v), None) if !v.is_empty() => Ok(v.to_owned()),
+            (Some(_), Some(_)) => bail!("invalid pair link: `{key}` appears more than once"),
+            _ => bail!("invalid pair link: `{key}` is missing"),
+        }
+    };
+    let fp = get("fp")?;
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid pair link: `fp` must be 64 hex digits");
+    }
+    Ok(Pairing {
         addr: get("addr")?,
-        cert_sha256: get("fp")?,
+        cert_sha256: fp.to_ascii_lowercase(),
         token: get("token")?,
     })
 }
 
+/// Lowercase hex SHA-256.
 pub fn fingerprint(der: &[u8]) -> String {
     Sha256::digest(der)
         .iter()
@@ -525,7 +534,7 @@ mod tests {
     fn pair_link_round_trips() {
         let p = super::Pairing {
             addr: "127.0.0.1:7878".into(),
-            cert_sha256: "ab12".into(),
+            cert_sha256: FP.into(),
             token: "t0k-en_".into(),
         };
         let link = super::pair_link("devbox.ts.net:7878", &p);
@@ -536,8 +545,33 @@ mod tests {
         .unwrap();
         assert_eq!(back.addr, "devbox.ts.net:7878");
         assert_eq!((back.cert_sha256, back.token), (p.cert_sha256, p.token));
-        assert!(super::parse_pair_link("bunshn://pair?addr=a&fp=b").is_none());
-        assert!(super::parse_pair_link("https://example.com").is_none());
+        assert!(super::parse_pair_link(&format!("bunshn://pair?addr=a&fp={FP}")).is_err());
+        assert!(super::parse_pair_link("https://example.com").is_err());
+    }
+
+    const FP: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn pair_link_refuses_bad_fp_and_repeated_keys() {
+        let err = |link: &str| super::parse_pair_link(link).unwrap_err().to_string();
+        let e = err("bunshn://pair?addr=a&fp=ab12&token=t");
+        assert!(
+            e.contains("invalid pair link") && e.contains("64 hex"),
+            "{e}"
+        );
+        let e = err(&format!("bunshn://pair?addr=a&fp={}g&token=t", &FP[1..]));
+        assert!(e.contains("64 hex"), "{e}");
+        let e = err(&format!("bunshn://pair?addr=a&fp={FP}&token=t&addr=evil:1"));
+        assert!(
+            e.contains("invalid pair link") && e.contains("more than once"),
+            "{e}"
+        );
+        let ok = super::parse_pair_link(&format!(
+            "bunshn://pair?addr=a&fp={}&token=t",
+            FP.to_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(ok.cert_sha256, FP);
     }
 
     #[test]

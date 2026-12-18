@@ -111,7 +111,7 @@ sequenceDiagram
 
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Most requests run in order on the connection. Before writing their `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
-- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
+- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
 - `Commit`, `Push`, `CreatePullRequest` and `GetGitStatus` share one queue per connection: out of band, but in order among themselves.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -249,6 +249,7 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `ListAgents{thread_id}` | `Agents{agents, current}` | none |
 | `ListCommands{project_id, provider}` | `Commands` | none |
 | `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
+| `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `BadRequest` |
 
 ### Events
 
