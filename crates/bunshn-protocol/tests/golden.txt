@@ -94,6 +94,7 @@ Request::RemoveProject 3a0a70726f6a6563745f6964
 Request::QueuePrompt 3b097468726561645f69640474657874
 Request::CancelQueuedPrompt 3c097468726561645f6964ffea61
 Request::AnswerQuestion 3d0b617070726f76616c5f6964010107616e7377657273
+Request::Transcribe 3e0196f103
 Request::AnswerApproval>ApprovalDecision::AllowAlways 060b617070726f76616c5f69640101076d657373616765
 Request::AnswerApproval>ApprovalDecision::Deny 060b617070726f76616c5f69640201076d657373616765
 Request::GetDiff>DiffScope::Thread 0c097468726561645f696401

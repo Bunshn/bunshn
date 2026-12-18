@@ -3,11 +3,13 @@
 //! the cursor. The first press without the weights downloads them with the system `curl`.
 //! The model loads while recording and is dropped after `UNLOAD_AFTER` idle (it is ~0.7 GB).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bunshn_dictate::{MODEL_BYTES, MODEL_FILE, MODEL_SHA256, MODEL_URL, Model, mic::Recorder};
+use bunshn_dictate::{
+    Error as DictateError, MODEL_BYTES, MODEL_FILE, Model, download, mic::Recorder,
+};
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -77,35 +79,16 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
     rx.recv().await.ok()
 }
 
-/// Lowercase hex SHA-256 of everything `r` yields.
-fn sha256_hex(mut r: impl std::io::Read) -> std::io::Result<String> {
-    use sha2::{Digest as _, Sha256};
-    let mut h = Sha256::new();
-    let mut buf = vec![0; 1 << 20];
-    loop {
-        match r.read(&mut buf)? {
-            0 => break,
-            n => h.update(&buf[..n]),
+/// The error to show for a finished download, if any.
+fn download_error(r: Result<(), DictateError>) -> Option<String> {
+    let e = r.err()?;
+    Some(match e {
+        DictateError::Incomplete(..) => format!("Dictation: {e}; press the microphone to resume"),
+        DictateError::Corrupt(..) => {
+            format!("Dictation: {e}; press the microphone to download it again")
         }
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Check a finished download: renamed into place if its hash is `expected`, deleted if not.
-/// The error to show, if any.
-fn verify_part(part: &Path, path: &Path, expected: &str) -> Option<String> {
-    match std::fs::File::open(part).and_then(sha256_hex) {
-        Ok(h) if h == expected => std::fs::rename(part, path)
-            .err()
-            .map(|e| format!("Dictation: {e}")),
-        Ok(h) => {
-            let _ = std::fs::remove_file(part);
-            Some(format!(
-                "Dictation: the downloaded speech model is corrupt (SHA-256 {h}, expected {expected}) and was deleted; press the microphone to download it again"
-            ))
-        }
-        Err(e) => Some(format!("Dictation: could not check the speech model: {e}")),
-    }
+        _ => format!("Dictation: {e}"),
+    })
 }
 
 /// "m:ss".
@@ -276,39 +259,14 @@ impl BunshnApp {
 
     /// Fetch the weights with `curl` (resumable) into `<file>.part`, renamed when complete.
     fn download_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let part = path.with_extension("gguf.part");
-        if let Some(dir) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(dir)
-        {
-            self.error = Some(format!("Dictation: {e}"));
-            return;
-        }
-        // Longer than the model: curl cannot resume it, so start again.
-        if std::fs::metadata(&part).is_ok_and(|m| m.len() > MODEL_BYTES) {
-            let _ = std::fs::remove_file(&part);
-        }
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-fsSL", "-C", "-", "-o"])
-            .arg(&part)
-            .arg(MODEL_URL)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let child = match cmd.spawn() {
+        let child = match download::start(&path) {
             Ok(c) => c,
             Err(e) => {
-                self.error = Some(format!(
-                    "Dictation: could not run curl to download the model: {e}"
-                ));
+                self.error = Some(format!("Dictation: {e}"));
                 return;
             }
         };
+        let part = download::part_path(&path);
         self.dictation.phase = Phase::Downloading { child, part };
         cx.spawn(async move |this, cx| {
             loop {
@@ -329,28 +287,18 @@ impl BunshnApp {
 
     /// Check the download; false once it has ended.
     fn poll_download(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> bool {
-        let Phase::Downloading { child, part } = &mut self.dictation.phase else {
+        let Phase::Downloading { child, .. } = &mut self.dictation.phase else {
             return false;
         };
-        let status = match child.try_wait() {
+        let ok = match child.try_wait() {
             Ok(None) => return true,
-            Ok(Some(s)) => Some(s),
-            Err(_) => None,
+            Ok(Some(s)) => s.success(),
+            Err(_) => false,
         };
-        let size = std::fs::metadata(&*part).map_or(0, |m| m.len());
-        if !(status.is_some_and(|s| s.success()) && size == MODEL_BYTES) {
-            self.error = Some(format!(
-                "Dictation: the speech model download stopped at {} of {} MB; press the microphone to resume",
-                size >> 20,
-                MODEL_BYTES >> 20
-            ));
-            self.dictation.phase = Phase::Idle;
-            return false;
-        }
-        let (part, path) = (part.clone(), path.to_path_buf());
+        let path = path.to_path_buf();
         self.dictation.phase = Phase::Verifying;
         cx.spawn(async move |this, cx| {
-            let error = off_thread(move || verify_part(&part, &path, MODEL_SHA256))
+            let error = off_thread(move || download_error(download::finish(ok, &path)))
                 .await
                 .flatten();
             let _ = this.update(cx, |app, cx| {
@@ -423,7 +371,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, clock, joined, sha256_hex, verify_part};
+    use super::{Duration, clock, joined};
 
     #[test]
     fn spacing_and_clock() {
@@ -431,36 +379,5 @@ mod tests {
         assert_eq!(joined("fix ", "this"), "this");
         assert_eq!(joined("fix", "this"), " this");
         assert_eq!(clock(Duration::from_secs(65)), "1:05");
-    }
-
-    #[test]
-    fn sha256_known_vector() {
-        assert_eq!(
-            sha256_hex(&b"abc"[..]).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn verify_renames_deletes_or_reports() {
-        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let dir = std::env::temp_dir().join(format!("bunshn-verify-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (part, path) = (dir.join("m.gguf.part"), dir.join("m.gguf"));
-
-        // Match: moved into place.
-        std::fs::write(&part, "abc").unwrap();
-        assert_eq!(verify_part(&part, &path, ABC), None);
-        assert!(path.exists() && !part.exists());
-
-        // Mismatch: deleted, so the next press downloads again.
-        std::fs::write(&part, "abd").unwrap();
-        let e = verify_part(&part, &path, ABC).unwrap();
-        assert!(e.contains("corrupt") && !part.exists(), "{e}");
-
-        // Unreadable (gone): reported, nothing else touched.
-        let e = verify_part(&part, &path, ABC).unwrap();
-        assert!(e.contains("could not check") && path.exists(), "{e}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

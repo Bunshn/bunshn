@@ -919,7 +919,6 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "smol",
  "url",
  "webview2-com",
@@ -932,6 +931,7 @@ dependencies = [
 name = "bunshn-dictate"
 version = "0.3.0"
 dependencies = [
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
@@ -952,6 +952,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "bunshn-client",
+ "bunshn-dictate",
  "bunshn-protocol",
  "chrono",
  "futures-lite",
