@@ -343,6 +343,14 @@ impl Checkpoints {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        // The project may have been removed since the turn ended: don't re-create its repository.
+        if !self
+            .root
+            .join(format!("{}.git", target.project_id))
+            .exists()
+        {
+            return;
+        }
         let Ok(repo) = self.repo(target) else { return };
         let mark = repo.git_dir.join("bunshn-maintained");
         let recent = std::fs::metadata(&mark)
@@ -984,6 +992,28 @@ mod tests {
                 }
             })
             .sum()
+    }
+
+    #[test]
+    fn maintenance_after_removal_does_not_recreate_the_repository() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        git(&proj, &["init", "-q"]);
+        write(&proj, "a.txt", "tracked\n");
+        git(&proj, &["add", "."]);
+        git(&proj, &["commit", "-qm", "init"]);
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        snap(&cp, &t, "a");
+        cp.forget_project("p").unwrap();
+        cp.maintain(&t);
+        assert!(!data.join("checkpoints/p.git").exists());
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
