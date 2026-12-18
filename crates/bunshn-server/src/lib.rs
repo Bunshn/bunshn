@@ -107,9 +107,9 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
-    /// The connections past their hello, by quinn's id, for `ListClients`. Open pull requests
-    /// are polled only while there is one.
-    clients: Mutex<std::collections::HashMap<usize, bunshn_protocol::ClientInfo>>,
+    /// The connections past their hello, in connect order, for `ListClients`. Open pull
+    /// requests are polled only while there is one.
+    clients: Mutex<std::collections::BTreeMap<u64, bunshn_protocol::ClientInfo>>,
 }
 
 impl Core {
@@ -387,8 +387,7 @@ impl Core {
             // Answered per connection (`pair_token`): it depends on how the client got in.
             Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
             Request::ListClients => {
-                let mut list: Vec<_> = lock(&self.clients).values().cloned().collect();
-                list.sort_by_key(|c| c.since);
+                let list = lock(&self.clients).values().cloned().collect();
                 Ok(Response::Clients(list))
             }
             Request::Speak { text, voice } => {
@@ -785,7 +784,7 @@ fn same_secret(a: &str, b: &str) -> bool {
 }
 
 /// Keeps a connection in `Core::clients` for as long as it is served.
-struct Listed(Arc<Core>, usize);
+struct Listed(Arc<Core>, u64);
 
 impl Listed {
     fn new(core: &Arc<Core>, conn: &quinn::Connection, local: bool) -> Self {
@@ -794,8 +793,11 @@ impl Listed {
             local,
             since: devices::now(),
         };
-        lock(&core.clients).insert(conn.stable_id(), info);
-        Listed(core.clone(), conn.stable_id())
+        // A counter, not quinn's id or `since` (seconds): the list keeps connect order.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&core.clients).insert(n, info);
+        Listed(core.clone(), n)
     }
 }
 
