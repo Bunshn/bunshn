@@ -10,7 +10,7 @@ anyhow = "1.0.105"
 postcard = { version = "1.2.0", features = ["use-std"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio", "futures-io"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0.154"
 bunshn-client = { path = "../bunshn-client", features = ["tokio"] }
