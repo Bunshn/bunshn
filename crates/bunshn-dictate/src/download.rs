@@ -1,32 +1,40 @@
-//! Fetching the weights, shared by the desktop and the server: the system `curl` (resumable)
-//! writes `<file>.part`, which is renamed into place once its size is `MODEL_BYTES` and its
-//! hash is `MODEL_SHA256`.
+//! Fetching model files, shared by the desktop and the server: the system `curl` (resumable)
+//! writes `<file>.part`, which is renamed into place once its size and SHA-256 match the pinned
+//! ones. `start` and `finish` fetch the dictation weights; `start_url` and `finish_file` any
+//! other pinned file (the server's speech model).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::{Error, MODEL_BYTES, MODEL_SHA256, MODEL_URL};
 
-/// Where `start` downloads the weights for `path`.
+/// Where a download for `path` is written until it is checked.
 pub fn part_path(path: &Path) -> PathBuf {
-    path.with_extension("gguf.part")
+    let mut p = path.as_os_str().to_owned();
+    p.push(".part");
+    p.into()
 }
 
 /// Start `curl` fetching the weights for `path` into `part_path(path)`, resuming a partial
 /// file. Wait for the child, then call `finish`.
 pub fn start(path: &Path) -> Result<Child, Error> {
+    start_url(MODEL_URL, path, MODEL_BYTES)
+}
+
+/// `start` for any file: `url`, `bytes` long, saved as `path`. Then call `finish_file`.
+pub fn start_url(url: &str, path: &Path, bytes: u64) -> Result<Child, Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let part = part_path(path);
-    // Longer than the model: curl cannot resume it, so start again.
-    if std::fs::metadata(&part).is_ok_and(|m| m.len() > MODEL_BYTES) {
+    // Longer than the file: curl cannot resume it, so start again.
+    if std::fs::metadata(&part).is_ok_and(|m| m.len() > bytes) {
         let _ = std::fs::remove_file(&part);
     }
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "-C", "-", "-o"])
         .arg(&part)
-        .arg(MODEL_URL)
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -43,12 +51,17 @@ pub fn start(path: &Path) -> Result<Child, Error> {
 /// it to `path`. A corrupt file is deleted so the next `start` fetches it again. Blocks while it
 /// hashes ~0.7 GB.
 pub fn finish(ok: bool, path: &Path) -> Result<(), Error> {
+    finish_file(ok, path, MODEL_BYTES, MODEL_SHA256)
+}
+
+/// `finish` for a file fetched by `start_url`: it must be `bytes` long with hash `sha256`.
+pub fn finish_file(ok: bool, path: &Path, bytes: u64, sha256: &str) -> Result<(), Error> {
     let part = part_path(path);
     let size = std::fs::metadata(&part).map_or(0, |m| m.len());
-    if !ok || size != MODEL_BYTES {
-        return Err(Error::Incomplete(size >> 20, MODEL_BYTES >> 20));
+    if !ok || size != bytes {
+        return Err(Error::Incomplete(size >> 20, bytes >> 20));
     }
-    verify(&part, path, MODEL_SHA256)
+    verify(&part, path, sha256)
 }
 
 /// Rename `part` to `path` if its hash is `expected`; delete it if not.

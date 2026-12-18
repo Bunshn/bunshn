@@ -1,10 +1,10 @@
 //! `Speak`: text to speech for clients that read replies aloud (the phone app). The Kokoro
 //! model loads on the first request and unloads after 5 minutes idle. Missing files (model,
-//! voice, dictionaries) are fetched with the system `curl`, like the dictation weights.
+//! voice, dictionaries) are fetched and checked by `bunshn_dictate::download`, like the
+//! dictation weights.
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,8 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bunshn_dictate::download;
 use bunshn_protocol::{MAX_SPEAK_CHARS, ProtoError, Response};
-use bunshn_speak::{MODEL_BYTES, RATE, Speaker};
+use bunshn_speak::{Fetch, MODEL_BYTES, RATE, Speaker};
 
 use crate::store::bad;
 
@@ -21,6 +22,9 @@ const IDLE: Duration = Duration::from_secs(300);
 
 /// The loaded model and when it was last used.
 static SPEAKER: Mutex<Option<(Arc<Speaker>, Instant)>> = Mutex::new(None);
+/// Held while text is spoken: requests run one at a time, so several cannot multiply the
+/// model's memory and CPU use.
+static BUSY: Mutex<()> = Mutex::new(());
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 /// The model folder: `BUNSHN_SPEAK_DIR`, else `<data>/models/kokoro`.
@@ -41,21 +45,34 @@ pub fn run(data: &Path, text: &str, voice: &str) -> Result<Response, ProtoError>
         return Err(bad(format!("unknown voice {voice:?}")));
     }
     let dir = model_dir(data);
-    let missing: Vec<(PathBuf, String)> = bunshn_speak::files(voice)
+    let missing: Vec<(PathBuf, Fetch)> = bunshn_speak::files(voice)
         .into_iter()
-        .map(|(file, url)| (dir.join(file), url))
+        .map(|f| (dir.join(&f.file), f))
         .filter(|(path, _)| !path.exists())
         .collect();
     if !missing.is_empty() {
-        download(missing);
+        fetch(missing);
         return Err(bad(format!(
             "The server is downloading the voice model ({} MB). Try again in a few minutes.",
             MODEL_BYTES >> 20
         )));
     }
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let speaker = speaker(&dir)?;
-    let pcm = speaker.speak(text, voice).map_err(|e| bad(e.to_string()))?;
-    Ok(Response::Audio { rate: RATE, pcm })
+    let pcm = speaker.speak(text, voice).map_err(|e| bad(e.to_string()));
+    drop(speaker);
+    touch();
+    Ok(Response::Audio {
+        rate: RATE,
+        pcm: pcm?,
+    })
+}
+
+/// Mark the cached model as just used, so idle time counts from the end of a request.
+fn touch() {
+    if let Some((_, used)) = SPEAKER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        *used = Instant::now();
+    }
 }
 
 /// The cached model, loading it first if needed. The first load starts a sweeper that drops
@@ -72,7 +89,10 @@ fn speaker(dir: &Path) -> Result<Arc<Speaker>, ProtoError> {
         loop {
             std::thread::sleep(Duration::from_secs(30));
             let mut g = SPEAKER.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_none_or(|(_, used)| used.elapsed() >= IDLE) {
+            // A request holding a clone is still running: keep it.
+            if g.as_ref()
+                .is_none_or(|(s, used)| Arc::strong_count(s) == 1 && used.elapsed() >= IDLE)
+            {
                 *g = None;
                 return;
             }
@@ -81,36 +101,21 @@ fn speaker(dir: &Path) -> Result<Arc<Speaker>, ProtoError> {
     Ok(s)
 }
 
-/// Fetch the files one after another with `curl` (resumable) into `<file>.part`, renamed when
-/// complete. One run at a time; a later request starts it again for whatever is still missing.
-fn download(files: Vec<(PathBuf, String)>) {
+/// Fetch the missing files one after another in the background, each checked against its
+/// pinned size and SHA-256. One run at a time; a later request starts it again for whatever
+/// is still missing.
+fn fetch(files: Vec<(PathBuf, Fetch)>) {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        for (path, url) in files {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let mut part = path.clone().into_os_string();
-            part.push(".part");
-            let mut cmd = Command::new("curl");
-            cmd.args(["-fsSL", "-C", "-", "-o"])
-                .arg(&part)
-                .arg(&url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            if cmd.status().is_ok_and(|s| s.success()) {
-                let _ = std::fs::rename(&part, &path);
-            } else {
-                eprintln!("speak: could not download {url}");
+        for (path, f) in files {
+            let done = download::start_url(&f.url, &path, f.bytes).and_then(|mut child| {
+                let ok = child.wait().is_ok_and(|s| s.success());
+                download::finish_file(ok, &path, f.bytes, f.sha256)
+            });
+            if let Err(e) = done {
+                eprintln!("speak: {}: {e}", f.file);
                 break;
             }
         }
