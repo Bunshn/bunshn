@@ -170,8 +170,14 @@ impl ServerCertVerifier for SeenCert {
     }
 }
 
+// shortcut: ring has no post-quantum key exchange (deprecated in rustls 0.23.48); move to aws-lc-rs if that matters.
+#[allow(deprecated)]
+fn ring_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -367,7 +373,7 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
     let mut endpoint = endpoint_for(addr)?;
     endpoint.set_default_client_config(client_config(Arc::new(PinnedCert {
         sha256: pairing.cert_sha256.clone(),
-        provider: Arc::new(ring::default_provider()),
+        provider: Arc::new(ring_provider()),
     }))?);
     let conn = endpoint
         .connect(addr, "bunshn")?
@@ -471,7 +477,7 @@ pub async fn probe(addr: &str) -> Result<String> {
     let mut endpoint = endpoint_for(sock)?;
     let seen = Arc::new(SeenCert {
         seen: Default::default(),
-        provider: Arc::new(ring::default_provider()),
+        provider: Arc::new(ring_provider()),
     });
     endpoint.set_default_client_config(client_config(seen.clone())?);
     let conn = endpoint

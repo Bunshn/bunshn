@@ -629,6 +629,7 @@ impl Server {
         let id = identity::load_or_create(&config.data_dir)?;
         let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("bunshn.db"))?));
 
+        #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
