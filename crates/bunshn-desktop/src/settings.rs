@@ -321,6 +321,8 @@ pub struct Settings {
     pub files_tree_right: bool,
     /// OS notifications while the window is in the background (Windows).
     pub notifications: Notifications,
+    /// The server this desktop starts listens on every network, not just this computer.
+    pub listen_public: bool,
 }
 
 impl Default for Settings {
@@ -363,6 +365,7 @@ impl Default for Settings {
             auto_archive_days: 7,
             files_tree_right: true,
             notifications: Notifications::default(),
+            listen_public: false,
         }
     }
 }

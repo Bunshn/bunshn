@@ -251,18 +251,65 @@ async fn end_to_end() {
     let snap = w.snapshot.expect("snapshot");
     assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
 
-    // State and identity survive a restart.
+    // State and the certificate survive a restart; the local token lasts one run.
     drop((tx, rx, _tx2, rx2));
     server.shutdown().await;
     let server = start(&data).await;
     let again = server.pairing();
-    assert_eq!(
-        (&again.cert_sha256, &again.token),
-        (&pairing.cert_sha256, &pairing.token)
-    );
+    assert_eq!(again.cert_sha256, pairing.cert_sha256);
+    assert_ne!(again.token, pairing.token);
+    let stale = Pairing {
+        token: pairing.token.clone(),
+        ..again.clone()
+    };
+    let err = connect(&stale, None).await.err().expect("old token");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
     let (_t, _r, w) = welcome(again, None).await;
     assert_eq!(w.seq, 4);
     assert_eq!(w.snapshot.unwrap().threads.len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_code_connects_once_and_yields_the_token() {
+    let data = temp_dir("paircode");
+    let server = start(&data).await;
+    let good = server.pairing().clone();
+    let with_code = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..good.clone()
+    };
+
+    let (mut tx, mut rx, _) = welcome(&with_code, None).await;
+    let (Response::Text(token), _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await else {
+        panic!("expected a token")
+    };
+    // The device gets a token of its own, not the local one.
+    assert!(token != good.token && !token.starts_with("pair-"));
+    let device = Pairing {
+        token: token.clone(),
+        ..good.clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&device, None).await;
+    // Fresh tokens are kept; a local client keeps the local token.
+    let (again, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
+    assert_eq!(again, Response::Text(token));
+    let (mut tx, mut rx, _) = welcome(&good, None).await;
+    let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
+    assert_eq!(local, Response::Text(good.token.clone()));
+    // All three connections are still open; only the last came in with the local token.
+    let (Response::Clients(clients), _) = call(&mut tx, &mut rx, 2, Request::ListClients, 0).await
+    else {
+        panic!("expected clients")
+    };
+    let local: Vec<bool> = clients.iter().map(|c| c.local).collect();
+    assert_eq!(local, [false, false, true]);
+
+    let err = connect(&with_code, None)
+        .await
+        .err()
+        .expect("a used code must fail");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
     server.shutdown().await;
 }
 
@@ -2504,6 +2551,49 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
             .iter()
             .any(|(t, _)| t.to_lowercase().contains("pelican"))
     );
+    server.shutdown().await;
+}
+
+/// Speech out and back in over QUIC: `Speak`, then `Transcribe` of its audio gives the same
+/// sentence. Needs the model files, and runs best in release:
+/// `BUNSHN_SPEAK_DIR=<kokoro folder> BUNSHN_DICTATE_MODEL=<parakeet gguf>
+/// cargo test --release -p bunshn-server --test integration -- --ignored real_speech`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_speech_round_trip() {
+    let data = temp_dir("speech");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let sentence = "The tests pass now and the build is green.";
+    let speak = Request::Speak {
+        text: sentence.into(),
+        voice: "bf_emma".into(),
+    };
+    let (Response::Audio { rate, pcm }, _) = call(&mut tx, &mut rx, 1, speak, 0).await else {
+        panic!("expected audio")
+    };
+    assert_eq!(rate, 24_000);
+    // Transcribe takes 16 kHz: linear resampling is enough for speech.
+    let pcm16: Vec<i16> = (0..pcm.len() * 2 / 3)
+        .map(|i| {
+            let (j, f) = (i * 3 / 2, (i * 3 % 2) as f32 / 2.);
+            let next = pcm.get(j + 1).copied().unwrap_or(pcm[j]);
+            (f32::from(pcm[j]) * (1. - f) + f32::from(next) * f) as i16
+        })
+        .collect();
+    let (Response::Text(heard), _) =
+        call(&mut tx, &mut rx, 2, Request::Transcribe { pcm: pcm16 }, 0).await
+    else {
+        panic!("expected text")
+    };
+    let words = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&heard), words(sentence), "heard {heard:?}");
     server.shutdown().await;
 }
 

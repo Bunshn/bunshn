@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 3`.
+Current version: `PROTOCOL_VERSION = 4`.
 
 ## Transports
 
@@ -52,7 +52,7 @@ enum ServerMsg {
 2. The server checks, in this order:
    - not a `Hello`, or no frame in time: close code `BAD_HELLO` (3), reason `expected hello`;
    - `protocol_version != PROTOCOL_VERSION`: close code `VERSION_MISMATCH` (2), reason from `version_mismatch()`, e.g. "Server speaks protocol 3, this app 2: update this app". Version comes first, so an old client with a stale token is told to update, not to re-pair;
-   - token differs (compared in constant time): close code `UNAUTHORIZED` (1), reason `bad token`.
+   - the token is none of: the local token (`pairing.json`, new each server start, from loopback only), an unused pairing code (`PAIR_CODE_PREFIX`, 5 minutes, one connection) or a paired device's unexpired token: close code `UNAUTHORIZED` (1), reason `bad token`. Tokens compare in constant time; device tokens are stored hashed. A client on another machine sends `PairToken` after every hello and keeps the answer.
 3. The server sends `Welcome`. `seq` is the event log head. Then either:
    - **Replay** (`snapshot: None`): the missed events follow as `Event` frames, oldest first. Chosen when `last_seq` is at most the head, no more than 5,000 events behind, and every event after it is still stored (the log keeps the newest 20,000) and decodes.
    - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
@@ -111,7 +111,7 @@ sequenceDiagram
 
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Most requests run in order on the connection. Before writing their `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
-- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
+- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
 - `Commit`, `Push`, `CreatePullRequest` and `GetGitStatus` share one queue per connection: out of band, but in order among themselves.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -133,7 +133,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -250,6 +250,10 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `ListCommands{project_id, provider}` | `Commands` | none |
 | `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
 | `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `BadRequest` |
+| `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. Without the model files it starts the download and refuses with `BadRequest` |
+| `PairToken` | `Text` | none. The token to present at the next hello: a pairing code is swapped for the device's own token, an old device token for a fresh one; otherwise the one presented. Answered by the connection |
+| `ListClients` | `Clients` (`ClientInfo{addr, local, since}`) | none. Connections past their hello |
+| `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
 
 ### Events
 
