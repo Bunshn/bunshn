@@ -2554,6 +2554,49 @@ async fn real_provider_smoke(provider: Provider, model: &str) {
     server.shutdown().await;
 }
 
+/// Speech out and back in over QUIC: `Speak`, then `Transcribe` of its audio gives the same
+/// sentence. Needs the model files, and runs best in release:
+/// `BUNSHN_SPEAK_DIR=<kokoro folder> BUNSHN_DICTATE_MODEL=<parakeet gguf>
+/// cargo test --release -p bunshn-server --test integration -- --ignored real_speech`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn real_speech_round_trip() {
+    let data = temp_dir("speech");
+    let server = start(&data).await;
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let sentence = "The tests pass now and the build is green.";
+    let speak = Request::Speak {
+        text: sentence.into(),
+        voice: "bf_emma".into(),
+    };
+    let (Response::Audio { rate, pcm }, _) = call(&mut tx, &mut rx, 1, speak, 0).await else {
+        panic!("expected audio")
+    };
+    assert_eq!(rate, 24_000);
+    // Transcribe takes 16 kHz: linear resampling is enough for speech.
+    let pcm16: Vec<i16> = (0..pcm.len() * 2 / 3)
+        .map(|i| {
+            let (j, f) = (i * 3 / 2, (i * 3 % 2) as f32 / 2.);
+            let next = pcm.get(j + 1).copied().unwrap_or(pcm[j]);
+            (f32::from(pcm[j]) * (1. - f) + f32::from(next) * f) as i16
+        })
+        .collect();
+    let (Response::Text(heard), _) =
+        call(&mut tx, &mut rx, 2, Request::Transcribe { pcm: pcm16 }, 0).await
+    else {
+        panic!("expected text")
+    };
+    let words = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&heard), words(sentence), "heard {heard:?}");
+    server.shutdown().await;
+}
+
 /// Needs the real `opencode` CLI (logged in) and costs a little. Run with
 /// `cargo test -p bunshn-server --test integration -- --ignored real_opencode`.
 #[tokio::test(flavor = "multi_thread")]
