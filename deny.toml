@@ -33,6 +33,9 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "dwrote" },
     # MPL-2.0, a macOS build-dependency of gpui-pre-apple that generates C headers; not linked.
     { allow = ["MPL-2.0"], crate = "cbindgen" },
+    # CDLA-Permissive-2.0 (permissive data licence: Mozilla's root certificates). Build-only:
+    # ureq uses it in ort-sys's build script to fetch ONNX Runtime; not linked.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]
 # Not checked here: data a crate embeds (fonts, themes, icons). Read a new dependency's bundled
 # assets by hand; plantuml-core once hid a GPL-3+ theme under an MIT licence field.
