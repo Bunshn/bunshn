@@ -6,6 +6,12 @@ All notable changes to Bunshn are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: protocol v4.** Every token now expires, and remote clients pair with a one-time
+  code, then ask for their own device token. Update every desktop and phone app together with
+  the server: the handshake refuses any other version.
+
 ### Added
 
 - **Queue prompts while a turn runs.** Enter (or the Queue button beside Stop) queues the
