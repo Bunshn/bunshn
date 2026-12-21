@@ -1,0 +1,769 @@
+//! Accounts on git hosts (GitHub, GitLab, Bitbucket and self-hosted ones): sign-in with a
+//! code or a pasted token, the stored tokens, and the pull request calls of each host.
+//!
+//! Tokens live in `<data>/forges.json`, an owner-only file beside the server's other secrets.
+//! They are sent to `curl` on stdin, so they never show in a process list, and never logged.
+
+use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
+
+use anyhow::{Result, anyhow, bail};
+use bunshn_protocol::{DeviceCode, Forge, ForgeKind, PrState};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{checkpoint::run_with, git};
+
+const FILE: &str = "forges.json";
+
+/// The app Bunshn signs in as on github.com and gitlab.com. Public by design: the code flow
+/// needs no secret. Empty until an app is registered; `BUNSHN_GITHUB_CLIENT_ID` and
+/// `BUNSHN_GITLAB_CLIENT_ID` override them.
+const GITHUB_CLIENT_ID: &str = "";
+const GITLAB_CLIENT_ID: &str = "";
+
+/// A host the server can sign in to with a code, and the app it signs in as.
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub host: String,
+    pub kind: ForgeKind,
+    pub id: String,
+}
+
+/// The built-in sign-in apps that have an id.
+pub fn default_clients() -> Vec<Client> {
+    [
+        (
+            "github.com",
+            ForgeKind::GitHub,
+            "BUNSHN_GITHUB_CLIENT_ID",
+            GITHUB_CLIENT_ID,
+        ),
+        (
+            "gitlab.com",
+            ForgeKind::GitLab,
+            "BUNSHN_GITLAB_CLIENT_ID",
+            GITLAB_CLIENT_ID,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(host, kind, var, built_in)| {
+        let id = std::env::var(var).unwrap_or_else(|_| built_in.to_owned());
+        (!id.is_empty()).then(|| Client {
+            host: host.to_owned(),
+            kind,
+            id,
+        })
+    })
+    .collect()
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub kind: ForgeKind,
+    pub token: String,
+    /// The name shown in settings.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Send `basic:token` as HTTP Basic instead of a Bearer token (Bitbucket Cloud API tokens).
+    #[serde(default)]
+    pub basic: Option<String>,
+    /// Code sign-in on GitLab: the token expires and is renewed with this.
+    #[serde(default)]
+    pub refresh: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+/// The accounts file.
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    accounts: BTreeMap<String, Account>,
+    /// What each self-hosted host turned out to run, so it is asked only once.
+    #[serde(default)]
+    kinds: BTreeMap<String, ForgeKind>,
+}
+
+fn read(data: &Path) -> Stored {
+    std::fs::read(data.join(FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write(data: &Path, stored: &Stored) -> Result<()> {
+    crate::identity::write_private(&data.join(FILE), &serde_json::to_vec_pretty(stored)?)
+}
+
+pub fn load(data: &Path) -> BTreeMap<String, Account> {
+    read(data).accounts
+}
+
+fn save(data: &Path, accounts: &BTreeMap<String, Account>) -> Result<()> {
+    let mut stored = read(data);
+    stored.accounts = accounts.clone();
+    write(data, &stored)
+}
+
+/// What `host` runs: known from its account, its name or its sign-in app, else asked of the
+/// host itself. Each product answers its own API path with JSON, signed in or not.
+pub fn kind_of(data: &Path, host: &str, clients: &[Client]) -> Option<ForgeKind> {
+    let mut stored = read(data);
+    if let Some(kind) = stored
+        .accounts
+        .get(host)
+        .map(|a| a.kind)
+        .or_else(|| default_kind(host))
+        .or_else(|| clients.iter().find(|c| c.host == host).map(|c| c.kind))
+        .or_else(|| stored.kinds.get(host).copied())
+    {
+        return Some(kind);
+    }
+    let base = origin(host);
+    let answers = |path: &str, codes: &[u16]| {
+        http(data, &format!("{base}{path}"), None, Body::Get)
+            .is_some_and(|(code, v)| codes.contains(&code) && v.is_object())
+    };
+    // shortcut: a host that answers none of these is asked again on every listing, add a
+    // "not recognised" cache if that proves slow.
+    let kind = if answers("/rest/api/1.0/application-properties", &[200]) {
+        ForgeKind::BitbucketServer
+    } else if answers("/api/v3/meta", &[200, 401]) {
+        ForgeKind::GitHub
+    } else if answers("/api/v4/version", &[200, 401]) {
+        ForgeKind::GitLab
+    } else {
+        return None;
+    };
+    stored.kinds.insert(host.to_owned(), kind);
+    if let Err(e) = write(data, &stored) {
+        eprintln!("forge: could not remember what {host} runs: {e:#}");
+    }
+    Some(kind)
+}
+
+pub fn sign_out(data: &Path, host: &str) -> Result<()> {
+    let mut all = load(data);
+    all.remove(host);
+    save(data, &all)
+}
+
+/// Hosts for settings: those of the projects' remotes, then every other host with an account.
+pub fn list(data: &Path, clients: &[Client], remote_hosts: &[String]) -> Vec<Forge> {
+    let accounts = load(data);
+    let mut hosts: Vec<&String> = remote_hosts.iter().chain(accounts.keys()).collect();
+    let mut seen = std::collections::HashSet::new();
+    hosts.retain(|h| seen.insert(*h));
+    hosts
+        .into_iter()
+        .map(|host| Forge {
+            kind: kind_of(data, host, clients),
+            // Signed in even when the host would not tell us a name.
+            user: accounts
+                .get(host)
+                .map(|a| a.user.clone().unwrap_or_default()),
+            code_sign_in: clients.iter().any(|c| &c.host == host),
+            host: host.clone(),
+        })
+        .collect()
+}
+
+/// A repository on a host, from a git remote URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    /// As in [`Forge::host`]: `host[:port]`, or `http://host[:port]` for a plain-HTTP host.
+    pub host: String,
+    /// `owner/repo` (GitLab: any depth), without `.git`.
+    pub path: String,
+}
+
+pub fn parse_remote(url: &str) -> Option<Remote> {
+    let url = url.trim();
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host = match scheme {
+                "https" => authority.to_owned(),
+                "http" => format!("http://{authority}"),
+                // The SSH port is not the web port.
+                _ => authority.split(':').next()?.to_owned(),
+            };
+            (host, path)
+        }
+        // git@host:owner/repo
+        None => {
+            let (authority, path) = url.split_once(':')?;
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            (host.to_owned(), path)
+        }
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if host.is_empty() || !path.contains('/') {
+        return None;
+    }
+    Some(Remote {
+        host: host.to_ascii_lowercase(),
+        path: path.to_owned(),
+    })
+}
+
+/// A host as the user typed it, in the form accounts are keyed by. Plain HTTP only for this
+/// machine: a token must not cross a network unencrypted.
+pub fn clean_host(input: &str) -> Result<String> {
+    let s = input.trim().trim_end_matches('/').to_ascii_lowercase();
+    let (http, rest) = match s.split_once("://") {
+        Some(("https", r)) => (false, r),
+        Some(("http", r)) => (true, r),
+        Some(_) => bail!("the host must be a web address"),
+        None => (false, s.as_str()),
+    };
+    let name = rest.split(':').next().unwrap_or_default();
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+    if name.is_empty() || !rest.chars().all(ok) {
+        bail!("{input} is not a host name");
+    }
+    if http && !matches!(name, "127.0.0.1" | "localhost") {
+        bail!("only https hosts can be used");
+    }
+    Ok(if http {
+        format!("http://{rest}")
+    } else {
+        rest.to_owned()
+    })
+}
+
+pub fn default_kind(host: &str) -> Option<ForgeKind> {
+    match host {
+        "github.com" => Some(ForgeKind::GitHub),
+        "gitlab.com" => Some(ForgeKind::GitLab),
+        "bitbucket.org" => Some(ForgeKind::Bitbucket),
+        _ => None,
+    }
+}
+
+fn origin(host: &str) -> String {
+    if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("https://{host}")
+    }
+}
+
+/// The REST base of `host`.
+pub fn api(kind: ForgeKind, host: &str) -> String {
+    match (kind, host) {
+        (ForgeKind::GitHub, "github.com") => "https://api.github.com".to_owned(),
+        (ForgeKind::GitHub, _) => format!("{}/api/v3", origin(host)),
+        (ForgeKind::GitLab, _) => format!("{}/api/v4", origin(host)),
+        (ForgeKind::Bitbucket, "bitbucket.org") => "https://api.bitbucket.org/2.0".to_owned(),
+        (ForgeKind::Bitbucket, _) => format!("{}/2.0", origin(host)),
+        (ForgeKind::BitbucketServer, _) => format!("{}/rest/api/1.0", origin(host)),
+    }
+}
+
+// ---- http through curl ----
+
+enum Body<'a> {
+    Get,
+    Json(Value),
+    Form(&'a [(&'a str, &'a str)]),
+}
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The curl config of a request; it goes to curl's stdin.
+fn curl_config(url: &str, auth: Option<&Account>, body: &Body) -> String {
+    let mut lines = vec![
+        "silent".to_owned(),
+        "show-error".to_owned(),
+        "connect-timeout = 5".to_owned(),
+        "max-time = 30".to_owned(),
+        format!("url = {}", quote(url)),
+        "header = \"Accept: application/json\"".to_owned(),
+        "header = \"User-Agent: bunshn\"".to_owned(),
+        "write-out = \"\\n%{http_code}\"".to_owned(),
+    ];
+    match auth {
+        Some(Account {
+            basic: Some(user),
+            token,
+            ..
+        }) => lines.push(format!("user = {}", quote(&format!("{user}:{token}")))),
+        Some(a) => lines.push(format!(
+            "header = {}",
+            quote(&format!("Authorization: Bearer {}", a.token))
+        )),
+        None => {}
+    }
+    match body {
+        Body::Get => {}
+        Body::Json(v) => {
+            lines.push("request = \"POST\"".to_owned());
+            lines.push("header = \"Content-Type: application/json\"".to_owned());
+            lines.push(format!("data = {}", quote(&v.to_string())));
+        }
+        Body::Form(pairs) => {
+            for (k, v) in *pairs {
+                lines.push(format!("data-urlencode = {}", quote(&format!("{k}={v}"))));
+            }
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Send a request: the HTTP status and the JSON body (`Null` when it is not JSON). `None` when
+/// curl is missing or the host cannot be reached.
+fn http(cwd: &Path, url: &str, auth: Option<&Account>, body: Body) -> Option<(u16, Value)> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-K", "-"]).current_dir(cwd);
+    let out = run_with(
+        cmd,
+        Some(curl_config(url, auth, &body).as_bytes()),
+        Duration::from_secs(45),
+    )
+    .ok()
+    .filter(|o| o.ok)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, code) = text.trim_end().rsplit_once('\n')?;
+    Some((
+        code.trim().parse().ok()?,
+        serde_json::from_str(body).unwrap_or_default(),
+    ))
+}
+
+/// What a host said went wrong, as one line.
+fn message(code: u16, v: &Value) -> String {
+    let text = [
+        &v["message"],
+        &v["error_description"],
+        &v["error"]["message"],
+        &v["errors"][0]["message"],
+        &v["error"],
+    ]
+    .into_iter()
+    .find_map(|m| match m {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(
+            a.iter()
+                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_owned))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+        _ => None,
+    })
+    .unwrap_or_else(|| "request failed".to_owned());
+    format!("the host answered {code}: {text}")
+}
+
+// ---- accounts ----
+
+/// Who a token belongs to; an error when the host refuses it.
+fn whoami(data: &Path, host: &str, acct: &Account) -> Result<Option<String>> {
+    let base = api(acct.kind, host);
+    let (path, field) = match acct.kind {
+        ForgeKind::GitHub => ("/user", "login"),
+        ForgeKind::GitLab => ("/user", "username"),
+        ForgeKind::Bitbucket => ("/user", "username"),
+        // Data Center has no "who am I"; any authorised read proves the token.
+        ForgeKind::BitbucketServer => ("/projects?limit=1", ""),
+    };
+    let (code, v) = http(data, &format!("{base}{path}"), Some(acct), Body::Get)
+        .ok_or_else(|| anyhow!("could not reach {host}"))?;
+    match code {
+        200 => Ok(v[field]
+            .as_str()
+            .or(v["display_name"].as_str())
+            .map(str::to_owned)
+            .or_else(|| acct.basic.clone())),
+        401 | 403 => bail!("{host} refused the token"),
+        _ => bail!("{}", message(code, &v)),
+    }
+}
+
+/// Check a pasted token with the host, then store it.
+pub fn set_token(
+    data: &Path,
+    host: &str,
+    user: Option<String>,
+    token: &str,
+    clients: &[Client],
+) -> Result<()> {
+    let host = clean_host(host)?;
+    let Some(kind) = kind_of(data, &host, clients) else {
+        bail!("Bunshn does not recognise {host}: it works with GitHub, GitLab and Bitbucket");
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("the token is empty");
+    }
+    let user = user.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty());
+    let mut acct = Account {
+        kind,
+        token: token.to_owned(),
+        // Only Bitbucket Cloud's API tokens are sent with a name.
+        basic: user.clone().filter(|_| kind == ForgeKind::Bitbucket),
+        user: None,
+        refresh: None,
+        expires_at: None,
+    };
+    acct.user = whoami(data, &host, &acct)?.or(user);
+    let mut all = load(data);
+    all.insert(host, acct);
+    save(data, &all)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The account for `host`, with an expired token renewed first.
+pub fn account(data: &Path, host: &str, clients: &[Client]) -> Option<Account> {
+    let mut all = load(data);
+    let acct = all.get(host)?.clone();
+    let stale = acct.expires_at.is_some_and(|t| t - 60 < now());
+    let (true, Some(refresh), Some(client)) = (
+        stale,
+        acct.refresh.as_deref(),
+        clients.iter().find(|c| c.host == host),
+    ) else {
+        return Some(acct);
+    };
+    let form = [
+        ("client_id", client.id.as_str()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh),
+    ];
+    let (code, v) = http(data, &token_url(client), None, Body::Form(&form))?;
+    if code != 200 {
+        return Some(acct);
+    }
+    let fresh = with_token(acct, &v)?;
+    all.insert(host.to_owned(), fresh.clone());
+    if let Err(e) = save(data, &all) {
+        eprintln!("forge: could not store the renewed token: {e:#}");
+    }
+    Some(fresh)
+}
+
+/// `acct` with the tokens of a token-endpoint answer.
+fn with_token(mut acct: Account, v: &Value) -> Option<Account> {
+    acct.token = v["access_token"].as_str()?.to_owned();
+    acct.refresh = v["refresh_token"].as_str().map(str::to_owned);
+    acct.expires_at = v["expires_in"].as_i64().map(|s| now() + s);
+    Some(acct)
+}
+
+// ---- sign-in with a code (RFC 8628) ----
+
+fn device_url(c: &Client) -> String {
+    match c.kind {
+        ForgeKind::GitLab => format!("{}/oauth/authorize_device", origin(&c.host)),
+        _ => format!("{}/login/device/code", origin(&c.host)),
+    }
+}
+
+fn token_url(c: &Client) -> String {
+    match c.kind {
+        ForgeKind::GitLab => format!("{}/oauth/token", origin(&c.host)),
+        _ => format!("{}/login/oauth/access_token", origin(&c.host)),
+    }
+}
+
+/// Ask the host for a code: what to show the user, and the secret half to poll with.
+pub fn device_start(data: &Path, c: &Client) -> Result<(DeviceCode, String)> {
+    // The least each host offers that can open a pull request.
+    let scope = match c.kind {
+        ForgeKind::GitLab => "api",
+        _ => "repo",
+    };
+    let form = [("client_id", c.id.as_str()), ("scope", scope)];
+    let (code, v) = http(data, &device_url(c), None, Body::Form(&form))
+        .ok_or_else(|| anyhow!("could not reach {}", c.host))?;
+    let field = |k: &str| v[k].as_str().map(str::to_owned);
+    let (Some(device), Some(user_code), Some(uri)) = (
+        field("device_code"),
+        field("user_code"),
+        field("verification_uri"),
+    ) else {
+        bail!("{}", message(code, &v));
+    };
+    Ok((
+        DeviceCode {
+            user_code,
+            verification_uri: uri,
+            interval: v["interval"].as_u64().unwrap_or(5) as u32,
+            expires_in: v["expires_in"].as_u64().unwrap_or(900) as u32,
+        },
+        device,
+    ))
+}
+
+pub enum Poll {
+    Waiting,
+    Done,
+    Failed(String),
+}
+
+/// Ask once whether the user has entered the code; on success the account is stored.
+pub fn device_poll(data: &Path, c: &Client, device_code: &str) -> Poll {
+    let form = [
+        ("client_id", c.id.as_str()),
+        ("device_code", device_code),
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ];
+    let Some((code, v)) = http(data, &token_url(c), None, Body::Form(&form)) else {
+        // The network dropped for a moment: the next poll tries again.
+        return Poll::Waiting;
+    };
+    let blank = Account {
+        kind: c.kind,
+        token: String::new(),
+        user: None,
+        basic: None,
+        refresh: None,
+        expires_at: None,
+    };
+    let Some(mut acct) = with_token(blank, &v) else {
+        return match v["error"].as_str() {
+            Some("authorization_pending" | "slow_down") => Poll::Waiting,
+            Some("expired_token") => Poll::Failed("the code expired; sign in again".to_owned()),
+            Some("access_denied") => Poll::Failed("sign-in was cancelled".to_owned()),
+            _ => Poll::Failed(message(code, &v)),
+        };
+    };
+    acct.user = whoami(data, &c.host, &acct).ok().flatten();
+    let mut all = load(data);
+    all.insert(c.host.clone(), acct);
+    match save(data, &all) {
+        Ok(()) => Poll::Done,
+        Err(e) => Poll::Failed(format!("could not store the token: {e:#}")),
+    }
+}
+
+// ---- pull requests on hosts other than GitHub ----
+
+fn pr_path(kind: ForgeKind, remote: &Remote) -> Option<String> {
+    Some(match kind {
+        ForgeKind::GitLab => format!("/projects/{}/merge_requests", git::pct_encode(&remote.path)),
+        ForgeKind::Bitbucket => format!("/repositories/{}/pullrequests", remote.path),
+        ForgeKind::BitbucketServer => {
+            // HTTPS clone URLs carry a leading `scm/`.
+            let path = remote.path.strip_prefix("scm/").unwrap_or(&remote.path);
+            let (project, repo) = path.split_once('/')?;
+            format!("/projects/{project}/repos/{repo}/pull-requests")
+        }
+        ForgeKind::GitHub => return None,
+    })
+}
+
+/// Open a pull request (GitLab: merge request). GitHub goes through `git.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_pr(
+    data: &Path,
+    remote: &Remote,
+    acct: &Account,
+    title: &str,
+    body: &str,
+    head: &str,
+    base: &str,
+    draft: bool,
+) -> git::ApiOutcome {
+    use git::ApiOutcome::{Created, Failed, Unauthorized};
+    let Some(path) = pr_path(acct.kind, remote) else {
+        return Failed("cannot read the repository from the remote's address".to_owned());
+    };
+    let payload = match acct.kind {
+        ForgeKind::GitLab => json!({
+            "title": if draft { format!("Draft: {title}") } else { title.to_owned() },
+            "description": body,
+            "source_branch": head,
+            "target_branch": base,
+        }),
+        ForgeKind::Bitbucket => json!({
+            "title": title,
+            "description": body,
+            "source": {"branch": {"name": head}},
+            "destination": {"branch": {"name": base}},
+            "draft": draft,
+        }),
+        // Drafts need Data Center 8.18; older versions refuse the field, so it is left out.
+        _ => json!({
+            "title": title,
+            "description": body,
+            "fromRef": {"id": format!("refs/heads/{head}")},
+            "toRef": {"id": format!("refs/heads/{base}")},
+        }),
+    };
+    let url = format!("{}{path}", api(acct.kind, &remote.host));
+    let Some((code, v)) = http(data, &url, Some(acct), Body::Json(payload)) else {
+        return Failed(format!("could not reach {}", remote.host));
+    };
+    match code {
+        200 | 201 => {
+            let (link, number) = match acct.kind {
+                ForgeKind::GitLab => (&v["web_url"], &v["iid"]),
+                ForgeKind::Bitbucket => (&v["links"]["html"]["href"], &v["id"]),
+                _ => (&v["links"]["self"][0]["href"], &v["id"]),
+            };
+            match link.as_str() {
+                Some(url) => Created {
+                    url: url.to_owned(),
+                    number: number.as_u64(),
+                },
+                None => Failed("the host's answer had no link to the pull request".to_owned()),
+            }
+        }
+        401 | 403 => Unauthorized,
+        _ => Failed(message(code, &v)),
+    }
+}
+
+/// Pull request `number`'s state; `None` on any failure.
+pub fn pr_state(data: &Path, remote: &Remote, acct: &Account, number: u64) -> Option<PrState> {
+    let path = pr_path(acct.kind, remote)?;
+    let url = format!("{}{path}/{number}", api(acct.kind, &remote.host));
+    let (200, v) = http(data, &url, Some(acct), Body::Get)? else {
+        return None;
+    };
+    match v["state"].as_str()?.to_ascii_lowercase().as_str() {
+        "opened" | "open" | "locked" => Some(PrState::Open),
+        "merged" => Some(PrState::Merged),
+        "closed" | "declined" | "superseded" => Some(PrState::Closed),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(host: &str, path: &str) -> Option<Remote> {
+        Some(Remote {
+            host: host.into(),
+            path: path.into(),
+        })
+    }
+
+    #[test]
+    fn remotes_give_host_and_path() {
+        for (url, want) in [
+            (
+                "https://github.com/acme/widgets.git",
+                remote("github.com", "acme/widgets"),
+            ),
+            (
+                "git@github.com:acme/widgets.git",
+                remote("github.com", "acme/widgets"),
+            ),
+            (
+                "https://user@GitLab.com/a/b/c/",
+                remote("gitlab.com", "a/b/c"),
+            ),
+            (
+                "ssh://git@git.corp:7999/PROJ/repo.git",
+                remote("git.corp", "PROJ/repo"),
+            ),
+            (
+                "https://git.corp:8443/scm/PROJ/repo.git",
+                remote("git.corp:8443", "scm/PROJ/repo"),
+            ),
+            (
+                "http://127.0.0.1:9/o/r",
+                remote("http://127.0.0.1:9", "o/r"),
+            ),
+            ("/srv/git/repo.git", None),
+            ("https://github.com/only", None),
+        ] {
+            assert_eq!(parse_remote(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_cleaned_and_plain_http_stays_local() {
+        assert_eq!(clean_host(" https://Git.Corp/ ").unwrap(), "git.corp");
+        assert_eq!(clean_host("git.corp:8443").unwrap(), "git.corp:8443");
+        assert_eq!(
+            clean_host("http://127.0.0.1:9").unwrap(),
+            "http://127.0.0.1:9"
+        );
+        for bad in [
+            "",
+            "http://git.corp",
+            "ftp://x",
+            "a b",
+            "git.corp/path",
+            "x\"y",
+        ] {
+            assert!(clean_host(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_token_goes_in_a_header_or_as_basic_auth_never_in_the_url() {
+        let mut acct = Account {
+            kind: ForgeKind::Bitbucket,
+            token: "s3cret\"x".into(),
+            user: None,
+            basic: None,
+            refresh: None,
+            expires_at: None,
+        };
+        let cfg = curl_config("https://h/x", Some(&acct), &Body::Get);
+        assert!(
+            cfg.contains("header = \"Authorization: Bearer s3cret\\\"x\""),
+            "{cfg}"
+        );
+        assert!(cfg.contains("url = \"https://h/x\""));
+        acct.basic = Some("me@example.com".into());
+        let cfg = curl_config("https://h/x", Some(&acct), &Body::Get);
+        assert!(
+            cfg.contains("user = \"me@example.com:s3cret\\\"x\""),
+            "{cfg}"
+        );
+        assert!(!cfg.contains("Bearer"));
+    }
+
+    #[test]
+    fn each_host_has_its_own_pull_request_path() {
+        let r = |p: &str| remote("h", p).unwrap();
+        assert_eq!(
+            pr_path(ForgeKind::GitLab, &r("grp/sub/repo")).unwrap(),
+            "/projects/grp%2Fsub%2Frepo/merge_requests"
+        );
+        assert_eq!(
+            pr_path(ForgeKind::Bitbucket, &r("ws/repo")).unwrap(),
+            "/repositories/ws/repo/pullrequests"
+        );
+        assert_eq!(
+            pr_path(ForgeKind::BitbucketServer, &r("scm/PROJ/repo")).unwrap(),
+            "/projects/PROJ/repos/repo/pull-requests"
+        );
+        assert_eq!(
+            api(ForgeKind::GitHub, "ghe.corp"),
+            "https://ghe.corp/api/v3"
+        );
+        assert_eq!(
+            api(ForgeKind::Bitbucket, "bitbucket.org"),
+            "https://api.bitbucket.org/2.0"
+        );
+    }
+}

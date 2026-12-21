@@ -171,6 +171,13 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
+| `GetGitSettings` | `GitSettings` | Server-wide: `worktree_dir`, `branch_prefix`, plus the git `author` the server found |
+| `SetGitSettings{worktree_dir?, branch_prefix?}` | `GitSettings` | `None` leaves a value; an empty `worktree_dir` goes back to `<data>/worktrees`. The folder must be a full path the server can create; the prefix must be 1 to 40 characters git accepts. Applies to new worktrees only. No event |
+| `ListForges` | `Forges` | The hosts of the projects' `origin` remotes, plus every host with an account, and who is signed in to each. `Forge.kind` is `None` when the server could not tell what a self-hosted host runs (it asks the host once and remembers) |
+| `ForgeSignIn{host}` | `DeviceCode` | Starts a code sign-in (hosts with `Forge.code_sign_in`); the user enters `user_code` at `verification_uri` |
+| `ForgeSignInPoll{host}` | `Ok` / `Forges` | `Ok` while the user has not entered the code, `Forges` once signed in, an error when the code expired or was refused. Send no more often than `DeviceCode.interval` seconds |
+| `ForgeSetToken{host, user?, token}` | `Forges` | Signs in with an access token; the server works out what the host runs and checks the token with it first. `token` is a `Secret` (`Debug` hides it). `user`: the account email for Bitbucket Cloud API tokens. Plain `http://` hosts only on the server's own machine |
+| `ForgeSignOut{host}` | `Forges` | Forgets the token |
 | `SetAutoArchive{days}` | `Ok` | none (a server setting; later archivals send `ThreadUpdated`) |
 | `DeleteThread{thread_id}` | `Ok` | `ThreadDeleted` per thread, deepest first, then `AutomationDeleted` per automation aimed at them. Refused for default threads, the orchestrator, or while any thread in the subtree is not Idle |
 | `GetMessages{thread_id}` | `Messages` | none |

@@ -234,9 +234,7 @@ impl BunshnApp {
         } else {
             match &self.code.map {
                 None => note("Indexing…".into()),
-                Some(files) if files.is_empty() => {
-                    note("No source files tree-sitter can read here.".into())
-                }
+                Some(files) if files.is_empty() => note("No symbols".into()),
                 Some(files) => self.render_map(&pal, files, cx),
             }
         };

@@ -34,7 +34,7 @@ pub fn load_or_create(dir: &Path) -> Result<Identity> {
 
 /// Write an owner-only file: created 0600 on Unix, so it is never readable by others, even
 /// briefly.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);

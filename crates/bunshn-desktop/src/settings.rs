@@ -399,6 +399,8 @@ pub struct Settings {
     pub tab_labels: TabLabels,
     /// Activity tab: leave sub-threads out of a thread's totals.
     pub activity_alone: bool,
+    /// Removing a worktree also deletes its branch, unless unticked in the dialog.
+    pub delete_branch: bool,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -456,6 +458,7 @@ impl Default for Settings {
             cards_flipped: Vec::new(),
             tab_labels: TabLabels::default(),
             activity_alone: false,
+            delete_branch: false,
             version: SETTINGS_VERSION,
             look_reset: false,
         }

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
-    FileStatus, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, Provider,
-    Request, Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadStatus,
+    FileStatus, ForgeKind, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
+    Provider, Request, Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadStatus,
 };
 use bunshn_server::{Config, Server};
 
@@ -24,7 +24,7 @@ fn config(data_dir: &Path) -> Config {
         opencode_acp: false,
         codex_bin: None,
         grok_bin: None,
-        gh_bin: None,
+        forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
@@ -3090,7 +3090,6 @@ fn repo_with_origin(dir: &Path) -> PathBuf {
 /// A fake-claude server whose pull requests can only end in the compare URL.
 async fn start_offline(data: &Path) -> Server {
     Server::start(Config {
-        gh_bin: Some(data.join("no-such-gh")),
         github_api: Some(String::new()),
         ..fake_config(data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
     })
@@ -3492,6 +3491,67 @@ async fn worktrees_of_one_project_do_not_interfere() {
     );
     assert!(!wc.exists());
     assert_eq!(git_in(&dir, &["branch", "--list", "bunshn/scratch"]), "");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_settings_move_and_name_new_worktrees() {
+    let (data, dir, wts) = (temp_dir("data"), temp_dir("project"), temp_dir("wts"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let set = |dir: Option<&str>, prefix: Option<&str>| Request::SetGitSettings {
+        worktree_dir: dir.map(Into::into),
+        branch_prefix: prefix.map(Into::into),
+    };
+
+    let Response::GitSettings(s) = rig.call(Request::GetGitSettings).await else {
+        panic!("expected git settings")
+    };
+    assert_eq!(s.branch_prefix, "bunshn/");
+    assert_eq!(PathBuf::from(&s.worktree_dir), data.join("worktrees"));
+
+    // Refused values change nothing.
+    for bad in [
+        set(None, Some("")),
+        set(None, Some("a b/")),
+        set(None, Some("-x/")),
+    ] {
+        assert!(rig.try_call(bad).await.is_err());
+    }
+    assert!(
+        rig.try_call(set(Some("relative"), Some("ok/")))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.call(Request::GetGitSettings).await,
+        Response::GitSettings(s.clone())
+    );
+
+    let Response::GitSettings(now) = rig
+        .call(set(Some(&wts.to_string_lossy()), Some("wip/")))
+        .await
+    else {
+        panic!("expected git settings")
+    };
+    assert_eq!(now.branch_prefix, "wip/");
+    let t = rig.new_thread("Scratch").await;
+    let (path, branch) = rig.worktree(&t, None).await;
+    assert_eq!(branch, "wip/scratch");
+    assert!(path.starts_with(&wts) && path.is_dir());
+
+    // An empty folder goes back to the default; the prefix stays.
+    let Response::GitSettings(back) = rig.call(set(Some(""), None)).await else {
+        panic!("expected git settings")
+    };
+    assert_eq!(back.worktree_dir, s.worktree_dir);
+    assert_eq!(back.branch_prefix, "wip/");
+
+    // Deleting the thread removes its worktree and the branch Bunshn made.
+    rig.call(Request::DeleteThread { thread_id: t }).await;
+    assert!(!path.exists());
+    assert_eq!(git_in(&dir, &["branch", "--list", "wip/scratch"]), "");
     server.shutdown().await;
 }
 
@@ -5336,57 +5396,188 @@ async fn opencode_http_agents_subagents_and_interrupt() {
     server.shutdown().await;
 }
 
-#[tokio::test]
-async fn pull_request_state_is_polled() {
+/// A stand-in for a self-hosted GitHub: code sign-in, the REST API under `/api/v3`, and one
+/// pull request (number 7) that is merged by the time anyone asks. Returns its address and
+/// every request it saw, as `METHOD path`.
+fn fake_github() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, base) = (seen.clone(), host.clone());
+    std::thread::spawn(move || {
+        let mut token_asks = 0;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut len, mut authed) = (String::new(), 0usize, false);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                authed |= lower.trim() == "authorization: bearer tok-1";
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let mut parts = first.split_whitespace();
+            let what = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+            log.lock().unwrap().push(what.clone());
+            let (code, json) = match what.as_str() {
+                "POST /login/device/code" => (
+                    200,
+                    format!(
+                        r#"{{"device_code":"dev","user_code":"WDJB-MJHT","verification_uri":"{base}/device","interval":1,"expires_in":900}}"#
+                    ),
+                ),
+                "POST /login/oauth/access_token" => {
+                    token_asks += 1;
+                    assert!(String::from_utf8_lossy(&body).contains("device_code=dev"));
+                    if token_asks == 1 {
+                        (200, r#"{"error":"authorization_pending"}"#.to_owned())
+                    } else {
+                        (200, r#"{"access_token":"tok-1"}"#.to_owned())
+                    }
+                }
+                "GET /api/v3/meta" => (200, r#"{"installed_version":"3.14"}"#.to_owned()),
+                w if !w.contains(" /api/v3/") => (404, r#"{"message":"Not Found"}"#.to_owned()),
+                _ if !authed => (401, r#"{"message":"Bad credentials"}"#.to_owned()),
+                "GET /api/v3/user" => (200, r#"{"login":"octo"}"#.to_owned()),
+                "POST /api/v3/repos/o/r/pulls" => (
+                    201,
+                    format!(r#"{{"html_url":"{base}/o/r/pull/7","number":7}}"#),
+                ),
+                "GET /api/v3/repos/o/r/pulls/7" => (
+                    200,
+                    r#"{"state":"closed","merged_at":"2026-01-01T00:00:00Z"}"#.to_owned(),
+                ),
+                _ => (404, r#"{"message":"Not Found"}"#.to_owned()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+        }
+    });
+    (host, seen)
+}
+
+/// Sign in with a code, open a pull request with the stored token, see it merge, sign out, and
+/// sign in again with a pasted token.
+#[tokio::test(flavor = "multi_thread")]
+async fn forge_sign_in_opens_and_follows_a_pull_request() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (host, seen) = fake_github();
     repo_with_origin(&dir);
     git_in(&dir, &["checkout", "-qb", "feature"]);
     std::fs::write(dir.join("f.txt"), "f\n").unwrap();
     git_in(&dir, &["add", "."]);
     git_in(&dir, &["commit", "-qm", "feature"]);
     git_in(&dir, &["push", "-q", "-u", "origin", "feature"]);
-    // Only the remote URL is GitHub's: nothing in this test talks to it.
+    // Only the remote's address points at the fake host.
     git_in(
         &dir,
-        &["remote", "set-url", "origin", "https://github.com/o/r.git"],
+        &["remote", "set-url", "origin", &format!("{host}/o/r.git")],
     );
     let server = Server::start(Config {
-        gh_bin: Some(env!("CARGO_BIN_EXE_fake-gh").into()),
-        github_api: Some(String::new()),
+        forge_clients: vec![(host.clone(), ForgeKind::GitHub, "cid".into())],
         ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
     })
     .await
     .unwrap();
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let thread = rig.thread.clone();
-    let Response::PullRequest { number, .. } = rig
-        .call(Request::CreatePullRequest {
-            thread_id: thread.clone(),
-            title: "Feature".into(),
-            body: String::new(),
-            base: Some("main".into()),
-            draft: false,
-        })
-        .await
+    let user = |r: Response| {
+        let Response::Forges(all) = r else {
+            panic!("expected forges, got {r:?}")
+        };
+        let f = all.into_iter().find(|f| f.host == host).expect("the host");
+        assert_eq!(f.kind, Some(ForgeKind::GitHub));
+        f.user
+    };
+    let pr = |title: &str| Request::CreatePullRequest {
+        thread_id: thread.clone(),
+        title: title.into(),
+        body: String::new(),
+        base: Some("main".into()),
+        draft: false,
+    };
+
+    // Signed out: no pull request, and the error says what to do.
+    assert_eq!(user(rig.call(Request::ListForges).await), None);
+    let err = rig.try_call(pr("Feature")).await.unwrap_err();
+    assert!(err.message.contains("sign in to"), "{err:?}");
+
+    let Response::DeviceCode(code) = rig.call(Request::ForgeSignIn { host: host.clone() }).await
     else {
+        panic!("expected a code")
+    };
+    assert_eq!((code.user_code.as_str(), code.interval), ("WDJB-MJHT", 1));
+    let poll = Request::ForgeSignInPoll { host: host.clone() };
+    assert_eq!(rig.call(poll.clone()).await, Response::Ok);
+    assert_eq!(user(rig.call(poll.clone()).await).as_deref(), Some("octo"));
+    assert!(rig.try_call(poll).await.is_err(), "the code is used up");
+
+    let Response::PullRequest { number, url } = rig.call(pr("Feature")).await else {
         panic!("expected pull request")
     };
-    assert_eq!(number, Some(7));
-    assert_eq!(
-        rig.snapshot_thread(&thread).await.pr.map(|p| p.state),
-        Some(PrState::Open)
-    );
-
-    // Asking for the status re-reads the pull request: fake-gh says it was merged.
+    assert_eq!((number, url), (Some(7), format!("{host}/o/r/pull/7")));
+    // Asking for the status re-reads the pull request: the host says it was merged.
     rig.git_status(&thread).await;
     rig.wait_event(|e| {
         matches!(e, Event::ThreadUpdated(t)
             if t.pr.as_ref().is_some_and(|p| p.state == PrState::Merged))
     })
     .await;
+
+    // The token is on disk only in the accounts file, and gone after signing out.
+    let file = data.join("forges.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("tok-1"));
+    let out = rig.call(Request::ForgeSignOut { host: host.clone() }).await;
+    assert_eq!(user(out), None);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("tok-1"));
+
+    // A pasted token is checked with the host before it is kept.
+    let paste = |token: &str| Request::ForgeSetToken {
+        host: host.clone(),
+        user: None,
+        token: bunshn_protocol::Secret(token.into()),
+    };
+    let err = rig.try_call(paste("wrong")).await.unwrap_err();
+    assert!(err.message.contains("refused the token"), "{err:?}");
+    assert_eq!(user(rig.call(Request::ListForges).await), None);
     assert_eq!(
-        rig.snapshot_thread(&thread).await.pr.map(|p| p.state),
-        Some(PrState::Merged)
+        user(rig.call(paste("tok-1")).await).as_deref(),
+        Some("octo")
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .contains(&"POST /api/v3/repos/o/r/pulls".to_owned())
+    );
+    server.shutdown().await;
+
+    // A server that was told nothing about the host finds out what it runs by asking it, and
+    // lists it because a project's remote points there.
+    let data = temp_dir("data");
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    assert_eq!(user(rig.call(Request::ListForges).await), None);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .contains(&"GET /api/v3/meta".to_owned())
+    );
+    assert_eq!(
+        user(rig.call(paste("tok-1")).await).as_deref(),
+        Some("octo")
     );
     server.shutdown().await;
 }

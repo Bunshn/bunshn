@@ -778,26 +778,31 @@ impl BunshnApp {
         });
         let count = |st: ThreadStatus| self.threads.iter().filter(|t| t.status == st).count();
         let waiting = count(ThreadStatus::NeedsYou);
+        // A tile shows only when it has something to say.
+        let working = count(ThreadStatus::Working);
         div()
             .flex()
             .gap(px(8.))
-            .child(tile(
-                pal,
-                "agents working",
-                count(ThreadStatus::Working).to_string(),
-                None,
-            ))
-            .child(tile(
-                pal,
-                "waiting on you",
-                waiting.to_string(),
-                (waiting > 0).then_some(pal.error_fg),
-            ))
-            .child(tile(pal, "blocked on you", span_text(total.wait), None))
+            .when(working > 0, |d| {
+                d.child(tile(pal, "working", working.to_string(), None))
+            })
+            .when(waiting > 0, |d| {
+                d.child(tile(
+                    pal,
+                    "need you",
+                    waiting.to_string(),
+                    Some(pal.error_fg),
+                ))
+            })
+            .when(total.wait > 0, |d| {
+                d.child(tile(pal, "blocked on you", span_text(total.wait), None))
+            })
             .child(tile(pal, "spent", money(total.cost), None))
             .child(tile(pal, "tokens", crate::tokens(total.tokens), None))
             .child(tile(pal, "turns", total.turns.to_string(), None))
-            .child(tile(pal, "files changed", total.files.to_string(), None))
+            .when(total.files > 0, |d| {
+                d.child(tile(pal, "files", total.files.to_string(), None))
+            })
     }
 
     /// The whole period's workload in small, with the zoomed window marked; drag across it
@@ -897,18 +902,10 @@ impl BunshnApp {
         div()
             .flex()
             .items_center()
-            .child(
-                div()
-                    .w(px(LABELS - 16.))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child("Agents working ↑ waiting on you ↓")
-                    .child(div().opacity(0.7).child("Drag to zoom")),
-            )
-            .child(chart)
+            .child(div().w(px(LABELS - 16.)).flex_none())
+            .child(chart.tooltip(crate::panel::tip(
+                "Agents working above the line, waiting on you below. Drag to zoom.".into(),
+            )))
     }
 
     fn timeline_lens(
@@ -1647,13 +1644,6 @@ impl BunshnApp {
             .px_4()
             .border_t_1()
             .border_color(pal.border)
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child("NOTES"),
-            )
             .when(notes.is_empty(), |d| {
                 d.child(
                     div()
@@ -1712,7 +1702,7 @@ impl BunshnApp {
                 .p_4()
                 .text_color(pal.muted_fg)
                 .text_size(px(crate::theme::text::MD))
-                .child("Pick a thread to see what it did.")
+                .child("No thread selected")
                 .into_any_element();
         };
         let act = model.lane(&t.id).and_then(|l| l.act.as_ref());
@@ -1726,10 +1716,26 @@ impl BunshnApp {
             crumbs.push(p.title.clone());
             cur = p.parent_id.as_ref();
         }
-        if let Some(p) = self.projects.iter().find(|p| p.id == t.project_id) {
+        // A project's default thread carries the project's name: do not say it twice.
+        if let Some(p) = self.projects.iter().find(|p| p.id == t.project_id)
+            && p.name != t.title
+        {
             crumbs.push(p.name.clone());
         }
         crumbs.reverse();
+        crumbs.dedup();
+        // A deep trail keeps its ends: the project and the nearest parent.
+        if crumbs.len() > 2 {
+            crumbs.splice(1..crumbs.len() - 1, ["…".to_string()]);
+        }
+        let name = || {
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t.title.clone())
+        };
         let c = tone(pal, t.provider);
         let tag = |text: String, col: Option<Hsla>| {
             div()
@@ -1742,25 +1748,24 @@ impl BunshnApp {
                 .child(text)
         };
         let status = match (t.status, t.settled_at) {
-            (ThreadStatus::Working, _) => ("Working", Some(pal.primary)),
-            (ThreadStatus::NeedsYou, _) => ("Needs you", Some(pal.error_fg)),
-            (_, Some(_)) => ("Settled", Some(pal.success)),
-            _ => ("Idle", None),
+            (ThreadStatus::Working, _) => Some(("Working", pal.primary)),
+            (ThreadStatus::NeedsYou, _) => Some(("Needs you", pal.error_fg)),
+            (_, Some(_)) => Some(("Settled", pal.success)),
+            // Idle is the normal state: no tag.
+            _ => None,
         };
-        let mut tags = vec![
-            tag(
-                format!(
-                    "{}{}",
-                    crate::providers::label(t.provider),
-                    t.model
-                        .as_ref()
-                        .map(|m| format!(" · {m}"))
-                        .unwrap_or_default()
-                ),
-                None,
+        let mut tags = vec![tag(
+            format!(
+                "{}{}",
+                crate::providers::label(t.provider),
+                t.model
+                    .as_ref()
+                    .map(|m| format!(" · {m}"))
+                    .unwrap_or_default()
             ),
-            tag(status.0.into(), status.1),
-        ];
+            None,
+        )];
+        tags.extend(status.map(|(text, colour)| tag(text.into(), Some(colour))));
         if let Workspace::Worktree { branch, .. } = &t.workspace {
             tags.push(tag(format!("worktree {branch}"), None));
         }
@@ -1816,15 +1821,24 @@ impl BunshnApp {
             .grid_cols(3)
             .gap(px(6.))
             .child(stat(s.turns.to_string(), "turns", None))
-            .child(stat(span_text(wall), "wall time", None))
-            .child(stat(
-                span_text(s.wait),
-                "waiting on you",
-                (s.wait > 0).then_some(pal.error_fg),
-            ))
+            .when(wall >= 1000, |d| {
+                d.child(stat(span_text(wall), "wall time", None))
+            })
+            .when(s.wait > 0, |d| {
+                d.child(stat(
+                    span_text(s.wait),
+                    "waiting on you",
+                    Some(pal.error_fg),
+                ))
+            })
             .child(stat(crate::tokens(s.tokens), "tokens", None))
-            .child(stat(money(s.cost), "cost", None))
-            .child(stat(s.files.to_string(), "files changed", None));
+            .when(s.cost >= 0.005, |d| {
+                d.child(stat(money(s.cost), "cost", None))
+            })
+            .when(s.files > 0, |d| {
+                d.child(stat(s.files.to_string(), "files", None))
+            });
+
         let context = act
             .and_then(|a| a.turns.iter().rev().find_map(|t| t.usage.as_ref()))
             .and_then(|u| Some((u.context_used?, u.context_window?)))
@@ -1940,32 +1954,37 @@ impl BunshnApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::text::XS))
-                            .text_color(pal.muted_fg)
-                            .truncate()
-                            .child(crumbs.join(" › ")),
-                    )
+                    // Where the thread sits (project, parent threads), then its name.
+                    // A long trail pushes the name onto the next line.
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.))
-                            .child(
-                                icon(crate::providers::glyph(t.provider))
-                                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                    .text_color(c),
-                            )
+                            .gap_x(px(8.))
+                            .text_size(px(crate::theme::text::XL))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(crate::theme::text::XL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t.title.clone()),
-                            ),
+                                    .max_w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        icon(crate::providers::glyph(t.provider))
+                                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                                            .text_color(c),
+                                    )
+                                    .child(if crumbs.is_empty() {
+                                        name()
+                                    } else {
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(pal.muted_fg)
+                                            .child(format!("{} ›", crumbs.join(" › ")))
+                                    }),
+                            )
+                            .when(!crumbs.is_empty(), |d| d.child(name())),
                     )
                     .child(div().flex().flex_wrap().gap(px(5.)).children(tags)),
             )

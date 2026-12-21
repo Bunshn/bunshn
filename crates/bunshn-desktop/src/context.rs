@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::composer::mode_label;
-use crate::panel::{section, tip};
+use crate::panel::tip;
 use crate::shell::ellipsize_middle;
 use crate::sidebar::{icon, rel_time, spinner};
 use crate::theme::palette;
@@ -96,13 +96,15 @@ impl BunshnApp {
             let mut col = div().flex().flex_col().gap(px(4.)).child(row);
             if let Some(g) = git {
                 let n = g.dirty_files.len();
-                col = col.child(sub(if n == 0 {
-                    "Working tree clean".to_owned()
-                } else {
-                    format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" })
-                }));
+                // A clean tree is the normal state: say nothing.
+                if n > 0 {
+                    col = col.child(sub(format!(
+                        "{n} uncommitted file{}",
+                        if n == 1 { "" } else { "s" }
+                    )));
+                }
             }
-            section(&pal, "Branch", col.into_any_element())
+            col
         });
         let row = |mark: AnyElement, text: String, tail: Option<String>, dim: bool| {
             div()
@@ -220,9 +222,7 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(section(
-                &pal,
-                "Provider",
+            .child(
                 div()
                     .flex()
                     .flex_col()
@@ -238,28 +238,20 @@ impl BunshnApp {
                             None => self.env_of_project(&t.project_id).default_label(t.provider),
                         },
                         mode_label(t.permission_mode)
-                    )))
-                    .into_any_element(),
-            ))
-            .child(section(
-                &pal,
-                "Workspace",
+                    ))),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .child(lead("folder-git-2", path))
                     .child(sub(format!(
-                        "{} · {}",
+                        "{}{}",
                         self.env_of_project(&t.project_id).cfg.describe(),
-                        if worktree {
-                            "git worktree"
-                        } else {
-                            "main checkout"
-                        }
-                    )))
-                    .into_any_element(),
-            ))
+                        if worktree { " · git worktree" } else { "" }
+                    ))),
+            )
             .children(branch_el)
             .child(self.render_agent_tools(t, cx))
             .into_any_element();

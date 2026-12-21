@@ -80,7 +80,9 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] New thread with **New worktree** (pick a base branch) → the first prompt runs in `<data>/worktrees/...` on branch `bunshn/<slug>`.
 - [ ] Header git menu: **Commit…** with Generate, choose files, Commit & push.
-- [ ] **Create pull request…**: with `gh` logged in a PR is opened; without `gh`, the GitHub API with your git credentials; without either, a compare link opens.
+- [ ] **Create pull request…**: signed in to the host (Settings > Git & worktrees) a PR is opened; on github.com without sign-in, the GitHub API with your git credentials, else a compare link opens; on any other host the error says to sign in.
+- [ ] Settings > Git & worktrees lists the hosts of your projects' remotes, each with one **Sign in**. With a sign-in app for the host: the dialog says what Bunshn will do, **Continue in browser** opens the host with the code on the clipboard, and the dialog closes by itself once you approve. Without one, or through **Use an access token instead**: step 1 opens the host's token page filled in; a wrong token is refused with the host's reason; a good one shows your name and **Sign out**.
+- [ ] **Create pull request…** while signed out of the host shows **Sign in** inside the dialog; after signing in, **Create** works.
 - [ ] The thread's sidebar row and header show a green **PR badge** (open).
 - [ ] Merge the PR on GitHub: within 5 minutes (or at once when you select another thread and come back) the badge turns to merged; close another PR unmerged: it turns grey (closed).
 - [ ] **Commit… › Generate** writes the message with the thread's own harness and model.

@@ -754,7 +754,7 @@ impl BunshnApp {
                 .into_any_element()
         };
         let Some(v) = &self.files.view else {
-            return note("Pick a file to view it.".into());
+            return note("No file open".into());
         };
         let body: AnyElement = match (&v.editor, &v.error) {
             (_, Some(e)) => note(e.clone()),

@@ -787,6 +787,13 @@ impl Store {
             | Request::PairToken
             | Request::ListClients
             | Request::ReadImage { .. }
+            | Request::GetGitSettings
+            | Request::SetGitSettings { .. }
+            | Request::ListForges
+            | Request::ForgeSignIn { .. }
+            | Request::ForgeSignInPoll { .. }
+            | Request::ForgeSetToken { .. }
+            | Request::ForgeSignOut { .. }
             | Request::BrowseFolders { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
@@ -2478,6 +2485,40 @@ impl Store {
             )
             .map_err(internal)?;
         Ok(Response::Ok)
+    }
+
+    fn config(&self, key: &str) -> Option<String> {
+        self.db
+            .query_row("SELECT value FROM config WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .ok()
+    }
+
+    /// Store a server setting; `None` goes back to the default.
+    pub fn set_config(&mut self, key: &str, value: Option<&str>) -> Result<(), ProtoError> {
+        match value {
+            Some(v) => self.db.execute(
+                "INSERT INTO config(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key, v],
+            ),
+            None => self.db.execute("DELETE FROM config WHERE key = ?1", [key]),
+        }
+        .map(|_| ())
+        .map_err(internal)
+    }
+
+    /// The folder new worktrees go in, one sub-folder per project.
+    pub fn worktree_root(&self) -> PathBuf {
+        self.config("worktree_dir")
+            .map_or_else(|| self.data_dir.join("worktrees"), PathBuf::from)
+    }
+
+    /// The start of every new worktree branch.
+    pub fn branch_prefix(&self) -> String {
+        self.config("branch_prefix")
+            .unwrap_or_else(|| crate::git::DEFAULT_PREFIX.to_owned())
     }
 
     fn auto_archive_days(&self) -> u32 {

@@ -225,15 +225,6 @@ impl BunshnApp {
                 .gap(px(8.))
                 .child(access)
                 .child(auto)
-                .child(
-                    div()
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(
-                            "What this thread's agent may reach with the Bunshn tools: spawn, \
-                             message, wait on and read threads, and create automations.",
-                        ),
-                )
                 .into_any_element(),
         )
         .into_any_element()
@@ -578,23 +569,15 @@ impl BunshnApp {
             .flex_col()
             .size_full()
             .child(
-                toolbar(&pal)
-                    .child(
-                        Button::new("auto-new")
-                            .small()
-                            .ghost()
-                            .icon(icon("plus"))
-                            .label("New automation")
-                            .disabled(self.auto_form.is_some())
-                            .on_click(cx.listener(|app, _, window, cx| app.open_auto_form(window, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(format!("{} in this project", list.len())),
-                    ),
+                toolbar(&pal).child(
+                    Button::new("auto-new")
+                        .small()
+                        .ghost()
+                        .icon(icon("plus"))
+                        .label("New automation")
+                        .disabled(self.auto_form.is_some())
+                        .on_click(cx.listener(|app, _, window, cx| app.open_auto_form(window, cx))),
+                ),
             )
             .child(
                 div()
@@ -610,10 +593,7 @@ impl BunshnApp {
                                 .p_4()
                                 .text_size(px(crate::theme::text::MD))
                                 .text_color(pal.muted_fg)
-                                .child(
-                                    "No automations. Create one here, or ask an agent: it can \
-                                     schedule prompts and react to its children with the Bunshn tools.",
-                                ),
+                                .child("No automations"),
                         )
                     }),
             )

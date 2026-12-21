@@ -1,10 +1,12 @@
 //! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
-//! implemented; Models, Keybindings, Environments and Git & worktrees are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
+//! implemented, Git & worktrees edits the server's git settings; Models, Keybindings and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
+use bunshn_protocol::{Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
     radio::{Radio, RadioGroup},
     select::{Select, SelectEvent},
     switch::Switch,
@@ -79,22 +81,6 @@ impl Page {
             Page::Advanced => "sliders-horizontal",
         }
     }
-
-    fn blurb(self) -> &'static str {
-        match self {
-            Page::General => "Connection, panels and shortcuts.",
-            Page::Appearance => "Theme, fonts and density for the Bunshn window.",
-            Page::Providers => "Coding-agent harnesses in each environment.",
-            Page::Models => "Which model each harness starts with.",
-            Page::Dictation => {
-                "Speech to text in the composer, and how the transcript is rewritten."
-            }
-            Page::Keybindings => "Keyboard shortcuts in Bunshn.",
-            Page::Environments => "Machines running a Bunshn server.",
-            Page::Git => "How Bunshn uses git for worktrees, commits and pull requests.",
-            Page::Advanced => "Versions, files and resets.",
-        }
-    }
 }
 
 /// A key label in a small outlined box.
@@ -130,6 +116,14 @@ pub struct PrefSelects {
     chat_font: Entity<Choice>,
     dict_mode: Entity<Choice>,
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
+    git_dir: Entity<InputState>,
+    git_prefix: Entity<InputState>,
+    /// The server's git settings, once it has answered.
+    git: Option<bunshn_protocol::GitSettings>,
+    /// The git hosts and who is signed in to each.
+    forges: Vec<bunshn_protocol::Forge>,
+    /// Asked since the Git page was last opened.
+    git_asked: bool,
 }
 
 /// A select's confirmed value, if any.
@@ -348,6 +342,16 @@ impl PrefSelects {
             },
         )
         .detach();
+        let git_dir = cx.new(|cx| InputState::new(window, cx));
+        let git_prefix = cx.new(|cx| InputState::new(window, cx));
+        for input in [&git_dir, &git_prefix] {
+            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.git_settings_save(window, cx);
+                }
+            })
+            .detach();
+        }
         Self {
             inbox,
             group,
@@ -359,6 +363,11 @@ impl PrefSelects {
             chat_font,
             dict_mode,
             dict_custom,
+            git_dir,
+            git_prefix,
+            git: None,
+            forges: Vec::new(),
+            git_asked: false,
         }
     }
 }
@@ -443,6 +452,7 @@ impl BunshnApp {
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
         self.view = crate::View::Settings;
         self.page = page;
+        self.prefs.git_asked = false;
         cx.notify();
     }
 
@@ -506,7 +516,11 @@ impl BunshnApp {
         cx.notify();
     }
 
-    pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let nav_item = |p: Page, cx: &mut Context<Self>| {
             let active = self.page == p;
@@ -527,6 +541,7 @@ impl BunshnApp {
                 .child(p.label())
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
+                    app.prefs.git_asked = false;
                     cx.notify();
                 }))
         };
@@ -587,27 +602,16 @@ impl BunshnApp {
             Page::Dictation => self.page_dictation(&pal, cx),
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
-            Page::Git => self.page_git(&pal),
+            Page::Git => self.page_git(&pal, window, cx),
             Page::Advanced => self.page_advanced(&pal, cx),
         };
-        let head = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .when(self.page.blurb().is_empty(), |d| d.hidden())
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::XL))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.foreground)
-                    .child(self.page.label()),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::MD))
-                    .text_color(pal.muted_fg)
-                    .child(self.page.blurb()),
-            );
+        let head = div().flex().flex_col().child(
+            div()
+                .text_size(px(crate::theme::text::XL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.foreground)
+                .child(self.page.label()),
+        );
         div()
             .flex()
             .size_full()
@@ -1107,7 +1111,131 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn page_git(&self, pal: &Palette) -> AnyElement {
+    /// The server's answer to a git settings request: show it, or say why it was refused and
+    /// put the last known values back.
+    fn git_settings_got(
+        &mut self,
+        reply: Option<crate::net::Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reply {
+            Some(Ok(Response::GitSettings(s))) => self.prefs.git = Some(s),
+            Some(Err(e)) => {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(e),
+                    cx,
+                );
+            }
+            _ => {}
+        }
+        if let Some(s) = self.prefs.git.clone() {
+            self.prefs
+                .git_dir
+                .update(cx, |i, cx| i.set_value(s.worktree_dir, window, cx));
+            self.prefs
+                .git_prefix
+                .update(cx, |i, cx| i.set_value(s.branch_prefix, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_forges(&mut self, all: Vec<bunshn_protocol::Forge>, cx: &mut Context<Self>) {
+        self.prefs.forges = all;
+        cx.notify();
+    }
+
+    /// One row per git host: who is signed in, or one button to sign in.
+    fn forge_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.prefs
+            .forges
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let control = match &f.user {
+                    Some(user) => {
+                        let host = f.host.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                icon("check")
+                                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                                    .text_color(pal.success_fg),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono())
+                                    .text_size(px(crate::theme::text::SM))
+                                    .text_color(pal.muted_fg)
+                                    .child(user.clone()),
+                            )
+                            .child(
+                                Button::new(("forge-out", i))
+                                    .label("Sign out")
+                                    .small()
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.forge_sign_out(host.clone(), window, cx)
+                                    })),
+                            )
+                    }
+                    None => {
+                        let forge = f.clone();
+                        div().child(
+                            Button::new(("forge-in", i))
+                                .primary()
+                                .label("Sign in")
+                                .small()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.open_forge_sign_in(forge.clone(), window, cx)
+                                })),
+                        )
+                    }
+                };
+                row(pal, crate::forge::name(&f.host), None, control)
+            })
+            .collect()
+    }
+
+    /// Send the values that differ from what the server has.
+    fn git_settings_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(known) = &self.prefs.git else {
+            return;
+        };
+        let dir = self.prefs.git_dir.read(cx).value().trim().to_owned();
+        let prefix = self.prefs.git_prefix.read(cx).value().trim().to_owned();
+        let worktree_dir = (dir != known.worktree_dir).then_some(dir);
+        let branch_prefix = (prefix != known.branch_prefix).then_some(prefix);
+        if worktree_dir.is_none() && branch_prefix.is_none() {
+            return;
+        }
+        self.request_in(
+            Request::SetGitSettings {
+                worktree_dir,
+                branch_prefix,
+            },
+            window,
+            cx,
+            Self::git_settings_got,
+        );
+    }
+
+    fn page_git(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.prefs.git_asked {
+            self.prefs.git_asked = true;
+            self.request_in(Request::GetGitSettings, window, cx, Self::git_settings_got);
+            self.request_in(Request::ListForges, window, cx, |app, reply, _, cx| {
+                if let Some(Ok(Response::Forges(all))) = reply {
+                    app.set_forges(all, cx);
+                }
+            });
+        }
         let mono = |t: String| {
             div()
                 .font_family(theme::mono())
@@ -1115,45 +1243,50 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(t)
         };
+        let info = self.prefs.git.as_ref();
+        let author = match info.map(|g| g.author.clone()) {
+            Some(Some(a)) => mono(a),
+            Some(None) => mono("not set".into()),
+            None => div(),
+        };
+        let input = |state: &Entity<InputState>, w: f32| {
+            div()
+                .w(px(w))
+                .font_family(theme::mono())
+                .child(Input::new(state).small())
+        };
+        let forges = self.forge_rows(pal, cx);
+        let delete = self.switch(
+            "git-delete-branch",
+            self.settings.delete_branch,
+            cx,
+            |app, on, _, _| app.settings.delete_branch = on,
+        );
         div()
-            .child(heading("Worktrees", pal))
             .child(card(
                 pal,
                 vec![
                     row(
                         pal,
-                        "Location",
-                        Some("One per thread, made before its first message"),
-                        mono("<data>/worktrees/<project>/<thread>".into()),
+                        "Worktree folder",
+                        None,
+                        input(&self.prefs.git_dir, 460.),
                     ),
-                    row(pal, "Branch", Some("From HEAD or the base you pick"), mono("bunshn/<thread>".into())),
                     row(
                         pal,
-                        "Removing",
-                        Some("Returns the thread to the main checkout; optionally deletes the branch"),
-                        div(),
+                        "Branch prefix",
+                        None,
+                        input(&self.prefs.git_prefix, 140.),
                     ),
+                    row(pal, "Delete branch on remove", None, delete),
+                    row(pal, "Author", None, author),
                 ],
             ))
-            .child(heading("Commits and pull requests", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(pal, "Author", Some("Your own git identity"), div()),
-                    row(
-                        pal,
-                        "Pull requests",
-                        Some("gh if installed, else the GitHub API with your git credentials, else a compare link"),
-                        div(),
-                    ),
-                    row(
-                        pal,
-                        "Checkpoints",
-                        Some("Each turn is snapshotted in a private repo; your .git is never written"),
-                        div(),
-                    ),
-                ],
-            ))
+            // Hosts come from the projects' remotes: with none, there is nothing to sign in to.
+            .when(!forges.is_empty(), |d| {
+                d.child(heading("Pull requests", pal))
+                    .child(card(pal, forges))
+            })
             .into_any_element()
     }
 
@@ -1672,7 +1805,6 @@ impl BunshnApp {
             ));
         }
         div()
-            .child(heading("Theme", pal))
             .child(
                 div()
                     .flex()
@@ -1685,35 +1817,15 @@ impl BunshnApp {
             .child(card(
                 pal,
                 vec![
-                    row(
-                        pal,
-                        "Palette",
-                        Some("Colours of the light and dark themes"),
-                        family,
-                    ),
-                    row(
-                        pal,
-                        "Zoom",
-                        Some("The whole window (Ctrl + and Ctrl −, Ctrl 0 resets)"),
-                        zoom_ctl,
-                    ),
-                    row(
-                        pal,
-                        "UI font",
-                        Some("Sidebar, menus, panels and controls"),
-                        pick(&self.prefs.ui_font, 220.),
-                    ),
+                    row(pal, "Palette", None, family),
+                    row(pal, "Zoom", None, zoom_ctl),
+                    row(pal, "UI font", None, pick(&self.prefs.ui_font, 220.)),
                     row(pal, "UI font size", None, stepper),
-                    row(
-                        pal,
-                        "Code font",
-                        Some("Code, diffs and the terminal"),
-                        pick(&self.prefs.code_font, 220.),
-                    ),
+                    row(pal, "Code font", None, pick(&self.prefs.code_font, 220.)),
                     row(
                         pal,
                         "Syntax theme",
-                        Some("Code blocks in chat and the Files viewer; follows light or dark"),
+                        None,
                         pick(&self.prefs.syntax_theme, 220.),
                     ),
                     row(
@@ -1722,61 +1834,26 @@ impl BunshnApp {
                         Some("Mermaid diagrams in chat"),
                         diagram_font,
                     ),
-                    row(
-                        pal,
-                        "Reduce motion",
-                        Some("Stops the spinner and text fade-in"),
-                        motion,
-                    ),
-                    row(
-                        pal,
-                        "Show timestamps",
-                        Some("Relative times in the sidebar, clock times on hover in a thread"),
-                        stamps,
-                    ),
+                    row(pal, "Reduce motion", None, motion),
+                    row(pal, "Show timestamps", None, stamps),
                     row(
                         pal,
                         "Density",
                         Some("Comfortable adds project, branch and PR under each thread"),
                         density,
                     ),
-                    row(
-                        pal,
-                        "Chat width",
-                        Some("Fixed 736px, wider 1040px, or the full window"),
-                        chat_width,
-                    ),
-                    row(
-                        pal,
-                        "Tool panel tabs",
-                        Some("With icon and text, a narrow panel names only the open tab"),
-                        tab_labels,
-                    ),
+                    row(pal, "Chat width", None, chat_width),
+                    row(pal, "Tool panel tabs", None, tab_labels),
                 ],
             ))
             .child(heading("Chat", pal))
             .child(card(
                 pal,
                 vec![
-                    row(
-                        pal,
-                        "Chat font",
-                        Some("Messages and tool cards in a thread"),
-                        pick(&self.prefs.chat_font, 220.),
-                    ),
+                    row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
                     row(pal, "Chat font size", None, chat_size),
-                    row(
-                        pal,
-                        "Line height",
-                        Some("Spacing between lines in messages"),
-                        line_height,
-                    ),
-                    row(
-                        pal,
-                        "Code block size",
-                        Some("Code blocks and inline code in messages"),
-                        code_size,
-                    ),
+                    row(pal, "Line height", None, line_height),
+                    row(pal, "Code block size", None, code_size),
                 ],
             ))
             .child(heading("Sidebar", pal))
@@ -1808,7 +1885,6 @@ impl BunshnApp {
                     };
                     let label = match (many, text.as_str()) {
                         (true, t) => format!("{} · {t}", e.cfg.name),
-                        (false, t) if t.starts_with('v') => format!("Installed · {t}"),
                         (false, "not found") => "Not found".to_owned(),
                         (false, t) => t.to_owned(),
                     };
@@ -1882,18 +1958,7 @@ impl BunshnApp {
             );
         }
         div()
-            .child(heading("Harnesses", pal))
-            .child(card(pal, rows))
-            .child(
-                div()
-                    .mt(px(10.))
-                    .text_size(px(crate::theme::text::SM))
-                    .text_color(pal.muted_fg)
-                    .child(
-                        "Each environment's server reports what it has installed; harnesses \
-                         run there. Disabled harnesses are hidden from the composer.",
-                    ),
-            )
+            .child(div().mt(px(14.)).child(card(pal, rows)))
             .into_any_element()
     }
 }

@@ -279,12 +279,43 @@ pub fn slugify(s: &str) -> String {
     }
 }
 
-/// Create `<root>/<thread slug>` as a worktree of `project` on a new branch `bunshn/<slug>` from
+/// The start of a worktree branch unless the user changed it.
+pub const DEFAULT_PREFIX: &str = "bunshn/";
+
+/// Whether `prefix` can start a branch name. Never empty: the prefix is also how a deleted
+/// thread's branch is known to be one Bunshn made.
+pub fn check_prefix(cwd: &Path, prefix: &str) -> Result<()> {
+    if prefix.is_empty() || prefix.len() > 40 || prefix.starts_with('-') {
+        bail!("the branch prefix must be 1 to 40 characters and not start with -");
+    }
+    let name = format!("refs/heads/{prefix}x");
+    if !run_git(cwd, &["check-ref-format", &name], LOCAL)?.ok {
+        bail!("git does not allow branch names that start with {prefix}");
+    }
+    Ok(())
+}
+
+/// The git identity commits are made with, as `name <email>`.
+pub fn author(cwd: &Path) -> Option<String> {
+    let get = |key| {
+        ok(cwd, &["config", "--get", key])
+            .ok()
+            .filter(|v| !v.is_empty())
+    };
+    let name = get("user.name")?;
+    Some(match get("user.email") {
+        Some(email) => format!("{name} <{email}>"),
+        None => name,
+    })
+}
+
+/// Create `<root>/<thread slug>` as a worktree of `project` on a new branch `<prefix><slug>` from
 /// `base` (default HEAD). The slug is made unique among existing directories and branches.
 /// Returns (path, branch).
 pub fn add_worktree(
     project: &Path,
     root: &Path,
+    prefix: &str,
     title: &str,
     base: Option<&str>,
 ) -> Result<(PathBuf, String)> {
@@ -321,7 +352,7 @@ pub fn add_worktree(
         } else {
             format!("{slug}-{n}")
         };
-        let branch = format!("bunshn/{name}");
+        let branch = format!("{prefix}{name}");
         let taken = ok(
             project,
             &[
@@ -534,33 +565,6 @@ pub struct GithubRepo {
     pub repo: String,
 }
 
-/// `owner/repo` of a github.com remote in https, ssh or scp form.
-pub fn parse_github_remote(url: &str) -> Option<GithubRepo> {
-    let url = url.trim();
-    let path = if let Some(rest) = url.strip_prefix("git@github.com:") {
-        rest
-    } else {
-        let (_, rest) = url.split_once("://")?;
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-        let (host, path) = rest.split_once('/')?;
-        let host = host.split(':').next().unwrap_or(host);
-        if !host.eq_ignore_ascii_case("github.com") {
-            return None;
-        }
-        path
-    };
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
-        return None;
-    }
-    Some(GithubRepo {
-        owner: owner.to_owned(),
-        repo: repo.to_owned(),
-    })
-}
-
 /// Percent-encode everything but unreserved characters (RFC 3986).
 pub fn pct_encode(s: &str) -> String {
     let mut out = String::new();
@@ -750,12 +754,10 @@ fn curl(cwd: &Path, req: &PrRequest, token: &str) -> Option<String> {
     .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A pull request's state from `gh pr view --json state,mergedAt` or the REST `pulls/<n>`
-/// object (`state` open/closed plus `merged_at`).
+/// A pull request's state from the REST `pulls/<n>` object (`state` open/closed plus
+/// `merged_at`).
 pub fn parse_pr_state(json: &serde_json::Value) -> Option<PrState> {
-    let merged = ["mergedAt", "merged_at"]
-        .iter()
-        .any(|k| json[*k].as_str().is_some_and(|s| !s.is_empty()));
+    let merged = json["merged_at"].as_str().is_some_and(|s| !s.is_empty());
     match json["state"].as_str()?.to_ascii_lowercase().as_str() {
         "merged" => Some(PrState::Merged),
         "closed" if merged => Some(PrState::Merged),
@@ -763,25 +765,6 @@ pub fn parse_pr_state(json: &serde_json::Value) -> Option<PrState> {
         "open" => Some(PrState::Open),
         _ => None,
     }
-}
-
-/// Pull request `number`'s state through `gh`; `None` if gh is missing or fails.
-pub fn gh_pr_state(gh: &std::ffi::OsStr, cwd: &Path, number: u64) -> Option<PrState> {
-    let mut cmd = Command::new(gh);
-    cmd.args([
-        "pr",
-        "view",
-        &number.to_string(),
-        "--json",
-        "state,mergedAt",
-    ])
-    .current_dir(cwd)
-    .env("GH_PROMPT_DISABLED", "1")
-    .env("GH_NO_UPDATE_NOTIFIER", "1")
-    .env("NO_COLOR", "1")
-    .env("GIT_TERMINAL_PROMPT", "0");
-    let out = run_with(cmd, None, NETWORK).ok().filter(|o| o.ok)?;
-    parse_pr_state(&serde_json::from_slice(&out.stdout).ok()?)
 }
 
 /// Pull request `number`'s state through the REST API; `None` on any failure.
@@ -807,79 +790,6 @@ pub fn api_pr_state(
         return None;
     }
     parse_pr_state(&serde_json::from_str(body).ok()?)
-}
-
-/// Result of trying `gh pr create`.
-#[derive(Debug, PartialEq, Eq)]
-pub enum GhOutcome {
-    NotAvailable,
-    Created(String),
-    /// A pull request for the branch already exists.
-    Existing(String),
-    Failed(String),
-}
-
-pub fn gh_create_pr(
-    gh: &std::ffi::OsStr,
-    cwd: &Path,
-    title: &str,
-    body: &str,
-    base: &str,
-    head: &str,
-    draft: bool,
-) -> GhOutcome {
-    let mut cmd = Command::new(gh);
-    cmd.args(["pr", "create", "--title", title, "--body-file", "-"])
-        .args(["--base", base, "--head", head])
-        .current_dir(cwd)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    if draft {
-        cmd.arg("--draft");
-    }
-    let out = match run_with(cmd, Some(body.as_bytes()), NETWORK) {
-        Ok(o) => o,
-        Err(e) => {
-            let missing = e
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            return if missing {
-                GhOutcome::NotAvailable
-            } else {
-                GhOutcome::Failed(format!("{e:#}"))
-            };
-        }
-    };
-    let find_url = |s: &str| {
-        s.split_whitespace()
-            .find(|w| w.starts_with("https://") && w.contains("/pull/"))
-            .map(str::to_owned)
-    };
-    if out.ok {
-        return match find_url(&String::from_utf8_lossy(&out.stdout)) {
-            Some(url) => GhOutcome::Created(url),
-            None => GhOutcome::Failed("gh printed no pull request URL".to_owned()),
-        };
-    }
-    let err = out.stderr.trim();
-    if err.contains("already exists")
-        && let Some(url) = find_url(err)
-    {
-        return GhOutcome::Existing(url);
-    }
-    GhOutcome::Failed(err.to_owned())
-}
-
-/// The pull request number at the end of `.../pull/<n>`.
-pub fn pr_number(url: &str) -> Option<u64> {
-    url.rsplit_once("/pull/")?
-        .1
-        .split(['/', '?', '#'])
-        .next()?
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]
@@ -933,34 +843,6 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             sanitize_url("git@github.com:o/r.git"),
             "git@github.com:o/r.git"
         );
-        assert_eq!(pr_number("https://github.com/o/r/pull/42"), Some(42));
-        assert_eq!(pr_number("https://github.com/o/r/compare/a...b"), None);
-    }
-
-    #[test]
-    fn parses_github_remotes() {
-        let want = Some(GithubRepo {
-            owner: "acme".into(),
-            repo: "widgets".into(),
-        });
-        for url in [
-            "https://github.com/acme/widgets.git",
-            "https://github.com/acme/widgets",
-            "https://user@github.com/acme/widgets.git",
-            "git@github.com:acme/widgets.git",
-            "ssh://git@github.com/acme/widgets.git",
-            "ssh://git@github.com:22/acme/widgets.git",
-        ] {
-            assert_eq!(parse_github_remote(url), want, "{url}");
-        }
-        for url in [
-            "https://gitlab.com/acme/widgets.git",
-            "C:/some/bare.git",
-            "/srv/git/x.git",
-            "https://github.com/acme",
-        ] {
-            assert_eq!(parse_github_remote(url), None, "{url}");
-        }
     }
 
     #[test]

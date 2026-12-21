@@ -454,10 +454,11 @@ impl BunshnApp {
 
     fn open_remove(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
+        let delete_branch = self.settings.delete_branch;
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
-            delete_branch: false,
+            delete_branch,
             force: false,
             busy: false,
             error: None,
@@ -722,6 +723,8 @@ struct PrView {
     draft: bool,
     busy: bool,
     error: Option<String>,
+    /// The host the server said to sign in to, so sign-in is offered right here.
+    sign_in: Option<String>,
 }
 
 impl PrView {
@@ -760,6 +763,7 @@ impl PrView {
             draft: false,
             busy: false,
             error: None,
+            sign_in: None,
         }
     }
 
@@ -773,6 +777,7 @@ impl PrView {
         let base = self.base.read(cx).value().trim().to_owned();
         self.busy = true;
         self.error = None;
+        self.sign_in = None;
         cx.notify();
         let req = Request::CreatePullRequest {
             thread_id: self.thread_id.clone(),
@@ -803,7 +808,14 @@ impl PrView {
                 Some(Ok(_)) => window.close_dialog(cx),
                 Some(Err(e)) => {
                     v.busy = false;
-                    v.error = Some(e);
+                    // The server's wording: "sign in to <host> in Settings > …".
+                    match e
+                        .strip_prefix("sign in to ")
+                        .and_then(|r| r.split(' ').next())
+                    {
+                        Some(host) => v.sign_in = Some(host.to_owned()),
+                        None => v.error = Some(e),
+                    }
                     cx.notify();
                 }
                 None => {
@@ -845,6 +857,39 @@ impl Render for PrView {
                         cx.notify();
                     })),
             )
+            .when_some(self.sign_in.clone(), |d, host| {
+                let app = self.app.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(crate::theme::text::MD))
+                        .child(format!(
+                            "Sign in to {} to open it",
+                            crate::forge::name(&host)
+                        ))
+                        .child(
+                            Button::new("pr-sign-in")
+                                .primary()
+                                .small()
+                                .label("Sign in")
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    v.sign_in = None;
+                                    cx.notify();
+                                    let host = host.clone();
+                                    app.update(cx, |a, cx| a.forge_sign_in_host(host, window, cx))
+                                        .ok();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()

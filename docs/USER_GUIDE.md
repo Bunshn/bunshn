@@ -243,7 +243,7 @@ flowchart LR
 ## Git: worktrees, commit, push, pull requests
 
 **New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
-The thread then works in its own worktree on branch `bunshn/<thread>`. Only offered for a draft,
+The thread then works in its own worktree on branch `bunshn/<thread>` (the folder and the `bunshn/` prefix are settings). Only offered for a draft,
 or an idle thread with no messages that is still in the main checkout.
 
 The header shows the branch; its menu (and the palette, and the panel's Git submenu) has:
@@ -252,7 +252,7 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 |---|---|
 | Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
-| Create pull request… | title, description, base branch, draft. Uses `gh`, else the GitHub API with your git credentials, else opens the compare page |
+| Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
 | Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
@@ -307,7 +307,7 @@ Ctrl+, opens settings. Esc closes them.
 | Dictation | speech model, rewrite mode and custom instruction |
 | Keybindings | the shortcuts below (read-only) |
 | Environments | add, test and remove environments; this computer's address, certificate and data folder |
-| Git & worktrees | where worktrees and branches go, commits, pull requests, checkpoints |
+| Git & worktrees | the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
 | Advanced | versions, data folder, reset desktop settings |
 
 Desktop settings are saved in `desktop.json` in the data folder.

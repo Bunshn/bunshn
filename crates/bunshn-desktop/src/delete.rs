@@ -53,7 +53,7 @@ impl BunshnApp {
             );
         }
         if worktree {
-            what.push_str(", and its worktree and bunshn/ branch are removed");
+            what.push_str(", and its worktree and branch are removed");
         }
         let description =
             format!("{what}. This cannot be undone. Files in the project folder are untouched.");
@@ -90,7 +90,7 @@ impl BunshnApp {
         let n = self.threads.iter().filter(|t| t.project_id == id).count();
         let description = format!(
             "Its {} are deleted with their conversations, checkpoints and history, and their \
-             worktrees and bunshn/ branches are removed. This cannot be undone. The folder {path}, \
+             worktrees and their branches are removed. This cannot be undone. The folder {path}, \
              its files and your own branches are untouched.",
             count(n, "thread")
         );

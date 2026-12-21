@@ -12,6 +12,7 @@ mod defaults;
 mod devices;
 mod files;
 mod folders;
+mod forge;
 mod git;
 mod grok;
 mod harness;
@@ -71,11 +72,12 @@ pub struct Config {
     pub codex_bin: Option<PathBuf>,
     /// The `grok` executable; defaults to `BUNSHN_GROK_BIN`, then a lookup on `PATH`.
     pub grok_bin: Option<PathBuf>,
-    /// The `gh` executable used for pull requests; defaults to `BUNSHN_GH_BIN`, then `gh` on `PATH`.
-    pub gh_bin: Option<PathBuf>,
-    /// GitHub REST API base for pull requests when `gh` is unavailable; `None` means
-    /// `https://api.github.com`, an empty string disables the REST fallback.
+    /// GitHub REST API base for github.com pull requests; `None` means
+    /// `https://api.github.com`, an empty string disables the REST path.
     pub github_api: Option<String>,
+    /// More hosts to sign in to with a code, as (host, kind, client id), besides the built-in
+    /// apps for github.com and gitlab.com.
+    pub forge_clients: Vec<(String, bunshn_protocol::ForgeKind, String)>,
     /// The executable harnesses start as the Bunshn MCP server (`<bin> mcp`); defaults to this
     /// executable.
     pub mcp_bin: Option<PathBuf>,
@@ -481,7 +483,14 @@ impl Core {
             | Request::GenerateCommitMessage { .. }
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
-            | Request::ReadImage { .. }) => {
+            | Request::ReadImage { .. }
+            | Request::GetGitSettings
+            | Request::SetGitSettings { .. }
+            | Request::ListForges
+            | Request::ForgeSignIn { .. }
+            | Request::ForgeSignInPoll { .. }
+            | Request::ForgeSetToken { .. }
+            | Request::ForgeSignOut { .. }) => {
                 // A terminal keeps its old directory; end it when the workspace moves.
                 let moved = match &req {
                     Request::CreateWorktree { thread_id, .. }
@@ -571,11 +580,17 @@ impl Core {
         }
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            let (cp, data_dir) = {
+            let (cp, data_dir, root, prefix) = {
                 let s = lock(&store);
-                (s.checkpoints(), s.data_dir().to_path_buf())
+                (
+                    s.checkpoints(),
+                    s.data_dir().to_path_buf(),
+                    s.worktree_root(),
+                    s.branch_prefix(),
+                )
             };
-            if let Err(e) = remove_worktrees(&doomed, &data_dir) {
+            let roots = [data_dir.join("worktrees"), root.clone()];
+            if let Err(e) = remove_worktrees(&doomed, &roots, &prefix) {
                 lock(&store).release_doomed(&doomed);
                 return Err(bad(format!("{e:#}")));
             }
@@ -584,10 +599,11 @@ impl Core {
                 Some(p) => {
                     // The worktrees folder is per project folder name, so it may be shared.
                     if let Some(name) = std::path::Path::new(&p.path).file_name() {
-                        let dir = data_dir
-                            .join("worktrees")
-                            .join(git::slugify(&name.to_string_lossy()));
-                        let _ = std::fs::remove_dir(dir);
+                        // Only an empty folder goes.
+                        for r in &roots {
+                            let _ =
+                                std::fs::remove_dir(r.join(git::slugify(&name.to_string_lossy())));
+                        }
                     }
                     cp.forget_project(&p.id.0)
                 }
@@ -618,17 +634,27 @@ impl Core {
     }
 }
 
-/// Remove doomed worktrees, deleting a branch only when Bunshn made it (`bunshn/…`).
-fn remove_worktrees(doomed: &store::Doomed, data_dir: &std::path::Path) -> Result<()> {
+/// Remove doomed worktrees, deleting a branch only when Bunshn made it: it starts with `bunshn/`
+/// or today's prefix. `roots` are the folders Bunshn makes worktrees in.
+fn remove_worktrees(
+    doomed: &store::Doomed,
+    roots: &[std::path::PathBuf],
+    prefix: &str,
+) -> Result<()> {
     for (project, path, branch) in &doomed.worktrees {
         let (project, path) = (std::path::Path::new(project), std::path::Path::new(path));
-        let ours = branch.starts_with("bunshn/");
+        let ours = branch.starts_with(git::DEFAULT_PREFIX) || branch.starts_with(prefix);
         match git::remove_worktree(project, path, branch, ours, true) {
             Ok(Some(why)) => eprintln!("delete: branch {branch} kept: {why}"),
             Ok(None) => {}
-            // A project folder that is gone cannot run git; the worktree lives under the data dir.
-            Err(_) if !project.exists() && path.starts_with(data_dir.join("worktrees")) => {
-                let _ = std::fs::remove_dir_all(path);
+            // A project folder that is gone cannot run git. Delete the worktree's folder only
+            // where Bunshn makes them; one made under an earlier setting is left on disk.
+            Err(_) if !project.exists() => {
+                if roots.iter().any(|r| path.starts_with(r)) {
+                    let _ = std::fs::remove_dir_all(path);
+                } else {
+                    eprintln!("delete: left {} on disk", path.display());
+                }
             }
             Err(e) => return Err(e),
         }
@@ -683,10 +709,16 @@ impl Server {
         ];
         let core = Arc::new(Core {
             pr: workspace::PrTools {
-                gh_bin: config.gh_bin.map_or_else(
-                    || std::env::var_os("BUNSHN_GH_BIN").unwrap_or_else(|| "gh".into()),
-                    PathBuf::into_os_string,
-                ),
+                clients: forge::default_clients()
+                    .into_iter()
+                    .chain(
+                        config
+                            .forge_clients
+                            .into_iter()
+                            .map(|(host, kind, id)| forge::Client { host, kind, id }),
+                    )
+                    .collect(),
+                pending: Mutex::default(),
                 github_api: config
                     .github_api
                     .unwrap_or_else(|| "https://api.github.com".to_owned()),

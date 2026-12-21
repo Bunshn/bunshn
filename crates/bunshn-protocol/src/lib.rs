@@ -866,6 +866,86 @@ pub enum Request {
         project_id: ProjectId,
         on: bool,
     },
+    /// The server's git settings. Responds `GitSettings`.
+    GetGitSettings,
+    /// Change where new worktrees go and how their branches start; `None` leaves a value as it
+    /// is, an empty `worktree_dir` goes back to `<data>/worktrees`. Existing worktrees and
+    /// branches stay as they are. Responds `GitSettings`.
+    SetGitSettings {
+        worktree_dir: Option<String>,
+        branch_prefix: Option<String>,
+    },
+    /// The git hosts of the projects' `origin` remotes, plus every host with an account, and
+    /// who is signed in to each. Responds `Forges`.
+    ListForges,
+    /// Start signing in to `host` with a code the user enters in their browser (only hosts
+    /// with `Forge.code_sign_in`). Responds `DeviceCode`; then send `ForgeSignInPoll`.
+    ForgeSignIn {
+        host: String,
+    },
+    /// Ask whether the user has entered the code yet, no more often than
+    /// `DeviceCode.interval`. Responds `Ok` while waiting, `Forges` once signed in, and an
+    /// error when the code expired or was refused.
+    ForgeSignInPoll {
+        host: String,
+    },
+    /// Sign in to `host` with an access token the user made there; the server checks it
+    /// first. `user` is the account name for hosts whose tokens need one (Bitbucket Cloud
+    /// API tokens: the account's email). Responds `Forges`.
+    ForgeSetToken {
+        host: String,
+        user: Option<String>,
+        token: Secret,
+    },
+    /// Forget the token for `host`. Responds `Forges`.
+    ForgeSignOut {
+        host: String,
+    },
+}
+
+/// A value that must not be printed: `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// Which pull request API a git host speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ForgeKind {
+    GitHub,
+    GitLab,
+    /// Bitbucket Cloud.
+    Bitbucket,
+    /// Bitbucket Data Center.
+    BitbucketServer,
+}
+
+/// A git host and the account signed in to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Forge {
+    /// `github.com`, or a self-hosted address.
+    pub host: String,
+    /// `None` when the server could not tell what the host runs.
+    pub kind: Option<ForgeKind>,
+    /// Who is signed in; `None` when nobody is.
+    pub user: Option<String>,
+    /// The server can sign in to this host with a code (`ForgeSignIn`).
+    pub code_sign_in: bool,
+}
+
+/// A sign-in code for the user to enter at `verification_uri`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_uri: String,
+    /// Seconds to wait between `ForgeSignInPoll` requests.
+    pub interval: u32,
+    /// Seconds until the code stops working.
+    pub expires_in: u32,
 }
 
 /// Longest `Request::Transcribe` clip: 60 seconds at 16 kHz. Attention memory grows with the
@@ -1020,6 +1100,13 @@ impl Request {
             | Request::Transcribe { .. }
             | Request::Speak { .. }
             | Request::PairToken
+            | Request::GetGitSettings
+            | Request::SetGitSettings { .. }
+            | Request::ListForges
+            | Request::ForgeSignIn { .. }
+            | Request::ForgeSignInPoll { .. }
+            | Request::ForgeSetToken { .. }
+            | Request::ForgeSignOut { .. }
             | Request::ListClients => None,
         }
     }
@@ -1101,6 +1188,20 @@ pub enum Response {
     Clients(Vec<ClientInfo>),
     /// The bytes of an image file.
     Image(Vec<u8>),
+    GitSettings(GitSettings),
+    Forges(Vec<Forge>),
+    DeviceCode(DeviceCode),
+}
+
+/// Server-wide git settings, with the git identity the server found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitSettings {
+    /// New worktrees are made in `<worktree_dir>/<project>/<thread>`.
+    pub worktree_dir: String,
+    /// Start of every new worktree branch, `bunshn/` unless changed.
+    pub branch_prefix: String,
+    /// The git identity commits are made with (`name <email>`), when one is set.
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -16,6 +16,7 @@ mod dictate;
 mod diff;
 mod env;
 mod files;
+mod forge;
 mod git;
 mod html;
 mod image_gallery;
@@ -1664,7 +1665,7 @@ impl Render for BunshnApp {
         let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
-            View::Settings => self.render_settings(cx),
+            View::Settings => self.render_settings(window, cx),
             View::Chat | View::Overview => {
                 let sidebar = self.render_sidebar(cx);
                 let range = |min: f32, max: f32| {

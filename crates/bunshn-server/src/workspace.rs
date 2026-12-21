@@ -2,6 +2,7 @@
 //! requests. Handlers run git on blocking threads and report through the store's event log.
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -9,25 +10,75 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Effort, ErrorCode, GitStatus, HarnessInfo, PrState, ProtoError, Provider, Request, Response,
-    Thread, ThreadId, ThreadStatus, Workspace,
+    Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, PrState, ProtoError, Provider, Request,
+    Response, Thread, ThreadId, ThreadStatus, Workspace,
 };
 
 use crate::{
     Core,
     checkpoint::clean_path,
-    git::{self, ApiOutcome, GhOutcome},
+    forge,
+    git::{self, ApiOutcome},
     polish,
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
-/// How `CreatePullRequest` talks to GitHub.
+/// How pull requests reach the git hosts.
 pub struct PrTools {
-    /// The `gh` executable.
-    pub gh_bin: OsString,
-    /// GitHub REST base URL; empty disables the REST path.
+    /// REST base URL for github.com; empty disables the REST path.
     pub github_api: String,
+    /// The hosts that can be signed in to with a code.
+    pub clients: Vec<forge::Client>,
+    /// Sign-ins the user has not finished: host to the secret half of its code.
+    pub pending: Mutex<HashMap<String, String>>,
+}
+
+fn data_dir(store: &Arc<Mutex<Store>>) -> PathBuf {
+    lock(store).data_dir().to_path_buf()
+}
+
+fn forges(store: &Arc<Mutex<Store>>, clients: &[forge::Client]) -> Response {
+    let projects = lock(store).projects().unwrap_or_default();
+    let hosts: Vec<String> = projects
+        .iter()
+        .filter_map(|p| git::remote_url(Path::new(&p.path)))
+        .filter_map(|url| forge::parse_remote(&url))
+        .map(|r| r.host)
+        .collect();
+    Response::Forges(forge::list(&data_dir(store), clients, &hosts))
+}
+
+/// `owner/repo` of a GitHub remote.
+fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
+    let (owner, repo) = remote.path.split_once('/')?;
+    (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then(|| git::GithubRepo {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+    })
+}
+
+/// Where and as whom to call GitHub for `remote`: the REST base and a token. A signed-in
+/// account first; for github.com, else the token git already has.
+fn github_access(
+    cwd: &Path,
+    api: &str,
+    remote: &forge::Remote,
+    acct: Option<forge::Account>,
+) -> Option<(String, String)> {
+    let public = remote.host == "github.com";
+    let api = if public {
+        api.to_owned()
+    } else {
+        forge::api(ForgeKind::GitHub, &remote.host)
+    };
+    if api.is_empty() {
+        return None;
+    }
+    let token = acct
+        .map(|a| a.token)
+        .or_else(|| public.then(|| git::github_token(cwd)).flatten())?;
+    Some((api, token))
 }
 
 fn git_err(e: anyhow::Error) -> ProtoError {
@@ -96,6 +147,15 @@ impl Core {
             .map_err(internal)?
     }
 
+    fn code_client(&self, host: &str) -> Result<forge::Client, ProtoError> {
+        self.pr
+            .clients
+            .iter()
+            .find(|c| c.host == host)
+            .cloned()
+            .ok_or_else(|| bad(format!("{host} has no code sign-in; add a token instead")))
+    }
+
     /// Git, workspace and file requests.
     pub(crate) async fn git_request(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
@@ -148,6 +208,93 @@ impl Core {
                 })
                 .await
             }
+            Request::ListForges => {
+                let clients = self.pr.clients.clone();
+                self.blocking_ok(move |store| Ok(forges(store, &clients)))
+                    .await
+            }
+            Request::ForgeSignIn { host } => {
+                let client = self.code_client(&host)?;
+                let (code, device) = self
+                    .blocking_ok(move |store| {
+                        forge::device_start(&data_dir(store), &client).map_err(git_err)
+                    })
+                    .await?;
+                lock(&self.pr.pending).insert(host, device);
+                Ok(Response::DeviceCode(code))
+            }
+            Request::ForgeSignInPoll { host } => {
+                let client = self.code_client(&host)?;
+                let Some(device) = lock(&self.pr.pending).get(&host).cloned() else {
+                    return Err(bad("no sign-in is in progress"));
+                };
+                let clients = self.pr.clients.clone();
+                let done = self
+                    .blocking_ok(move |store| {
+                        Ok(
+                            match forge::device_poll(&data_dir(store), &client, &device) {
+                                forge::Poll::Waiting => None,
+                                forge::Poll::Done => Some(Ok(forges(store, &clients))),
+                                forge::Poll::Failed(why) => Some(Err(bad(why))),
+                            },
+                        )
+                    })
+                    .await?;
+                match done {
+                    None => Ok(Response::Ok),
+                    Some(res) => {
+                        lock(&self.pr.pending).remove(&host);
+                        res
+                    }
+                }
+            }
+            Request::ForgeSetToken { host, user, token } => {
+                let clients = self.pr.clients.clone();
+                self.blocking_ok(move |store| {
+                    forge::set_token(&data_dir(store), &host, user, &token.0, &clients)
+                        .map_err(git_err)?;
+                    Ok(forges(store, &clients))
+                })
+                .await
+            }
+            Request::ForgeSignOut { host } => {
+                let clients = self.pr.clients.clone();
+                self.blocking_ok(move |store| {
+                    forge::sign_out(&data_dir(store), &host).map_err(git_err)?;
+                    Ok(forges(store, &clients))
+                })
+                .await
+            }
+            Request::GetGitSettings => self.blocking_ok(|store| Ok(git_settings(store))).await,
+            Request::SetGitSettings {
+                worktree_dir,
+                branch_prefix,
+            } => {
+                self.blocking_ok(move |store| {
+                    let data = lock(store).data_dir().to_path_buf();
+                    if let Some(p) = &branch_prefix {
+                        git::check_prefix(&data, p).map_err(git_err)?;
+                    }
+                    let dir = worktree_dir.as_deref().map(str::trim);
+                    if let Some(d) = dir.filter(|d| !d.is_empty()) {
+                        if !Path::new(d).is_absolute() {
+                            return Err(bad("the worktree folder must be a full path"));
+                        }
+                        std::fs::create_dir_all(d)
+                            .map_err(|e| bad(format!("cannot use {d}: {e}")))?;
+                    }
+                    let mut s = lock(store);
+                    if let Some(p) = &branch_prefix {
+                        s.set_config("branch_prefix", Some(p))?;
+                    }
+                    if let Some(d) = dir {
+                        s.set_config("worktree_dir", (!d.is_empty()).then_some(d))?;
+                    }
+                    drop(s);
+                    Ok(git_settings(store))
+                })
+                .await
+            }
             Request::CreateWorktree { thread_id, base } => {
                 self.blocking_ok(move |store| create_worktree(store, &thread_id, base.as_deref()))
                     .await
@@ -188,9 +335,11 @@ impl Core {
                 base,
                 draft,
             } => {
-                let (gh, api) = (self.pr.gh_bin.clone(), self.pr.github_api.clone());
+                let (api, clients) = (self.pr.github_api.clone(), self.pr.clients.clone());
                 self.blocking_ok(move |store| {
-                    create_pr(store, &gh, &api, &thread_id, &title, &body, base, draft)
+                    create_pr(
+                        store, &api, &clients, &thread_id, &title, &body, base, draft,
+                    )
                 })
                 .await
             }
@@ -272,12 +421,28 @@ impl Core {
     }
 }
 
+fn git_settings(store: &Arc<Mutex<Store>>) -> Response {
+    let (data, root, prefix) = {
+        let s = lock(store);
+        (
+            s.data_dir().to_path_buf(),
+            s.worktree_root(),
+            s.branch_prefix(),
+        )
+    };
+    Response::GitSettings(bunshn_protocol::GitSettings {
+        worktree_dir: root.to_string_lossy().into_owned(),
+        branch_prefix: prefix,
+        author: git::author(&data),
+    })
+}
+
 fn create_worktree(
     store: &Arc<Mutex<Store>>,
     thread_id: &ThreadId,
     base: Option<&str>,
 ) -> Result<Response, ProtoError> {
-    let (ctx, root) = {
+    let (ctx, root, prefix) = {
         let s = lock(store);
         let ctx = s.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
@@ -295,15 +460,15 @@ fn create_worktree(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let root = s.data_dir().join("worktrees").join(git::slugify(&project));
-        (ctx, root)
+        let root = s.worktree_root().join(git::slugify(&project));
+        (ctx, root, s.branch_prefix())
     };
     let project = PathBuf::from(&ctx.project_path);
     if !git::is_repo(&project) {
         return Err(bad("this project is not a git repository"));
     }
     let (path, branch) =
-        git::add_worktree(&project, &root, &ctx.thread.title, base).map_err(git_err)?;
+        git::add_worktree(&project, &root, &prefix, &ctx.thread.title, base).map_err(git_err)?;
     let path_str = path.to_string_lossy();
     let moved = lock(store).set_workspace(thread_id, Some((path_str.as_ref(), branch.as_str())));
     let thread: Thread = match moved {
@@ -413,8 +578,8 @@ fn remove_worktree(
 #[allow(clippy::too_many_arguments)]
 fn create_pr(
     store: &Arc<Mutex<Store>>,
-    gh: &OsString,
     api: &str,
+    clients: &[forge::Client],
     thread_id: &ThreadId,
     title: &str,
     body: &str,
@@ -431,10 +596,23 @@ fn create_pr(
     let Some(remote) = status.remote_url.as_deref() else {
         return Err(bad("no remote named origin; add one and push first"));
     };
-    let Some(repo) = git::parse_github_remote(remote) else {
-        return Err(bad(
-            "pull requests are only supported for GitHub remotes (github.com)",
-        ));
+    let Some(remote) = forge::parse_remote(remote) else {
+        return Err(bad("cannot tell the git host from the remote's address"));
+    };
+    let data = data_dir(store);
+    let acct = forge::account(&data, &remote.host, clients);
+    // The desktop reads the host out of this message to offer sign-in on the spot.
+    let sign_in = || {
+        bad(format!(
+            "sign in to {} in Settings > Git & worktrees to create pull requests",
+            remote.host
+        ))
+    };
+    let Some(kind) = forge::kind_of(&data, &remote.host, clients) else {
+        return Err(bad(format!(
+            "Bunshn does not recognise {}: it works with GitHub, GitLab and Bitbucket",
+            remote.host
+        )));
     };
     if status.upstream.is_none() || status.ahead > 0 {
         return Err(bad("push the branch before creating a pull request"));
@@ -451,29 +629,39 @@ fn create_pr(
         lock(store).set_pr(thread_id, &url, number)?;
         Ok(Response::PullRequest { url, number })
     };
-    match git::gh_create_pr(gh, &cwd, title, body, &base, &head, draft) {
-        GhOutcome::Created(url) | GhOutcome::Existing(url) => {
-            let number = git::pr_number(&url);
-            return created(url, number);
-        }
-        GhOutcome::NotAvailable | GhOutcome::Failed(_) => {}
+    if kind != ForgeKind::GitHub {
+        let Some(acct) = acct else {
+            return Err(sign_in());
+        };
+        return match forge::create_pr(&data, &remote, &acct, title, body, &head, &base, draft) {
+            ApiOutcome::Created { url, number } => created(url, number),
+            ApiOutcome::Unauthorized => Err(bad(format!(
+                "{} refused the token; sign in again",
+                remote.host
+            ))),
+            ApiOutcome::Failed(msg) => Err(bad(msg)),
+        };
     }
-    if !api.is_empty()
-        && let Some(token) = git::github_token(&cwd)
-    {
-        let req = git::github_pr_request(api, &repo, title, body, &head, &base, draft);
+    let Some(repo) = github_repo(&remote) else {
+        return Err(bad("cannot read owner/repo from the remote's address"));
+    };
+    if let Some((api, token)) = github_access(&cwd, api, &remote, acct) {
+        let req = git::github_pr_request(&api, &repo, title, body, &head, &base, draft);
         match git::api_create_pr(&cwd, &req, &token) {
             ApiOutcome::Created { url, number } => return created(url, number),
             ApiOutcome::Failed(msg) => return Err(bad(msg)),
             ApiOutcome::Unauthorized => {}
         }
     }
+    if remote.host != "github.com" {
+        return Err(sign_in());
+    }
+    // Not signed in: the user can still open the pull request in the browser.
     Ok(Response::PullRequest {
         url: git::compare_url(&repo, &base, &head, title, body),
         number: None,
     })
 }
-
 /// The thread's own harness if it is installed, else the first installed one.
 fn pick_harness(own: Provider, installed: &[HarnessInfo]) -> Option<Provider> {
     let mut ok = installed.iter().filter(|h| h.version.is_some());
@@ -510,8 +698,8 @@ fn generate_commit_message(
 const PR_POLL: Duration = Duration::from_secs(300);
 
 /// Re-read the thread's open pull request and store a changed state. Silent on every miss: no
-/// open PR or number, no checkout, a non-GitHub remote, no `gh` and no token.
-fn poll_pr(store: &Arc<Mutex<Store>>, gh: &OsString, api: &str, thread_id: &ThreadId) {
+/// open PR or number, no checkout, an unknown host, no token.
+fn poll_pr(store: &Arc<Mutex<Store>>, api: &str, clients: &[forge::Client], thread_id: &ThreadId) {
     let Ok(ctx) = ctx(store, thread_id) else {
         return;
     };
@@ -524,15 +712,20 @@ fn poll_pr(store: &Arc<Mutex<Store>>, gh: &OsString, api: &str, thread_id: &Thre
         return;
     };
     let cwd = PathBuf::from(&ctx.cwd);
-    let Some(repo) = git::remote_url(&cwd).and_then(|u| git::parse_github_remote(&u)) else {
+    let Some(remote) = git::remote_url(&cwd).and_then(|u| forge::parse_remote(&u)) else {
         return;
     };
-    let state = git::gh_pr_state(gh, &cwd, number).or_else(|| {
-        let token = (!api.is_empty())
-            .then(|| git::github_token(&cwd))
-            .flatten()?;
-        git::api_pr_state(&cwd, api, &repo, number, &token)
-    });
+    let data = data_dir(store);
+    let acct = forge::account(&data, &remote.host, clients);
+    let kind = forge::kind_of(&data, &remote.host, clients);
+    let state = match kind {
+        Some(ForgeKind::GitHub) => github_repo(&remote).and_then(|repo| {
+            let (api, token) = github_access(&cwd, api, &remote, acct)?;
+            git::api_pr_state(&cwd, &api, &repo, number, &token)
+        }),
+        Some(_) => acct.and_then(|a| forge::pr_state(&data, &remote, &a, number)),
+        None => None,
+    };
     if let Some(state) = state
         && let Err(e) = lock(store).set_pr_state(thread_id, state)
     {
@@ -543,12 +736,12 @@ fn poll_pr(store: &Arc<Mutex<Store>>, gh: &OsString, api: &str, thread_id: &Thre
 impl Core {
     /// `poll_pr` on a blocking thread.
     pub(crate) fn poll_pr(&self, thread_id: ThreadId) -> tokio::task::JoinHandle<()> {
-        let (store, gh, api) = (
+        let (store, api, clients) = (
             self.store.clone(),
-            self.pr.gh_bin.clone(),
             self.pr.github_api.clone(),
+            self.pr.clients.clone(),
         );
-        tokio::task::spawn_blocking(move || poll_pr(&store, &gh, &api, &thread_id))
+        tokio::task::spawn_blocking(move || poll_pr(&store, &api, &clients, &thread_id))
     }
 
     /// Every [`PR_POLL`], while a client is connected, re-read every open pull request.

@@ -21,7 +21,7 @@ target/release/bunshn-desktop     # starts bunshn-server beside it when none is 
 
 Or run them apart: `bunshn-server [--data-dir DIR] [--addr HOST:PORT]`, then `bunshn-desktop [--data-dir DIR]`. The server writes `pairing.json` (address, certificate SHA-256, token) to its data dir (`%APPDATA%\bunshn` on Windows); clients pin that certificate. For another machine run `bunshn-server --addr 0.0.0.0:7878` there and `bunshn-server pair` to show what to enter.
 
-Needs, on the machine that runs the server: the harness CLIs you use (`claude`, `opencode`, `codex`, `grok`), `git`, optionally `gh` for pull requests and language servers on `PATH` (rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd).
+Needs, on the machine that runs the server: the harness CLIs you use (`claude`, `opencode`, `codex`, `grok`), `git`, `curl` for pull requests, and optionally language servers on `PATH` (rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd).
 
 ## Develop
 
