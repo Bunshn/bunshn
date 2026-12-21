@@ -273,8 +273,10 @@ fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 /// A pasted or scanned pairing: the `bunshn://pair` link, or the contents of a `pairing.json`.
-fn parse_pairing(text: &str) -> Option<Pairing> {
-    bunshn_client::parse_pair_link(text.trim()).or_else(|| serde_json::from_str(text.trim()).ok())
+/// The error says what is wrong with the link.
+fn parse_pairing(text: &str) -> anyhow::Result<Pairing> {
+    let text = text.trim();
+    bunshn_client::parse_pair_link(text).or_else(|e| serde_json::from_str(text).map_err(|_| e))
 }
 
 impl Core {
@@ -437,7 +439,7 @@ impl Core {
             dir: data_dir.into(),
         });
         let saved = std::fs::read_to_string(core.pairing_file()).ok();
-        if let Some(p) = saved.as_deref().and_then(parse_pairing) {
+        if let Some(p) = saved.as_deref().and_then(|s| parse_pairing(s).ok()) {
             core.connect(p);
         }
         core
@@ -460,10 +462,13 @@ impl Core {
 
     /// Use a pasted or scanned pairing. False when `text` is not one.
     pub fn pair(&self, text: String) -> bool {
-        let Some(p) = parse_pairing(&text) else {
-            lock(&self.inner).pair_error = "That is not a bunshn://pair link.".into();
-            self.listener.changed();
-            return false;
+        let p = match parse_pairing(&text) {
+            Ok(p) => p,
+            Err(e) => {
+                lock(&self.inner).pair_error = format!("{e:#}.");
+                self.listener.changed();
+                return false;
+            }
         };
         let mut error = String::new();
         // A pairing code is not worth keeping: the token it is swapped for is saved when it
@@ -801,4 +806,15 @@ pub fn brand_palette(neutral: bool, dark: bool) -> HashMap<String, u32> {
         .map(|(role, colour)| (role.to_string(), *colour))
         .chain([("brand".to_owned(), brand)])
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_bad_link_says_why_and_pairing_json_still_works() {
+        let e = super::parse_pairing("bunshn://pair?addr=a:1&fp=ab12&token=pair-x").unwrap_err();
+        assert!(e.to_string().contains("64 hex"), "{e}");
+        let json = r#"{"addr":"a:1","cert_sha256":"ab","token":"t"}"#;
+        assert_eq!(super::parse_pairing(json).unwrap().token, "t");
+    }
 }

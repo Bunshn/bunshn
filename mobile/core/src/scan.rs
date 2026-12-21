@@ -38,7 +38,7 @@ mod tests {
         let link = "bunshn://pair?addr=192.168.1.20:7878&fp=6c50416e082b35931d87150d3eb95afdf640b0f69471f6c17cdc13c3498095ba&token=0123456789abcdef0123456789abcdef";
         let (luma, side) = frame(link);
         assert_eq!(decode(&luma, side, side).as_deref(), Some(link));
-        assert!(bunshn_client::parse_pair_link(link).is_some());
+        assert!(bunshn_client::parse_pair_link(link).is_ok());
         assert_eq!(decode(&vec![255; side * side], side, side), None);
         assert_eq!(decode(&luma, side, side + 1), None); // a short buffer is refused
     }

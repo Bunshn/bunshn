@@ -16,8 +16,8 @@ anyhow = "1"
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.1.1" }
 # Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
 # protocol gains something the app needs.
-bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "f06efead5d6557f6d46ae82f3dd2d713c769f6ce", features = ["smol"] }
-bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "f06efead5d6557f6d46ae82f3dd2d713c769f6ce" }
+bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "c1029b9b82ffe6ae9a9420053bad008a015e2e83", features = ["smol"] }
+bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "c1029b9b82ffe6ae9a9420053bad008a015e2e83" }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 plantuml-core = "0.6.0"
 resvg = "0.49"

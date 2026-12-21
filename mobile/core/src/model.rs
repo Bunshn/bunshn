@@ -767,6 +767,7 @@ mod tests {
                 thread("z", "p2", 3),
             ],
             automations: vec![],
+            queued: vec![],
         });
         let names: Vec<String> = s
             .list
@@ -807,6 +808,7 @@ mod tests {
                 tool_name: "Write".into(),
                 input_summary: "f.txt".into(),
                 input_json: String::new(),
+                questions: vec![],
             }],
             plan: None,
             plan_after_message_id: None,
