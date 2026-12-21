@@ -41,6 +41,13 @@ exceptions = [
 # Bunshn's own crates (publish = false); their licence is the workspace's.
 ignore = true
 
+[advisories]
+ignore = [
+    # chrono is unmaintained (no known vulnerability, no fixed release). GPUI depends on it, so
+    # dropping our own use would not remove it; revisit when GPUI moves off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; pulled in by GPUI" },
+]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

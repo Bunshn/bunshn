@@ -222,8 +222,8 @@ impl Speaker {
             if ids.is_empty() {
                 continue;
             }
-            // The style row is picked by length; the ids are padded with 0 at both ends.
-            let row = ids.len().min(style.len() / STYLE - 1);
+            // As Kokoro's own pipeline: row `len(phonemes) - 1`; the ids are padded with 0 at both ends.
+            let row = (chunk.chars().count() - 1).min(style.len() / STYLE - 1);
             let mut padded = vec![0];
             padded.extend(&ids);
             padded.push(0);
