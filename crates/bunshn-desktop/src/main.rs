@@ -186,6 +186,10 @@ struct BunshnApp {
     turn_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
+    /// The turn the Activity tab is narrowed to; `None` covers the whole thread.
+    activity_turn: Option<usize>,
+    /// What the selected thread's sub-threads did, for the Activity tab's totals.
+    activity_subs: HashMap<ThreadId, activity::SubAct>,
     /// Git status by thread, from `GetGitStatus` and `GitStatusChanged`.
     git: HashMap<ThreadId, GitStatus>,
     /// The composer's workspace choice (new worktree and its base) for the thread to start.
@@ -444,6 +448,8 @@ impl BunshnApp {
             code: codemap::CodeState::new(window, cx),
             turn_sel,
             latest: None,
+            activity_turn: None,
+            activity_subs: HashMap::new(),
             git: HashMap::new(),
             ws: git::WsDraft::default(),
             branches: Vec::new(),
@@ -756,6 +762,8 @@ impl BunshnApp {
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
+        self.activity_turn = None;
+        self.activity_subs.clear();
         self.latest = None;
         self.diff.reset();
         self.ws = git::WsDraft::default();
@@ -765,6 +773,7 @@ impl BunshnApp {
             self.ensure_terminal(cx);
         }
         self.fetch_turns(window, cx);
+        self.activity_sync(cx);
         self.fetch_git(cx);
         self.files_sync(cx);
         self.code_sync(cx);
@@ -1317,6 +1326,9 @@ impl BunshnApp {
                     sum.0.output_tokens += u.output_tokens;
                     sum.0.cost_usd += u.cost_usd;
                     sum.1 += 1;
+                }
+                if matches!(ev, Event::TurnCompleted { .. }) {
+                    self.activity_refresh(&thread_id, cx);
                 }
                 if matches!(
                     ev,

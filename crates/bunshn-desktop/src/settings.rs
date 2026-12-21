@@ -108,6 +108,29 @@ impl SubThreads {
     }
 }
 
+/// What each tab of the right panel's strip shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabLabels {
+    /// Icon and name; a narrow panel names only the open tab.
+    #[default]
+    Both,
+    Icons,
+    Text,
+}
+
+impl TabLabels {
+    pub const ALL: [TabLabels; 3] = [TabLabels::Both, TabLabels::Icons, TabLabels::Text];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TabLabels::Both => "Icon and text",
+            TabLabels::Icons => "Icon only",
+            TabLabels::Text => "Text only",
+        }
+    }
+}
+
 /// Tool tab of the right panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -371,6 +394,11 @@ pub struct Settings {
     /// The server this desktop starts listens on every network, not just this computer.
     pub listen_public: bool,
     pub sub_threads: SubThreads,
+    /// Context tab cards flipped from their default (open or closed), by key.
+    pub cards_flipped: Vec<String>,
+    pub tab_labels: TabLabels,
+    /// Activity tab: leave sub-threads out of a thread's totals.
+    pub activity_alone: bool,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -425,6 +453,9 @@ impl Default for Settings {
             notifications: Notifications::default(),
             listen_public: false,
             sub_threads: SubThreads::default(),
+            cards_flipped: Vec::new(),
+            tab_labels: TabLabels::default(),
+            activity_alone: false,
             version: SETTINGS_VERSION,
             look_reset: false,
         }

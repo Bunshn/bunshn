@@ -44,7 +44,7 @@ pub(crate) fn section(pal: &Palette, label: &str, body: impl IntoElement) -> Div
                 .text_size(px(crate::theme::text::XS))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
-                .child(label.to_uppercase()),
+                .child(label.to_owned()),
         )
         .child(body)
 }
@@ -67,7 +67,7 @@ impl PanelTab {
 
     fn label(self) -> &'static str {
         match self {
-            PanelTab::Context => "Context",
+            PanelTab::Context => "Session",
             PanelTab::Activity => "Activity",
             PanelTab::Diff => "Diff",
             PanelTab::Files => "Files",
@@ -202,7 +202,8 @@ impl BunshnApp {
             PanelTab::Files => self.files_sync(cx),
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
-            PanelTab::Activity | PanelTab::Automations | PanelTab::Preview => {}
+            PanelTab::Activity => self.activity_sync(cx),
+            PanelTab::Automations | PanelTab::Preview => {}
         }
         self.save_settings();
         cx.notify();
@@ -267,8 +268,15 @@ impl BunshnApp {
             .copied()
             .filter(|&t| t != PanelTab::Preview || self.preview.is_some());
         let has_tabs = shown.clone().next().is_some();
+        let labels = self.settings.tab_labels;
         let tabs = div().flex().h_full().children(shown.map(|t| {
             let on = t == tab;
+            // A narrow panel names only the open tab, so the strip clears the caption buttons.
+            let named = match labels {
+                crate::settings::TabLabels::Text => true,
+                crate::settings::TabLabels::Icons => false,
+                crate::settings::TabLabels::Both => on || !compact,
+            };
             let group = SharedString::from(format!("panel-tab-{}", t.label()));
             let close = div()
                 .id(SharedString::from(format!("close-tab-{}", t.label())))
@@ -300,13 +308,15 @@ impl BunshnApp {
                 .text_color(if on { pal.foreground } else { pal.muted_fg })
                 .cursor_pointer()
                 .hover(|s| s.text_color(pal.foreground))
-                .child(
-                    icon(t.glyph())
-                        .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
-                )
-                // A narrow panel shows icons only, so the strip clears the caption buttons.
-                .when(!compact, |d| d.child(t.label()))
-                .when(compact, |d| d.tooltip(tip(t.label().to_owned())))
+                .when(labels != crate::settings::TabLabels::Text, |d| {
+                    d.child(
+                        icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(
+                            crate::theme::glyph::MD,
+                        ))),
+                    )
+                })
+                .when(named, |d| d.child(t.label()))
+                .when(!named, |d| d.tooltip(tip(t.label().to_owned())))
                 // Only the selected tab carries a close button; middle-click closes any tab.
                 .when(on, |d| d.child(close))
                 .on_mouse_down(

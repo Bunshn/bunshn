@@ -1037,7 +1037,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// "Changes this turn" for the details dock: up to 5 files and a "View diff" button.
+    /// The latest turn's changes for the Context tab's Changes card: up to 5 files and a "View diff" button.
     pub(crate) fn render_changes_block(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pal = palette(cx);
         let latest = self
@@ -1073,13 +1073,6 @@ impl BunshnApp {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(crate::theme::text::XS))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.muted_fg)
-                        .child("CHANGES THIS TURN"),
-                )
                 .children(rows)
                 .when(more > 0, |d| {
                     d.child(

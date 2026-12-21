@@ -238,6 +238,17 @@ impl BunshnApp {
         )
     }
 
+    /// Tokens in the model's context after the last turn, and the size of its window.
+    pub(crate) fn context_use(&self, thread: &bunshn_protocol::ThreadId) -> Option<(u64, u64)> {
+        // Live usage, else the last stored turn's (after a restart).
+        let u = self.usage.get(thread).or_else(|| {
+            (self.selected.as_ref() == Some(thread))
+                .then(|| self.turns.iter().rev().find_map(|t| t.usage.as_ref()))
+                .flatten()
+        })?;
+        Some((u.context_used?, u.context_window.filter(|w| *w > 0)?))
+    }
+
     /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
     pub(crate) fn render_context_bar(
         &self,
@@ -245,13 +256,7 @@ impl BunshnApp {
         cx: &App,
     ) -> Option<AnyElement> {
         let pal = palette(cx);
-        // Live usage, else the last stored turn's (after a restart).
-        let u = self.usage.get(thread).or_else(|| {
-            (self.selected.as_ref() == Some(thread))
-                .then(|| self.turns.iter().rev().find_map(|t| t.usage.as_ref()))
-                .flatten()
-        })?;
-        let (used, window) = (u.context_used?, u.context_window.filter(|w| *w > 0)?);
+        let (used, window) = self.context_use(thread)?;
         let frac = (used as f32 / window as f32).clamp(0., 1.);
         let colour = if frac > 0.85 {
             pal.error_fg

@@ -213,7 +213,7 @@ any tab. The maximise button lets the panel take the chat's place.
 | Tab | Shows |
 |---|---|
 | Context | harness, model, workspace, branch, status, changes this turn, cost, context usage, Agent tools access |
-| Activity | tool calls: totals, by tool, a waterfall per turn, slowest calls |
+| Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline |
 | Code | the most important files and their definitions, plus symbol search |

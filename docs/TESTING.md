@@ -51,7 +51,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies (Esc only while the chat or composer has focus).
 - [ ] With an approval waiting, type a reason in the composer and press Enter: the approval is denied with that text as feedback.
 - [ ] **Stop** (button or **Ctrl+.**) mid-turn ends the turn within ~5 s, even if the harness ignores it.
-- [ ] The **Context** tab shows provider, workspace, status, cost per turn and (except Grok) the **context bar** ("Context 18.9k / 1M").
+- [ ] The **Session** tab's Usage card (click to open) shows cost per turn and (except Grok) the **context bar** ("Context 18.9k / 1M").
 - [ ] Restart the server mid-thread; the desktop reconnects within ~10 s and the next prompt **resumes** the same conversation.
 - [ ] Switch harness mid-thread from the picker: a "Switched to …" note, and the next turn runs on the new harness.
 - [ ] Claude / OpenCode / Grok: the picker's **Agent** row lists the harness's agents (OpenCode also a **Subagent** row of `@name`s) and switching works.
@@ -164,8 +164,8 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 10. Tool panel: Context, Activity, Automations
 
 - [ ] "+" lists the tabs to open; open tabs show in the header, the selected one has an x, middle-click closes any; closing the last hides the panel. Maximise makes the panel take the chat's place.
-- [ ] **Context**: Branch, Provider, Workspace, Status, "Changes this turn", **Cost** (total, tokens, a column per turn; hover a column for that turn) and **Agent tools** (access Off / Its own children / Threads in this project / All threads, and "Continue when a child finishes").
-- [ ] **Activity**: tiles Tool calls, Failed, Tool time; By tool; a waterfall per turn; Slowest calls. On a long thread, turn numbers still match the whole thread after "Load earlier messages".
+- [ ] **Session**: folding cards. **Tasks** (the plan), **Sub-threads** (click one to open it) and **Changes** are open; **Usage** (total, tokens, a column per turn; hover a column for that turn) and **Details** (Provider, Workspace, Branch, **Agent tools**) are closed and show a one-line summary. A card with nothing to show is absent. Agent tools: (access Off / Its own children / Threads in this project / All threads, and "Continue when a child finishes").
+- [ ] **Activity**: The whole thread's tiles and cards are always at the top, above the list; a picked turn's appear under the list. The list is always shown: each turn with its calls on a time axis, then a row per sub-thread, at any depth (click one to open it), under an "Include sub-threads" switch. With the switch on, the top adds every sub-thread's calls, time, cost and files into the tiles and cards; off, it covers this thread alone. The switch is remembered. With no turn picked, the tiles and cards (Where the time went, Receipt, By tool, Slowest calls) cover the whole thread. Click a turn: they narrow to it and a Timeline card lists its steps; click a step and the chat scrolls to it. Click the turn again to let go of it. On a long thread, turn numbers still match the whole thread after "Load earlier messages".
 - [ ] **Automations**: **New automation** with a name, a prompt and each trigger (Every N minutes, at least 5; Daily at HH:MM; When a child finishes a turn; When a child needs approval) and target (this thread, a new child, a new thread). The row shows Next / Last times; **Run now** runs it; Delete removes it.
 - [ ] With access set to Its own children, ask the agent to "spawn a child thread that lists the files here and wait for it": the child appears nested and the parent continues with its report. A runaway loop stops after 25 automatic turns.
 - [ ] Restart the server while the agent waits on a child: the agent's Bunshn tools reconnect and keep working.

@@ -17,7 +17,7 @@ use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
     ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight, NewOpens,
-    PaletteChoice, Settings, SubThreads, ThemeChoice,
+    PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -1579,6 +1579,22 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
+        let tab_labels = TabLabels::ALL
+            .iter()
+            .enumerate()
+            .fold(RadioGroup::horizontal("tab-labels"), |g, (i, m)| {
+                g.child(Radio::new(("tab-labels", i)).label(m.label()))
+            })
+            .selected_index(
+                TabLabels::ALL
+                    .iter()
+                    .position(|m| *m == self.settings.tab_labels),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.tab_labels = TabLabels::ALL[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
         let orchestrator = self.switch(
             "set-global",
             self.settings.global_thread,
@@ -1729,6 +1745,12 @@ impl BunshnApp {
                         "Chat width",
                         Some("Fixed 736px, wider 1040px, or the full window"),
                         chat_width,
+                    ),
+                    row(
+                        pal,
+                        "Tool panel tabs",
+                        Some("With icon and text, a narrow panel names only the open tab"),
+                        tab_labels,
                     ),
                 ],
             ))

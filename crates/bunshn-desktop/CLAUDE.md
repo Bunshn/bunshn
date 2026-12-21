@@ -8,6 +8,13 @@ Native UI on GPUI via `gpui-kit`. A thin view: state lives on the server.
 - Nothing redraws while idle. Never leave an animated element (gpui-kit `Spinner`) on screen when nothing is happening: it redraws the whole window every frame.
 - Long lists are virtualised (GPUI `list`, as `diff.rs` does). Never build every row or diff line as an element.
 - Sizes come from `theme.rs`: `text::{XS 11, SM 12, MD 13, LG 14, XL 18}`, `glyph::{SM 12, MD 14, XL 28}`. Never literal sizes. Header-row buttons default size, tab toolbar buttons `.small()`, inline row actions `.xsmall()`.
+- Text only where the UI does not already say it. Before adding a label, heading, legend, status word or helper sentence, check whether position, grouping, an icon, colour, a control's state or a tooltip already makes it clear; if so, leave the text out. Keep text when a value means nothing without it (a bare number, a switch).
+  - No heading that names what its place already shows (the top of a tab is the whole thread).
+  - No word repeated on every row of a list; name the group once, or not at all.
+  - Say a state only when it is not the normal one ("working", "needs you"; never "idle").
+  - Leave out rows and figures that are zero or empty, and anything shown elsewhere on the same screen.
+  - A folded card shows a one-line summary; an open card does not repeat it.
+  - Explain colour in a tooltip, not a legend. Empty states are a few words, not a sentence about the feature.
 - Window chrome (`chrome.rs`): header spacers are drag areas. Never wrap buttons in one (on Windows a click there is a title-bar click). The rightmost header leaves `reserved_right()` free for the caption buttons.
 - Network: no tokio. quinn `runtime-smol` on GPUI's background executor. Requests go through `Env::dispatch`; replies are matched in `net.rs`.
 - A new tool panel tab: a `PanelTab` variant (`settings.rs`) plus a render arm in `render_panel` (`panel.rs`).

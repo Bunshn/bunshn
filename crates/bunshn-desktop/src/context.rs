@@ -1,19 +1,21 @@
-//! Context tab: the thread's harness, workspace, branch, status, latest changes, cost per turn
-//! and how full the model's context is.
+//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, latest changes, usage (cost per
+//! turn, how full the model's context is) and details (harness, workspace, branch, agent tools).
 
-use bunshn_protocol::{Thread, ThreadStatus, Usage, Workspace};
+use bunshn_protocol::{PlanStatus, Thread, ThreadStatus, Usage, Workspace};
 use gpui_kit::component::{Sizable as _, Size};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::composer::mode_label;
 use crate::panel::{section, tip};
 use crate::shell::ellipsize_middle;
-use crate::sidebar::icon;
+use crate::sidebar::{icon, rel_time, spinner};
 use crate::theme::palette;
 
 impl BunshnApp {
-    /// The Context tab: harness, workspace, branch, status, latest changes, cost and context.
+    /// The Session tab: Tasks, Sub-threads and Changes open; Usage and Details closed. A card
+    /// with nothing to show is left out.
     pub(crate) fn render_context(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let lead = |glyph: &str, text: String| {
@@ -39,11 +41,6 @@ impl BunshnApp {
                 .child(text)
         };
         let project = self.projects.iter().find(|p| p.id == t.project_id);
-        let (dot, status) = match t.status {
-            ThreadStatus::Idle => (pal.muted_fg, "Idle"),
-            ThreadStatus::Working => (pal.primary, "Working"),
-            ThreadStatus::NeedsYou => (pal.warning_fg, "Needs you"),
-        };
         let path = project.map_or_else(String::new, |p| {
             ellipsize_middle(&crate::palette::short_path(&p.path), 30)
         });
@@ -107,11 +104,122 @@ impl BunshnApp {
             }
             section(&pal, "Branch", col.into_any_element())
         });
-        let mut c = div()
+        let row = |mark: AnyElement, text: String, tail: Option<String>, dim: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_h(px(26.))
+                .text_size(px(crate::theme::text::MD))
+                .child(div().flex_none().w(px(14.)).child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(dim, |d| d.text_color(pal.muted_fg))
+                        .child(text),
+                )
+                .children(tail.map(|t| {
+                    div()
+                        .flex_none()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(t)
+                }))
+        };
+        let mark = |name: &str, colour: Hsla| {
+            icon(name)
+                .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                .text_color(colour)
+                .into_any_element()
+        };
+        let dot = |colour: Hsla| {
+            div()
+                .mx(px(3.))
+                .size(px(7.))
+                .rounded_full()
+                .bg(colour)
+                .into_any_element()
+        };
+        let mut c = div().flex().flex_col().gap(px(8.)).p_3();
+        if let Some(plan) = self.tl.plan.as_deref().filter(|p| !p.is_empty()) {
+            let working = t.status == ThreadStatus::Working;
+            let done = plan
+                .iter()
+                .filter(|e| e.status == PlanStatus::Completed)
+                .count();
+            let rows = div().flex().flex_col().children(plan.iter().map(|e| {
+                let lead = match e.status {
+                    PlanStatus::Completed => mark("circle-check", pal.success_fg),
+                    // A plan left in progress by an interrupted turn must not spin.
+                    PlanStatus::InProgress if working => spinner(&pal, crate::theme::glyph::MD),
+                    PlanStatus::InProgress => mark("circle-dot", pal.muted_fg),
+                    PlanStatus::Pending => mark("circle", pal.input),
+                };
+                row(
+                    lead,
+                    e.content.clone(),
+                    None,
+                    e.status != PlanStatus::InProgress,
+                )
+            }));
+            let summary = format!("{done} of {}", plan.len());
+            let rows = rows.into_any_element();
+            c = c.child(self.card("progress", "Tasks", summary, true, rows, cx));
+        }
+        let kids: Vec<&Thread> = self
+            .threads
+            .iter()
+            .filter(|k| k.parent_id.as_ref() == Some(&t.id))
+            .collect();
+        if !kids.is_empty() {
+            let rows =
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(kids.iter().enumerate().map(|(ix, k)| {
+                        let (lead, tail) = match k.status {
+                            ThreadStatus::Working => (
+                                spinner(&pal, crate::theme::glyph::MD),
+                                rel_time(k.updated_at),
+                            ),
+                            ThreadStatus::NeedsYou => (dot(pal.warning_fg), "needs you".to_owned()),
+                            ThreadStatus::Idle => (dot(pal.input), rel_time(k.updated_at)),
+                        };
+                        let id = k.id.clone();
+                        row(lead, k.title.clone(), Some(tail), false)
+                            .id(("sub-thread", ix))
+                            .mx(px(-6.))
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.accent))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select(id.clone(), window, cx)
+                            }))
+                    }))
+                    .into_any_element();
+            let summary = kids.len().to_string();
+            c = c.child(self.card("subs", "Sub-threads", summary, true, rows, cx));
+        }
+        if let Some(block) = self.render_changes_block(cx) {
+            let n = self.latest.as_ref().map_or(0, |l| l.files.len());
+            let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
+            c = c.child(self.card("changes", "Changes", summary, true, block, cx));
+        }
+        if let Some((summary, body)) = self.render_cost(t, cx) {
+            c = c.child(self.card("usage", "Usage", summary, false, body, cx));
+        }
+        let provider = crate::providers::label(t.provider);
+        let summary = match self.branch_of(t) {
+            Some(b) => format!("{provider} · {b}"),
+            None => provider.to_owned(),
+        };
+        let details = div()
             .flex()
             .flex_col()
-            .gap(px(18.))
-            .p_4()
+            .gap(px(14.))
             .child(section(
                 &pal,
                 "Provider",
@@ -121,7 +229,7 @@ impl BunshnApp {
                     .gap(px(4.))
                     .child(lead(
                         crate::providers::glyph(t.provider),
-                        crate::providers::label(t.provider).to_owned(),
+                        provider.to_owned(),
                     ))
                     .child(sub(format!(
                         "{} · {}",
@@ -153,30 +261,79 @@ impl BunshnApp {
                     .into_any_element(),
             ))
             .children(branch_el)
-            .child(section(
-                &pal,
-                "Status",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(crate::theme::text::MD))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(div().size(px(7.)).rounded_full().bg(dot))
-                    .child(status)
-                    .into_any_element(),
-            ));
-        if let Some(block) = self.render_changes_block(cx) {
-            c = c.child(block);
-        }
-        c.children(self.render_cost(t, cx))
             .child(self.render_agent_tools(t, cx))
+            .into_any_element();
+        c.child(self.card("details", "Details", summary, false, details, cx))
             .into_any_element()
     }
 
-    /// Cost of the thread: the total, tokens, and a column per turn (hover for the turn). Turns
+    /// One folding card of the Session and Activity tabs: a header that toggles the body. The
+    /// one-line summary stands in for a folded body, so an open card does not show it. A click flips the card from its default and saves the choice.
+    pub(crate) fn card(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        summary: String,
+        open_by_default: bool,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let open = open_by_default != self.settings.cards_flipped.iter().any(|k| k == key);
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.border)
+            .child(
+                div()
+                    .id(key)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(36.))
+                    .px_3()
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::text::MD))
+                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
+                    .when(!open, |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(crate::theme::text::SM))
+                                .text_color(pal.muted_fg)
+                                .child(summary),
+                        )
+                    })
+                    .child(
+                        icon(if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        })
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                        .text_color(pal.muted_fg),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let flipped = &mut app.settings.cards_flipped;
+                        match flipped.iter().position(|k| k == key) {
+                            Some(i) => drop(flipped.remove(i)),
+                            None => flipped.push(key.to_owned()),
+                        }
+                        app.save_settings();
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| d.child(div().px_3().pb_3().child(body)))
+            .into_any_element()
+    }
+
+    /// Cost of the thread, as a one-line summary and a body: the total, tokens, and a column per turn (hover for the turn). Turns
     /// from before usage was stored fall back to what this session saw.
-    pub(crate) fn render_cost(&self, t: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_cost(&self, t: &Thread, cx: &mut Context<Self>) -> Option<(String, AnyElement)> {
         let pal = palette(cx);
         let per_turn: Vec<(usize, &Usage, bool)> = self
             .turns
@@ -295,6 +452,15 @@ impl BunshnApp {
             )
             .children(chart)
             .children(self.render_context_bar(&t.id, cx));
-        Some(section(&pal, "Cost", body).into_any_element())
+        let summary = match self.context_use(&t.id) {
+            Some((used, window)) => format!(
+                "{} · {} of {}",
+                crate::shell::cost(total),
+                crate::tokens(used),
+                crate::tokens(window)
+            ),
+            None => crate::shell::cost(total),
+        };
+        Some((summary, body.into_any_element()))
     }
 }
