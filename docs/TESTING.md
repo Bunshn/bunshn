@@ -307,3 +307,11 @@ Same machine and method, one server, a clone of this repo (111 indexed files) as
 To repeat: start release builds, then `scratchpad/measure.ps1`-style sampling
 (`Get-Process bunshn-server, bunshn-desktop` → `WorkingSet64`, `PrivateMemorySize64`,
 `TotalProcessorTime` deltas).
+
+### 2026-12-21: text to speech at the longest request
+
+Release build, the server in the `real_speech` integration test process, `Speak` of 2,000
+characters of prose in `bf_emma` (2,108 sounds, the cap is 3,000): peak working set
+**1,012 MB**, peak private 1,020 MB, 29 s for 112 s of speech (2.68 M samples, a 4.6 MB
+frame). The model is dropped after 5 min idle. 2,000 digits (9,999 sounds) are refused in
+under 1 ms, before any model work.

@@ -139,9 +139,8 @@ fn twiddles(n: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
-fn stft_frame(frame: &[f32], freq_bins: usize) -> (Vec<f32>, Vec<f32>) {
+fn stft_frame(frame: &[f32], freq_bins: usize, tw: &[(f32, f32)]) -> (Vec<f32>, Vec<f32>) {
     let n_fft = frame.len();
-    let tw = twiddles(n_fft);
     let mut magnitude = vec![0.0; freq_bins];
     let mut phase = vec![0.0; freq_bins];
 
@@ -160,7 +159,7 @@ fn stft_frame(frame: &[f32], freq_bins: usize) -> (Vec<f32>, Vec<f32>) {
     (magnitude, phase)
 }
 
-fn istft_frame(magnitude: &[f32], phase: &[f32], n_fft: usize) -> Vec<f32> {
+fn istft_frame(magnitude: &[f32], phase: &[f32], n_fft: usize, tw: &[(f32, f32)]) -> Vec<f32> {
     let mut real = vec![0.0f32; n_fft];
     let mut imag = vec![0.0f32; n_fft];
     let nyquist = n_fft / 2;
@@ -176,7 +175,6 @@ fn istft_frame(magnitude: &[f32], phase: &[f32], n_fft: usize) -> Vec<f32> {
         }
     }
 
-    let tw = twiddles(n_fft);
     let mut frame = vec![0.0f32; n_fft];
     for (n, sample) in frame.iter_mut().enumerate() {
         let mut sum = 0.0f32;
@@ -503,6 +501,8 @@ struct ConvStft {
     hop_length: usize,
     _freq_bins: usize,
     window: Vec<f32>,
+    /// Bunshn: built once, not per frame.
+    twiddles: Vec<(f32, f32)>,
 }
 
 impl ConvStft {
@@ -525,6 +525,7 @@ impl ConvStft {
             hop_length,
             _freq_bins: freq_bins,
             window,
+            twiddles: twiddles(filter_length),
         })
     }
 
@@ -560,7 +561,7 @@ impl ConvStft {
                 for sample_idx in 0..self.filter_length {
                     frame[sample_idx] = padded[offset + sample_idx] * self.window[sample_idx];
                 }
-                let (mag, phase) = stft_frame(&frame, freq_bins);
+                let (mag, phase) = stft_frame(&frame, freq_bins, &self.twiddles);
                 magnitude_data.extend_from_slice(&mag);
                 phase_data.extend_from_slice(&phase);
             }
@@ -602,7 +603,8 @@ impl ConvStft {
                 let mag_frame: Vec<f32> =
                     batch_magnitude.iter().map(|bin| bin[frame_idx]).collect();
                 let phase_frame: Vec<f32> = batch_phase.iter().map(|bin| bin[frame_idx]).collect();
-                let frame = istft_frame(&mag_frame, &phase_frame, self.filter_length);
+                let frame =
+                    istft_frame(&mag_frame, &phase_frame, self.filter_length, &self.twiddles);
                 let offset = frame_idx * self.hop_length;
                 for sample_idx in 0..self.filter_length {
                     let weighted = frame[sample_idx] * self.window[sample_idx];
