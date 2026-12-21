@@ -46,7 +46,7 @@ impl Lexicon {
     }
 
     #[cfg(test)]
-    fn from_pairs(pairs: &[(&str, &str)], british: bool) -> Self {
+    pub(crate) fn from_pairs(pairs: &[(&str, &str)], british: bool) -> Self {
         Lexicon {
             words: pairs
                 .iter()
@@ -219,7 +219,7 @@ impl Lexicon {
                 rest = &rest[from.len()..];
             } else {
                 rest = &rest[c.len_utf8()..];
-                out.push_str(single(c, rest.is_empty() && word.len() > 2));
+                out.push_str(single(c, rest.is_empty() && word.chars().count() > 2));
             }
         }
         // Stress the first vowel, as most short English words do.

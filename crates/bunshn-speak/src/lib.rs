@@ -23,6 +23,11 @@ pub const RATE: u32 = 24_000;
 pub const MODEL_BYTES: u64 = 327_212_226;
 /// The model reads at most this many phonemes at once.
 const MAX_PHONEMES: usize = 500;
+/// The most phonemes one request speaks, so its audio fits one frame (`MAX_FRAME`) with room
+/// to spare: prose speaks about 1,300 samples a sound (2,000 characters gave 2,108 sounds,
+/// 112 s), so 3,000 sounds is about 160 s, 3.8 M samples, under 12 MB even at postcard's
+/// worst 3 bytes a sample. Ordinary text at `MAX_SPEAK_CHARS` fits with room.
+const MAX_SOUNDS: usize = 3_000;
 /// One voice: a style vector per phoneme count.
 const STYLE: usize = 256;
 
@@ -94,6 +99,8 @@ pub enum Error {
     File(String, String),
     #[error("unknown voice {0:?}")]
     Voice(String),
+    #[error("the text is too long to speak in one go: {0} sounds, at most {MAX_SOUNDS}")]
+    TooLong(usize),
     #[error("speech model: {0}")]
     Model(String),
 }
@@ -214,7 +221,7 @@ impl Speaker {
         let style = self.voice(voice)?;
         let lexicon = self.lexicon(british(voice))?;
         let mut pcm = Vec::new();
-        for chunk in chunks(&lexicon.phonemes(text)) {
+        for chunk in chunks(&bounded(lexicon.phonemes(text))?) {
             let ids: Vec<u32> = chunk
                 .chars()
                 .filter_map(|c| self.vocab.get(&c).copied())
@@ -235,6 +242,16 @@ impl Speaker {
         }
         Ok(pcm)
     }
+}
+
+/// `phonemes`, unless they are more than `MAX_SOUNDS`: checked before any model work, since
+/// a short text can read long ("1111…" is read digit by digit).
+fn bounded(phonemes: String) -> Result<String, Error> {
+    let n = phonemes.chars().count();
+    if n > MAX_SOUNDS {
+        return Err(Error::TooLong(n));
+    }
+    Ok(phonemes)
 }
 
 /// Phonemes in pieces the model accepts, cut after a pause where possible, else at a space.
@@ -299,6 +316,47 @@ mod tests {
         assert!(parts.iter().all(|p| p.chars().count() <= MAX_PHONEMES));
         assert!(parts[0].ends_with('.'));
         assert_eq!(chunks("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn digit_runs_cannot_make_endless_audio() {
+        let lex = Lexicon::from_pairs(&[("two", "tˈuː"), ("the", "ðə")], true);
+        // Within `MAX_SPEAK_CHARS`, but read digit by digit: about 10,000 sounds.
+        let digits = "2".repeat(2_000);
+        assert!(matches!(
+            bounded(lex.phonemes(&digits)),
+            Err(Error::TooLong(_))
+        ));
+        assert!(bounded(lex.phonemes("the 22")).is_ok());
+    }
+
+    /// The longest text a request takes, in ordinary prose, must stay under the cap.
+    /// Needs the model files, as `real_speech`.
+    #[test]
+    #[ignore]
+    fn real_long_speech() {
+        let dir = PathBuf::from(std::env::var("BUNSHN_SPEAK_DIR").expect("BUNSHN_SPEAK_DIR"));
+        let speaker = Speaker::load(&dir).unwrap();
+        let para = "The reconnect bug came from a timer that was never cancelled, so every \
+                    retry started another one. The fix keeps a single timer per connection \
+                    and clears it when the socket closes. Tests now cover a dropped link, a \
+                    sleep and a slow server, and all of them pass on Windows and Linux. ";
+        let text: String = para.chars().cycle().take(2_000).collect();
+        let n = speaker
+            .lexicon(true)
+            .unwrap()
+            .phonemes(&text)
+            .chars()
+            .count();
+        let t = std::time::Instant::now();
+        let pcm = speaker.speak(&text, "bf_emma").unwrap();
+        let secs = pcm.len() as f32 / RATE as f32;
+        println!(
+            "{n} sounds: {secs:.0} s, {} samples, in {:?}",
+            pcm.len(),
+            t.elapsed()
+        );
+        assert!(n <= MAX_SOUNDS, "{n}");
     }
 
     /// Needs the model files: `BUNSHN_SPEAK_DIR=<folder> cargo test -p bunshn-speak -- --ignored`.

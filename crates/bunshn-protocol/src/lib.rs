@@ -840,7 +840,8 @@ pub enum Request {
     /// hello and keep the answer: a pairing code is swapped for the device's own token, and
     /// that token for a fresh one now and then (tokens expire). Responds `Text`.
     PairToken,
-    /// Who is connected to the server right now. Responds `Clients`.
+    /// Who is connected to the server right now. Responds `Clients`; only to a client with
+    /// this machine's own token (`BadRequest` otherwise), as it lists every address.
     ListClients,
     /// An image a reply points to, for clients that cannot open the server's files: `path` is
     /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.

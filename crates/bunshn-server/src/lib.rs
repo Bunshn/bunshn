@@ -812,7 +812,7 @@ enum Who {
     Local,
     /// A pairing code: the client becomes a device when it asks for its token.
     Code,
-    Device(i64),
+    Device(devices::Device),
 }
 
 /// `Request::PairToken`: the token this client presents from now on. A pairing code is
@@ -825,10 +825,10 @@ fn pair_token(core: &Core, who: &mut Who, presented: &str) -> Result<Response, P
         Who::Local => None,
         Who::Code => {
             let (id, token) = devices::issue(store.db(), now).map_err(internal_err)?;
-            *who = Who::Device(id);
+            *who = Who::Device(devices::Device { id, stale: false });
             Some(token)
         }
-        Who::Device(id) => devices::renew(store.db(), id, now).map_err(internal_err)?,
+        Who::Device(device) => devices::renew(store.db(), device, now).map_err(internal_err)?,
     };
     Ok(Response::Text(
         token.unwrap_or_else(|| presented.to_owned()),
@@ -982,10 +982,13 @@ async fn serve_connection(
                     });
                     continue;
                 }
-                let result = if matches!(req, Request::PairToken) {
-                    pair_token(&core, &mut who, &client_token)
-                } else {
-                    core.handle(req).await
+                let result = match req {
+                    Request::PairToken => pair_token(&core, &mut who, &client_token),
+                    // Every client's address: for this machine's own client only.
+                    Request::ListClients if !matches!(who, Who::Local) => {
+                        Err(store::bad("ListClients is for this machine's client only"))
+                    }
+                    req => core.handle(req).await,
                 };
                 // Anything the response reflects was broadcast before the store lock was
                 // released, so flush those events first: a client can then treat events that
