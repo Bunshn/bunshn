@@ -88,45 +88,78 @@ fn pair_codes(dir: &Path) -> Vec<(String, u64)> {
 }
 
 /// Owner-only, like the token: a code is a password while it lasts.
-fn write_pair_codes(dir: &Path, codes: &[(String, u64)]) -> std::io::Result<()> {
-    use std::io::Write as _;
+fn owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
+}
+
+/// Read, `edit` and save the codes while holding a lock on `pair-codes.lock`, so a
+/// concurrent edit, in this process or another (the desktop, `bunshn-server pair`), never
+/// works from a stale copy. `edit` says whether to save; the answer is whether it saved.
+/// The file is replaced by a rename, so a crash mid-write leaves the old one whole.
+fn edit_pair_codes(
+    dir: &Path,
+    edit: impl FnOnce(&mut Vec<(String, u64)>) -> bool,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("pair-codes.lock"))?;
+    lock.lock()?;
+    let mut codes = pair_codes(dir);
+    if !edit(&mut codes) {
+        return Ok(false);
+    }
     let text: String = codes.iter().map(|(c, at)| format!("{c} {at}\n")).collect();
-    opts.open(dir.join(PAIR_CODES))?.write_all(text.as_bytes())
+    let tmp = dir.join("pair-codes.tmp");
+    owner_only(&tmp)?.write_all(text.as_bytes())?;
+    std::fs::rename(&tmp, dir.join(PAIR_CODES))?;
+    Ok(true)
+}
+
+/// `n` bytes from the system's secure random source, as hex.
+pub fn random_hex(n: usize) -> Result<String> {
+    let mut bytes = vec![0u8; n];
+    ring_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("no random numbers"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// A new pairing code for the server whose data dir is `dir`: valid for `PAIR_CODE_TTL` and
 /// for one connection. It goes into a `pair_link` in place of the token.
 pub fn new_pair_code(dir: &Path) -> Result<String> {
-    let mut bytes = [0u8; 16];
-    ring_provider()
-        .secure_random
-        .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("no random numbers"))?;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let code = format!("{}{hex}", bunshn_protocol::PAIR_CODE_PREFIX);
-    let mut codes = pair_codes(dir);
-    codes.push((code.clone(), unix_now() + PAIR_CODE_TTL.as_secs()));
-    write_pair_codes(dir, &codes).context("saving the pairing code")?;
+    let code = format!("{}{}", bunshn_protocol::PAIR_CODE_PREFIX, random_hex(16)?);
+    let expiry = unix_now() + PAIR_CODE_TTL.as_secs();
+    edit_pair_codes(dir, |codes| {
+        codes.push((code.clone(), expiry));
+        true
+    })
+    .context("saving the pairing code")?;
     Ok(code)
 }
 
 /// Use up `code` (the server, at a hello): true once, while the code is valid.
 pub fn take_pair_code(dir: &Path, code: &str) -> bool {
-    let mut codes = pair_codes(dir);
     // Compared in time that does not depend on where they first differ.
     let same = |a: &str| {
         a.len() == code.len() && a.bytes().zip(code.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
     };
-    let Some(i) = codes.iter().position(|(c, _)| same(c)) else {
-        return false;
-    };
-    codes.remove(i);
     // A code that cannot be struck off could be used twice: refuse it.
-    write_pair_codes(dir, &codes).is_ok()
+    edit_pair_codes(dir, |codes| {
+        let Some(i) = codes.iter().position(|(c, _)| same(c)) else {
+            return false;
+        };
+        codes.remove(i);
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// An address another device may reach this machine by.
@@ -675,6 +708,35 @@ mod tests {
         let stale = format!("pair-old {}\n", super::unix_now() - 1);
         std::fs::write(dir.join(super::PAIR_CODES), stale).unwrap();
         assert!(!super::take_pair_code(&dir, "pair-old"), "expired");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Many writers at once, as the desktop, `bunshn-server pair` and hellos can be: no code
+    /// is lost or brought back, and one code lets in exactly one of its racing hellos.
+    #[test]
+    fn concurrent_codes_are_kept_and_taken_once() {
+        let dir = std::env::temp_dir().join(format!("bunshn-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made: Vec<String> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| super::new_pair_code(&dir).unwrap()))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let racing = &made[0];
+        let wins = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| super::take_pair_code(&dir, racing)))
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|&w| w)
+                .count()
+        });
+        assert_eq!(wins, 1);
+        for code in &made[1..] {
+            assert!(super::take_pair_code(&dir, code), "every code was saved");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

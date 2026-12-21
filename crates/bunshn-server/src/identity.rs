@@ -24,7 +24,7 @@ pub fn load_or_create(dir: &Path) -> Result<Identity> {
     }
     // The local token lives as long as this server run: local clients read it from
     // `pairing.json` at every connect, and it is accepted from this machine only.
-    write_private(&token_p, crate::devices::new_token().as_bytes())?;
+    write_private(&token_p, crate::devices::new_token()?.as_bytes())?;
     Ok(Identity {
         cert: CertificateDer::from(fs::read(&cert_p).context("reading cert.der")?),
         key: PrivatePkcs8KeyDer::from(fs::read(&key_p).context("reading key.der")?).into(),

@@ -412,13 +412,14 @@ impl Settings {
         // Write a temporary file and rename it over: a crash mid-write never leaves a
         // truncated desktop.json behind.
         let tmp = dir.join("desktop.json.tmp");
-        std::fs::write(&tmp, b)?;
-        // Remote environments carry pairing tokens: owner-only, like `pairing.json`.
+        // Remote environments carry pairing tokens: owner-only from creation, like
+        // `pairing.json`. A leftover tmp would keep its old mode, so it goes first.
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::io::Write::write_all(&mut opts.open(&tmp)?, &b)?;
         std::fs::rename(&tmp, Self::path(dir))
     }
 }

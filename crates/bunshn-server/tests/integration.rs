@@ -294,6 +294,13 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     // Fresh tokens are kept; a local client keeps the local token.
     let (again, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
     assert_eq!(again, Response::Text(token));
+    // A device may not see every client's address.
+    let req = Request::ListClients;
+    tx.send(&ClientMsg::Request { id: 2, req }).await.unwrap();
+    let ServerMsg::Response { result, .. } = rx.recv().await.unwrap() else {
+        panic!("expected a response")
+    };
+    assert!(result.is_err(), "{result:?}");
     let (mut tx, mut rx, _) = welcome(&good, None).await;
     let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
     assert_eq!(local, Response::Text(good.token.clone()));
