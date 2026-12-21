@@ -323,7 +323,7 @@ pub(crate) async fn handle(
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(core, &caller),
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -369,6 +369,20 @@ server about your own working directory: after editing code, call lsp_diagnostic
 you changed and fix what it reports; use lsp_hover, lsp_definition, lsp_references and \
 lsp_symbols to understand code instead of guessing. For an overview of an unfamiliar project \
 start with code_map; code_symbols and code_outline find definitions without a language server.";
+
+/// Added for the main thread of a project in one-main-thread mode, to the instructions and to
+/// each prompt (`Core::send_prompt`).
+pub(crate) const MAIN_THREAD: &str = " This thread is its project's one main thread. Do not do the work \
+here: for each piece of work call spawn_thread with a clear prompt, call wait_thread for the \
+result, then tell the user what was done. Answer questions and plan here.";
+
+fn instructions(core: &Core, caller: &ThreadId) -> String {
+    if lock(&core.store).single_main(caller) {
+        format!("{INSTRUCTIONS}{MAIN_THREAD}")
+    } else {
+        INSTRUCTIONS.to_owned()
+    }
+}
 
 // ---- tools -----------------------------------------------------------------------------------
 

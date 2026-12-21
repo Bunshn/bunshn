@@ -125,12 +125,15 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 7. Settings
 
 - [ ] Appearance: Latte / Mocha / System, font size, reduce motion, density.
-- [ ] Appearance › Palette: Catppuccin or Neutral; both follow Light / Dark / System.
-- [ ] Sidebar grouping in the sidebar and in Settings stay in step.
+- [ ] Appearance › Palette: Ai, Sumi or Catppuccin; all follow Light / Dark / System.
+- [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is None (a flat list).
+- [ ] Appearance › Sidebar › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat.
+- [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
+- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens it, and its agent starts a sub-thread for a piece of work.
 - [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
 - [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
-- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Catppuccin, or GitHub for Neutral) and light/dark.
+- [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Ai for Ai and Sumi, Catppuccin for Catppuccin) and light/dark.
 
 ### 8. Threads: settle, archive, children
 

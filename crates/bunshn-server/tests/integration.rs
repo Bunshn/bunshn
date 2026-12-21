@@ -449,6 +449,7 @@ impl Rig {
                 path: String::new(),
                 name: String::new(),
                 default_thread_id: ThreadId(String::new()),
+                single_thread: false,
             },
             thread: ThreadId(String::new()),
             dir: project_dir.to_path_buf(),
@@ -5755,5 +5756,32 @@ async fn lagging_client_is_closed_and_catches_up() {
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     let snap = w.snapshot.expect("snapshot");
     assert!(snap.threads.iter().any(|t| t.title == last_title));
+    server.shutdown().await;
+}
+
+/// A one-main-thread project tells its main thread, on every prompt, to hand work to sub-threads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    assert!(!rig.fake_log().contains("one main thread"));
+    rig.call(Request::SetProjectSingleThread {
+        project_id: rig.project.id.clone(),
+        on: true,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let log = rig.fake_log();
+    assert!(log.contains("one main thread"), "{log}");
+    // The rule goes to the provider, not into the timeline.
+    assert!(
+        rig.timeline()
+            .await
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("one main thread"))
+    );
     server.shutdown().await;
 }

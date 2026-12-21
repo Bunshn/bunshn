@@ -211,8 +211,20 @@ fn seed(data: &Path, work: &Path) {
             &mut rx,
             &mut id,
             Request::RenameThread {
-                thread_id: thread,
+                thread_id: thread.clone(),
                 title: "Add an add() helper".into(),
+            },
+        )
+        .await;
+        // A sub-thread, so the sidebar shows how one nests.
+        call(
+            &mut tx,
+            &mut rx,
+            &mut id,
+            Request::ForkThread {
+                thread_id: thread,
+                before_user_message: None,
+                title: "Try a macro instead".into(),
             },
         )
         .await;
@@ -426,7 +438,7 @@ fn screens() {
     seed(&data, &work);
     std::fs::write(
         data.join("desktop.json"),
-        r#"{"theme":"mocha","details_open":true,"terminal_height":260}"#,
+        r#"{"version":1,"theme":"mocha","details_open":true,"terminal_height":260}"#,
     )
     .unwrap();
 

@@ -443,7 +443,13 @@ impl BunshnApp {
         let pick_w = (fit(&self.pick_label(view)) + 8.).min(360.);
         // Icon-only menus when the labelled selects would not fit in the composer card.
         let host_name = self.current_env().cfg.name.clone();
-        let needed = fit(&host_name) + fit(project) + pick_w + fit(mode_label(view.mode)) + 72.;
+        // Environment and project are fixed once the thread exists: the header names the project.
+        let (show_host, show_project) = (!view.started, view.draft);
+        let needed = if show_host { fit(&host_name) } else { 0. }
+            + if show_project { fit(project) } else { 0. }
+            + pick_w
+            + fit(mode_label(view.mode))
+            + 72.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
         let ws_label = if self.ws.new_worktree {
@@ -491,24 +497,28 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.compact_menu(
-                    "c-host",
-                    "monitor",
-                    format!("Environment: {host_name}"),
-                    host_items,
-                    !view.draft,
-                    pick_host,
-                    cx,
-                ))
-                .child(self.compact_menu(
-                    "c-project",
-                    "folder",
-                    format!("Project: {project}"),
-                    project_items,
-                    !live || !view.draft,
-                    pick_project,
-                    cx,
-                ))
+                .when(show_host, |d| {
+                    d.child(self.compact_menu(
+                        "c-host",
+                        "monitor",
+                        format!("Environment: {host_name}"),
+                        host_items,
+                        !view.draft,
+                        pick_host,
+                        cx,
+                    ))
+                })
+                .when(show_project, |d| {
+                    d.child(self.compact_menu(
+                        "c-project",
+                        "folder",
+                        format!("Project: {project}"),
+                        project_items,
+                        !live,
+                        pick_project,
+                        cx,
+                    ))
+                })
                 // The picker keeps its label: harness, model, effort and agent must stay readable.
                 .child(self.render_model_pick(view, false, (card - 260.).clamp(120., pick_w), cx))
                 .child(self.compact_menu(
@@ -530,18 +540,22 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(ghost(
-                    "monitor",
-                    fit(&host_name),
-                    200.,
-                    Select::new(&self.host_sel).disabled(view.started),
-                ))
-                .child(ghost(
-                    "folder",
-                    fit(project),
-                    220.,
-                    Select::new(&self.project_sel).disabled(!live || !view.draft),
-                ))
+                .when(show_host, |d| {
+                    d.child(ghost(
+                        "monitor",
+                        fit(&host_name),
+                        200.,
+                        Select::new(&self.host_sel),
+                    ))
+                })
+                .when(show_project, |d| {
+                    d.child(ghost(
+                        "folder",
+                        fit(project),
+                        220.,
+                        Select::new(&self.project_sel).disabled(!live),
+                    ))
+                })
                 .child(self.render_model_pick(view, false, pick_w, cx))
                 .child(ghost(
                     "shield-check",
@@ -818,8 +832,10 @@ impl BunshnApp {
         else {
             return;
         };
+        let child = self.main_parent(&p.id);
         if let Some(d) = &mut self.draft {
             d.project_id = p.id.clone();
+            d.child = child;
             cx.notify();
         }
     }
@@ -844,7 +860,8 @@ impl BunshnApp {
             .cloned()
     }
 
-    /// "New thread" in a project: its default thread or a fresh draft, per Settings.
+    /// "New thread" in a project: its default thread or a fresh draft, per Settings. A project
+    /// in one-main-thread mode always opens its main thread.
     pub(crate) fn new_thread(
         &mut self,
         project_id: ProjectId,
@@ -852,12 +869,14 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.view = crate::View::Chat;
-        if self.settings.new_opens(&project_id.0) == NewOpens::Default
-            && let Some(t) = self
-                .projects
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| p.default_thread_id.clone())
+        if let Some(t) = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .filter(|p| {
+                p.single_thread || self.settings.new_opens(&project_id.0) == NewOpens::Default
+            })
+            .map(|p| p.default_thread_id.clone())
         {
             self.select(t, window, cx);
             self.input.update(cx, |i, cx| i.focus(window, cx));
@@ -889,13 +908,14 @@ impl BunshnApp {
             None
         }
         .or_else(|| self.default_model(provider));
+        let child = self.main_parent(&project_id);
         self.draft = Some(Draft {
             project_id,
             provider,
             model,
             mode: PermissionMode::Default,
             effort: None,
-            child: None,
+            child,
         });
         self.ws = crate::git::WsDraft::default();
         self.sync_selects(window, cx);

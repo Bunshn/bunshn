@@ -580,9 +580,9 @@ impl BunshnApp {
     /// Route project and thread requests to their environment. Other requests use the current one.
     fn route(&self, req: &Request) -> &env::Env {
         let project = match req {
-            Request::CreateThread { project_id, .. } | Request::RemoveProject { project_id } => {
-                Some(project_id.clone())
-            }
+            Request::CreateThread { project_id, .. }
+            | Request::RemoveProject { project_id }
+            | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
@@ -672,6 +672,24 @@ impl BunshnApp {
             },
             cx,
         );
+    }
+
+    pub(crate) fn pin(&mut self, id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
+        self.fire(
+            Request::PinThread {
+                thread_id: id,
+                pinned,
+            },
+            cx,
+        );
+    }
+
+    /// In one-main-thread mode a new thread is a sub-thread of the project's main thread.
+    pub(crate) fn main_parent(&self, project: &ProjectId) -> Option<children::ChildOf> {
+        self.projects
+            .iter()
+            .find(|p| &p.id == project && p.single_thread)
+            .map(|p| children::ChildOf::Spawn(p.default_thread_id.clone()))
     }
 
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
@@ -1203,7 +1221,7 @@ impl BunshnApp {
                 self.sync_prefs_projects(window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
-            NetEvent::Event(Event::ProjectAdded(p)) => {
+            NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
                 self.project_env.insert(p.id.clone(), env_id);
                 upsert(&mut self.projects, p, |p| &p.id);
                 self.sync_selects(window, cx);
@@ -1504,6 +1522,20 @@ fn tokens(n: u64) -> String {
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.settings.look_reset) {
+            // Saved now, at the new version, so the notice shows once.
+            self.save_settings();
+            cx.defer_in(window, |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::info(
+                        "Bunshn has a new look. Palette, sidebar grouping and density were reset \
+                         to the new defaults; change them back in Settings > Appearance.",
+                    )
+                    .autohide(false),
+                    cx,
+                );
+            });
+        }
         if let Some(e) = self.settings_err.take() {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
@@ -1581,6 +1613,7 @@ impl Render for BunshnApp {
                 .size_full()
                 .min_w_0()
                 .child(self.render_header(title, selected.as_ref(), cx))
+                .children(self.render_sub_tabs(selected.as_ref(), cx))
                 .child(
                     div().flex().flex_1().min_h_0().justify_center().child(
                         div()
@@ -1724,7 +1757,7 @@ impl Render for BunshnApp {
                 }
             }))
             .child(div().flex_1().min_h_0().child(content))
-            .child(status_bar)
+            .children(status_bar)
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
             .children(viewer);
@@ -2084,6 +2117,7 @@ mod tests {
                 archived: false,
                 settled_at: None,
                 effort: None,
+                pinned_at: None,
             }
         }
 

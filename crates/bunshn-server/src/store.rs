@@ -211,6 +211,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
     // An agent question approval's `Vec<Question>` (postcard).
     ("approvals", "questions", "BLOB"),
+    // Unix ms the user pinned the thread; NULL when not pinned.
+    ("threads", "pinned_at", "INTEGER"),
+    // 1 when the project keeps one main thread.
+    ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn permission_to_i(m: PermissionMode) -> i64 {
@@ -377,6 +381,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         path: r.get(1)?,
         name: r.get(2)?,
         default_thread_id: ThreadId(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
+        single_thread: r.get::<_, i64>(4)? != 0,
     })
 }
 
@@ -416,12 +421,16 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         archived: r.get::<_, i64>(20)? != 0,
         settled_at: r.get(21)?,
         effort: r.get::<_, Option<i64>>(22)?.and_then(effort_from_i),
+        pinned_at: r.get(23)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
-     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort";
+     pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
+     pinned_at";
+
+const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -546,10 +555,9 @@ impl Store {
 
     pub fn projects(&self) -> Result<Vec<Project>, ProtoError> {
         self.db
-            .prepare(
-                "SELECT id, path, name, default_thread_id FROM projects WHERE id != ?1
-                 ORDER BY created_at, id",
-            )
+            .prepare(&format!(
+                "SELECT {PROJECT_COLS} FROM projects WHERE id != ?1 ORDER BY created_at, id"
+            ))
             .and_then(|mut s| s.query_map([ORCHESTRATOR_PROJECT], project_row)?.collect())
             .map_err(internal)
     }
@@ -731,6 +739,10 @@ impl Store {
                 archived,
             } => self.archive_thread(&thread_id, archived),
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
+            Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
+            Request::SetProjectSingleThread { project_id, on } => {
+                self.set_single_thread(&project_id, on)
+            }
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
@@ -845,6 +857,7 @@ impl Store {
                 path,
                 name,
                 default_thread_id: default_thread.id.clone(),
+                single_thread: false,
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -1389,13 +1402,14 @@ impl Store {
                 "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort, p.path,
+                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
+                        t.pinned_at, p.path,
                         t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(23)?;
+                    let project_path: String = r.get(24)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } => path.clone(),
@@ -1403,8 +1417,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(24)?,
-                        rewind_note: r.get(25)?,
+                        session_id: r.get(25)?,
+                        rewind_note: r.get(26)?,
                     })
                 },
             )
@@ -2335,6 +2349,93 @@ impl Store {
         res
     }
 
+    fn is_default(&self, thread_id: &ThreadId) -> Result<bool, ProtoError> {
+        self.db
+            .query_row(
+                "SELECT 1 FROM projects WHERE default_thread_id = ?1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(internal)
+    }
+
+    /// The thread is the main thread of a project in one-main-thread mode.
+    pub fn single_main(&self, thread_id: &ThreadId) -> bool {
+        self.db
+            .query_row(
+                "SELECT 1 FROM projects WHERE default_thread_id = ?1 AND single_thread = 1",
+                [&thread_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .is_ok_and(|r| r.is_some())
+    }
+
+    /// Pin or unpin a thread. Pinning again keeps the first pin time, and so its place.
+    fn pin_thread(&mut self, thread_id: &ThreadId, pinned: bool) -> Result<Response, ProtoError> {
+        self.thread_exists(thread_id)?;
+        let at = pinned.then(now_ms);
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET pinned_at = ?2 WHERE id = ?1
+                     AND (pinned_at IS NULL) != (?2 IS NULL)",
+                    params![thread_id.0, at],
+                )
+                .map_err(internal)?;
+            if changed > 0 {
+                append(
+                    tx,
+                    events,
+                    Event::ThreadUpdated(thread_by_id(tx, thread_id)?),
+                )?;
+            }
+            Ok(Response::Ok)
+        })
+    }
+
+    /// One-main-thread mode of a project; turning it on pins the main thread.
+    fn set_single_thread(
+        &mut self,
+        project_id: &ProjectId,
+        on: bool,
+    ) -> Result<Response, ProtoError> {
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE projects SET single_thread = ?2 WHERE id = ?1 AND id != ?3",
+                    params![project_id.0, on, ORCHESTRATOR_PROJECT],
+                )
+                .map_err(internal)?;
+            if changed == 0 {
+                return Err(not_found("project"));
+            }
+            let p = tx
+                .query_row(
+                    &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
+                    [&project_id.0],
+                    project_row,
+                )
+                .map_err(internal)?;
+            let main = p.default_thread_id.clone();
+            append(tx, events, Event::ProjectUpdated(p))?;
+            if on {
+                let pinned = tx
+                    .execute(
+                        "UPDATE threads SET pinned_at = ?2 WHERE id = ?1 AND pinned_at IS NULL",
+                        params![main.0, now_ms()],
+                    )
+                    .map_err(internal)?;
+                if pinned > 0 {
+                    append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &main)?))?;
+                }
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     /// Mark a thread and its subtree done (or reopen them). A new turn reopens a thread.
     fn settle_thread(
         &mut self,
@@ -2342,6 +2443,10 @@ impl Store {
         settled: bool,
     ) -> Result<Response, ProtoError> {
         let thread = self.ctx(thread_id)?.thread;
+        // Protected: a project's main thread is never done.
+        if settled && self.is_default(thread_id)? {
+            return Err(bad("a project's default thread cannot be settled"));
+        }
         let ids = self.subtree(&thread.id)?;
         let now = settled.then(now_ms);
         self.mutate(|tx, events| {
@@ -2788,6 +2893,7 @@ fn insert_thread_row(
         archived: false,
         settled_at: None,
         effort: None,
+        pinned_at: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -3601,8 +3707,37 @@ mod tests {
         };
         let settled = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.settled_at;
         settle(&mut s, &t.id, true);
-        settle(&mut s, &p.default_thread_id, true);
+        // Protected: the default thread is never settled.
+        let main = Request::SettleThread {
+            thread_id: p.default_thread_id.clone(),
+            settled: true,
+        };
+        assert!(s.handle(main).is_err());
         let at = settled(&s, &c.id).expect("child settled too");
+        // A pin keeps its first time; one-main-thread mode pins the main thread.
+        let pinned = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.pinned_at;
+        let pin = |s: &mut Store, t: &ThreadId, pinned| {
+            s.handle(Request::PinThread {
+                thread_id: t.clone(),
+                pinned,
+            })
+            .unwrap();
+        };
+        pin(&mut s, &t.id, true);
+        let first = pinned(&s, &t.id).expect("pinned");
+        pin(&mut s, &t.id, true);
+        assert_eq!(pinned(&s, &t.id), Some(first));
+        pin(&mut s, &t.id, false);
+        assert_eq!(pinned(&s, &t.id), None);
+        assert!(!s.single_main(&p.default_thread_id));
+        s.handle(Request::SetProjectSingleThread {
+            project_id: p.id.clone(),
+            on: true,
+        })
+        .unwrap();
+        assert!(s.single_main(&p.default_thread_id) && !s.single_main(&t.id));
+        assert!(pinned(&s, &p.default_thread_id).is_some());
+        assert!(s.projects().unwrap()[0].single_thread);
         // Re-settling keeps the first time.
         settle(&mut s, &t.id, true);
         assert_eq!(settled(&s, &c.id), Some(at));

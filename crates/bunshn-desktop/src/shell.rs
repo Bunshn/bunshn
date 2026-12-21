@@ -51,11 +51,6 @@ impl BunshnApp {
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .h(px(22.))
-                .px(px(7.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(pal.border)
                 .text_size(px(crate::theme::text::SM))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.muted_fg)
@@ -78,8 +73,6 @@ impl BunshnApp {
             .h(px(layout::TOPBAR))
             .px_4()
             .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
-            .border_b_1()
-            .border_color(pal.border)
             .text_size(px(crate::theme::text::LG))
             .when(!self.settings.sidebar_open, |d| {
                 d.child(
@@ -155,6 +148,96 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// "Tabs" sub-thread mode: the open thread's whole tree as a row of tabs under the header.
+    pub(crate) fn render_sub_tabs(
+        &self,
+        thread: Option<&Thread>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.settings.sub_threads != crate::settings::SubThreads::Tabs {
+            return None;
+        }
+        let open = thread?;
+        let pal = palette(cx);
+        let mut root = open;
+        for _ in 0..16 {
+            let parent = root.parent_id.as_ref();
+            match self.threads.iter().find(|x| Some(&x.id) == parent) {
+                Some(p) => root = p,
+                None => break,
+            }
+        }
+        // Breadth first; the cap keeps a broken parent loop from running away.
+        let mut tree = vec![root];
+        let mut i = 0;
+        while i < tree.len() && tree.len() < 64 {
+            let id = &tree[i].id;
+            tree.extend(
+                self.threads.iter().filter(|x| {
+                    x.parent_id.as_ref() == Some(id) && (!x.archived || x.id == open.id)
+                }),
+            );
+            i += 1;
+        }
+        if tree.len() < 2 {
+            return None;
+        }
+        let hover = pal.accent.opacity(0.5);
+        let tabs = tree.into_iter().enumerate().map(|(ix, t)| {
+            let on = t.id == open.id;
+            let id = t.id.clone();
+            let status = match t.status {
+                bunshn_protocol::ThreadStatus::Working => {
+                    Some(crate::sidebar::spinner(&pal, crate::theme::glyph::SM))
+                }
+                bunshn_protocol::ThreadStatus::NeedsYou => Some(
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(pal.warning_fg)
+                        .into_any_element(),
+                ),
+                bunshn_protocol::ThreadStatus::Idle => None,
+            };
+            div()
+                .id(("sub-tab", ix))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px_2()
+                .max_w(px(200.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(crate::theme::text::SM))
+                .text_color(if on { pal.foreground } else { pal.muted_fg })
+                .when(on, |d| d.bg(pal.accent))
+                .when(!on, |d| d.hover(move |s| s.bg(hover)))
+                .child(div().truncate().child(if ix == 0 {
+                    SharedString::from("Main")
+                } else {
+                    SharedString::from(t.title.clone())
+                }))
+                .children(status)
+                .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)))
+        });
+        Some(
+            div()
+                .id("sub-tabs")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .px_3()
+                .pb_1()
+                .overflow_x_scroll()
+                .children(tabs)
+                .into_any_element(),
+        )
+    }
+
     /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
     pub(crate) fn render_context_bar(
         &self,
@@ -205,26 +288,35 @@ impl BunshnApp {
         )
     }
 
-    /// 24px status bar: connection state on the left, usage on the right.
-    pub(crate) fn render_status_bar(
-        &self,
-        usage: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
+    /// The current environment's connection: a dot colour and "Local · Connected".
+    pub(crate) fn conn_state(&self, pal: &crate::theme::Palette) -> (Hsla, String) {
         let name = &self.current_env().cfg.name;
-        let (dot, text) = match (self.status(), &self.error) {
+        match (self.status(), &self.error) {
             (Status::Connecting, _) => (pal.warning_fg, format!("{name} · Connecting…")),
             (Status::Connected, None) => (pal.success, format!("{name} · Connected")),
             (Status::Connected, Some(e)) => (pal.warning_fg, format!("{name} · Connected: {e}")),
             (Status::Disconnected(r), _) => (pal.error, format!("{name} · Disconnected: {r}")),
-        };
+        }
+    }
+
+    /// 24px status bar: connection state on the left, usage on the right. Only while something
+    /// is wrong; usage is in the Context tab.
+    pub(crate) fn render_status_bar(
+        &self,
+        usage: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pal = palette(cx);
+        let (dot, text) = self.conn_state(&pal);
         // Other environments that are down.
         let down = self
             .envs
             .iter()
             .filter(|e| !e.connected() && e.cfg.id != self.current_env().cfg.id)
             .count();
+        if matches!(self.status(), Status::Connected) && self.error.is_none() && down == 0 {
+            return None;
+        }
         let text = if down > 0 {
             format!(
                 "{text}   ·   {down} other environment{} offline",
@@ -244,7 +336,7 @@ impl BunshnApp {
         if let Some(u) = usage {
             bar = bar.right(u);
         }
-        bar.into_any_element()
+        Some(bar.into_any_element())
     }
 }
 

@@ -57,7 +57,7 @@ flowchart LR
 │               ├──────────────────────────────────┤                         │
 │               │  Terminal drawer (Ctrl+J)        │                         │
 ├───────────────┴──────────────────────────────────┴─────────────────────────┤
-│ Status bar                                                                 │
+│ Status bar (only while something is wrong)                                 │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -126,7 +126,8 @@ flowchart TD
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its children as done. A new turn reopens it. | |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its children as done. A new turn reopens it. | default threads, the orchestrator |
+| Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its children from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
 | Delete thread… | hover trash, palette | Deletes the thread and its children, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
@@ -300,7 +301,7 @@ Ctrl+, opens settings. Esc closes them.
 | Page | Contains |
 |---|---|
 | General | sidebar, details panel, close button and notifications (Windows), archive settled threads, connection, data folder, shortcuts |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Catppuccin, Neutral), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, Inbox mode, global orchestrator, "New thread opens" per project |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat), Inbox mode, global orchestrator, "New thread opens" per project |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Models | default model per harness |
 | Dictation | speech model, rewrite mode and custom instruction |

@@ -58,10 +58,54 @@ pub enum DiagramFont {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PaletteChoice {
-    #[default]
     Catppuccin,
-    /// Zinc greys with a blue accent.
-    Neutral,
+    /// Neutral greys ("neutral" in files from before 0.4).
+    #[serde(alias = "neutral")]
+    Sumi,
+    /// Indigo ink.
+    #[default]
+    Ai,
+}
+
+impl PaletteChoice {
+    pub const ALL: [PaletteChoice; 3] = [
+        PaletteChoice::Ai,
+        PaletteChoice::Sumi,
+        PaletteChoice::Catppuccin,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PaletteChoice::Catppuccin => "Catppuccin",
+            PaletteChoice::Sumi => "Sumi",
+            PaletteChoice::Ai => "Ai",
+        }
+    }
+}
+
+/// Where a thread's sub-threads show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubThreads {
+    /// Always listed under their parent.
+    Nested,
+    /// Listed only under the thread that is open; other parents show a count.
+    #[default]
+    Folded,
+    /// Never in the sidebar: tabs above the parent's chat.
+    Tabs,
+}
+
+impl SubThreads {
+    pub const ALL: [SubThreads; 3] = [SubThreads::Folded, SubThreads::Nested, SubThreads::Tabs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubThreads::Nested => "Always nested",
+            SubThreads::Folded => "Folded",
+            SubThreads::Tabs => "Tabs in the chat",
+        }
+    }
 }
 
 /// Tool tab of the right panel.
@@ -82,10 +126,11 @@ pub enum PanelTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Group {
-    #[default]
     Inbox,
     Projects,
     Environment,
+    /// A flat list by recency.
+    #[default]
     None,
 }
 
@@ -111,8 +156,10 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Density {
-    Compact,
+    /// One line per thread.
     #[default]
+    Compact,
+    /// A second line with project, branch and PR.
     Comfortable,
 }
 
@@ -323,7 +370,18 @@ pub struct Settings {
     pub notifications: Notifications,
     /// The server this desktop starts listens on every network, not just this computer.
     pub listen_public: bool,
+    pub sub_threads: SubThreads,
+    /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
+    #[serde(default)]
+    pub version: u32,
+    /// This load reset the look settings (see [`Settings::load`]); shown once, never saved.
+    #[serde(skip)]
+    pub look_reset: bool,
 }
+
+/// Bumped when a release must change saved settings; `Settings::load` migrates older files.
+/// 1: the calm UI (Ai, flat sidebar, one-line rows).
+pub const SETTINGS_VERSION: u32 = 1;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -366,6 +424,9 @@ impl Default for Settings {
             files_tree_right: true,
             notifications: Notifications::default(),
             listen_public: false,
+            sub_threads: SubThreads::default(),
+            version: SETTINGS_VERSION,
+            look_reset: false,
         }
     }
 }
@@ -394,6 +455,13 @@ impl Settings {
             }),
             Err(_) => Self::default(),
         };
+        // 0 -> 1: the look moves to the new defaults; everything else is kept.
+        if s.version < 1 {
+            let d = Self::default();
+            (s.palette, s.group, s.density) = (d.palette, d.group, d.density);
+            s.look_reset = true;
+        }
+        s.version = SETTINGS_VERSION;
         // Preview needs a page from this session; the selected tab is always in the strip.
         s.panel_tabs.retain(|&t| t != PanelTab::Preview);
         s.panel_tabs.dedup();
@@ -442,6 +510,34 @@ mod tests {
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_file_from_before_the_calm_ui_resets_only_the_look_once() {
+        let dir = std::env::temp_dir().join(format!("bunshn-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No file: a fresh install has nothing to reset.
+        assert!(!Settings::load(&dir).look_reset);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("desktop.json"),
+            r#"{"theme":"mocha","palette":"catppuccin","group":"inbox","density":"comfortable","zoom":1.5}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&dir);
+        assert!(s.look_reset && s.version == SETTINGS_VERSION);
+        assert_eq!(
+            (s.palette, s.group, s.density),
+            (PaletteChoice::Ai, Group::None, Density::Compact)
+        );
+        assert_eq!((s.theme, s.zoom), (ThemeChoice::Mocha, 1.5));
+        // Saved at the new version, a later choice sticks.
+        let mut s = s;
+        s.palette = PaletteChoice::Catppuccin;
+        s.save(&dir).unwrap();
+        let again = Settings::load(&dir);
+        assert!(!again.look_reset && again.palette == PaletteChoice::Catppuccin);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[core::prelude::v1::test]

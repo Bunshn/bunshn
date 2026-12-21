@@ -8,12 +8,21 @@ All notable changes to Bunshn are listed here. The format follows
 
 ### Changed
 
-- **Breaking: protocol v4.** Every token now expires, and remote clients pair with a one-time
-  code, then ask for their own device token. Update every desktop and phone app together with
+- **Breaking: protocol v5.** Every token now expires, and remote clients pair with a one-time
+  code, then ask for their own device token. Threads carry a pin and projects a one-main-thread
+  setting, which older apps cannot read. Update every desktop and phone app together with
   the server: the handshake refuses any other version.
 
 ### Added
 
+- **Calmer look.** No sidebar header, one-line thread rows, a flat list by default and the new
+  Ai palette, indigo ink with a vermilion accent (Sumi replaces Neutral; Catppuccin stays in
+  Settings › Appearance). Palette, grouping and density are reset once, with a notice.
+- **Sub-thread views.** Folded (default), Always nested, or Tabs in the chat.
+- **Pin threads** to the top of the sidebar. A project's default thread can no longer be
+  settled, archived or deleted.
+- **One main thread per project** (Settings › Appearance › Sidebar): the project keeps a single
+  pinned thread whose agent starts a sub-thread for each piece of work.
 - **Queue prompts while a turn runs.** Enter (or the Queue button beside Stop) queues the
   prompt; queued prompts show as chips above the composer. Click a chip to edit it, or x to
   cancel it. After a failed turn your queued prompts wait until you write again.

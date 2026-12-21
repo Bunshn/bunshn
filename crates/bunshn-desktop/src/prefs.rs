@@ -17,7 +17,7 @@ use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
     ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight, NewOpens,
-    PaletteChoice, Settings, ThemeChoice,
+    PaletteChoice, Settings, SubThreads, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -1334,12 +1334,12 @@ impl BunshnApp {
                 .child(div().flex_1().overflow_hidden().child(mini(latte)))
                 .child(div().flex_1().overflow_hidden().child(mini(mocha))),
         };
-        let neutral = self.settings.palette == PaletteChoice::Neutral;
-        let label = match (c, neutral) {
-            (ThemeChoice::Latte, false) => "Catppuccin Latte",
-            (ThemeChoice::Mocha, false) => "Catppuccin Mocha",
-            (ThemeChoice::Latte, true) => "Light",
-            (ThemeChoice::Mocha, true) => "Dark",
+        let catppuccin = self.settings.palette == PaletteChoice::Catppuccin;
+        let label = match (c, catppuccin) {
+            (ThemeChoice::Latte, true) => "Catppuccin Latte",
+            (ThemeChoice::Mocha, true) => "Catppuccin Mocha",
+            (ThemeChoice::Latte, false) => "Light",
+            (ThemeChoice::Mocha, false) => "Dark",
             (ThemeChoice::System, _) => "System",
         };
         div()
@@ -1548,19 +1548,36 @@ impl BunshnApp {
                 };
                 app.apply_style(cx);
             }));
-        let family = RadioGroup::horizontal("palette")
-            .child(Radio::new("p-catppuccin").label("Catppuccin"))
-            .child(Radio::new("p-neutral").label("Neutral"))
-            .selected_index(Some(
-                (self.settings.palette == PaletteChoice::Neutral) as usize,
-            ))
+        let family = PaletteChoice::ALL
+            .iter()
+            .enumerate()
+            .fold(RadioGroup::horizontal("palette"), |g, (i, p)| {
+                g.child(Radio::new(("palette", i)).label(p.label()))
+            })
+            .selected_index(
+                PaletteChoice::ALL
+                    .iter()
+                    .position(|p| *p == self.settings.palette),
+            )
             .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.palette = if *ix == 0 {
-                    PaletteChoice::Catppuccin
-                } else {
-                    PaletteChoice::Neutral
-                };
+                app.settings.palette = PaletteChoice::ALL[*ix];
                 app.apply_style(cx);
+            }));
+        let sub_threads = SubThreads::ALL
+            .iter()
+            .enumerate()
+            .fold(RadioGroup::horizontal("sub-threads"), |g, (i, m)| {
+                g.child(Radio::new(("sub-threads", i)).label(m.label()))
+            })
+            .selected_index(
+                SubThreads::ALL
+                    .iter()
+                    .position(|m| *m == self.settings.sub_threads),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.sub_threads = SubThreads::ALL[*ix];
+                app.save_settings();
+                cx.notify();
             }));
         let orchestrator = self.switch(
             "set-global",
@@ -1588,6 +1605,14 @@ impl BunshnApp {
                 pick(&self.prefs.inbox, 270.),
             ),
             row(pal, "Default grouping", None, pick(&self.prefs.group, 270.)),
+            row(
+                pal,
+                "Sub-threads",
+                Some(
+                    "Folded lists them only under the open thread; Tabs moves them above the chat",
+                ),
+                sub_threads,
+            ),
         ];
         if has_projects {
             sidebar_rows.push(
@@ -1611,6 +1636,23 @@ impl BunshnApp {
                     .gap(px(8.))
                     .child(pick(&self.prefs.opens_project, 150.))
                     .child(pick(&self.prefs.opens_mode, 150.)),
+            ));
+            let single = self
+                .opens_project
+                .as_ref()
+                .and_then(|id| self.projects.iter().find(|p| &p.id == id))
+                .is_some_and(|p| p.single_thread);
+            sidebar_rows.push(row(
+                pal,
+                "One main thread",
+                Some(
+                    "This project keeps a single pinned thread; its agent starts a sub-thread for each piece of work, and New thread opens it",
+                ),
+                self.switch("set-single", single, cx, |a, on, _, cx| {
+                    if let Some(project_id) = a.opens_project.clone() {
+                        a.fire(bunshn_protocol::Request::SetProjectSingleThread { project_id, on }, cx);
+                    }
+                }),
             ));
         }
         div()
@@ -1676,7 +1718,12 @@ impl BunshnApp {
                         Some("Relative times in the sidebar, clock times on hover in a thread"),
                         stamps,
                     ),
-                    row(pal, "Density", Some("Sidebar row height"), density),
+                    row(
+                        pal,
+                        "Density",
+                        Some("Comfortable adds project, branch and PR under each thread"),
+                        density,
+                    ),
                     row(
                         pal,
                         "Chat width",

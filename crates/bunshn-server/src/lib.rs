@@ -157,6 +157,13 @@ impl Core {
             Some(note) => format!("{note}\n\n{text}"),
             None => text,
         };
+        // One-main-thread mode: every prompt carries the rule, since the tool server's
+        // instructions alone did not make a real agent delegate.
+        let text = if lock(&self.store).single_main(&thread_id) {
+            format!("[Bunshn:{}]\n\n{text}", mcp::MAIN_THREAD)
+        } else {
+            text
+        };
         match ctx.thread.provider {
             Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
             Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,

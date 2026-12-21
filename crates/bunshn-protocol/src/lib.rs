@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -61,6 +61,8 @@ pub struct Project {
     pub name: String,
     /// The project's always-present default thread (PLAN §9).
     pub default_thread_id: ThreadId,
+    /// The project keeps one main thread (its default thread); work runs in sub-threads of it.
+    pub single_thread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +152,9 @@ pub struct Thread {
     /// Reasoning effort for the thread's turns; `None` is the harness default. Each harness maps
     /// it to its nearest level.
     pub effort: Option<Effort>,
+    /// When the user pinned the thread, Unix milliseconds; `None` when not pinned. Pinned
+    /// threads keep their place at the top of a list, oldest pin first.
+    pub pinned_at: Option<i64>,
 }
 
 /// `Thread.project_id` of the global orchestrator thread and the children it starts without a
@@ -850,6 +855,17 @@ pub enum Request {
         thread_id: ThreadId,
         path: String,
     },
+    /// Pin or unpin a thread. Broadcast as `ThreadUpdated`; responds `Ok`.
+    PinThread {
+        thread_id: ThreadId,
+        pinned: bool,
+    },
+    /// Turn a project's one-main-thread mode on or off; turning it on pins the main thread.
+    /// Broadcast as `ProjectUpdated`; responds `Ok`.
+    SetProjectSingleThread {
+        project_id: ProjectId,
+        on: bool,
+    },
 }
 
 /// Longest `Request::Transcribe` clip: 60 seconds at 16 kHz. Attention memory grows with the
@@ -979,7 +995,8 @@ impl Request {
             | Request::GetTimelinePage { thread_id, .. }
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }
-            | Request::CancelQueuedPrompt { thread_id, .. } => Some(thread_id),
+            | Request::CancelQueuedPrompt { thread_id, .. }
+            | Request::PinThread { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -998,6 +1015,7 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
+            | Request::SetProjectSingleThread { .. }
             | Request::AnswerQuestion { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
@@ -1209,6 +1227,8 @@ pub enum Event {
         approval_id: ApprovalId,
         questions: Vec<Question>,
     },
+    /// A project's settings changed.
+    ProjectUpdated(Project),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

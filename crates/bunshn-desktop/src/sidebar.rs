@@ -3,9 +3,7 @@
 
 use std::collections::HashSet;
 
-use bunshn_protocol::{
-    PrInfo, Project, ProjectId, Provider, Thread, ThreadId, ThreadOrigin, ThreadStatus, Workspace,
-};
+use bunshn_protocol::{PrInfo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Workspace};
 use gpui_kit::component::{
     Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -18,7 +16,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
-use crate::settings::{Density, Group, InboxMode};
+use crate::settings::{Density, Group, InboxMode, SubThreads};
 use crate::theme::{Palette, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -71,21 +69,20 @@ struct ThreadRow {
     title: SharedString,
     status: ThreadStatus,
     updated_at: i64,
-    provider: Provider,
-    origin: Option<ThreadOrigin>,
     /// Left padding of the root level.
     base_lp: f32,
     depth: usize,
     /// Children are visible (chevron shown).
     has_kids: bool,
     collapsed: bool,
+    /// Folded over the open thread: the row stands for it.
+    holds_selected: bool,
     hidden_count: usize,
     muted: bool,
     chip: Chip,
     project: SharedString,
-    /// Index of the project in `BunshnApp::projects` (its tile colour).
-    project_ix: usize,
     is_default: bool,
+    pinned: bool,
     branch: Option<String>,
     worktree: bool,
     pr: Option<PrInfo>,
@@ -198,7 +195,14 @@ impl<'a> Forest<'a> {
             .iter()
             .filter(|t| self.is_root(t) && Some(&t.id) != self.pinned)
             .collect();
-        r.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        // Pinned threads keep their place on top, oldest pin first; the rest by recency.
+        r.sort_by_key(|t| {
+            (
+                t.pinned_at.is_none(),
+                t.pinned_at,
+                std::cmp::Reverse(t.updated_at),
+            )
+        });
         r
     }
 }
@@ -214,6 +218,10 @@ struct Emit<'a> {
     muted: &'a dyn Fn(&Thread) -> bool,
     chip: Chip,
     base_lp: f32,
+    selected: Option<&'a ThreadId>,
+    subs: SubThreads,
+    /// A filter or search is on: nothing folds, so every match shows.
+    open_all: bool,
 }
 
 impl Emit<'_> {
@@ -239,7 +247,15 @@ impl Emit<'_> {
 
     fn tree(&self, t: &Thread, depth: usize, out: &mut Vec<Row>) {
         let kids = self.visible_kids(t);
-        let collapsed = !kids.is_empty() && self.collapsed.contains(&t.id);
+        let in_path = self
+            .selected
+            .is_some_and(|s| &t.id == s || self.forest.desc(t).iter().any(|d| &d.id == s));
+        let collapsed = !kids.is_empty()
+            && match self.subs {
+                SubThreads::Nested => self.collapsed.contains(&t.id),
+                SubThreads::Folded => !in_path && !self.open_all,
+                SubThreads::Tabs => true,
+            };
         let status = if collapsed {
             self.forest.tree_status(t)
         } else {
@@ -250,12 +266,12 @@ impl Emit<'_> {
             title: t.title.clone().into(),
             status,
             updated_at: t.updated_at,
-            provider: t.provider,
-            origin: t.origin,
             base_lp: self.base_lp,
             depth,
-            has_kids: !kids.is_empty(),
+            // Only "always nested" folds by hand.
+            has_kids: !kids.is_empty() && self.subs == SubThreads::Nested,
             collapsed,
+            holds_selected: collapsed && in_path,
             hidden_count: if collapsed {
                 kids.iter().map(|k| self.count(k)).sum()
             } else {
@@ -270,12 +286,8 @@ impl Emit<'_> {
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
                 .into(),
-            project_ix: self
-                .projects
-                .iter()
-                .position(|p| p.id == t.project_id)
-                .unwrap_or(0),
             is_default: self.defaults.contains(&t.id),
+            pinned: t.pinned_at.is_some(),
             branch: t.branch.clone(),
             worktree: matches!(t.workspace, Workspace::Worktree { .. }),
             pr: t.pr.clone(),
@@ -320,6 +332,8 @@ struct RowsIn<'a> {
     envs: usize,
     /// Dots of the "Needs you" and "Working" Inbox labels.
     dots: (Hsla, Hsla),
+    selected: Option<&'a ThreadId>,
+    subs: SubThreads,
 }
 
 impl BunshnApp {
@@ -344,6 +358,8 @@ impl BunshnApp {
             env_ix: &env_ix,
             envs: self.envs.len(),
             dots: (pal.warning_fg, pal.primary),
+            selected: self.selected.as_ref(),
+            subs: self.settings.sub_threads,
         })
     }
 }
@@ -390,6 +406,9 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             muted,
             chip,
             base_lp,
+            selected: i.selected,
+            subs: i.subs,
+            open_all: !i.query.is_empty() || i.filter != Filter::All,
         }
         .roots(roots, out)
     };
@@ -613,107 +632,77 @@ impl BunshnApp {
             .with_size(Size::Size(px(crate::theme::glyph::SM)))
             .text_color(pal.muted_fg)
             .into_any_element();
-        let new_thread = Button::new("new-thread")
-            .icon(icon("square-pen"))
-            .ghost()
-            .tooltip(format!(
-                "New thread ({})",
-                hint(Cmd::NewThread).unwrap_or("")
-            ))
-            .on_click(cx.listener(|app, _, window, cx| app.new_draft_here(window, cx)));
-        let search = Button::new("search")
-            .icon(icon("search"))
-            .ghost()
-            .selected(self.searching)
-            .tooltip("Search threads")
-            .on_click(cx.listener(|app, _, window, cx| {
-                app.searching = !app.searching;
-                if app.searching {
-                    app.search.update(cx, |i, cx| i.focus(window, cx));
-                } else {
-                    app.search.update(cx, |i, cx| i.set_value("", window, cx));
-                }
-                cx.notify();
-            }));
-        // A narrow sidebar drops the name, then the monogram, before the buttons would overlap.
-        let side_w = self.sidebar_width(cx) - crate::chrome::reserved_left();
-        // Same height as the thread header, so the top row reads as one title bar.
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_none()
-            .overflow_hidden()
-            .h(px(crate::theme::layout::TOPBAR))
-            .px_3()
-            .pl(px(12. + crate::chrome::reserved_left()))
-            .when(side_w >= 200., |d| {
-                d.child(img("icons/bunshn.svg").flex_none().size(px(20.)))
-            })
-            .when(side_w >= 242., |d| {
-                d.child(
-                    div()
-                        .text_size(px(crate::theme::text::LG))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Bunshn"),
+        let nav = |id: &'static str, glyph: &str, label: &'static str, cmd: Option<Cmd>| {
+            let hover = pal.accent.opacity(0.5);
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(30.))
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(
+                    icon(glyph)
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                        .text_color(pal.muted_fg),
                 )
-            })
-            .child(crate::chrome::drag_region(div().flex_1().h_full()))
+                .child(label)
+                .child(div().flex_1())
+                .when_some(cmd.and_then(hint), |d, h| {
+                    d.child(
+                        div()
+                            .text_size(px(crate::theme::text::XS))
+                            .text_color(pal.muted_fg)
+                            .child(h),
+                    )
+                })
+        };
+        // The strip above the rows drags the window; on macOS it also clears the traffic lights.
+        let strip = if crate::chrome::reserved_left() > 0. {
+            crate::theme::layout::TOPBAR
+        } else {
+            8.
+        };
+        // Search stays lit while a hidden filter still narrows the list.
+        let narrowed = self.searching || self.filter != Filter::All || self.show_archived;
+        let top = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px_2()
+            .pb_2()
+            .child(crate::chrome::drag_region(div().w_full().h(px(strip))))
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(new_thread)
-                    .child(
-                        Button::new("overview")
-                            .icon(icon("chart-gantt"))
-                            .ghost()
-                            .selected(self.view == crate::View::Overview)
-                            .tooltip(format!("Overview ({})", hint(Cmd::Overview).unwrap_or("")))
-                            .on_click(
-                                cx.listener(|app, _, window, cx| {
-                                    app.run(Cmd::Overview, window, cx)
-                                }),
-                            ),
-                    )
-                    .child(search)
-                    .child(
-                        Button::new("show-archived")
-                            .icon(icon("archive"))
-                            .ghost()
-                            .selected(self.show_archived)
-                            .tooltip(if self.show_archived {
-                                "Hide archived threads"
-                            } else {
-                                "Show archived threads"
-                            })
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.show_archived = !app.show_archived;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("add-project")
-                            .icon(icon("folder-plus"))
-                            .ghost()
-                            .tooltip("Add project")
-                            .on_click(
-                                cx.listener(|app, _, window, cx| app.open_add_project(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings")
-                            .icon(icon("settings"))
-                            .ghost()
-                            .tooltip(format!("Settings ({})", hint(Cmd::Settings).unwrap_or("")))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let page = app.page;
-                                app.open_settings(page, cx)
-                            })),
-                    ),
+                nav(
+                    "new-thread",
+                    "square-pen",
+                    "New thread",
+                    Some(Cmd::NewThread),
+                )
+                .on_click(cx.listener(|app, _, window, cx| app.new_draft_here(window, cx))),
+            )
+            .child(
+                nav("search", "search", "Search", None)
+                    .when(narrowed, |d| d.bg(pal.accent))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.searching = !app.searching;
+                        if app.searching {
+                            app.search.update(cx, |i, cx| i.focus(window, cx));
+                        } else {
+                            app.search.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                nav("overview", "chart-gantt", "Overview", Some(Cmd::Overview))
+                    .when(self.view == crate::View::Overview, |d| d.bg(pal.accent))
+                    .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Overview, window, cx))),
             );
+        // Search, grouping and filters stay out of sight until asked for.
         let controls = div()
             .flex()
             .flex_col()
@@ -721,9 +710,7 @@ impl BunshnApp {
             .px_2()
             .pt(px(2.))
             .pb_2()
-            .when(self.searching, |d| {
-                d.child(Input::new(&self.search).small())
-            })
+            .child(Input::new(&self.search).small())
             .child(Select::new(&self.group_sel).small().title_prefix("Group: "))
             .child(
                 div()
@@ -734,7 +721,61 @@ impl BunshnApp {
                     .child(chip("f-work", "Working", Filter::Working, Some(spin)))
                     .child(chip("f-ask", "Needs you", Filter::NeedsYou, Some(ask)))
                     .child(chip("f-idle", "Idle", Filter::Idle, Some(idle)))
-                    .child(chip("f-set", "Settled", Filter::Settled, Some(settled))),
+                    .child(chip("f-set", "Settled", Filter::Settled, Some(settled)))
+                    .child(
+                        Button::new("show-archived")
+                            .icon(icon("archive"))
+                            .ghost()
+                            .xsmall()
+                            .selected(self.show_archived)
+                            .tooltip(if self.show_archived {
+                                "Hide archived threads"
+                            } else {
+                                "Show archived threads"
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.show_archived = !app.show_archived;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        // One quiet line: connection state, then the two rare actions.
+        let (dot, state) = self.conn_state(&pal);
+        let footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .pl_4()
+            .pr_2()
+            .py_2()
+            .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .id("conn")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.muted_fg)
+                    .tooltip(crate::panel::tip(state))
+                    .child(self.current_env().cfg.name.clone()),
+            )
+            .child(
+                Button::new("add-project")
+                    .icon(icon("folder-plus"))
+                    .ghost()
+                    .small()
+                    .tooltip("Add project")
+                    .on_click(cx.listener(|app, _, window, cx| app.open_add_project(window, cx))),
+            )
+            .child(
+                Button::new("settings")
+                    .icon(icon("settings"))
+                    .ghost()
+                    .small()
+                    .tooltip(format!("Settings ({})", hint(Cmd::Settings).unwrap_or("")))
+                    .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Settings, window, cx))),
             );
         div()
             .flex()
@@ -742,8 +783,8 @@ impl BunshnApp {
             .size_full()
             .bg(pal.sidebar)
             .text_size(px(crate::theme::text::MD))
-            .child(header)
-            .child(controls)
+            .child(top)
+            .when(self.searching, |d| d.child(controls))
             .child(
                 div()
                     .id("sidebar-list")
@@ -752,6 +793,7 @@ impl BunshnApp {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .child(footer)
             .into_any_element()
     }
 
@@ -861,14 +903,11 @@ impl BunshnApp {
     ) -> AnyElement {
         let child = t.depth > 0;
         // Children are one line; a root has a second line only for its project, branch or PR.
-        let two_lines = !child && (show_project_chip(t) || t.branch.is_some() || t.pr.is_some());
-        let (row_h, pad) = match (self.settings.density, two_lines) {
-            (Density::Comfortable, true) => (44., 5.),
-            (Density::Compact, true) => (38., 3.),
-            (Density::Comfortable, false) => (30., 6.),
-            (Density::Compact, false) => (26., 4.),
-        };
-        let selected = self.selected.as_ref() == Some(&t.id);
+        let two_lines = self.settings.density == Density::Comfortable
+            && !child
+            && (show_project_chip(t) || t.branch.is_some() || t.pr.is_some());
+        let (row_h, pad) = if two_lines { (44., 5.) } else { (30., 6.) };
+        let selected = self.selected.as_ref() == Some(&t.id) || t.holds_selected;
         let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
@@ -878,7 +917,8 @@ impl BunshnApp {
         // orchestrator are never archived.
         let can_archive =
             !t.is_default && !t.orchestrator && (t.archived || t.status == ThreadStatus::Idle);
-        let settle = (!t.archived).then(|| {
+        // Protected threads (a project's main thread, the orchestrator) are never settled.
+        let settle = (!t.archived && !t.is_default && !t.orchestrator).then(|| {
             let sid = t.id.clone();
             let settled = t.settled;
             Button::new(("settle", ix))
@@ -923,21 +963,40 @@ impl BunshnApp {
                         app.confirm_delete_thread(did.clone(), window, cx);
                     }))
             });
-        let actions = (settle.is_some() || archive.is_some() || delete.is_some()).then(|| {
-            div()
-                .absolute()
-                .right(px(10.))
-                .top(px(pad - 1.))
-                .flex()
-                .gap(px(2.))
-                .invisible()
-                .group_hover("thread-row", |s| s.visible())
-                .rounded(px(4.))
-                .bg(if selected { pal.accent } else { pal.sidebar })
-                .children(settle)
-                .children(archive)
-                .children(delete)
+        let has_trailing = t.status != ThreadStatus::Idle || self.settings.show_timestamps;
+        // Top-level threads can be pinned: a pin locks the thread's place at the top.
+        let pin = (!child && !t.archived).then(|| {
+            let pid = t.id.clone();
+            let pinned = t.pinned;
+            Button::new(("pin", ix))
+                .icon(icon("pin"))
+                .ghost()
+                .xsmall()
+                .selected(pinned)
+                .tooltip(if pinned { "Unpin" } else { "Pin to top" })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.pin(pid.clone(), !pinned, cx);
+                }))
         });
+        let actions = (pin.is_some() || settle.is_some() || archive.is_some() || delete.is_some())
+            .then(|| {
+                div()
+                    .absolute()
+                    // Left of the status or age, which stays visible.
+                    .right(px(if has_trailing { 38. } else { 10. }))
+                    .top(px(pad - 1.))
+                    .flex()
+                    .gap(px(2.))
+                    .invisible()
+                    .group_hover("thread-row", |s| s.visible())
+                    .rounded(px(4.))
+                    .bg(if selected { pal.accent } else { pal.sidebar })
+                    .children(pin)
+                    .children(settle)
+                    .children(archive)
+                    .children(delete)
+            });
         let mut wrap = div()
             .id(("thread", ix))
             .group("thread-row")
@@ -952,7 +1011,7 @@ impl BunshnApp {
             wrap = wrap.child(
                 div()
                     .absolute()
-                    .left(px(t.base_lp + INDENT * level as f32 + 6.5))
+                    .left(px(t.base_lp + INDENT * level as f32 + 3.5))
                     .top_0()
                     .w(px(1.))
                     .h(px(row_h + 1.))
@@ -964,27 +1023,23 @@ impl BunshnApp {
         } else {
             pal.foreground
         };
-        let status: AnyElement = match t.status {
-            ThreadStatus::Working => spinner(pal, crate::theme::glyph::MD),
-            ThreadStatus::NeedsYou => div()
-                .size(px(8.))
-                .rounded_full()
-                .bg(pal.warning_fg)
-                .into_any_element(),
-            // Idle: how a child started, or a root's harness.
-            ThreadStatus::Idle if t.orchestrator => icon("network")
-                .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                .text_color(pal.primary)
-                .into_any_element(),
-            ThreadStatus::Idle => icon(match (t.origin, child) {
-                (Some(ThreadOrigin::Fork), true) => "git-fork",
-                (Some(ThreadOrigin::Spawn), true) => "split",
-                (Some(ThreadOrigin::Agent), true) => "bot",
-                _ => crate::providers::glyph(t.provider),
-            })
-            .with_size(Size::Size(px(crate::theme::glyph::SM)))
-            .text_color(pal.muted_fg)
-            .into_any_element(),
+        // Status sits where the age would be: a spinner, the "needs you" dot, else the age.
+        let trailing: Option<AnyElement> = match t.status {
+            ThreadStatus::Working => Some(spinner(pal, crate::theme::glyph::SM)),
+            ThreadStatus::NeedsYou => Some(
+                div()
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(pal.warning_fg)
+                    .into_any_element(),
+            ),
+            ThreadStatus::Idle => self.settings.show_timestamps.then(|| {
+                div()
+                    .text_size(px(crate::theme::text::XS))
+                    .text_color(pal.muted_fg)
+                    .child(rel_time(t.updated_at))
+                    .into_any_element()
+            }),
         };
         let line1 = div()
             .flex()
@@ -992,30 +1047,13 @@ impl BunshnApp {
             .gap(px(6.))
             .h(px(18.))
             .w_full()
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(14.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // A row that stands for its project carries the project's tile while idle;
-                    // working and needs-you still show their status.
-                    .map(|d| {
-                        if names_project(t) && t.status == ThreadStatus::Idle {
-                            let letter: String = t
-                                .project
-                                .chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_default();
-                            let tone = [pal.primary, pal.success, pal.warning_fg][t.project_ix % 3];
-                            d.child(monogram(&letter, 14., tone))
-                        } else {
-                            d.child(status)
-                        }
-                    }),
-            )
+            .when(t.orchestrator, |d| {
+                d.child(
+                    icon("network")
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                        .text_color(pal.primary),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
@@ -1028,7 +1066,7 @@ impl BunshnApp {
                     })
                     .child(display_title(t)),
             )
-            .when(t.is_default && !names_project(t), |d| {
+            .when(t.pinned, |d| {
                 d.child(
                     icon("pin")
                         .with_size(Size::Size(px(crate::theme::glyph::SM)))
@@ -1075,16 +1113,14 @@ impl BunshnApp {
                         })),
                 )
             })
-            .when(self.settings.show_timestamps, |d| {
+            .when_some(trailing, |d, s| {
                 d.child(
                     div()
                         .flex_none()
                         .min_w(px(24.))
                         .flex()
                         .justify_end()
-                        .text_size(px(crate::theme::text::XS))
-                        .text_color(pal.muted_fg)
-                        .child(rel_time(t.updated_at)),
+                        .child(s),
                 )
             });
         let small = |name: &str| {
@@ -1141,7 +1177,6 @@ impl BunshnApp {
             .items_center()
             .gap(px(5.))
             .h(px(16.))
-            .pl(px(20.))
             .overflow_hidden()
             .text_size(px(crate::theme::text::XS))
             .text_color(pal.muted_fg)
@@ -1350,6 +1385,7 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bunshn_protocol::Provider;
     use bunshn_protocol::{ORCHESTRATOR_PROJECT, PermissionMode};
 
     /// A thread in project `p`, updated at `at`.
@@ -1375,6 +1411,7 @@ mod tests {
             archived: false,
             settled_at: None,
             effort: None,
+            pinned_at: None,
         }
     }
 
@@ -1384,6 +1421,7 @@ mod tests {
             path: format!("/{id}"),
             name: id.into(),
             default_thread_id: ThreadId(default.into()),
+            single_thread: false,
         }
     }
 
@@ -1399,6 +1437,8 @@ mod tests {
         group: Group,
         inbox_mode: InboxMode,
         envs: usize,
+        selected: Option<ThreadId>,
+        subs: SubThreads,
     }
 
     impl Case {
@@ -1415,6 +1455,8 @@ mod tests {
                 group,
                 inbox_mode: InboxMode::Urgent,
                 envs: 1,
+                selected: None,
+                subs: SubThreads::Nested,
             }
         }
 
@@ -1435,6 +1477,8 @@ mod tests {
                 env_ix: &env_ix,
                 envs: self.envs,
                 dots: (Hsla::default(), Hsla::default()),
+                selected: self.selected.as_ref(),
+                subs: self.subs,
             })
         }
 
@@ -1540,6 +1584,31 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn sub_thread_modes_fold_around_the_open_thread() {
+        let mut c = inbox_case();
+        c.group = Group::None;
+        let kid = |c: &Case| c.lines().contains(&"  a1".to_owned());
+        let folded = |c: &Case| c.lines().contains(&"a +1 NeedsYou".to_owned());
+        // Folded: a parent shows a count and its most urgent status until its tree is open.
+        c.subs = SubThreads::Folded;
+        assert!(folded(&c) && !kid(&c));
+        c.selected = Some(ThreadId("a1".into()));
+        assert!(kid(&c));
+        // A filter opens every tree so matches are not hidden.
+        c.selected = None;
+        c.filter = Filter::NeedsYou;
+        assert!(kid(&c));
+        // Tabs: never in the sidebar; the parent row stands for the open sub-thread.
+        c.filter = Filter::All;
+        c.subs = SubThreads::Tabs;
+        c.selected = Some(ThreadId("a1".into()));
+        assert!(folded(&c) && !kid(&c));
+        assert!(c.rows().iter().any(
+            |r| matches!(r, Row::Thread(t) if t.id.0 == "a" && t.holds_selected && !t.has_kids)
+        ));
+    }
+
+    #[core::prelude::v1::test]
     fn collapsed_parent_shows_its_most_urgent_descendant() {
         let mut c = inbox_case();
         c.collapsed.insert(ThreadId("a".into()));
@@ -1593,9 +1662,13 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn none_group_lists_every_root_by_recency() {
-        let c = projects_case(Group::None);
+    fn none_group_lists_pinned_then_roots_by_recency() {
+        let mut c = projects_case(Group::None);
         assert_eq!(c.lines(), ["x", "  x1", "y", "d1", "d2"]);
+        // Pins lead in the order they were made; activity does not move them.
+        c.threads[3].pinned_at = Some(1);
+        c.threads[4].pinned_at = Some(2);
+        assert_eq!(c.lines(), ["d2", "y", "x", "  x1", "d1"]);
     }
 
     /// One thread per filter case under group None.

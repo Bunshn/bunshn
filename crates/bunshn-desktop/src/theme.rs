@@ -1,4 +1,4 @@
-//! Catppuccin Latte/Mocha and a neutral light/dark pair: the design roles of the `bunshn-brand` crate,
+//! Ai, Sumi and Catppuccin, each light and dark: the design roles of the `bunshn-brand` crate,
 //! mapped onto gpui-kit's theme slots, plus fonts and the type scale.
 //!
 //! Components read gpui-kit's `cx.theme()`. Bunshn's own widgets that need a role gpui-kit has no
@@ -20,7 +20,7 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 
 use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
-use bunshn_brand::{FONTS, LATTE, MOCHA, NEUTRAL_DARK, NEUTRAL_LIGHT, Roles};
+use bunshn_brand::{AI_DARK, AI_LIGHT, FONTS, LATTE, MOCHA, Roles, SUMI_DARK, SUMI_LIGHT};
 pub use bunshn_brand::{MONO, SANS};
 
 /// Layout scale (px).
@@ -85,7 +85,7 @@ pub struct Palette {
     pub terminal_cursor: Hsla,
 }
 
-/// The palette family in use (0 Catppuccin, 1 Neutral).
+/// The palette family in use (`PaletteChoice as u8`).
 static FAMILY: AtomicU8 = AtomicU8::new(0);
 /// The chosen code font; `None` is the bundled [`MONO`].
 static CODE_FONT: Mutex<Option<SharedString>> = Mutex::new(None);
@@ -103,8 +103,9 @@ pub fn code_block_size() -> f32 {
 
 fn family() -> PaletteChoice {
     match FAMILY.load(Ordering::Relaxed) {
-        1 => PaletteChoice::Neutral,
-        _ => PaletteChoice::Catppuccin,
+        0 => PaletteChoice::Catppuccin,
+        1 => PaletteChoice::Sumi,
+        _ => PaletteChoice::Ai,
     }
 }
 
@@ -112,8 +113,10 @@ fn roles(dark: bool) -> &'static Roles {
     match (family(), dark) {
         (PaletteChoice::Catppuccin, false) => &LATTE,
         (PaletteChoice::Catppuccin, true) => &MOCHA,
-        (PaletteChoice::Neutral, false) => &NEUTRAL_LIGHT,
-        (PaletteChoice::Neutral, true) => &NEUTRAL_DARK,
+        (PaletteChoice::Sumi, false) => &SUMI_LIGHT,
+        (PaletteChoice::Sumi, true) => &SUMI_DARK,
+        (PaletteChoice::Ai, false) => &AI_LIGHT,
+        (PaletteChoice::Ai, true) => &AI_DARK,
     }
 }
 
@@ -207,9 +210,12 @@ fn hex(roles: &Roles, name: &str) -> String {
 type Syntax = [u32; 14];
 
 /// Syntax themes for Settings > Appearance, as `(name, dark, light)`; each follows the light/dark
-/// mode. "Match palette" (an empty setting) picks Catppuccin or GitHub by palette family.
+/// mode. "Match palette" (an empty setting) picks Ai or Catppuccin by palette family.
 #[rustfmt::skip]
-pub const SYNTAX_THEMES: [(&str, Syntax, Syntax); 6] = [
+pub const SYNTAX_THEMES: [(&str, Syntax, Syntax); 7] = [
+    ("Ai",
+     [0xFF8A6B, 0x8FD3A8, 0x7889A1, 0x8CC0F5, 0xE6C27A, 0xD9A8F0, 0x9FB3CC, 0x9AD4E6, 0x8695AB, 0xF2A0C0, 0xFF8A6B, 0xE6C27A, 0x9AD4E6, 0xE3E9F2],
+     [0xB9331A, 0x1F7A4D, 0x5E6B82, 0x1A54A3, 0x8A5E00, 0x7A3FB0, 0x4A5870, 0x0F6E86, 0x4F5B70, 0xB02A6E, 0xB9331A, 0x8A5E00, 0x0F6E86, 0x17202E]),
     ("Catppuccin",
      [0xCBA6F7, 0xA6E3A1, 0x9399B2, 0x89B4FA, 0xF9E2AF, 0xFAB387, 0x89DCEB, 0xB4BEFE, 0x9399B2, 0xF5C2E7, 0xF38BA8, 0x74C7EC, 0x94E2D5, 0xCDD6F4],
      [0x8839EF, 0x40A02B, 0x7C7F93, 0x1E66F5, 0xDF8E1D, 0xFE640B, 0x04A5E5, 0x7287FD, 0x7C7F93, 0xEA76CB, 0xD20F39, 0x209FB5, 0x179299, 0x4C4F69]),
@@ -241,7 +247,7 @@ fn highlight(dark: bool) -> Value {
     let chosen = SYNTAX.lock().map(|s| s.clone()).unwrap_or_default();
     let name = match (chosen.as_str(), family()) {
         ("", PaletteChoice::Catppuccin) => "Catppuccin",
-        ("", PaletteChoice::Neutral) => "GitHub",
+        ("", PaletteChoice::Sumi | PaletteChoice::Ai) => "Ai",
         (n, _) => n,
     };
     let (_, d, l) = SYNTAX_THEMES
@@ -457,7 +463,8 @@ pub fn set_style(s: &Settings, cx: &mut App) {
     let choice = s.theme;
     let names = match s.palette {
         PaletteChoice::Catppuccin => ("Catppuccin Latte", "Catppuccin Mocha"),
-        PaletteChoice::Neutral => ("Neutral Light", "Neutral Dark"),
+        PaletteChoice::Sumi => ("Sumi Light", "Sumi Dark"),
+        PaletteChoice::Ai => ("Ai Light", "Ai Dark"),
     };
     let (light, dark) = (
         Rc::new(config(names.0, false, roles(false))),
