@@ -1,24 +1,14 @@
 //! What the app shows, built from the server's snapshot, timeline and events. No UI or network
 //! code here, so it is tested on its own.
 
-use std::{cmp::Reverse, collections::HashMap};
+use std::collections::HashMap;
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, ChildOf, Effort, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo,
-    ORCHESTRATOR_PROJECT, PermissionMode, PlanEntry, PlanStatus, Project, ProjectId, Provider,
-    Role, Snapshot, Thread, ThreadId, Timeline, Unsent,
+    ApprovalId, ChildOf, Effort, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, PermissionMode,
+    PlanEntry, PlanStatus, Project, ProjectId, Provider, Role, Snapshot, Thread, ThreadId,
+    Timeline, Unsent,
 };
-
-/// One line of the thread list.
-#[derive(Debug, PartialEq)]
-pub enum ListRow<'a> {
-    /// `None` for the orchestrator's threads, which are in no project.
-    Project(Option<&'a Project>),
-    /// A new thread, written but not sent.
-    Unsent(&'a Unsent),
-    Thread(&'a Thread),
-}
 
 /// One item of the open thread's timeline.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,43 +197,11 @@ impl State {
     }
 
     /// The project of the thread a message box writes to; `None` when that is gone.
-    fn project_of(&self, to: &MessageTo) -> Option<&ProjectId> {
+    pub fn project_of(&self, to: &MessageTo) -> Option<&ProjectId> {
         match to {
             MessageTo::New(id) => self.projects.iter().map(|p| &p.id).find(|p| *p == id),
             _ => Some(&self.thread(to.thread()?)?.project_id),
         }
-    }
-
-    /// Projects, the one with the latest activity first, each followed by its unfinished new
-    /// threads and its threads, newest first. Archived threads are left out.
-    pub fn list(&self) -> Vec<ListRow<'_>> {
-        let new = |to: &MessageTo| !matches!(to, MessageTo::Thread(_));
-        let written = |u: &&Unsent| new(&u.to) && !u.text.is_empty();
-        let mut unsent: Vec<&Unsent> = self.unsent.values().filter(written).collect();
-        unsent.sort_by_key(|u| format!("{:?}", u.to));
-        let mut groups: Vec<_> = self
-            .projects
-            .iter()
-            .map(Some)
-            .chain([None])
-            .map(|project| {
-                let id = project.map_or(ORCHESTRATOR_PROJECT, |p| &p.id.0);
-                let its = |t: &&Thread| t.project_id.0 == id && !t.archived;
-                let mut threads: Vec<&Thread> = self.threads.iter().filter(its).collect();
-                threads.sort_by_key(|t| Reverse(t.updated_at));
-                (project, id, threads)
-            })
-            .filter(|(_, _, threads)| !threads.is_empty())
-            .collect();
-        groups.sort_by_key(|(_, _, threads)| Reverse(threads[0].updated_at));
-        let mut rows = Vec::new();
-        for (project, id, threads) in groups {
-            let its = |u: &&&Unsent| self.project_of(&u.to).is_some_and(|p| p.0 == id);
-            rows.push(ListRow::Project(project));
-            rows.extend(unsent.iter().filter(its).map(|u| ListRow::Unsent(u)));
-            rows.extend(threads.into_iter().map(ListRow::Thread));
-        }
-        rows
     }
 
     /// The newest page of the open thread. `more`: the server has earlier messages.
@@ -864,69 +822,6 @@ pub mod tests {
             created_at: 0,
             message_id: None,
         }
-    }
-
-    #[test]
-    fn list_puts_the_busiest_project_and_newest_threads_first_without_archived() {
-        let mut s = State::default();
-        let mut gone = thread("gone", "p1", 9);
-        gone.archived = true;
-        s.apply_snapshot(Snapshot {
-            projects: vec![
-                project("p2", "zeta"),
-                project("p1", "Alpha"),
-                project("p3", "empty"),
-            ],
-            threads: vec![
-                thread("old", "p1", 1),
-                thread("new", "p1", 2),
-                gone,
-                thread("z", "p2", 3),
-            ],
-            automations: vec![],
-            queued: vec![],
-        });
-        assert_eq!(names(&s), ["[zeta]", "z", "[Alpha]", "new", "old"]);
-    }
-
-    fn names(s: &State) -> Vec<String> {
-        let name = |row| match row {
-            ListRow::Project(p) => format!("[{}]", p.map_or("-", |p| &p.name)),
-            ListRow::Unsent(u) => format!("({})", u.text),
-            ListRow::Thread(t) => t.title.clone(),
-        };
-        s.list().into_iter().map(name).collect()
-    }
-
-    #[test]
-    fn unfinished_new_threads_are_listed_in_their_project() {
-        let mut s = State::default();
-        s.apply_snapshot(Snapshot {
-            projects: vec![project("p1", "Alpha"), project("p2", "zeta")],
-            threads: vec![thread("a", "p1", 1), thread("z", "p2", 2)],
-            ..Default::default()
-        });
-        let write = |to: MessageTo, text: &str| Unsent {
-            text: text.into(),
-            ..Unsent::nothing(to)
-        };
-        let spawn = |id| MessageTo::Child(ChildOf::Spawn(tid(id)));
-        for u in [
-            write(MessageTo::New(ProjectId("p1".into())), "new"),
-            write(spawn("z"), "sub"),
-            // Shown in its own thread, not here.
-            write(MessageTo::Thread(tid("a")), "more"),
-            // Sent or cleared, and of a thread that is gone.
-            write(spawn("a"), ""),
-            write(spawn("gone"), "lost"),
-        ] {
-            s.put(u);
-        }
-        assert_eq!(names(&s), ["[zeta]", "(sub)", "z", "[Alpha]", "(new)", "a"]);
-        s.apply_event(Event::ThreadDeleted {
-            thread_id: tid("z"),
-        });
-        assert_eq!(names(&s), ["[Alpha]", "(new)", "a"]);
     }
 
     #[test]

@@ -1,0 +1,180 @@
+package dev.bunshn.mobile
+
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.ListItem
+import uniffi.bunshn_mobile_core.Status
+
+/** Every thread in one list, as in the desktop's sidebar. */
+@Composable
+fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val grouped = app.prefs.group == "projects"
+    // Ages go up without news from the computer.
+    val minute by produceState(0) {
+        while (true) {
+            delay(60_000)
+            value += 1
+        }
+    }
+    val rows = remember(version, minute, grouped) { app.core.threads(grouped) }
+    // Ask once the phone is paired: approvals arrive as notifications.
+    val notify = rememberLauncherForActivityResult(RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.surfaceDim, contentColor = MaterialTheme.colorScheme.onSurface,
+        bottomBar = {
+            Column(Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp)) {
+                LinkNote(link)
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
+                    if (rows.isNotEmpty()) {
+                        Button({ app.core.newThread(null) }, Modifier.height(48.dp), shape = CircleShape) {
+                            Icon(painterResource(R.drawable.square_pen), null, Modifier.size(20.dp))
+                            Text("New thread", Modifier.padding(start = 8.dp))
+                        }
+                    }
+                }
+            }
+        },
+    ) { inner ->
+        LazyColumn(Modifier.padding(inner).fillMaxSize()) {
+            items(rows) { row ->
+                when (row) {
+                    is ListItem.Project -> ProjectRow(row) { app.core.newThread(row.id) }
+                    is ListItem.Unsent -> Line(0, { app.core.openUnsent(row.key) }) {
+                        Title(row.text)
+                        Icon(
+                            painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp), tint = muted,
+                        )
+                    }
+
+                    is ListItem.Thread -> Line(row.depth.toInt(), { app.core.open(row.id) }) {
+                        ThreadLine(row)
+                    }
+                }
+            }
+        }
+        if (rows.isEmpty() && link == Link.Online) {
+            Text(
+                "Add a project in Bunshn on your computer", Modifier.padding(inner).padding(20.dp), color = muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProjectRow(row: ListItem.Project, onNew: () -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            row.name, Modifier.weight(1f), color = muted, fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        IconButton(onNew) {
+            Icon(painterResource(R.drawable.plus), "New thread in ${row.name}", Modifier.size(18.dp), tint = muted)
+        }
+    }
+}
+
+/** A row of the list; one under another thread hangs from a line. */
+@Composable
+private fun Line(depth: Int, onClick: () -> Unit, content: @Composable RowScope.() -> Unit) {
+    val rail = MaterialTheme.colorScheme.outlineVariant
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).drawBehind {
+            for (level in 1..depth) {
+                val x = (INDENT * level).toPx()
+                drawLine(rail, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+            }
+        }.height(if (depth == 0) 52.dp else 48.dp)
+            .padding(start = if (depth == 0) 20.dp else INDENT * depth + 16.dp, end = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+private val INDENT = 26.dp
+
+@Composable
+private fun RowScope.Title(text: String, mark: @Composable () -> Unit = {}) {
+    Row(
+        Modifier.weight(1f),
+        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        mark()
+    }
+}
+
+@Composable
+private fun RowScope.ThreadLine(row: ListItem.Thread) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Title(row.title) {
+        if (row.pinned) Icon(painterResource(R.drawable.pin), "Pinned", Modifier.size(16.dp), tint = muted)
+    }
+    if (row.folded > 0u) {
+        Text(
+            row.folded.toString(),
+            Modifier.semantics { contentDescription = "${row.folded} more under it" }
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                .widthIn(min = 20.dp).padding(horizontal = 5.dp, vertical = 2.dp),
+            color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
+        )
+    }
+    when (row.status) {
+        Status.WORKING -> Spinner()
+        Status.NEEDS_YOU -> Dot()
+        Status.IDLE -> Text(row.age, color = muted, style = MaterialTheme.typography.bodySmall)
+    }
+}

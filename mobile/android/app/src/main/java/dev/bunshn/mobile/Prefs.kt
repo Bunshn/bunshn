@@ -91,6 +91,9 @@ class Prefs(context: Context) {
     /** Show tool calls and what the agent writes between them, not only its answers. */
     var showWork by Saved("showWork", false)
 
+    /** The thread list: "none" (one list) or "projects". */
+    var group by Saved("group", "none")
+
     init {
         // Sumi took the place of the neutral greys.
         if (palette == "neutral") palette = "sumi"
@@ -119,6 +122,7 @@ fun Prefs.colours(): ColorScheme {
             onBackground = c("foreground"),
             surface = c("background"),
             onSurface = c("foreground"),
+            surfaceDim = c("sidebar"),
             surfaceVariant = c("message-surface"),
             onSurfaceVariant = c("muted-fg"),
             surfaceContainerLowest = c("code-bg"),

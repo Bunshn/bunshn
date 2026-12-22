@@ -78,6 +78,8 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
                 prefs.textScale,
             ) { prefs.textScale = it }
 
+            Choice("Group threads", listOf("none" to "None", "projects" to "Projects"), prefs.group) { prefs.group = it }
+
             Heading("Chat")
             Toggle("Show the agent's work", "Tool calls and notes between them; off shows only prompts and answers", prefs.showWork) {
                 prefs.showWork = it

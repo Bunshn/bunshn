@@ -5,6 +5,7 @@
 uniffi::setup_scaffolding!();
 
 mod diagram;
+mod list;
 mod model;
 mod net;
 mod scan;
@@ -14,7 +15,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bunshn_protocol::{
@@ -22,7 +23,8 @@ use bunshn_protocol::{
     PAIR_CODE_PREFIX, Pairing, PlanStatus, ProtoError, Provider, Request, Response, ThreadId,
     ThreadStatus, Unsent, Workspace,
 };
-use model::{Conn, Diagram, DiagramKind, ListRow, Row, State};
+use list::ListRow;
+use model::{Conn, Diagram, DiagramKind, Row, State};
 use net::{Net, NetMsg};
 
 const VOICE: &str = "bf_emma";
@@ -67,7 +69,7 @@ impl From<ThreadStatus> for Status {
 /// One line of the thread list.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum ListItem {
-    /// `id` is for `Core::new_thread`; "" for the orchestrator's threads, which it alone makes.
+    /// Heads the threads of a project. `id` is for `Core::new_thread`.
     Project { id: String, name: String },
     /// A new thread, written but not sent: the start of its text. `key` is for
     /// `Core::open_unsent`.
@@ -76,8 +78,13 @@ pub enum ListItem {
         id: String,
         title: String,
         status: Status,
-        /// Unix milliseconds.
-        updated_at: i64,
+        /// Since its last change: "52m".
+        age: String,
+        pinned: bool,
+        /// How many threads it sits under, two at most.
+        depth: u32,
+        /// Sub-threads that are not listed, as none of them is busy.
+        folded: u32,
     },
 }
 
@@ -403,6 +410,12 @@ fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Unix milliseconds.
+fn now_ms() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
 /// `Chat::key` and `ListItem::Unsent::key`.
 fn key(to: &MessageTo) -> String {
     serde_json::to_string(to).unwrap_or_default()
@@ -705,14 +718,11 @@ impl Core {
         self.listener.changed();
     }
 
-    pub fn threads(&self) -> Vec<ListItem> {
+    pub fn threads(&self, by_project: bool) -> Vec<ListItem> {
+        let now = now_ms();
         let me = lock(&self.inner);
-        let rows = me.state.list().into_iter().map(|row| match row {
-            ListRow::Project(None) => ListItem::Project {
-                id: String::new(),
-                name: "Orchestrator".to_owned(),
-            },
-            ListRow::Project(Some(p)) => ListItem::Project {
+        let rows = me.state.list(by_project).into_iter().map(|row| match row {
+            ListRow::Project(p) => ListItem::Project {
                 id: p.id.0.clone(),
                 name: p.name.clone(),
             },
@@ -720,11 +730,18 @@ impl Core {
                 key: key(&u.to),
                 text: u.text.trim().lines().next().unwrap_or("").to_owned(),
             },
-            ListRow::Thread(t) => ListItem::Thread {
+            ListRow::Thread {
+                thread: t,
+                depth,
+                folded,
+            } => ListItem::Thread {
                 id: t.id.0.clone(),
                 title: t.title.clone(),
                 status: t.status.into(),
-                updated_at: t.updated_at,
+                age: list::age(t.updated_at, now),
+                pinned: t.pinned_at.is_some(),
+                depth: depth.min(2),
+                folded,
             },
         });
         rows.collect()
@@ -736,11 +753,12 @@ impl Core {
         self.listener.changed();
     }
 
-    /// Write a new thread in a project, as it was left if it is written already. Its first
-    /// message makes it. A project that keeps one main thread opens that.
-    pub fn new_thread(&self, project_id: String) {
+    /// Write a new thread in a project, or in the one last worked in, as it was left if it is
+    /// written already. Its first message makes it. A project that keeps one main thread opens
+    /// that.
+    pub fn new_thread(&self, project_id: Option<String>) {
         let mut me = lock(&self.inner);
-        let Some(p) = me.state.projects.iter().find(|p| p.id.0 == project_id) else {
+        let Some(p) = me.state.project_for_new(project_id.as_deref()) else {
             return;
         };
         let to = if p.single_thread {
@@ -1174,7 +1192,7 @@ mod tests {
         };
         let phone = Phone::new(vec![begun("fix the")]);
         let core = &phone.core;
-        let key = match &core.threads()[1] {
+        let key = match &core.threads(false)[0] {
             ListItem::Unsent { key, text } if text == "fix the" => key.clone(),
             other => panic!("{other:?}"),
         };
@@ -1225,7 +1243,7 @@ mod tests {
         assert_eq!(phone.items(), [user("fix the tests")]);
         assert_eq!(core.text(), "and the docs");
         let unsent = |i: &ListItem| matches!(i, ListItem::Unsent { .. });
-        assert!(!core.threads().iter().any(unsent));
+        assert!(!core.threads(false).iter().any(unsent));
         let (asked, _) = phone.asked();
         let emptied = Unsent::nothing(begun("").to);
         for u in [text(to("new"), "and the docs"), emptied] {
@@ -1419,12 +1437,12 @@ mod tests {
     #[test]
     fn new_opens_the_main_thread_where_there_is_only_one() {
         let phone = Phone::new(vec![]);
-        phone.core.new_thread("p".into());
+        phone.core.new_thread(None);
         assert_eq!(phone.chat().title, "New thread");
         let mut one = project("p", "Shop");
         (one.single_thread, one.default_thread_id) = (true, tid("a"));
         phone.hear(NetMsg::Event(Event::ProjectUpdated(one)));
-        phone.core.new_thread("p".into());
+        phone.core.new_thread(Some("p".into()));
         assert_eq!(phone.chat().thread_id, "a");
     }
 }

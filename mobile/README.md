@@ -13,7 +13,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 ## What works
 
 - Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
-- Projects and threads with live status; reconnects by itself and replays missed events.
+- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Reconnects by itself and replays missed events.
 - Timeline: messages, streaming text, markdown, tool rows, Mermaid diagrams. A long chat loads its earlier messages as you scroll up.
 - Send, Stop, Allow or Deny approvals.
 - New thread: the server makes the thread with its first message. In a project with one main thread, New opens that thread.

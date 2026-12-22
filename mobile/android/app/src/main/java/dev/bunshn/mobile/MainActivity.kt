@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -88,7 +87,6 @@ import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.Link
-import uniffi.bunshn_mobile_core.ListItem
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Task
@@ -157,7 +155,7 @@ private fun Root(app: App) {
         settings -> SettingsScreen(app) { settings = false }
         link == Link.Unpaired -> PairScreen(app, version)
         chat != null -> ChatScreen(app, chat, link, version)
-        else -> ListScreen(app, link, version) { settings = true }
+        else -> ThreadsScreen(app, link, version) { settings = true }
     }
     // Any web page can open such a link, and the server hears what is dictated: ask first.
     app.offered?.let { offered ->
@@ -232,85 +230,6 @@ private fun PairScreen(app: App, version: Int) {
                 }
             }
             if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ListScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
-    val rows = remember(version) { app.core.threads() }
-    // Ask once the phone is paired: approvals arrive as notifications.
-    val notify = rememberLauncherForActivityResult(RequestPermission()) {}
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
-    Scaffold(topBar = {
-        TopAppBar(
-            title = {
-                Column {
-                    Text("Bunshn")
-                    if (link != Link.Online) {
-                        Text(
-                            linkWord(link), style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            },
-            actions = { IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings") } },
-        )
-    }) { inner ->
-        if (rows.isEmpty() && link == Link.Online) {
-            Text(
-                "No projects on this server yet. Add one in Bunshn on your computer and it shows up here.",
-                Modifier.padding(inner).padding(24.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        LazyColumn(Modifier.padding(inner).fillMaxSize()) {
-            items(rows) { row ->
-                when (row) {
-                    is ListItem.Project -> Row(
-                        Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            row.name.uppercase(), Modifier.weight(1f),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (row.id.isNotEmpty()) TextButton({ app.core.newThread(row.id) }) { Text("New") }
-                    }
-
-                    is ListItem.Unsent -> Row(
-                        Modifier.fillMaxWidth().clickable { app.core.openUnsent(row.key) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(row.text, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(
-                            painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    is ListItem.Thread -> Row(
-                        Modifier.fillMaxWidth().clickable { app.core.open(row.id) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(row.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            statusWord(row.status), color = statusColour(row.status),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
-            }
         }
     }
 }
