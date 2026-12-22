@@ -27,7 +27,7 @@ use bunshn_protocol::{
     Thread, ThreadId, ThreadStatus, Unsent,
 };
 use chat::Chat;
-use list::ListRow;
+use list::{ListRow, Menu};
 use log::{Log, Row};
 use model::{Conn, Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
@@ -89,6 +89,8 @@ pub enum ListItem {
         /// Since its last change: "52m".
         age: String,
         pinned: bool,
+        /// The user is done with it.
+        settled: bool,
         /// How many threads it sits under, two at most.
         depth: u32,
         /// Sub-threads that are not listed, as none of them is busy.
@@ -207,7 +209,7 @@ struct Inner {
     /// `save` will run within a second.
     saving: bool,
     pair_error: String,
-    chat_error: String,
+    error: String,
 }
 
 impl Inner {
@@ -220,7 +222,7 @@ impl Inner {
 
     fn open(&mut self, to: MessageTo) {
         self.state.show(to);
-        self.chat_error.clear();
+        self.error.clear();
         self.load(false);
     }
 
@@ -296,7 +298,7 @@ impl Inner {
         if u.text.is_empty() || self.state.conn != Conn::Online || self.starting(to).is_some() {
             return;
         }
-        self.chat_error.clear();
+        self.error.clear();
         // The server keeps the text until it has the message, whatever happens in between.
         self.save();
         self.state.put(Unsent::nothing(to.clone()));
@@ -335,7 +337,7 @@ impl Inner {
             Some(Ok(_)) => {}
             lost => {
                 if let Some(Err(e)) = lost {
-                    self.chat_error = e.message;
+                    self.error = e.message;
                 }
                 self.state.restore(u);
             }
@@ -431,6 +433,17 @@ impl Core {
         me.net = Some(Net::start(pairing, move |msg| {
             on_net(&inner, &listener, &file, msg)
         }));
+    }
+
+    /// Change a thread of the list. The event that says so changes the list.
+    fn change(&self, req: Request) {
+        let mut me = lock(&self.inner);
+        if me.state.conn == Conn::Online {
+            me.error.clear();
+            me.request(req, Pending::Other);
+        }
+        drop(me);
+        self.listener.changed();
     }
 
     /// Speech to text on the server, then the rewrite `polish` asks for (one tool-less call to
@@ -626,7 +639,7 @@ fn on_net(
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.on_log(&thread, |log, _| log.ended(&turns));
                     }
-                    (_, Err(e)) => me.chat_error = e.message,
+                    (_, Err(e)) => me.error = e.message,
                     _ => {}
                 }
             }
@@ -750,11 +763,43 @@ impl Core {
                 status: t.status.into(),
                 age: list::age(t.updated_at, now),
                 pinned: t.pinned_at.is_some(),
+                settled: t.settled_at.is_some(),
                 depth: depth.min(2),
                 folded,
             },
         });
         rows.collect()
+    }
+
+    /// What can be done to a thread of the list; nothing if it is gone.
+    pub fn menu(&self, thread_id: String) -> Option<Menu> {
+        lock(&self.inner).state.menu(&ThreadId(thread_id))
+    }
+
+    pub fn pin(&self, thread_id: String, pinned: bool) {
+        let thread_id = ThreadId(thread_id);
+        self.change(Request::PinThread { thread_id, pinned });
+    }
+
+    pub fn settle(&self, thread_id: String, settled: bool) {
+        let thread_id = ThreadId(thread_id);
+        self.change(Request::SettleThread { thread_id, settled });
+    }
+
+    pub fn rename(&self, thread_id: String, title: String) {
+        let thread_id = ThreadId(thread_id);
+        self.change(Request::RenameThread { thread_id, title });
+    }
+
+    /// For good, with all that `Menu::delete` says.
+    pub fn delete(&self, thread_id: String) {
+        let thread_id = ThreadId(thread_id);
+        self.change(Request::DeleteThread { thread_id });
+    }
+
+    /// Why the last change to a thread of the list did not work, "" if it did.
+    pub fn error(&self) -> String {
+        lock(&self.inner).error.clone()
     }
 
     /// Show a thread: `chat` is its timeline from now on.
@@ -815,7 +860,7 @@ impl Core {
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
         me.state.back();
-        me.chat_error.clear();
+        me.error.clear();
         me.load(false);
         me.save();
     }

@@ -13,7 +13,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 ## What works
 
 - Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
-- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Reconnects by itself and replays missed events.
+- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Hold a thread to pin, settle, rename or delete it. Reconnects by itself and replays missed events.
 - Chat: messages, streaming text, markdown and Mermaid diagrams. The agent's steps are off until you turn them on in the settings. A long chat loads its earlier messages as you scroll up.
 - Sub-threads are cards in the chat of their parent, with their last line, or with what they ask. Tap a card to open its thread; Back returns to the same place.
 - Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.

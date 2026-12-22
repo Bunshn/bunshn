@@ -248,7 +248,7 @@ impl Inner {
             refilled: self.state.refilled,
             first: log.earlier,
             items,
-            error: self.chat_error.clone(),
+            error: self.error.clone(),
             // A turn cut short leaves its calls unfinished: no subagent outlives the turn.
             agents: if status == Status::Idle {
                 Vec::new()

@@ -3,7 +3,10 @@
 
 use std::cmp::Reverse;
 
-use bunshn_protocol::{MessageTo, Project, ProjectId, Thread, ThreadStatus, Unsent};
+use bunshn_client::words::deleted_with;
+use bunshn_protocol::{
+    MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent, Workspace,
+};
 
 use crate::model::State;
 
@@ -23,7 +26,18 @@ pub enum ListRow<'a> {
     },
 }
 
-/// The threads that are not archived.
+/// What can be done to a thread of the list, besides opening and renaming it.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Menu {
+    /// Whether it is pinned. Only a thread that sits under none can be, else `None`.
+    pub pinned: Option<bool>,
+    /// Whether it is settled. The main thread of a project never is: `None`.
+    pub settled: Option<bool>,
+    /// What goes with it when it is deleted. `None`: it stays, or is busy.
+    pub delete: Option<String>,
+}
+
+/// Some threads, by what sits under what.
 struct Forest<'a>(Vec<&'a Thread>);
 
 impl<'a> Forest<'a> {
@@ -55,6 +69,11 @@ impl<'a> Forest<'a> {
         self.under(t).into_iter().map(|k| 1 + self.below(k)).sum()
     }
 
+    fn has_worktree(&self, t: &Thread) -> bool {
+        matches!(t.workspace, Workspace::Worktree { .. })
+            || self.under(t).into_iter().any(|k| self.has_worktree(k))
+    }
+
     fn tree(&self, thread: &'a Thread, depth: u32, out: &mut Vec<ListRow<'a>>) {
         let kids = self.under(thread);
         let open = kids.iter().any(|k| self.busy(k));
@@ -75,7 +94,7 @@ impl State {
     /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
     /// otherwise only counted. With `by_project`, all of that for each project that has threads.
     pub fn list(&self, by_project: bool) -> Vec<ListRow<'_>> {
-        let forest = Forest(self.threads.iter().filter(|t| !t.archived).collect());
+        let forest = self.listed();
         let roots = forest.roots();
         let new = |u: &&Unsent| !matches!(u.to, MessageTo::Thread(_)) && !u.text.trim().is_empty();
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
@@ -111,6 +130,26 @@ impl State {
             }
         }
         rows
+    }
+
+    fn listed(&self) -> Forest<'_> {
+        Forest(self.threads.iter().filter(|t| !t.archived).collect())
+    }
+
+    /// What the desktop offers for a thread when the mouse is over it.
+    pub fn menu(&self, id: &ThreadId) -> Option<Menu> {
+        let t = self.thread(id)?;
+        let root = self.listed().roots().iter().any(|r| r.id == *id);
+        let main = self.projects.iter().any(|p| p.default_thread_id == *id)
+            || t.projectless() && t.parent_id.is_none();
+        // Archived ones go too.
+        let all = Forest(self.threads.iter().collect());
+        let goes = !main && !all.busy(t);
+        Some(Menu {
+            pinned: root.then_some(t.pinned_at.is_some()),
+            settled: (!main).then_some(t.settled_at.is_some()),
+            delete: goes.then(|| deleted_with(all.below(t) as usize, all.has_worktree(t))),
+        })
     }
 
     /// The project with this id; without one, the project last worked in.
@@ -272,6 +311,44 @@ mod tests {
         asks.status = ThreadStatus::NeedsYou;
         s.apply_event(Event::ThreadUpdated(asks));
         assert_eq!(lines(&s, false), ["a", "  a2", "  a1", "    deep", "left"]);
+    }
+
+    #[test]
+    fn a_thread_offers_what_the_desktop_does() {
+        let mut p = project("p", "P");
+        p.default_thread_id = tid("main");
+        let mut done = pinned("done", "p", 5, 1);
+        done.settled_at = Some(3);
+        let mut tree = under("done", thread("tree", "p", 4));
+        tree.archived = true;
+        tree.workspace = Workspace::Worktree {
+            path: "w".into(),
+            branch: "b".into(),
+        };
+        let mut busy = under("top", thread("busy", "p", 2));
+        busy.status = ThreadStatus::Working;
+        let threads = vec![
+            thread("main", "p", 9),
+            thread("orchestrator", ORCHESTRATOR_PROJECT, 8),
+            done,
+            tree,
+            thread("top", "p", 3),
+            busy,
+        ];
+        let s = state(vec![p], threads);
+        let menu = |id| {
+            let m = s.menu(&tid(id)).unwrap();
+            (m.pinned, m.settled, m.delete.is_some())
+        };
+        assert_eq!(menu("main"), (Some(false), None, false));
+        assert_eq!(menu("orchestrator"), (Some(false), None, false));
+        assert_eq!(menu("done"), (Some(true), Some(true), true));
+        // One under it works.
+        assert_eq!(menu("top"), (Some(false), Some(false), false));
+        assert_eq!(menu("busy"), (None, Some(false), false));
+        let lost = s.menu(&tid("done")).unwrap().delete.unwrap();
+        assert!(lost.contains("its 1 sub-thread are") && lost.contains("worktree and branch"));
+        assert_eq!(s.menu(&tid("gone")), None);
     }
 
     #[test]

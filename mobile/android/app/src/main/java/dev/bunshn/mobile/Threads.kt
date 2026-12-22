@@ -4,9 +4,13 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -16,31 +20,47 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import uniffi.bunshn_mobile_core.Link
@@ -60,6 +80,11 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         }
     }
     val rows = remember(version, minute, grouped) { app.core.threads(grouped) }
+    val error = remember(version) { app.core.error() }
+    var held by remember { mutableStateOf<ListItem.Thread?>(null) }
+    var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
+    // With what goes with it.
+    var delete by remember { mutableStateOf<Pair<ListItem.Thread, String>?>(null) }
     // Ask once the phone is paired: approvals arrive as notifications.
     val notify = rememberLauncherForActivityResult(RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -70,6 +95,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         bottomBar = {
             Column(Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp)) {
                 LinkNote(link)
+                if (error.isNotEmpty()) Note(R.drawable.circle_x, error)
                 Row(
                     Modifier.fillMaxWidth().padding(top = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
@@ -96,8 +122,12 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                         )
                     }
 
-                    is ListItem.Thread -> Line(row.depth.toInt(), { app.core.open(row.id) }) {
-                        ThreadLine(row)
+                    is ListItem.Thread -> Box {
+                        val on = held?.id == row.id
+                        Line(row.depth.toInt(), { app.core.open(row.id) }, { held = row }, on) { ThreadLine(row) }
+                        if (on) Menu(
+                            app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
+                        )
                     }
                 }
             }
@@ -108,6 +138,78 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
             )
         }
     }
+    rename?.let { row -> Rename(row.title, { rename = null }) { app.core.rename(row.id, it) } }
+    delete?.let { (row, what) ->
+        AlertDialog(
+            { delete = null },
+            title = { Text("Delete “${row.title}”?") }, text = { Text(what) },
+            confirmButton = {
+                val red = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                TextButton({
+                    delete = null
+                    app.core.delete(row.id)
+                }, colors = red) { Text("Delete") }
+            },
+            dismissButton = { TextButton({ delete = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** What a held thread can do: the desktop shows it when the mouse is over a thread. */
+@Composable
+private fun BoxScope.Menu(
+    app: App, row: ListItem.Thread, online: Boolean, onClose: () -> Unit, onRename: () -> Unit, onDelete: (String) -> Unit,
+) {
+    val menu = app.core.menu(row.id) ?: return
+    val colours = MaterialTheme.colorScheme
+    // A menu has a window of its own, with the phone's text size and not the app's.
+    val density = LocalDensity.current
+    Box(Modifier.matchParentSize().wrapContentWidth(Alignment.End)) {
+        DropdownMenu(
+            true, onClose, Modifier.width(190.dp), DpOffset((-14).dp, 0.dp), shape = RoundedCornerShape(14.dp),
+            containerColor = colours.surfaceContainer, border = BorderStroke(1.dp, colours.outlineVariant),
+        ) {
+            val item = @Composable { icon: Int, text: String, act: () -> Unit ->
+                DropdownMenuItem(
+                    { Text(text, style = MaterialTheme.typography.bodyLarge) },
+                    {
+                        onClose()
+                        act()
+                    },
+                    leadingIcon = { Icon(painterResource(icon), null, Modifier.size(18.dp)) }, enabled = online,
+                )
+            }
+            CompositionLocalProvider(LocalDensity provides density) {
+                menu.pinned?.let { on ->
+                    item(R.drawable.pin, if (on) "Unpin" else "Pin") { app.core.pin(row.id, !on) }
+                }
+                menu.settled?.let { on ->
+                    val icon = if (on) R.drawable.circle else R.drawable.circle_check
+                    item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
+                }
+                item(R.drawable.pencil, "Rename", onRename)
+                menu.delete?.let { what -> item(R.drawable.trash, "Delete") { onDelete(what) } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Rename(old: String, onClose: () -> Unit, onRename: (String) -> Unit) {
+    var title by remember { mutableStateOf(old) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    AlertDialog(
+        onClose,
+        text = { Field(title, { title = it }, "", Modifier.fillMaxWidth().focusRequester(focus)) },
+        confirmButton = {
+            TextButton({
+                onClose()
+                onRename(title)
+            }, enabled = title.isNotBlank()) { Text("Rename") }
+        },
+        dismissButton = { TextButton(onClose) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -128,11 +230,17 @@ private fun ProjectRow(row: ListItem.Project, onNew: () -> Unit) {
 }
 
 /** A row of the list; one under another thread hangs from a line. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Line(depth: Int, onClick: () -> Unit, content: @Composable RowScope.() -> Unit) {
+private fun Line(
+    depth: Int, onClick: () -> Unit, onHold: (() -> Unit)? = null, held: Boolean = false,
+    content: @Composable RowScope.() -> Unit,
+) {
     val rail = MaterialTheme.colorScheme.outlineVariant
+    val back = if (held) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).drawBehind {
+        Modifier.fillMaxWidth().background(back)
+            .combinedClickable(onLongClickLabel = "More", onLongClick = onHold, onClick = onClick).drawBehind {
             for (level in 1..depth) {
                 val x = (INDENT * level).toPx()
                 drawLine(rail, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
@@ -162,6 +270,7 @@ private fun RowScope.ThreadLine(row: ListItem.Thread) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Title(row.title) {
         if (row.pinned) Icon(painterResource(R.drawable.pin), "Pinned", Modifier.size(16.dp), tint = muted)
+        if (row.settled) Icon(painterResource(R.drawable.circle_check), "Settled", Modifier.size(16.dp), tint = muted)
     }
     if (row.folded > 0u) {
         Text(
