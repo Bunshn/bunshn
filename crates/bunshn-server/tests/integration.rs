@@ -335,7 +335,7 @@ async fn rejects_bad_credentials() {
         .await
         .err()
         .expect("bad token must fail");
-    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
+    assert!(err.is::<bunshn_client::Unauthorized>(), "{err:#}");
 
     let bad_fp = Pairing {
         cert_sha256: "00".repeat(32),

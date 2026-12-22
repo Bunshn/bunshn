@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
     ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, close, write_frame,
 };
@@ -430,12 +430,11 @@ impl ClientTx {
 
     /// Why the server closed the QUIC connection, in words, if it did.
     pub fn close_reason(&self) -> Option<String> {
-        self.closed().map(|(_, why)| why)
+        self.closed().map(|why| why.to_string())
     }
 
-    /// The server's close reason, and whether it refused this client's protocol version, so
-    /// retrying the same way cannot help. A bad token is not: a re-pair fixes it at any time.
-    fn closed(&self) -> Option<(bool, String)> {
+    /// Why the server closed the connection: `Refused`, `Unauthorized` or something else.
+    fn closed(&self) -> Option<anyhow::Error> {
         let Keep::Quic(conn, _) = &self.keep else {
             return None;
         };
@@ -444,33 +443,48 @@ impl ClientTx {
                 let reason = String::from_utf8_lossy(&c.reason);
                 Some(
                     match u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX) {
-                        close::UNAUTHORIZED => {
-                            (false, "the server rejected the pairing token".to_owned())
-                        }
+                        close::UNAUTHORIZED => Unauthorized.into(),
                         // Servers before protocol 3 give no version in the reason.
                         close::VERSION_MISMATCH if reason.starts_with("Server speaks") => {
-                            (true, reason.into_owned())
+                            Refused(reason.into_owned()).into()
                         }
-                        close::VERSION_MISMATCH => (
-                            true,
-                            format!(
-                                "Server speaks another protocol, this app {PROTOCOL_VERSION}: \
-                                 update bunshn-server"
-                            ),
-                        ),
-                        _ => (false, reason.into_owned()),
+                        close::VERSION_MISMATCH => Refused(format!(
+                            "Server speaks another protocol, this app {PROTOCOL_VERSION}: \
+                             update bunshn-server"
+                        ))
+                        .into(),
+                        _ => anyhow!("{reason}"),
                     },
                 )
             }
-            e => Some((false, e.to_string())),
+            e => Some(anyhow!("{e}")),
         }
     }
 }
+
+/// The server does not know this client's token, or no longer: only pairing again helps.
+#[derive(Debug)]
+pub struct Unauthorized;
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server rejected the pairing token")
+    }
+}
+
+impl std::error::Error for Unauthorized {}
 
 /// The server refused this client for good: another protocol version.
 /// Reconnecting the same way fails the same way, so callers should back off.
 #[derive(Debug)]
 pub struct Refused(pub String);
+
+impl Refused {
+    /// The server is newer than this app, so the app is the one to update.
+    pub fn app_is_old(&self) -> bool {
+        self.0.ends_with("update this app")
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -658,8 +672,7 @@ pub async fn handshake(
     }
     .await;
     match (res, tx.closed()) {
-        (Err(_), Some((true, why))) => Err(Refused(why).into()),
-        (Err(_), Some((false, why))) => bail!("{why}"),
+        (Err(_), Some(why)) => Err(why),
         (res, _) => res,
     }
 }
@@ -845,7 +858,8 @@ mod tests {
         let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
         bytes.extend(payload);
         let e = handshake_with(bytes).unwrap_err();
-        assert!(e.is::<super::Refused>(), "{e:#}");
+        let old = |e: &anyhow::Error| e.downcast_ref().map(super::Refused::app_is_old);
+        assert_eq!(old(&e), Some(true), "{e:#}");
         assert_eq!(
             e.to_string(),
             format!(
@@ -865,7 +879,7 @@ mod tests {
         })
         .unwrap();
         let e = handshake_with(bytes).unwrap_err();
-        assert!(e.is::<super::Refused>());
+        assert_eq!(old(&e), Some(false));
         assert_eq!(e.to_string(), why);
         assert!(why.ends_with("update bunshn-server"), "{why}");
     }
