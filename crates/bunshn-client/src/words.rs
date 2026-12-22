@@ -75,6 +75,24 @@ pub struct Described {
     pub removed: usize,
 }
 
+/// What goes with a thread that is deleted, for the user to read before they say yes.
+pub fn deleted_with(sub_threads: usize, worktree: bool) -> String {
+    let what = match sub_threads {
+        0 => "Its conversation, checkpoints and history are deleted".to_owned(),
+        n => format!(
+            "It and its {n} sub-thread{} are deleted with their conversations, checkpoints and \
+             history",
+            if n == 1 { "" } else { "s" }
+        ),
+    };
+    let tree = if worktree {
+        ", and its worktree and branch are removed"
+    } else {
+        ""
+    };
+    format!("{what}{tree}. This cannot be undone. Files in the project folder are untouched.")
+}
+
 /// The first of `keys` that `v` has as a text.
 pub fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))

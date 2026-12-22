@@ -1,6 +1,7 @@
 //! Delete a thread (with its children) or remove a project, each after a confirm dialog that
 //! says what goes. The server does the work and broadcasts `ThreadDeleted` / `ProjectRemoved`.
 
+use bunshn_client::words::deleted_with;
 use bunshn_protocol::{ProjectId, Request, ThreadId, Workspace};
 use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
 use gpui_kit::{Context, Window};
@@ -45,18 +46,7 @@ impl BunshnApp {
             .threads
             .iter()
             .any(|t| ids.contains(&t.id) && matches!(t.workspace, Workspace::Worktree { .. }));
-        let mut what = String::from("Its conversation, checkpoints and history are deleted");
-        if ids.len() > 1 {
-            what = format!(
-                "It and its {} are deleted with their conversations, checkpoints and history",
-                count(ids.len() - 1, "sub-thread")
-            );
-        }
-        if worktree {
-            what.push_str(", and its worktree and branch are removed");
-        }
-        let description =
-            format!("{what}. This cannot be undone. Files in the project folder are untouched.");
+        let description = deleted_with(ids.len() - 1, worktree);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, id) = (app.clone(), id.clone());
