@@ -258,6 +258,9 @@ fn verify13(
     rustls::crypto::verify_tls13_signature(message, cert, dss, &p.signature_verification_algorithms)
 }
 
+/// What `PinnedCert` fails with; quinn gives it on as text.
+const OTHER_CERT: &str = "server certificate fingerprint mismatch";
+
 #[derive(Debug)]
 struct PinnedCert {
     sha256: String,
@@ -276,9 +279,7 @@ impl ServerCertVerifier for PinnedCert {
         if fingerprint(end_entity).eq_ignore_ascii_case(&self.sha256) {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::General(
-                "server certificate fingerprint mismatch".into(),
-            ))
+            Err(rustls::Error::General(OTHER_CERT.into()))
         }
     }
 
@@ -474,6 +475,19 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// The server has another certificate than the paired one: Bunshn was installed again, or
+/// another computer has the address now. Only pairing again helps.
+#[derive(Debug)]
+pub struct OtherServer;
+
+impl std::fmt::Display for OtherServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(OTHER_CERT)
+    }
+}
+
+impl std::error::Error for OtherServer {}
+
 /// The server refused this client for good: another protocol version.
 /// Reconnecting the same way fails the same way, so callers should back off.
 #[derive(Debug)]
@@ -574,10 +588,12 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
         sha256: pairing.cert_sha256.clone(),
         provider: Arc::new(ring_provider()),
     }))?);
-    let conn = endpoint
-        .connect(addr, "bunshn")?
-        .await
-        .context("handshake")?;
+    let conn = match endpoint.connect(addr, "bunshn")?.await {
+        Err(quinn::ConnectionError::TransportError(e)) if e.reason.contains(OTHER_CERT) => {
+            return Err(OtherServer.into());
+        }
+        conn => conn.context("handshake")?,
+    };
     let (send, recv) = conn.open_bi().await?;
     Ok((
         ClientTx {

@@ -345,7 +345,7 @@ async fn rejects_bad_credentials() {
         .await
         .err()
         .expect("wrong fingerprint must fail");
-    assert!(format!("{err:#}").contains("handshake"), "{err:#}");
+    assert!(err.is::<bunshn_client::OtherServer>(), "{err:#}");
 
     server.shutdown().await;
 }
