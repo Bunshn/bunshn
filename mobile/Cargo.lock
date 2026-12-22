@@ -280,8 +280,8 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bunshn-brand"
-version = "0.1.1"
-source = "git+https://github.com/Bunshn/brand?tag=v0.1.1#4fcf920c92d6cbe018deedb9cee22ffebea2a8fe"
+version = "0.2.0"
+source = "git+https://github.com/Bunshn/brand?tag=v0.2.0#c3716ddb410f17fd5e3ecd7de741ea2762102fc3"
 
 [[package]]
 name = "bunshn-client"

@@ -39,13 +39,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -266,7 +259,7 @@ private fun ListScreen(app: App, link: Link, version: Int, onSettings: () -> Uni
                     }
                 }
             },
-            actions = { IconButton(onSettings) { Icon(Icons.Default.Settings, "Settings") } },
+            actions = { IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings") } },
         )
     }) { inner ->
         if (rows.isEmpty() && link == Link.Online) {
@@ -299,7 +292,7 @@ private fun ListScreen(app: App, link: Link, version: Int, onSettings: () -> Uni
                     ) {
                         Text(row.text, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Icon(
-                            Icons.Default.Edit, "New, not sent yet", Modifier.size(16.dp),
+                            painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -366,7 +359,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(leave) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    IconButton(leave) { Icon(painterResource(R.drawable.arrow_left), "Back") }
                 },
                 title = {
                     Column {
@@ -383,7 +376,7 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 actions = {
                     IconButton({ prefs.readAloud = !speakOn }) {
                         Icon(
-                            painterResource(R.drawable.speaker), "Read replies aloud",
+                            painterResource(if (speakOn) R.drawable.volume_2 else R.drawable.volume_x), "Read replies aloud",
                             tint = if (speakOn) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -542,19 +535,19 @@ private fun Tracked(agents: List<String>, tasks: List<Task>) {
             Text(title, Modifier.weight(1f), color = muted, style = MaterialTheme.typography.labelMedium)
             IconButton({ open = !open }, Modifier.size(32.dp)) {
                 Icon(
-                    if (open) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                    painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_up),
                     if (open) "Fold the progress" else "Show all progress", tint = muted,
                 )
             }
         }
-        for (a in if (open) agents else agents.take(1)) line(R.drawable.agent, primary, "$a …", primary)
+        for (a in if (open) agents else agents.take(1)) line(R.drawable.bot, primary, "$a …", primary)
         if (tasks.isNotEmpty()) {
             val shown = if (open) tasks else listOf(tasks.firstOrNull { it.state == TaskState.ACTIVE }
                 ?: tasks.first { it.state != TaskState.DONE })
             for (t in shown) when (t.state) {
-                TaskState.DONE -> line(R.drawable.task_done, muted, t.text, muted)
-                TaskState.ACTIVE -> line(R.drawable.task_active, primary, t.text, MaterialTheme.colorScheme.onSurface)
-                TaskState.PENDING -> line(R.drawable.task_pending, muted, t.text, muted)
+                TaskState.DONE -> line(R.drawable.circle_check, muted, t.text, muted)
+                TaskState.ACTIVE -> line(R.drawable.circle_dot, primary, t.text, MaterialTheme.colorScheme.onSurface)
+                TaskState.PENDING -> line(R.drawable.circle, muted, t.text, muted)
             }
         }
     }
@@ -616,7 +609,7 @@ private fun Composer(
                 IconButton({
                     typing = false
                     keyboard?.hide()
-                }) { Icon(Icons.Default.KeyboardArrowDown, "Hide the text box", tint = muted) }
+                }) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
                 Spacer(Modifier.weight(1f))
                 IconButton(toggleMic) {
                     Icon(
@@ -625,7 +618,7 @@ private fun Composer(
                     )
                 }
                 if (working) stop() else FilledIconButton(onSend, enabled = draft.isNotBlank() && online) {
-                    Icon(Icons.AutoMirrored.Filled.Send, "Send")
+                    Icon(painterResource(R.drawable.arrow_up), "Send")
                 }
             }
         } else {

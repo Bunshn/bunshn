@@ -13,7 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [dependencies]
 anyhow = "1"
 # Colours shared by every Bunshn app and site.
-bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.1.1" }
+bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
 # Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
 # protocol gains something the app needs.
 bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "e01886c4c4a0374e34504838224eefdaeb70b555", features = ["smol"] }

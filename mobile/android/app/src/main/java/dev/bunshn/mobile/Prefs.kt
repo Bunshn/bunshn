@@ -55,11 +55,8 @@ class Prefs(context: Context) {
     /** "system", "dark" or "light". */
     var theme by Saved("theme", "system")
 
-    /** "catppuccin" or "neutral": the brand's two palettes, as on the desktop. */
-    var palette by Saved("palette", "catppuccin")
-
-    /** Buttons and highlights: "palette" (its blue) or "brand" (the Bunshn orange). */
-    var accent by Saved("accentColour", "palette")
+    /** "ai", "sumi" or "catppuccin": the brand's palettes, as on the desktop. */
+    var palette by Saved("palette", "ai")
 
     /** Text: "inter" (the brand's), "default" (the phone's), "serif" or "mono". */
     var font by Saved("font", "inter")
@@ -93,6 +90,11 @@ class Prefs(context: Context) {
 
     /** Show tool calls and what the agent writes between them, not only its answers. */
     var showWork by Saved("showWork", false)
+
+    init {
+        // Sumi took the place of the neutral greys.
+        if (palette == "neutral") palette = "sumi"
+    }
 }
 
 @Composable
@@ -106,15 +108,13 @@ fun Prefs.isDark() = when (theme) {
 @Composable
 fun Prefs.colours(): ColorScheme {
     val dark = isDark()
-    val neutral = palette == "neutral"
-    val orange = accent == "brand"
-    return remember(dark, neutral, orange) {
-        val roles = brandPalette(neutral, dark)
+    val name = palette
+    return remember(dark, name) {
+        val roles = brandPalette(name, dark)
         fun c(role: String) = Color(0xFF000000 or roles.getValue(role).toLong())
         (if (dark) darkColorScheme() else lightColorScheme()).copy(
-            primary = if (orange) c("brand") else c("primary"),
-            // The dark orange is bright: it takes dark text on every palette.
-            onPrimary = if (orange && dark) c("background") else c("primary-fg"),
+            primary = c("primary"),
+            onPrimary = c("primary-fg"),
             background = c("background"),
             onBackground = c("foreground"),
             surface = c("background"),
