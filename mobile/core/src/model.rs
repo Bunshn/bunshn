@@ -317,7 +317,6 @@ fn message(role: Role, text: String) -> Vec<Row> {
 
 /// A reply as one row per paragraph (split at blank lines outside code fences). The list can
 /// only follow its end row by row, so one tall row would hide the newest text.
-/// Numbered items lose their list syntax ("1\."): Makepad draws a list number on its own line.
 pub fn blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut block = String::new();
@@ -335,14 +334,7 @@ pub fn blocks(text: &str) -> Vec<String> {
         if !block.is_empty() {
             block.push('\n');
         }
-        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-        if !fenced && digits > 0 && line[digits..].starts_with(". ") {
-            block.push_str(&line[..digits]);
-            block.push('\\');
-            block.push_str(&line[digits..]);
-        } else {
-            block.push_str(line);
-        }
+        block.push_str(line);
     }
     if !block.is_empty() {
         out.push(table(&block));
@@ -350,8 +342,8 @@ pub fn blocks(text: &str) -> Vec<String> {
     out
 }
 
-/// A markdown table as a list, one item per row: "**first cell**: header: cell; …". Makepad
-/// draws no tables, and a phone is too narrow for most of them anyway. Other blocks pass through.
+/// A markdown table as a list, one item per row: "**first cell**: header: cell; …". A phone is
+/// too narrow for most tables. Other blocks pass through.
 fn table(block: &str) -> String {
     let cells = |line: &str| -> Vec<String> {
         line.trim()
@@ -935,7 +927,7 @@ mod tests {
         let text = "One\nstill one\n\n```\na\n\nb\n```\n\n2. two\n";
         assert_eq!(
             blocks(text),
-            ["One\nstill one", "```\na\n\nb\n```", "2\\. two"]
+            ["One\nstill one", "```\na\n\nb\n```", "2. two"]
         );
         assert!(blocks("  \n").is_empty());
         assert_eq!(
@@ -967,7 +959,7 @@ mod tests {
                 kind: DiagramKind::Mermaid,
                 src: "graph TD".into(),
             },
-            Row::Assistant("1\\. Next".into()),
+            Row::Assistant("1. Next".into()),
         ];
         assert_eq!(
             speakable(&rows),

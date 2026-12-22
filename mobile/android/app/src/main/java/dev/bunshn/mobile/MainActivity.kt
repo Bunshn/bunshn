@@ -423,11 +423,14 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 /** A reply as markdown: text in the text font, code in the code font. */
 @Composable
 private fun Reply(text: String) {
-    val code = MaterialTheme.typography.bodyMedium.copy(fontFamily = LocalCodeFont.current)
+    val type = MaterialTheme.typography
+    val code = type.bodyMedium.copy(fontFamily = LocalCodeFont.current)
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
     Links { Markdown(
         text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
         typography = markdownTypography(
+            h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
+            h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
             code = code, inlineCode = code,
             textLink = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary)),
         ),
