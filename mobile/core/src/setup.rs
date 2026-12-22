@@ -3,7 +3,7 @@
 
 use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
-    harness_key, harness_name, mode_label, model_list,
+    harness_key, harness_name, matches, mode_label, model_list,
 };
 use bunshn_client::unsent::both;
 use bunshn_protocol::{
@@ -191,8 +191,15 @@ impl State {
         })
     }
 
-    /// What there is to choose for a part of the open thread, which is still to be made.
-    pub fn picks(&self, part: Part) -> Vec<Pick> {
+    /// What there is to choose for a part of the open thread, which is still to be made. With a
+    /// search, only what has all its words.
+    pub fn picks(&self, part: Part, search: &str) -> Vec<Pick> {
+        let mut all = self.all_picks(part);
+        all.retain(|p| matches(&p.name, search));
+        all
+    }
+
+    fn all_picks(&self, part: Part) -> Vec<Pick> {
         let Some(to) = self.open.as_ref() else {
             return Vec::new();
         };
@@ -393,11 +400,12 @@ mod tests {
     }
 
     fn choose(s: &mut State, part: Part, name: &str) {
-        let picks = s.picks(part);
+        // A search for all of its name finds it.
+        let picks = s.picks(part, name);
         let its = picks.iter().find(|p| p.name == name);
         let id = &its.unwrap_or_else(|| panic!("{name} in {picks:?}")).id;
         s.pick(part, id).unwrap();
-        let on: Vec<_> = s.picks(part).into_iter().filter(|p| p.on).collect();
+        let on: Vec<_> = s.picks(part, "").into_iter().filter(|p| p.on).collect();
         assert_eq!((on.len(), &*on[0].name), (1, name));
     }
 
@@ -420,6 +428,7 @@ mod tests {
         // Another harness does not have the model.
         choose(&mut s, Part::Harness, "Claude Code");
         assert_eq!(s.shown_setup().unwrap().agent, "Claude Code · Default");
+        assert!(s.picks(Part::Model, "gpt").is_empty());
         choose(&mut s, Part::Model, "Opus 5.5");
         choose(&mut s, Part::Effort, "Extra high");
         choose(&mut s, Part::Checkout, "main");
@@ -467,7 +476,7 @@ mod tests {
         // One that belongs under a thread stays.
         s.show(MessageTo::Child(ChildOf::Fork(tid("d"), None)));
         assert!(!s.shown_setup().unwrap().movable);
-        let id = s.picks(Part::Project)[1].id.clone();
+        let id = s.picks(Part::Project, "")[1].id.clone();
         assert_eq!(s.pick(Part::Project, &id), None);
     }
 }

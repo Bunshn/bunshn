@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -117,15 +118,23 @@ private fun Chip(icon: Int, what: String, text: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun picks(app: App, part: Part): List<Pick> {
+private fun picks(app: App, part: Part, search: String = ""): List<Pick> {
     val version by app.version.collectAsState()
-    return remember(version) { app.core.picks(part) }
+    return remember(version, search) { app.core.picks(part, search) }
 }
 
 /** A list to choose from. `rest` says what those after the first have in common. */
 @Composable
-private fun ColumnScope.Picks(picks: List<Pick>, rest: String?, onPick: (Pick) -> Unit) {
-    LazyColumn(Modifier.weight(1f, fill = false)) {
+private fun ColumnScope.Picks(
+    picks: List<Pick>, rest: String?, modifier: Modifier = Modifier, onPick: (Pick) -> Unit,
+) {
+    LazyColumn(Modifier.weight(1f, fill = false).then(modifier)) {
+        if (picks.isEmpty()) item {
+            Text(
+                "No match", Modifier.padding(vertical = 12.dp), fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         itemsIndexed(picks) { i, its ->
             if (i == 1 && rest != null) Text(
                 rest, Modifier.padding(top = 10.dp, bottom = 4.dp), fontSize = 13.sp,
@@ -140,9 +149,10 @@ private fun ColumnScope.Picks(picks: List<Pick>, rest: String?, onPick: (Pick) -
 @Composable
 private fun ColumnScope.Agent(app: App) {
     val colours = MaterialTheme.colorScheme
+    val harnesses = picks(app, Part.HARNESS)
     Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
         val shape = RoundedCornerShape(12.dp)
-        for (its in picks(app, Part.HARNESS)) Column(
+        for (its in harnesses) Column(
             Modifier.weight(1f).alpha(if (its.missing) .5f else 1f).clip(shape)
                 .border(if (its.on) 1.5.dp else 1.dp, if (its.on) colours.primary else colours.outlineVariant, shape)
                 .selectable(its.on, !its.missing, Role.RadioButton) { app.core.pick(Part.HARNESS, its.id) }
@@ -155,7 +165,15 @@ private fun ColumnScope.Agent(app: App) {
             if (its.missing) Text("not installed", fontSize = 11.sp, lineHeight = 13.sp, maxLines = 1)
         }
     }
-    Picks(picks(app, Part.MODEL), null) { app.core.pick(Part.MODEL, it.id) }
+    // Another harness has other models.
+    var search by rememberSaveable(harnesses.find { it.on }?.id) { mutableStateOf("") }
+    // More than a small phone shows at once.
+    val many = picks(app, Part.MODEL).size > 9
+    if (many) Field(search, { search = it }, "Search", Modifier.fillMaxWidth().padding(bottom = 4.dp))
+    // It keeps its height while the search shortens the list: the field would move otherwise.
+    Picks(picks(app, Part.MODEL, search), null, if (many) Modifier.height(420.dp) else Modifier) {
+        app.core.pick(Part.MODEL, it.id)
+    }
     val shape = RoundedCornerShape(10.dp)
     val ruler = rememberTextMeasurer()
     val style = LocalTextStyle.current.copy(fontSize = 13.5.sp)

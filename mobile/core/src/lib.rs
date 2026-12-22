@@ -951,9 +951,10 @@ impl Core {
     }
 
     /// What there is to choose for a part of the open chat's thread, which is still to be made
-    /// (`Chat::setup`). `ask_picks` gets what the computer knows about it.
-    pub fn picks(&self, part: Part) -> Vec<Pick> {
-        lock(&self.inner).state.picks(part)
+    /// (`Chat::setup`). `ask_picks` gets what the computer knows about it. `search`: only what has
+    /// all these words.
+    pub fn picks(&self, part: Part, search: String) -> Vec<Pick> {
+        lock(&self.inner).state.picks(part, &search)
     }
 
     pub fn ask_picks(&self, part: Part) {
@@ -1762,13 +1763,14 @@ mod tests {
         };
         answer(id - 1, Ok(Response::Harnesses(vec![has])));
         let missing = |p: Pick| p.missing;
-        let harnesses = core.picks(Part::Harness).into_iter().map(missing);
+        let harnesses = core.picks(Part::Harness, "".into()).into_iter();
+        let harnesses = harnesses.map(missing);
         assert!(harnesses.eq([false, true, true, true]));
         // A list that does not come is no error to show: there is the built-in one.
         let (code, message) = (ErrorCode::Internal, "broken".to_owned());
         answer(id, Err(ProtoError { code, message }));
         assert_eq!(phone.chat().error, "");
-        let models = core.picks(Part::Model);
+        let models = core.picks(Part::Model, "".into());
         assert_eq!(models[0].name, "Default (Opus 5.5 · High)");
         assert!(models.len() > 1 && models[0].on);
 
