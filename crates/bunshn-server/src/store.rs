@@ -11,11 +11,11 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, DiffScope, Effort, EphemeralEvent, ErrorCode,
-    Event, GitStatus, Message, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, Snapshot, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Usage, Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, ChildOf, DiffScope, Effort, EphemeralEvent,
+    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT,
+    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
+    Request, Response, Role, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -42,6 +42,7 @@ pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
+    unsent_bus: broadcast::Sender<Unsent>,
     checkpoints: Arc<Checkpoints>,
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
@@ -96,6 +97,9 @@ pub struct Attach {
     pub replay: Vec<SeqEvent>,
     pub live: broadcast::Receiver<SeqEvent>,
     pub ephemeral: broadcast::Receiver<EphemeralEvent>,
+    pub unsent: Vec<Unsent>,
+    /// Later changes to it.
+    pub unsent_changes: broadcast::Receiver<Unsent>,
 }
 
 /// A thread title from a prompt: its first non-empty line, at most 60 characters.
@@ -173,6 +177,8 @@ CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS unsent(
+    box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -216,6 +222,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
 ];
+
+/// A message box's key in `unsent`.
+fn box_key(to: &MessageTo) -> Result<String, ProtoError> {
+    serde_json::to_string(to).map_err(internal)
+}
 
 fn permission_to_i(m: PermissionMode) -> i64 {
     match m {
@@ -475,12 +486,14 @@ impl Store {
         )?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
+        let (unsent_bus, _) = broadcast::channel(1024);
         let data_dir = path.parent().unwrap_or(Path::new("."));
         let checkpoints = Arc::new(Checkpoints::new(data_dir));
         let mut store = Self {
             db,
             bus,
             eph,
+            unsent_bus,
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
@@ -618,6 +631,8 @@ impl Store {
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
+        let unsent_changes = self.unsent_bus.subscribe();
+        let unsent = self.unsent()?;
         let head = self.head()?;
         let first: Option<i64> = self
             .db
@@ -637,6 +652,8 @@ impl Store {
                 replay,
                 live,
                 ephemeral,
+                unsent,
+                unsent_changes,
             }),
             None => Ok(Attach {
                 head,
@@ -644,7 +661,78 @@ impl Store {
                 replay: Vec::new(),
                 live,
                 ephemeral,
+                unsent,
+                unsent_changes,
             }),
+        }
+    }
+
+    /// The unsent text of every message box that has any.
+    fn unsent(&self) -> Result<Vec<Unsent>> {
+        let mut stmt = self.db.prepare("SELECT json FROM unsent")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows {
+            // One that only a newer server can read must not keep every client out.
+            out.extend(serde_json::from_str::<Unsent>(&json?));
+        }
+        Ok(out)
+    }
+
+    /// Keep a message box's unsent text (nothing when it is empty) and tell every connection.
+    /// Not an event: the log would hold every version of it, with text the user has since
+    /// deleted.
+    fn set_unsent(&self, u: Unsent) -> Result<Response, ProtoError> {
+        if u.text.len() > MAX_UNSENT {
+            return Err(bad(format!("unsent text is over {MAX_UNSENT} bytes")));
+        }
+        let thread = u.to.thread();
+        match &u.to {
+            MessageTo::New(p) => self.exists("project", &p.0),
+            MessageTo::Thread(t) | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _)) => {
+                self.thread_exists(t)
+            }
+        }?;
+        let key = box_key(&u.to)?;
+        let json = serde_json::to_string(&u).map_err(internal)?;
+        let others: u32 = self
+            .db
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(json AS BLOB))), 0) FROM unsent WHERE box <> ?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        // All of it goes out in one `Welcome` frame: too big for one, and nobody could connect.
+        if others as usize + json.len() > MAX_FRAME / 2 {
+            return Err(bad("too much unsent text is kept already"));
+        }
+        if u.text.is_empty() {
+            self.db.execute("DELETE FROM unsent WHERE box = ?1", [key])
+        } else {
+            self.db.execute(
+                "INSERT INTO unsent(box, thread_id, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(box) DO UPDATE SET json = excluded.json",
+                params![key, thread.map(|t| &t.0), json],
+            )
+        }
+        .map_err(internal)?;
+        // No receivers is fine.
+        let _ = self.unsent_bus.send(u);
+        Ok(Response::Ok)
+    }
+
+    /// `text` went to `to`: its message box is empty now, unless it has other text already.
+    pub fn sent(&self, to: MessageTo, text: &str) {
+        let emptied = self.unsent().map_err(internal).and_then(|kept| {
+            let same = |u: &Unsent| u.to == to && u.text.trim() == text.trim();
+            if kept.iter().any(same) {
+                self.set_unsent(Unsent::nothing(to))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = emptied {
+            eprintln!("unsent text: {}", e.message);
         }
     }
 
@@ -740,6 +828,7 @@ impl Store {
             } => self.archive_thread(&thread_id, archived),
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
+            Request::SetUnsent(u) => self.set_unsent(u),
             Request::SetProjectSingleThread { project_id, on } => {
                 self.set_single_thread(&project_id, on)
             }
@@ -755,6 +844,7 @@ impl Store {
                 self.cancel_queued(&thread_id, id).map(|()| Response::Ok)
             }
             Request::SendPrompt { .. }
+            | Request::StartThread(_)
             | Request::QueuePrompt { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
@@ -1104,16 +1194,20 @@ impl Store {
     }
 
     fn thread_exists(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.exists("thread", &thread_id.0)
+    }
+
+    /// `what`: "thread" or "project".
+    fn exists(&self, what: &'static str, id: &str) -> Result<(), ProtoError> {
         self.db
             .query_row(
-                "SELECT 1 FROM threads WHERE id = ?1",
-                [&thread_id.0],
+                &format!("SELECT 1 FROM {what}s WHERE id = ?1"),
+                [id],
                 |_| Ok(()),
             )
             .optional()
             .map_err(internal)?
-            .map(|_| ())
-            .ok_or_else(|| not_found("thread"))
+            .ok_or_else(|| not_found(what))
     }
 
     fn messages(&self, thread_id: &ThreadId) -> Result<Vec<Message>, ProtoError> {
@@ -1486,6 +1580,7 @@ impl Store {
             .map_err(internal)?;
             set_status(tx, events, thread_id, ThreadStatus::Working)
         })?;
+        self.sent(MessageTo::Thread(thread_id.clone()), text);
         let mut fresh = self.ctx(thread_id)?;
         fresh.rewind_note = ctx.rewind_note;
         Ok((fresh, turn_id))
@@ -2311,6 +2406,7 @@ impl Store {
                     "waits",
                     "prompt_queue",
                     "auto_turns",
+                    "unsent",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -2343,6 +2439,9 @@ impl Store {
                 tx.execute("DELETE FROM automations WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
                 tx.execute("DELETE FROM projects WHERE id = ?1", [&p.id.0])
+                    .map_err(internal)?;
+                let new = box_key(&MessageTo::New(p.id.clone()))?;
+                tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
                 append(
                     tx,
@@ -2737,7 +2836,9 @@ impl Store {
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
-        })
+        })?;
+        self.sent(MessageTo::Thread(thread.clone()), text);
+        Ok(())
     }
 
     /// Put a popped prompt back where it was, at the front.
@@ -3195,6 +3296,35 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unsent_text_always_fits_in_a_welcome() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        // A box for each message the user could edit from.
+        let t = p.default_thread_id;
+        let mut set = |n: usize, text: String| {
+            let to = MessageTo::Child(ChildOf::Fork(t.clone(), Some(n as u32)));
+            let setup = None;
+            s.handle(Request::SetUnsent(Unsent { to, text, setup }))
+        };
+        let long = || "x".repeat(MAX_UNSENT);
+        let full = (0..).find(|n| set(*n, long()).is_err()).unwrap();
+        assert!(full > 20, "{full}");
+        // A box may still change, and one that is cleared makes room.
+        set(0, "y".repeat(MAX_UNSENT)).unwrap();
+        set(0, String::new()).unwrap();
+        set(full, long()).unwrap();
+        let kept = s.attach(None).unwrap().unsent;
+        assert_eq!(kept.len(), full);
+        assert!(kept.iter().map(|u| u.text.len()).sum::<usize>() < MAX_FRAME / 2);
         std::fs::remove_dir_all(dir).ok();
     }
 

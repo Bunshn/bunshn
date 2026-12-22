@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 5`.
+Current version: `PROTOCOL_VERSION = 6`.
 
 ## Transports
 
@@ -37,7 +37,7 @@ What happens over the cap:
 ```rust
 enum ClientMsg { Hello { protocol_version, token, last_seq: Option<u64> }, Request { id: u64, req: Request } }
 enum ServerMsg {
-    Welcome { server_version: String, protocol_version, seq: u64, snapshot: Option<Snapshot> },
+    Welcome { server_version: String, protocol_version, seq: u64, snapshot: Option<Snapshot>, unsent: Vec<Unsent> },
     Response { id: u64, result: Result<Response, ProtoError> },
     Event { seq: u64, event: Event },
     Ephemeral(EphemeralEvent),
@@ -56,6 +56,8 @@ enum ServerMsg {
 3. The server sends `Welcome`. `seq` is the event log head. Then either:
    - **Replay** (`snapshot: None`): the missed events follow as `Event` frames, oldest first. Chosen when `last_seq` is at most the head, no more than 5,000 events behind, and every event after it is still stored (the log keeps the newest 20,000) and decodes.
    - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
+
+   Both carry `unsent`: the text of every message box that has some typed but not sent. Changes to it are not in the log, so a replay cannot bring them.
 4. After that, frames flow both ways until either side closes. A second `Hello` closes with `BAD_HELLO` (`unexpected hello`).
 
 Over `--stdio` there are no close codes. A version mismatch, or an upstream server that closed before its `Welcome`, is answered with one frame in place of the `Welcome`: `ServerMsg::Response { id: 0, result: Err(BadRequest, reason) }`. Every protocol version decodes it. The refusal itself writes nothing to stderr, which the desktop would show in its place.
@@ -70,7 +72,7 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
 | 3 | `BAD_HELLO` | First frame missing, late or not a `Hello`; or a second `Hello`. |
-| 4 | `LAGGED` | The client fell more than 1,024 events behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
+| 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
 
 ## Connect and a turn with an approval
 
@@ -111,7 +113,7 @@ sequenceDiagram
 
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Most requests run in order on the connection. Before writing their `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
-- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
+- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
 - `Commit`, `Push`, `CreatePullRequest` and `GetGitStatus` share one queue per connection: out of band, but in order among themselves.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -120,7 +122,7 @@ sequenceDiagram
 | Kind | Logged | `seq` | Replayed | Dropped when slow |
 |---|---|---|---|---|
 | `Event` | Yes, in the `events` table, in the same transaction as the change | Yes | Yes | Never: the connection closes with `LAGGED` instead |
-| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback |
+| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback. Except `UnsentChanged`: the connection closes with `LAGGED`, and the next `Welcome` has every text |
 
 Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
 
@@ -133,7 +135,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -192,6 +194,8 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SendPrompt{thread_id, text}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
 | `QueuePrompt{thread_id, text}` | `Ok` | Idle: `QueueChanged` (added), `QueueChanged` (taken), then the `SendPrompt` events; busy: `QueueChanged` |
 | `CancelQueuedPrompt{thread_id, id}` | `Ok` (`NotFound` once sent) | `QueueChanged` |
+| `SetUnsent(Unsent{to, text, setup})` | `Ok` | `UnsentChanged` (ephemeral). Keeps what is typed in a message box for the next start and the user's other devices; an empty `text` forgets it. `to` is `Thread(id)`, or a thread that does not exist yet: `New(project_id)`, `Child(Spawn(parent_id))` or `Child(Fork(parent_id, before_user_message))`. `setup` is what that thread will start with (harness, model, permission mode, effort, worktree and its base). At most `MAX_UNSENT` (256 KiB), and 8 MiB for all boxes together, so that a `Welcome` always fits in a frame. Deleted with its thread or project. `SendPrompt`, `QueuePrompt` and `StartThread` empty the box that has their text |
+| `StartThread(Unsent{to, text, setup})` | `Thread` | Sends a thread's first message in one step: makes the thread when `to` is a new one (`ThreadCreated`, titled from the text), gives it `setup` (`ThreadUpdated`), makes its worktree, then the `SendPrompt` events. On an error the new thread is deleted again (`ThreadDeleted`) and the text stays unsent. For `Thread(id)` only the worktree of `setup` counts |
 | `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
 | `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
 | `AnswerQuestion{approval_id, answers}` | `Ok` | `ApprovalResolved`, `ThreadUpdated`; for a Codex question asked after its turn, the answers start a new turn |
@@ -300,3 +304,4 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `ReasoningDelta{thread_id, message_id, text}` | Streaming reasoning text; never stored. |
 | `TerminalOutput{thread_id, offset, data}` | Terminal bytes; `offset` is where `data` starts in the terminal's whole output. Reads are gathered into chunks of about 16 KiB. |
 | `TerminalExited{thread_id, code}` | The terminal's shell ended. |
+| `UnsentChanged(Unsent)` | A message box's unsent text changed. The client that changed it gets this too, so all clients see the changes in one order and end with the same text. Not logged: the log would hold text the user has since deleted. |

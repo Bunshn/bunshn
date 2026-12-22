@@ -253,7 +253,7 @@ impl BunshnApp {
                 .small()
                 .dropdown_caret(true)
         }
-        .disabled(!self.connected());
+        .disabled(!self.connected() || view.starting());
         self.pick_popover(PickTarget::View, trigger, width, Anchor::BottomLeft, cx)
     }
 

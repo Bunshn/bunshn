@@ -521,7 +521,7 @@ impl BunshnApp {
         let Some(thread_id) = self.selected.clone() else {
             return;
         };
-        let to = thread_id.clone();
+        let id = thread_id.clone();
         self.request_in(
             Request::RewindToTurn { thread_id, turn_id },
             window,
@@ -531,7 +531,7 @@ impl BunshnApp {
                     Some(Err(e)) => app.error = Some(e),
                     Some(Ok(_)) => {
                         if let Some(text) = edit {
-                            app.restore_prompt(Some(&to), &text, window, cx);
+                            app.restore(crate::unsent::message(id, text), window, cx);
                             app.input.update(cx, |i, cx| i.focus(window, cx));
                         }
                     }

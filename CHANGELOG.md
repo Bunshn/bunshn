@@ -8,16 +8,21 @@ All notable changes to Bunshn are listed here. The format follows
 
 ### Changed
 
-- **Breaking: protocol v5.** Every token now expires, and remote clients pair with a one-time
-  code, then ask for their own device token. Threads carry a pin and projects a one-main-thread
-  setting, which older apps cannot read. Update every desktop and phone app together with
-  the server: the handshake refuses any other version.
+- **Breaking: protocol v6.** Every token now expires, and remote clients pair with a one-time
+  code, then ask for their own device token. Threads carry a pin, projects a one-main-thread
+  setting, and the server keeps unsent text, which older apps cannot read. Update every desktop
+  and phone app together with the server, also servers on remote machines: the handshake refuses
+  any other version.
 
 ### Added
 
 - **Calmer look.** No sidebar header, one-line thread rows, a flat list by default and the new
   Ai palette, indigo ink with a vermilion accent (Sumi replaces Neutral; Catppuccin stays in
   Settings › Appearance). Palette, grouping and density are reset once, with a notice.
+- **Unsent text is kept.** Each thread keeps what you typed but did not send, also after a
+  restart, and shows it on your other devices. A new thread you have not sent yet has a row
+  with a pencil in the sidebar and keeps its model, mode and worktree too.
+- **Dictation holds its thread.** You cannot open another thread until your words are in.
 - **Sub-thread views.** Folded (default), Always nested, or Tabs in the chat.
 - **Pin threads** to the top of the sidebar. A project's default thread can no longer be
   settled, archived or deleted.
@@ -60,11 +65,9 @@ All notable changes to Bunshn are listed here. The format follows
   a GPL-3+ theme and needed an EPL-2.0 layout engine, which Bunshn's permissive-only licence rule
   does not allow. Mermaid diagrams are unchanged.
 
-- **Protocol version 3.** Desktop and server must both be this release or later: a 0.3.0
-  desktop cannot talk to a newer server, nor a newer desktop to a 0.3.0 server. Update both
-  sides together, including servers on remote machines. A mismatch now says "Server speaks
-  protocol X, this app Y: update …" instead of failing silently, the version is checked before
-  the token (so you are told to update, not to re-pair), and the desktop retries every 60 s.
+- **A version mismatch is explained.** It now says "Server speaks protocol X, this app Y:
+  update …" instead of failing silently, the version is checked before the token (so you are
+  told to update, not to re-pair), and the desktop retries every 60 s.
 - Generated commit messages use the thread's own harness, model and effort.
 - One-shot harness calls (commit messages, dictation rewrites) run with every tool disabled.
 - Esc denies an approval only when the chat or composer has focus.

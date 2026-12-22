@@ -20,6 +20,7 @@ use crate::cards::own_tool;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
+use crate::unsent::message;
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -125,7 +126,7 @@ pub enum Item {
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Item {
-    fn message(role: Role, text: String, at: i64) -> Self {
+    pub fn message(role: Role, text: String, at: i64) -> Self {
         Self::Msg {
             role,
             text,
@@ -1109,7 +1110,7 @@ impl BunshnApp {
                         .label("Retry")
                         .on_click(cx.listener(move |app, _, window, cx| {
                             if let Some(id) = app.selected.clone() {
-                                app.send_prompt(id, retry.clone(), window, cx);
+                                app.send_message(message(id, retry.clone()), window, cx);
                             }
                         })),
                     Button::new("turn-edit")
@@ -1118,8 +1119,9 @@ impl BunshnApp {
                         .icon(icon("pencil"))
                         .label("Edit and resend")
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            let id = app.selected.clone();
-                            app.restore_prompt(id.as_ref(), &edit, window, cx);
+                            if let Some(id) = app.selected.clone() {
+                                app.restore(message(id, edit.clone()), window, cx);
+                            }
                             app.input.update(cx, |i, cx| i.focus(window, cx));
                         })),
                 ]

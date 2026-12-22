@@ -59,6 +59,8 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
 - [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes.
 - [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its side panel and its own page.
+- [ ] Type in a thread, in New thread and in a sub-thread's side panel, and quit right after the last key: all three texts are back at the next start.
+- [ ] New thread with New worktree in a folder that is not a git repository: an error, no thread is left, and the text and choices are back in the box.
 
 ### 1a. Queue, retry and questions
 
@@ -112,6 +114,8 @@ On this machine:
 - [ ] A wrong token says "the server rejected the pairing token"; a wrong address says no server answered.
 - [ ] B's projects appear under its name (sidebar **Group: Environment**); add a project on B from the composer's host select.
 - [ ] Run a turn and open a terminal on B; both run on B (check `hostname` in the terminal).
+- [ ] Type in a thread of B's without sending: a desktop on B shows the text within about a second. Clear it or send it there, and it goes here too.
+- [ ] The same with New thread in a project of B's, with another model and New worktree: a row with a pencil shows on B, and opens with the text and those choices. Send it there: the row goes on both.
 - [ ] Settings › Providers shows B's harnesses separately.
 - [ ] Pull B's network cable / stop its server: its dot turns red within ~10 s and the status bar says "1 other environment offline"; reconnects by itself.
 - [ ] Settings › Environments › remove B (confirm); its projects leave the sidebar.
@@ -201,7 +205,8 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.
 - [ ] Press again: the text is inserted at the cursor (7 s of speech in about 1–2 s).
-- [ ] Settings › Dictation: Verbatim inserts the raw text; Clean up, Agent prompt, Concise and Custom rewrite it with the chosen harness. If the rewrite fails the raw text is inserted.
+- [ ] Settings › Dictation: Verbatim inserts the raw text; Clean up, Agent prompt, Concise and Custom rewrite it with the chosen harness. If the rewrite fails the raw text is inserted. Pressing the button during the rewrite inserts it at once.
+- [ ] From the first press until the text is in, the sidebar's other threads and New thread are dimmed, and a click on one says "Finish dictating to change thread".
 
 ---
 

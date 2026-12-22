@@ -2,11 +2,11 @@
 //! permission mode, plus the harness agent when the harness offers agents. A draft (a new thread that does not exist yet) can change all of them;
 //! an existing thread locks host and project, and keeps the rest editable.
 
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 
 use bunshn_protocol::{
-    AgentInfo, ModelInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadId,
-    ThreadStatus,
+    AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
+    ThreadId, ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -18,33 +18,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{
-    BunshnApp, Draft, children::ChildOf, settings::NewOpens, sidebar::icon, timeline::Item,
-};
+use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
 
 pub const DEFAULT_MODEL: &str = "Default";
-
-/// Who the message box writes to: a thread, or a new one and what it will be a child of.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum To {
-    Thread(ThreadId),
-    New(Option<ChildOf>),
-}
-
-/// What was typed but not sent, for every thread but the one the message box shows (`to`).
-pub(crate) struct Unsent {
-    pub to: To,
-    pub texts: HashMap<To, String>,
-}
-
-impl Unsent {
-    /// Turn the box, with `typed` in it, to `to`; returns what was typed for `to`.
-    fn turn(&mut self, to: To, typed: String) -> String {
-        self.texts
-            .insert(std::mem::replace(&mut self.to, to), typed);
-        self.texts.remove(&self.to).unwrap_or_default()
-    }
-}
 
 /// A thread's agents as the server listed them, and the harness they belong to.
 pub struct Agents {
@@ -213,6 +189,13 @@ pub struct CView {
     pub worktree: bool,
 }
 
+impl CView {
+    /// The first message of a draft is on its way.
+    pub fn starting(&self) -> bool {
+        self.draft && self.started
+    }
+}
+
 impl BunshnApp {
     /// The selected thread's agents, if its harness has some and they are listed.
     pub(crate) fn thread_agents(&self) -> Option<&Agents> {
@@ -373,14 +356,19 @@ impl BunshnApp {
 
     pub(crate) fn cview(&self) -> Option<CView> {
         if let Some(d) = &self.draft {
+            let started = !self.tl.items.is_empty();
             return Some(CView {
                 draft: true,
                 project_id: d.project_id.clone(),
                 provider: d.provider,
                 model: d.model.clone(),
                 mode: d.mode,
-                status: ThreadStatus::Idle,
-                started: false,
+                status: if started {
+                    ThreadStatus::Working
+                } else {
+                    ThreadStatus::Idle
+                },
+                started,
                 worktree: false,
             });
         }
@@ -413,6 +401,7 @@ impl BunshnApp {
                     "Stop ({})",
                     crate::keymap::hint(crate::keymap::Cmd::Stop).unwrap_or_default()
                 ))
+                .disabled(view.draft)
                 .on_click(cx.listener(|app, _, _, cx| app.interrupt(cx)))
         } else {
             Button::new("send")
@@ -423,7 +412,7 @@ impl BunshnApp {
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
         // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
-        let queue = busy.then(|| {
+        let queue = (busy && !view.draft).then(|| {
             Button::new("queue")
                 .ghost()
                 .icon(icon("list-end"))
@@ -469,7 +458,7 @@ impl BunshnApp {
         // Icon-only menus when the labelled selects would not fit in the composer card.
         let host_name = self.current_env().cfg.name.clone();
         // Environment and project are fixed once the thread exists: the header names the project.
-        let (show_host, show_project) = (!view.started, view.draft);
+        let (show_host, show_project) = (!view.started, view.draft && !view.started);
         let needed = if show_host { fit(&host_name) } else { 0. }
             + if show_project { fit(project) } else { 0. }
             + pick_w
@@ -477,7 +466,8 @@ impl BunshnApp {
             + 72.;
         let card = self.chat_w - 24.;
         let compact = crate::layout::composer_compact(self.chat_w) || needed > card;
-        let ws_label = if self.ws.new_worktree {
+        let new_worktree = self.new_worktree();
+        let ws_label = if new_worktree {
             crate::git::NEW_WORKTREE
         } else if view.worktree {
             crate::git::WORKTREE
@@ -491,7 +481,7 @@ impl BunshnApp {
             (Some(_), None) => self.current_git().and_then(|g| g.branch.clone()),
             _ => None,
         };
-        let pick_project: Rc<PickFn> = Rc::new(|a, l, _, cx| a.set_project(l, cx));
+        let pick_project: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_project(l, window, cx));
         let pick_mode: Rc<PickFn> = Rc::new(|a, l, _, cx| {
             if let Some((_, m)) = MODES.iter().find(|(n, _)| *n == l) {
                 a.set_options(None, Some(*m), cx);
@@ -551,7 +541,7 @@ impl BunshnApp {
                     "shield-check",
                     format!("Permissions: {}", mode_label(view.mode)),
                     mode_items,
-                    !live,
+                    !live || view.starting(),
                     pick_mode,
                     cx,
                 ))
@@ -586,7 +576,7 @@ impl BunshnApp {
                     "shield-check",
                     fit(mode_label(view.mode)),
                     200.,
-                    Select::new(&self.mode_sel).disabled(!live),
+                    Select::new(&self.mode_sel).disabled(!live || view.starting()),
                 ))
                 .child(div().flex_1())
                 .child(self.render_dictate(cx))
@@ -601,7 +591,7 @@ impl BunshnApp {
             .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .child(ghost(
-                if view.worktree || self.ws.new_worktree {
+                if view.worktree || new_worktree {
                     "folder-git-2"
                 } else {
                     "laptop"
@@ -610,15 +600,15 @@ impl BunshnApp {
                 200.,
                 Select::new(&self.ws_sel).disabled(!live || !can_ws),
             ))
-            .when(self.ws.new_worktree, |d| {
+            .when(new_worktree, |d| {
                 d.child(div().px(px(4.)).child("from")).child(ghost(
                     "git-branch",
                     fit(&base).min(300.),
                     300.,
-                    Select::new(&self.base_sel).disabled(!live),
+                    Select::new(&self.base_sel).disabled(!live || !can_ws),
                 ))
             })
-            .when_some(branch.filter(|_| !self.ws.new_worktree), |d, b| {
+            .when_some(branch.filter(|_| !new_worktree), |d, b| {
                 d.child(
                     div()
                         .flex()
@@ -734,9 +724,9 @@ impl BunshnApp {
         let Some(window) = window else {
             return self.fire(req, cx);
         };
-        let (thread_id, text) = (p.thread_id.clone(), p.text.clone());
+        let text = crate::unsent::message(p.thread_id.clone(), p.text.clone());
         self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
-            Some(Ok(_)) => app.restore_prompt(Some(&thread_id), &text, window, cx),
+            Some(Ok(_)) => app.restore(text, window, cx),
             other => app.on_reply(other, cx),
         });
     }
@@ -848,25 +838,32 @@ impl BunshnApp {
         self.fire(req, cx);
     }
 
-    pub(crate) fn set_project(&mut self, name: &str, cx: &mut Context<Self>) {
-        // Names can repeat across environments; the current one's wins.
-        let env = self.current_env().cfg.id.clone();
-        let in_env = |p: &&bunshn_protocol::Project| self.project_env.get(&p.id) == Some(&env);
-        let Some(p) = self
-            .projects
-            .iter()
-            .filter(in_env)
-            .chain(self.projects.iter())
-            .find(|p| p.name == name)
-        else {
+    pub(crate) fn set_project(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Names can repeat across environments; the current one's are on offer.
+        let env = &self.current_env().cfg.id;
+        let named = |p: &&Project| p.name == name && self.project_env.get(&p.id) == Some(env);
+        if let Some(p) = self.projects.iter().find(named) {
+            self.move_draft(p.id.clone(), window, cx);
+        }
+    }
+
+    /// The draft, with what is typed, is for another project.
+    pub(crate) fn move_draft(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let child = self.main_parent(&project_id);
+        let Some(d) = &mut self.draft else {
             return;
         };
-        let child = self.main_parent(&p.id);
-        if let Some(d) = &mut self.draft {
-            d.project_id = p.id.clone();
-            d.child = child;
-            cx.notify();
-        }
+        (d.project_id, d.child) = (project_id, child);
+        let to = d.to();
+        self.fetch_git(cx);
+        // Its repository has other branches.
+        self.set_new_worktree(self.ws.new_worktree, window, cx);
+        self.readdress(to, window, cx);
     }
 
     /// Providers the composer offers: enabled in Settings, plus `keep` (a thread's current one).
@@ -914,46 +911,13 @@ impl BunshnApp {
         self.start_draft(project_id, window, cx);
     }
 
-    /// Turn the message box to another thread: each keeps what was typed for it. A sub-thread
-    /// has the same text here and in its side panel box.
-    pub(crate) fn write_to(&mut self, to: To, window: &mut Window, cx: &mut Context<Self>) {
-        if to == self.unsent.to {
-            return;
-        }
-        let panel = |to: &To| match to {
-            To::Thread(id) => self.kids.inputs.get(id).cloned(),
-            To::New(_) => None,
-        };
-        let (old, new) = (panel(&self.unsent.to), panel(&to));
-        let typed = self.input.read(cx).value().to_string();
-        let mut text = self.unsent.turn(to, typed.clone());
-        if let Some(b) = old {
-            b.update(cx, |i, cx| i.set_value(typed, window, cx));
-        }
-        if let Some(b) = new {
-            text = b.read(cx).value().to_string();
-        }
-        // An open completion popup points into the old text.
-        self.complete = None;
-        self.input.update(cx, |i, cx| {
-            let end = text.len();
-            i.set_value(text, window, cx);
-            i.set_selected_range(end..end, cx);
-        });
-    }
-
-    /// Open an empty draft composer; the thread is created when the first message is sent.
+    /// Open the draft of a project's new thread.
     pub(crate) fn start_draft(
         &mut self,
         project_id: ProjectId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let child = self.main_parent(&project_id);
-        self.write_to(To::New(child.clone()), window, cx);
-        self.selected = None;
-        self.tl = Default::default();
-        self.diagrams.clear(cx);
         let provider = self
             .enabled_providers(None)
             .iter()
@@ -967,19 +931,42 @@ impl BunshnApp {
             None
         }
         .or_else(|| self.default_model(provider));
-        self.draft = Some(Draft {
+        let draft = Draft {
             project_id,
             provider,
             model,
             mode: PermissionMode::Default,
             effort: None,
-            child,
-        });
-        self.ws = crate::git::WsDraft::default();
-        self.sync_selects(window, cx);
+            child: None,
+        };
+        self.open_draft(draft, window, cx);
+    }
+
+    /// Open the message box of a new thread: as it was left if something is typed in it, else with
+    /// these settings. The thread is made when its first message is sent. False while the open
+    /// thread must stay.
+    pub(crate) fn open_draft(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(typed) = self.write_to(draft.to(), window, cx) else {
+            return false;
+        };
+        self.view = crate::View::Chat;
+        self.selected = None;
+        self.draft = Some(draft);
+        self.tl = Default::default();
+        self.loading = false;
+        self.turns.clear();
+        self.diagrams.clear(cx);
+        self.ws = Default::default();
+        self.put_setup(&typed, window, cx);
         self.fetch_git(cx);
         self.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
+        true
     }
 
     /// Ctrl+N: a draft in the current project.
@@ -993,31 +980,5 @@ impl BunshnApp {
         if let Some(p) = project {
             self.new_thread(p, window, cx);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // Not `super::*`: it brings in a `test` attribute of gpui.
-    use super::{ChildOf, HashMap, ThreadId, To, Unsent};
-
-    #[test]
-    fn each_thread_keeps_its_unsent_text() {
-        let thread = |id: &str| To::Thread(ThreadId(id.into()));
-        let mut u = Unsent {
-            to: To::New(None),
-            texts: HashMap::new(),
-        };
-        assert_eq!(u.turn(thread("a"), "a new thread".into()), "");
-        assert_eq!(u.turn(thread("b"), "for a".into()), "");
-        // A fork opens with a prompt of its own; the new thread's text stays.
-        let fork = To::New(Some(ChildOf::Fork(ThreadId("b".into()), Some(1))));
-        assert_eq!(u.turn(fork, "".into()), "");
-        assert_eq!(u.turn(thread("a"), "for the fork".into()), "for a");
-        assert_eq!(u.turn(To::New(None), "more for a".into()), "a new thread");
-        assert_eq!(u.turn(thread("a"), "".into()), "more for a");
-        // Sent, so the box was empty: nothing comes back.
-        assert_eq!(u.turn(thread("b"), "".into()), "");
-        assert_eq!(u.turn(thread("a"), "".into()), "");
     }
 }

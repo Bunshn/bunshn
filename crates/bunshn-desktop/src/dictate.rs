@@ -2,6 +2,7 @@
 //! second press transcribes locally with Parakeet (`bunshn-dictate`) and inserts the text at
 //! the cursor. The first press without the weights downloads them with the system `curl`.
 //! The model loads while recording and is dropped after `UNLOAD_AFTER` idle (it is ~0.7 GB).
+//! Until the words are in, the open thread cannot be changed (`write_to`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,9 +30,15 @@ pub enum Phase {
         rec: Recorder,
         since: Instant,
     },
-    Transcribing,
+    /// Dropping the task gives the words up.
+    Transcribing {
+        _task: Task<()>,
+    },
     /// A harness is rewriting the transcript (see `settings::DictationMode`).
-    Polishing,
+    Polishing {
+        heard: String,
+        _task: Task<()>,
+    },
     Downloading {
         child: std::process::Child,
         part: PathBuf,
@@ -106,17 +113,38 @@ fn joined(before: &str, text: &str) -> String {
 }
 
 impl BunshnApp {
+    /// Words are being spoken or are on their way into the message box.
+    pub(crate) fn dictating(&self) -> bool {
+        matches!(
+            self.dictation.phase,
+            Phase::Recording { .. } | Phase::Transcribing { .. } | Phase::Polishing { .. }
+        )
+    }
+
+    /// Give up a dictation whose thread is gone.
+    pub(crate) fn drop_dictation(&mut self) {
+        if self.dictating() {
+            self.dictation.phase = Phase::Idle;
+        }
+    }
+
     /// Microphone button press or shortcut.
     pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::take(&mut self.dictation.phase) {
             Phase::Idle => self.start_dictation(window, cx),
             Phase::Recording { rec, .. } => self.finish_dictation(rec, window, cx),
+            // A rewrite can take minutes, and it holds the thread open: this skips it.
+            Phase::Polishing { heard, .. } => self.insert_dictation(&heard, window, cx),
             busy => self.dictation.phase = busy,
         }
         cx.notify();
     }
 
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cview().is_none() {
+            // No thread is open, so there is no box for the words.
+            return;
+        }
         let path = model_path(&self.data_dir);
         if !path.exists() {
             self.download_model(path, cx);
@@ -155,10 +183,9 @@ impl BunshnApp {
     }
 
     fn finish_dictation(&mut self, rec: Recorder, window: &mut Window, cx: &mut Context<Self>) {
-        self.dictation.phase = Phase::Transcribing;
         let cache = self.dictation.cache.clone();
         let path = model_path(&self.data_dir);
-        cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let out = off_thread(move || {
                 let audio = rec.stop();
                 get(&cache, &path).map(|m| m.transcribe(&audio))
@@ -177,8 +204,8 @@ impl BunshnApp {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.dictation.phase = Phase::Transcribing { _task: task };
     }
 
     /// Rewrite the transcript per the dictation mode (on the local server's harness), then
@@ -202,8 +229,8 @@ impl BunshnApp {
             self.insert_dictation(&text, window, cx);
             return;
         };
-        self.dictation.phase = Phase::Polishing;
-        cx.spawn_in(window, async move |this, cx| {
+        let heard = text.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
             this.update_in(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
@@ -225,8 +252,8 @@ impl BunshnApp {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.dictation.phase = Phase::Polishing { heard, _task: task };
     }
 
     fn insert_dictation(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -334,22 +361,22 @@ impl BunshnApp {
                 .label(clock(since.elapsed()))
                 .tooltip(format!("Stop and transcribe ({key})"))
                 .on_click(click),
-            Phase::Transcribing => base
+            Phase::Transcribing { .. } => base
                 .ghost()
                 .icon(icon("audio-lines"))
                 .label("Transcribing…")
                 .disabled(true),
-            Phase::Polishing => base
+            Phase::Polishing { .. } => base
                 .ghost()
                 .icon(icon(crate::providers::glyph(
                     self.settings.dictation.provider,
                 )))
                 .label(format!("{}…", self.settings.dictation.mode.label()))
                 .tooltip(format!(
-                    "Rewriting with {}",
+                    "{} is rewriting your words. Press to use them as heard",
                     crate::providers::label(self.settings.dictation.provider)
                 ))
-                .disabled(true),
+                .on_click(click),
             Phase::Downloading { part, .. } => {
                 let got = std::fs::metadata(part).map_or(0, |m| m.len());
                 base.ghost()

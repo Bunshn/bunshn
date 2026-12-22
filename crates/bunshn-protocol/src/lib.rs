@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -386,6 +386,74 @@ pub struct QueuedPrompt {
     /// Written by the user (`QueuePrompt`), not sent by an agent or automation. After a failed
     /// turn the queue waits while a user prompt is next; after an ok or interrupted one it runs.
     pub user: bool,
+}
+
+/// Text typed into a message box but not sent yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsent {
+    pub to: MessageTo,
+    /// Empty when nothing is typed.
+    pub text: String,
+    /// What the thread will start with; `None` once it exists, unless it still gets a worktree
+    /// with its first message, and when nothing is typed.
+    pub setup: Option<ThreadSetup>,
+}
+
+impl Unsent {
+    /// A message box with nothing in it.
+    pub fn nothing(to: MessageTo) -> Self {
+        Unsent {
+            to,
+            text: String::new(),
+            setup: None,
+        }
+    }
+}
+
+/// Longest `Request::SetUnsent` text, in bytes.
+pub const MAX_UNSENT: usize = 256 * 1024;
+
+/// Who a message box writes to: a thread, or one that its first message will make.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MessageTo {
+    Thread(ThreadId),
+    /// A new top-level thread.
+    New(ProjectId),
+    /// A new sub-thread or fork.
+    Child(ChildOf),
+}
+
+impl MessageTo {
+    /// The thread it is about: the one written to, or the new one's parent.
+    pub fn thread(&self) -> Option<&ThreadId> {
+        match self {
+            MessageTo::Thread(id) | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _)) => {
+                Some(id)
+            }
+            MessageTo::New(_) => None,
+        }
+    }
+}
+
+/// The choices a thread starts with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSetup {
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub effort: Option<Effort>,
+    /// In a new worktree of its own, from the branch or commit `base` (as `SpawnThread` for a
+    /// sub-thread, else as `CreateWorktree`).
+    pub worktree: bool,
+    pub base: Option<String>,
+}
+
+/// What a new thread is to an existing one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChildOf {
+    Spawn(ThreadId),
+    /// A fork with the parent's conversation before its n-th user message (all when `None`).
+    Fork(ThreadId, Option<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,6 +969,15 @@ pub enum Request {
     ForgeSignOut {
         host: String,
     },
+    /// Keep what is typed in a message box but not sent, for the next start and the user's
+    /// other devices; an empty text forgets it. At most `MAX_UNSENT` bytes, and half a frame
+    /// for all boxes together. Every client gets `EphemeralEvent::UnsentChanged`; responds `Ok`.
+    /// Sending the text of a box (`SendPrompt`, `QueuePrompt`, `StartThread`) empties it.
+    SetUnsent(Unsent),
+    /// Send a thread's first message: make the thread if it is a new one, with the settings in
+    /// `setup` (which it needs), then its worktree. After an error nothing of it is left.
+    /// Responds `Thread`.
+    StartThread(Unsent),
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1078,6 +1155,7 @@ impl Request {
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
+            Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
@@ -1372,6 +1450,11 @@ pub enum EphemeralEvent {
         message_id: String,
         text: String,
     },
+    /// A message box's unsent text changed (`Request::SetUnsent`). The client that changed it
+    /// gets this too, so all of them see the changes in one order. Kept by the server but not
+    /// logged, as the log would hold text the user has since deleted; the `Welcome` has every
+    /// text.
+    UnsentChanged(Unsent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1398,6 +1481,8 @@ pub enum ServerMsg {
         protocol_version: u32,
         seq: u64,
         snapshot: Option<Snapshot>,
+        /// Every message box's unsent text, with a replay too: changes to it are not logged.
+        unsent: Vec<Unsent>,
     },
     Response {
         id: u64,

@@ -42,8 +42,8 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientMsg, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError, Provider,
-    Request, Response, ServerMsg, close, encode, read_frame, write_frame,
+    ALPN, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError,
+    Provider, Request, Response, ServerMsg, close, encode, read_frame, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -473,6 +473,7 @@ impl Core {
                     .await
             }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
+            Request::StartThread(u) => self.start_thread(u).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
@@ -936,6 +937,7 @@ async fn serve_connection(
             protocol_version: PROTOCOL_VERSION,
             seq: attach.head,
             snapshot: attach.snapshot,
+            unsent: attach.unsent,
         },
     )
     .await?;
@@ -969,6 +971,7 @@ async fn serve_connection(
     });
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
+    let mut unsent = attach.unsent_changes;
     let mut last_sent = attach.head;
     loop {
         tokio::select! {
@@ -982,7 +985,8 @@ async fn serve_connection(
                 // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
                 // and harness calls (polish, starting an agent to list its models, commands or
                 // defaults, an interrupt) up to minutes: answer them out of band, so events and
-                // other replies keep flowing. Their events may then arrive after the reply.
+                // other replies keep flowing. Their events may then arrive after the reply. So is
+                // a new thread, which shows in the list while its worktree is made.
                 // Git writes (hooks, network) are slow too but must keep their order, so they
                 // share one queue; worktree changes stay inline, as a prompt may follow at once.
                 if matches!(
@@ -1011,6 +1015,7 @@ async fn serve_connection(
                         | Request::ListCommands { .. }
                         | Request::HarnessDefault { .. }
                         | Request::GenerateCommitMessage { .. }
+                        | Request::StartThread(_)
                         | Request::Interrupt { .. }
                         | Request::AnswerApproval { .. }
                         | Request::AnswerQuestion { .. }
@@ -1056,6 +1061,18 @@ async fn serve_connection(
                 Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                 // Deltas are best-effort; the final message covers anything dropped.
                 Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return Ok(()),
+            },
+            change = unsent.recv() => match change {
+                Ok(u) => {
+                    let event = EphemeralEvent::UnsentChanged(u);
+                    write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
+                }
+                // Nothing covers a missed change, as with `live` below.
+                Err(RecvError::Lagged(_)) => {
+                    conn.close(close::LAGGED.into(), b"lagged");
+                    return Ok(());
+                }
                 Err(RecvError::Closed) => return Ok(()),
             },
             ev = live.recv() => match ev {

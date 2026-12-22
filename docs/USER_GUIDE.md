@@ -97,6 +97,8 @@ in that project.
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
   are marked). Works for remote environments too.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
+  Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
+  text and the row goes.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
   whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
 - **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
@@ -169,15 +171,18 @@ sub-threads in any project. It cannot be archived or deleted.
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again.
 - **Stop:** the Stop button or Ctrl+. stops the running turn.
-- **Unsent text** stays with its thread until you close the app: open another thread and come back,
-  and it is still there. A new thread you have not sent yet keeps its text too.
+- **Unsent text** stays with its thread, also after you close the app, and shows on your phone
+  and other computers that use the same server. So does a new thread you have not sent yet, with
+  its model, mode and worktree. Text over 256 KB goes when you close the app.
 - **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
   harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
 - **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
   to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
   the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
   a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
-  harness (with no tools) to rewrite the text; if that fails you get the raw transcript.
+  harness (with no tools) to rewrite the text; if that fails you get the raw transcript. Press
+  the button during a rewrite to use your words as heard. You cannot open another thread until
+  the words are in.
 
 ## Approvals and questions
 

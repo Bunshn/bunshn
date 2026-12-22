@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use bunshn_protocol::{Request, Response, Role, Thread, ThreadId, ThreadStatus};
+use bunshn_protocol::{MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -13,7 +13,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{describe, glyph, mono, shorten};
-use crate::composer::To;
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
@@ -213,7 +212,8 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if !self.kids.inputs.contains_key(&id) {
-            let typed = self.unsent.texts.remove(&To::Thread(id.clone()));
+            let to = MessageTo::Thread(id.clone());
+            let typed = self.unsent.texts.remove(&to).map(|u| u.text);
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
@@ -221,18 +221,12 @@ impl BunshnApp {
                     .submit_on_enter(true)
                     .default_value(typed.unwrap_or_default())
             });
-            let to = id.clone();
             cx.subscribe_in(
                 &input,
                 window,
-                move |app, input, ev: &InputEvent, window, cx| {
+                move |app, _, ev: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { shift: false, .. } = ev {
-                        let text = input.read(cx).value().trim().to_owned();
-                        if text.is_empty() || !app.connected() {
-                            return;
-                        }
-                        input.update(cx, |i, cx| i.set_value("", window, cx));
-                        app.send_prompt(to.clone(), text, window, cx);
+                        app.send_typed(&to, window, cx);
                     }
                 },
             )

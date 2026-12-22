@@ -10,8 +10,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, PrState, ProtoError, Provider, Request,
-    Response, Thread, ThreadId, ThreadStatus, Workspace,
+    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MessageTo, PrState, ProtoError,
+    Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
 
 use crate::{
@@ -412,6 +412,114 @@ impl Core {
             child_worktree(store, &child, Some(&base))
         })
         .await
+    }
+
+    /// `StartThread`: steps a client could also take one by one, but all of them or none. One
+    /// that goes away half way, or a step that fails, leaves no half-made thread.
+    pub(crate) async fn start_thread(&self, u: Unsent) -> Result<Response, ProtoError> {
+        let setup = u
+            .setup
+            .ok_or_else(|| bad("a thread needs a setup to start with"))?;
+        let title = crate::store::title_from(&u.text);
+        let made = |req| match lock(&self.store).handle(req)? {
+            Response::Thread(t) => Ok(t.id),
+            _ => Err(internal("no thread was made")),
+        };
+        let (id, new) = match u.to.clone() {
+            MessageTo::Thread(id) => (id, false),
+            MessageTo::New(project_id) => {
+                let req = Request::CreateThread {
+                    project_id,
+                    title,
+                    provider: setup.provider,
+                    model: setup.model.clone(),
+                    permission_mode: setup.permission_mode,
+                };
+                (made(req)?, true)
+            }
+            MessageTo::Child(ChildOf::Spawn(parent_id)) => {
+                let req = Request::SpawnThread {
+                    parent_id,
+                    title,
+                    worktree: setup.worktree,
+                    base: None,
+                };
+                (made(req)?, true)
+            }
+            MessageTo::Child(ChildOf::Fork(thread_id, before_user_message)) => {
+                let req = Request::ForkThread {
+                    thread_id,
+                    before_user_message,
+                    title,
+                };
+                (made(req)?, true)
+            }
+        };
+        if let Err(e) = self.first_turn(&id, new, setup, u.text.clone()).await {
+            if new {
+                let doomed = lock(&self.store).doom_thread(&id)?;
+                self.delete(doomed).await?;
+            }
+            return Err(e);
+        }
+        let store = lock(&self.store);
+        store.sent(u.to, &u.text);
+        Ok(Response::Thread(store.ctx(&id)?.thread))
+    }
+
+    /// Give a thread its settings if it is `new`, then its worktree and its first message.
+    async fn first_turn(
+        &self,
+        id: &ThreadId,
+        new: bool,
+        setup: ThreadSetup,
+        text: String,
+    ) -> Result<(), ProtoError> {
+        let t = lock(&self.store).ctx(id)?.thread;
+        let thread_id = t.id;
+        let mut steps = Vec::new();
+        // A sub-thread or fork starts with its parent's.
+        if new && t.provider != setup.provider {
+            steps.push(Request::SetThreadProvider {
+                thread_id: thread_id.clone(),
+                provider: setup.provider,
+                model: setup.model.clone(),
+            });
+        }
+        if new && (t.model != setup.model || t.permission_mode != setup.permission_mode) {
+            steps.push(Request::SetThreadOptions {
+                thread_id: thread_id.clone(),
+                model: setup.model,
+                permission_mode: setup.permission_mode,
+            });
+        }
+        if new && t.effort != setup.effort {
+            steps.push(Request::SetThreadEffort {
+                thread_id: thread_id.clone(),
+                effort: setup.effort,
+            });
+        }
+        if setup.worktree {
+            let base = match t.parent_id {
+                Some(parent) => {
+                    let base =
+                        self.blocking_ok(move |store| parent_base(store, &parent, setup.base));
+                    Some(base.await?)
+                }
+                None => setup.base,
+            };
+            steps.push(Request::CreateWorktree {
+                thread_id: thread_id.clone(),
+                base,
+            });
+        } else if new {
+            self.refresh_branch(thread_id.clone()).await;
+        }
+        steps.push(Request::SendPrompt { thread_id, text });
+        for req in steps {
+            Box::pin(self.handle(req)).await?;
+        }
+        Ok(())
     }
 
     /// Fill in a new thread's branch (best effort; silent outside git repositories).

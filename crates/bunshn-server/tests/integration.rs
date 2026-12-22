@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    ApprovalDecision, ClientMsg, DiffLineKind, DiffScope, EphemeralEvent, Event, FileDiff,
-    FileStatus, ForgeKind, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
-    Provider, Request, Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadStatus,
+    ApprovalDecision, ChildOf, ClientMsg, DiffLineKind, DiffScope, Effort, EphemeralEvent, Event,
+    FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing, PermissionMode, PlanEntry,
+    PlanStatus, PrState, Project, ProjectId, Provider, Request, Response, Role, ServerMsg,
+    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
 };
 use bunshn_server::{Config, Server};
 
@@ -5947,6 +5948,272 @@ async fn lagging_client_is_closed_and_catches_up() {
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     let snap = w.snapshot.expect("snapshot");
     assert!(snap.threads.iter().any(|t| t.title == last_title));
+    server.shutdown().await;
+}
+
+/// The next unsent-text change a client is told of.
+async fn next_unsent(rx: &mut ClientRx) -> Unsent {
+    let read = async {
+        loop {
+            if let ServerMsg::Ephemeral(EphemeralEvent::UnsentChanged(u)) = rx.recv().await.unwrap()
+            {
+                return u;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("no unsent text arrived")
+}
+
+/// A thread's choices, unlike those of a thread nobody changed.
+fn setup() -> ThreadSetup {
+    ThreadSetup {
+        provider: Provider::ClaudeCode,
+        model: Some("opus".into()),
+        permission_mode: PermissionMode::Plan,
+        effort: Some(Effort::High),
+        worktree: true,
+        base: None,
+    }
+}
+
+/// Unsent text is kept for each message box, reaches the other clients at once and later ones
+/// at connect, survives a restart, and goes with its thread or project. It never enters the
+/// event log.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsent_text_is_kept_and_shared() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let t = rig.new_thread("Doomed").await;
+    let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, []);
+    let head = w.seq;
+
+    let unsent = |to: &MessageTo, text: &str| Unsent {
+        to: to.clone(),
+        text: text.into(),
+        setup: None,
+    };
+    let project_id = rig.project.id.clone();
+    let (thread, new) = (
+        MessageTo::Thread(t.clone()),
+        MessageTo::New(project_id.clone()),
+    );
+    let sub = MessageTo::Child(ChildOf::Spawn(t.clone()));
+    let fork = MessageTo::Child(ChildOf::Fork(t.clone(), Some(2)));
+    let first = [
+        unsent(&thread, "half"),
+        Unsent {
+            setup: Some(setup()),
+            ..unsent(&new, "a new one")
+        },
+        unsent(&sub, "a sub-thread"),
+        unsent(&fork, "a fork"),
+    ];
+    for u in &first {
+        let r = rig.call(Request::SetUnsent(u.clone())).await;
+        assert_eq!(r, Response::Ok);
+        assert_eq!(next_unsent(&mut rx).await, *u);
+    }
+
+    // The other client writes. It hears that too, then the first one's next change.
+    let longer = unsent(&thread, "half a prompt");
+    let req = Request::SetUnsent(longer.clone());
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    assert_eq!(next_unsent(&mut rx).await, longer);
+    let cleared = Unsent::nothing(new.clone());
+    rig.call(Request::SetUnsent(cleared.clone())).await;
+    assert_eq!(next_unsent(&mut rx).await, cleared);
+
+    // Refused: too long to keep, or for a thread or project this server does not have.
+    let long = "x".repeat(MAX_UNSENT + 1);
+    let nobody = MessageTo::Thread(ThreadId("nobody".into()));
+    let nowhere = MessageTo::New(ProjectId("nowhere".into()));
+    for u in [
+        unsent(&thread, &long),
+        unsent(&nobody, "hello"),
+        unsent(&nowhere, "hello"),
+    ] {
+        assert!(rig.try_call(Request::SetUnsent(u)).await.is_err());
+    }
+
+    // A client that only missed events (no snapshot) gets every text too. Nothing was logged.
+    let sorted = |mut v: Vec<Unsent>| {
+        v.sort_by(|a, b| a.text.cmp(&b.text));
+        v
+    };
+    let kept = [first[3].clone(), first[2].clone(), longer];
+    let (_tx, _rx, w) = welcome(server.pairing(), Some(head)).await;
+    assert!(w.snapshot.is_none());
+    assert_eq!(w.seq, head);
+    assert_eq!(sorted(w.unsent), kept);
+    server.shutdown().await;
+
+    let server = start(&data).await;
+    let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(sorted(w.unsent), kept);
+    let last = unsent(&new, "stays");
+    call(&mut tx, &mut rx, 1, Request::SetUnsent(last.clone()), 0).await;
+    call(
+        &mut tx,
+        &mut rx,
+        2,
+        Request::DeleteThread { thread_id: t },
+        1,
+    )
+    .await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, [last]);
+    call(
+        &mut tx,
+        &mut rx,
+        3,
+        Request::RemoveProject { project_id },
+        1,
+    )
+    .await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, []);
+    server.shutdown().await;
+}
+
+/// A new thread's first message makes it whole: its settings, its worktree, a turn, and an
+/// empty message box. If a step fails nothing of it is left, and the text stays in its box.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_thread_starts_whole_or_not_at_all() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (_tx, mut rx, w) = welcome(server.pairing(), None).await;
+    let before = w.snapshot.unwrap().threads;
+
+    let mut new = Unsent {
+        to: MessageTo::New(rig.project.id.clone()),
+        text: "Fix the login\n[text]".into(),
+        setup: Some(ThreadSetup {
+            base: Some("no-such-branch".into()),
+            ..setup()
+        }),
+    };
+    rig.call(Request::SetUnsent(new.clone())).await;
+    assert_eq!(next_unsent(&mut rx).await, new);
+    let started = rig.try_call(Request::StartThread(new.clone())).await;
+    assert!(started.is_err(), "{started:?}");
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().threads, before);
+    assert_eq!(w.unsent, [new.clone()]);
+    assert_eq!(
+        git_in(&dir, &["branch", "--format=%(refname:short)"]),
+        "main"
+    );
+
+    let started = |r| match r {
+        Response::Thread(t) => {
+            let bunshn_protocol::Workspace::Worktree { path, .. } = &t.workspace else {
+                panic!("not in a worktree: {t:?}")
+            };
+            let path = PathBuf::from(path);
+            (t, path)
+        }
+        r => panic!("{r:?}"),
+    };
+    new.setup = Some(setup());
+    let (t, wt) = started(rig.call(Request::StartThread(new.clone())).await);
+    assert_eq!(t.title, "Fix the login");
+    assert_eq!(
+        (t.model.as_deref(), t.permission_mode, t.effort),
+        (Some("opus"), PermissionMode::Plan, Some(Effort::High))
+    );
+    assert_eq!(next_unsent(&mut rx).await, Unsent::nothing(new.to));
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == t.id))
+        .await;
+
+    // A sub-thread on another harness works from its parent's commit, with its own settings.
+    std::fs::write(wt.join("parent.txt"), "p\n").unwrap();
+    git_in(&wt, &["add", "."]);
+    git_in(&wt, &["commit", "-qm", "parent work"]);
+    let sub = Unsent {
+        to: MessageTo::Child(ChildOf::Spawn(t.id.clone())),
+        text: "[text]".into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::Codex,
+            model: None,
+            permission_mode: PermissionMode::AcceptEdits,
+            effort: None,
+            ..setup()
+        }),
+    };
+    let (c, cw) = started(rig.call(Request::StartThread(sub)).await);
+    assert_eq!(c.parent_id.as_ref(), Some(&t.id));
+    assert_eq!(
+        (c.provider, c.model, c.permission_mode, c.effort),
+        (Provider::Codex, None, PermissionMode::AcceptEdits, None)
+    );
+    assert!(cw != wt && cw.join("parent.txt").exists());
+
+    // A fork works where its parent does.
+    let fork = Unsent {
+        to: MessageTo::Child(ChildOf::Fork(t.id.clone(), None)),
+        text: "[text]".into(),
+        setup: Some(ThreadSetup {
+            worktree: false,
+            ..setup()
+        }),
+    };
+    let (f, fw) = started(rig.call(Request::StartThread(fork)).await);
+    assert_eq!(f.origin, Some(bunshn_protocol::ThreadOrigin::Fork));
+    assert_eq!(fw, wt);
+
+    // A thread that was there keeps its settings, and is still there after a failure.
+    let first = Unsent {
+        to: MessageTo::Thread(rig.thread.clone()),
+        text: "[text]".into(),
+        setup: Some(setup()),
+    };
+    let (d, _) = started(rig.call(Request::StartThread(first.clone())).await);
+    assert_eq!((d.model, d.effort), (None, None));
+    assert!(rig.try_call(Request::StartThread(first)).await.is_err());
+    assert!(rig.snapshot_thread_opt(&d.id).await.is_some());
+    server.shutdown().await;
+}
+
+/// Sending the text of a message box empties it for every client; other text in it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_text_is_no_longer_unsent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (_tx, mut rx, _w) = welcome(server.pairing(), None).await;
+    let thread_id = rig.thread.clone();
+    let to = MessageTo::Thread(thread_id.clone());
+    let typed = |text: &str| Unsent {
+        to: to.clone(),
+        text: text.into(),
+        setup: None,
+    };
+    let text = "[text]".to_owned();
+    let send = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: text.clone(),
+    };
+    let queue = Request::QueuePrompt { thread_id, text };
+    for req in [send.clone(), queue] {
+        rig.events.clear();
+        let u = typed(" [text]\n");
+        rig.call(Request::SetUnsent(u.clone())).await;
+        assert_eq!(next_unsent(&mut rx).await, u);
+        rig.call(req).await;
+        assert_eq!(next_unsent(&mut rx).await, Unsent::nothing(to.clone()));
+        rig.wait_idle_after_turn().await;
+    }
+    let more = typed("[text] and more");
+    rig.call(Request::SetUnsent(more.clone())).await;
+    rig.call(send).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, [more]);
     server.shutdown().await;
 }
 

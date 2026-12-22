@@ -2,6 +2,8 @@
 //! byte stream (e.g. `ssh host bunshn-server --stdio`), carrying framed messages.
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
+pub mod unsent;
+
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
@@ -10,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, close, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, close, write_frame,
 };
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
@@ -383,6 +385,8 @@ pub struct Welcome {
     pub seq: u64,
     /// `None` means missed events follow as `Event` frames.
     pub snapshot: Option<Snapshot>,
+    /// Every message box's unsent text on this server.
+    pub unsent: Vec<Unsent>,
 }
 
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -629,6 +633,7 @@ pub async fn handshake(
                 protocol_version,
                 seq,
                 snapshot,
+                unsent,
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(Refused(bunshn_protocol::version_mismatch(
@@ -641,6 +646,7 @@ pub async fn handshake(
                     server_version,
                     seq,
                     snapshot,
+                    unsent,
                 })
             }
             // A refusal sent in place of the Welcome (`bunshn-server --stdio`).

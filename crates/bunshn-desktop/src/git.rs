@@ -165,7 +165,7 @@ impl BunshnApp {
             return Some(id.clone());
         }
         let d = self.draft.as_ref()?;
-        if let Some(crate::children::ChildOf::Spawn(parent)) = &d.child {
+        if let Some(bunshn_protocol::ChildOf::Spawn(parent)) = &d.child {
             return Some(parent.clone());
         }
         self.projects
@@ -240,6 +240,11 @@ impl BunshnApp {
             }
             None => false,
         }
+    }
+
+    /// The open thread gets a new worktree with its first message.
+    pub(crate) fn new_worktree(&self) -> bool {
+        self.ws.new_worktree && (self.draft.is_some() || self.can_new_worktree())
     }
 
     pub(crate) fn set_new_worktree(

@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, anyhow};
 use async_channel::{Receiver, Sender};
 use bunshn_client::{ClientRx, ClientTx, Welcome, from_stream, handshake, load_pairing, open_quic};
 use bunshn_protocol::{
-    ClientMsg, EphemeralEvent, Event, Pairing, Request, Response, ServerMsg, Snapshot,
+    ClientMsg, EphemeralEvent, Event, Pairing, Request, Response, ServerMsg, Snapshot, Unsent,
 };
 use futures_lite::{AsyncBufReadExt as _, AsyncReadExt as _, io::BufReader};
 
@@ -34,6 +34,8 @@ pub enum NetEvent {
     /// A paired server gave a new token (tokens expire and are swapped while in use): keep it.
     Token(String),
     Snapshot(Snapshot),
+    /// Every unsent text the server has, at each connect.
+    Unsent(Vec<Unsent>),
     Event(Event),
     Ephemeral(EphemeralEvent),
 }
@@ -401,6 +403,7 @@ async fn session(
         *last_seq = Some(welcome.seq);
         send(NetEvent::Snapshot(snapshot)).await?;
     }
+    send(NetEvent::Unsent(welcome.unsent)).await?;
     // Requests issued while disconnected are stale; drop them (closing their reply channels).
     // Before Connected: the UI sends its start-up requests on Connected, and they must stay.
     while cmds.try_recv().is_ok() {}

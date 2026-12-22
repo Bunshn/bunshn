@@ -114,7 +114,8 @@ impl BunshnApp {
         });
     }
 
-    /// Forget a deleted thread; if it was open, show its project's default thread.
+    /// Forget a deleted thread; if it was open, or a new one from it, show its project's default
+    /// thread.
     pub(crate) fn thread_deleted(
         &mut self,
         id: &ThreadId,
@@ -127,7 +128,7 @@ impl BunshnApp {
             .find(|t| &t.id == id)
             .map(|t| t.project_id.clone());
         self.threads.retain(|t| &t.id != id);
-        if self.selected.as_ref() == Some(id) {
+        if self.unsent.to.as_ref().and_then(|to| to.thread()) == Some(id) {
             self.select_fallback(project, window, cx);
         }
     }
@@ -144,11 +145,8 @@ impl BunshnApp {
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
         self.collapsed_projects.remove(id);
-        let gone = self
-            .selected
-            .as_ref()
-            .is_some_and(|s| !self.threads.iter().any(|t| &t.id == s));
-        if gone {
+        let gone = |to| self.project_of(to).is_none();
+        if self.unsent.to.as_ref().is_some_and(gone) {
             self.select_fallback(None, window, cx);
         }
         self.sync_selects(window, cx);
@@ -162,13 +160,14 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drop_dictation();
         let next = project
             .and_then(|p| self.projects.iter().find(|x| x.id == p))
             .or(self.projects.first())
             .map(|p| p.default_thread_id.clone());
         match next {
             Some(t) => self.select(t, window, cx),
-            None => self.selected = None,
+            None => (self.selected, self.draft) = (None, None),
         }
     }
 }

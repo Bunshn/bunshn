@@ -92,6 +92,7 @@ impl BunshnApp {
             self.draft = None;
         }
         if self.selected_thread().is_none() {
+            self.drop_dictation();
             self.selected = self.projects.first().map(|p| p.default_thread_id.clone());
             if let Some(id) = self.selected.clone() {
                 self.select(id, window, cx);
@@ -121,9 +122,9 @@ impl BunshnApp {
             .projects
             .iter()
             .find(|p| self.project_env.get(&p.id) == Some(&env_id))
-            .map(|p| p.name.clone());
+            .map(|p| p.id.clone());
         match first {
-            Some(p) => self.set_project(&p, cx),
+            Some(p) => self.move_draft(p, window, cx),
             None => self.open_add_project(window, cx),
         }
         self.sync_selects(window, cx);

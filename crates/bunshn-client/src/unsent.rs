@@ -1,0 +1,357 @@
+//! What is typed but not sent. The servers keep it, so it survives a restart and can be finished
+//! on another device: here is what a client still has to save, and what a change made elsewhere
+//! does to a message box on this device.
+
+use std::collections::{HashMap, VecDeque};
+
+use bunshn_protocol::{MAX_UNSENT, MessageTo, Request, Unsent};
+
+/// What the servers have of each message box, as far as this client knows.
+#[derive(Default)]
+pub struct Saved {
+    kept: HashMap<MessageTo, Unsent>,
+    /// On its way to them, oldest first.
+    on_way: HashMap<MessageTo, VecDeque<Unsent>>,
+    /// How many texts of a box are on their way to a thread.
+    sending: HashMap<MessageTo, usize>,
+}
+
+impl Saved {
+    /// The request that saves `now`, which is in its box, unless its server has it already.
+    // shortcut: a text over `MAX_UNSENT` is not kept and goes when the app quits; raise the
+    // limit, or keep long texts as files, if people paste more than that.
+    pub fn save(&mut self, now: Unsent) -> Option<Request> {
+        let last = self.on_way.get(&now.to).and_then(|w| w.back());
+        let saved = match last.or(self.kept.get(&now.to)) {
+            Some(last) => *last == now,
+            None => now.text.is_empty(),
+        };
+        // The server empties the box once it has the message; if it never does, the text is
+        // still there to come back.
+        let sending = now.text.is_empty() && self.sending.contains_key(&now.to);
+        if saved || sending || now.text.len() > MAX_UNSENT {
+            return None;
+        }
+        let on_way = self.on_way.entry(now.to.clone()).or_default();
+        on_way.push_back(now.clone());
+        Some(Request::SetUnsent(now))
+    }
+
+    /// The text of a box is on its way to a thread. Call `sent` when the answer is there, or
+    /// will not come.
+    pub fn sending(&mut self, to: &MessageTo) {
+        *self.sending.entry(to.clone()).or_default() += 1;
+    }
+
+    pub fn sent(&mut self, to: &MessageTo) {
+        if let Some(n) = self.sending.get_mut(to) {
+            *n -= 1;
+            self.sending.retain(|_, n| *n > 0);
+        }
+    }
+
+    /// Everything a server has, at a connect, plus the boxes it has nothing for any more. `its`:
+    /// whether that server keeps a box.
+    pub fn listed(&self, mut list: Vec<Unsent>, its: impl Fn(&MessageTo) -> bool) -> Vec<Unsent> {
+        let known = self.kept.keys().chain(self.on_way.keys());
+        let gone: Vec<Unsent> = known
+            .filter(|to| its(to) && !list.iter().any(|u| u.to == **to))
+            .map(|to| Unsent::nothing(to.clone()))
+            .collect();
+        list.extend(gone);
+        list
+    }
+
+    /// A server says it has `theirs`; `now` is in that box here. Returns what to put there, `None`
+    /// to leave it. `apart`: said at a connect, so the change may be from while this client was
+    /// away, and what was on its way is gone.
+    pub fn arrived(&mut self, now: &Unsent, theirs: Unsent, apart: bool) -> Option<Unsent> {
+        let to = theirs.to.clone();
+        let mut on_way = self.on_way.remove(&to).unwrap_or_default();
+        // Its own, on the way back; then anything still on its way comes after `theirs`.
+        // shortcut: a save that the server refuses never comes back, so that box takes no
+        // changes from elsewhere until the next connect; follow the answers if that happens.
+        let ours = if apart {
+            on_way.contains(&theirs)
+        } else {
+            let own = on_way.front() == Some(&theirs);
+            if own {
+                on_way.pop_front();
+            }
+            let later = !on_way.is_empty();
+            self.on_way.insert(to.clone(), on_way);
+            own || later
+        };
+        let kept = self.kept.insert(to.clone(), theirs.clone());
+        let kept = kept.unwrap_or_else(|| Unsent::nothing(to));
+        if ours || theirs == kept || theirs == *now {
+            None
+        } else if *now == kept {
+            Some(theirs)
+        } else if !apart || now.text.starts_with(&theirs.text) {
+            // Being typed in here too: the next save wins.
+            None
+        } else if theirs.text.starts_with(&now.text) {
+            Some(theirs)
+        } else {
+            // Changed in both places: keep both.
+            Some(Unsent {
+                text: both(&theirs.text, &now.text),
+                ..now.clone()
+            })
+        }
+    }
+}
+
+/// `first`, then what was typed since, on a line of its own.
+pub fn both(first: &str, since: &str) -> String {
+    let typed = [first, since].into_iter().filter(|t| !t.trim().is_empty());
+    typed.collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::{ProjectId, ThreadSetup};
+
+    fn text(text: &str) -> Unsent {
+        Unsent {
+            text: text.to_owned(),
+            ..Unsent::nothing(MessageTo::New(ProjectId("p".into())))
+        }
+    }
+
+    #[test]
+    fn typed_in_two_places_while_apart() {
+        let meet = |kept: &str, now: &str, theirs: &str| {
+            let mut s = Saved::default();
+            s.arrived(&text(""), text(kept), true);
+            let put = s.arrived(&text(now), text(theirs), true);
+            put.map(|u| u.text)
+        };
+        // Changed only here, or not at all: it stays, and is saved next.
+        assert_eq!(meet("half", "half a", "half"), None);
+        // Changed only there, also when it was sent or cleared.
+        assert_eq!(meet("half", "half", "half b").as_deref(), Some("half b"));
+        assert_eq!(meet("half", "half", "").as_deref(), Some(""));
+        // Changed in both: the longer of two that agree, else both.
+        assert_eq!(meet("", "half", "half b").as_deref(), Some("half b"));
+        assert_eq!(meet("half", "half a", ""), None);
+        assert_eq!(meet("", "here", "there").as_deref(), Some("there\nhere"));
+    }
+
+    #[test]
+    fn a_text_that_comes_back_goes_before_what_was_typed_since() {
+        assert_eq!(both("fix it", ""), "fix it");
+        assert_eq!(both("fix it", " "), "fix it");
+        assert_eq!(both("", "and test"), "and test");
+        // Also one that is part of the new text.
+        assert_eq!(both("fix", "fix the tests"), "fix\nfix the tests");
+    }
+
+    #[test]
+    fn a_new_threads_setup_is_kept_with_its_text() {
+        let setup = ThreadSetup {
+            provider: bunshn_protocol::Provider::ClaudeCode,
+            model: None,
+            permission_mode: Default::default(),
+            effort: None,
+            worktree: false,
+            base: None,
+        };
+        let on = |worktree| Unsent {
+            setup: Some(ThreadSetup {
+                worktree,
+                ..setup.clone()
+            }),
+            ..text("half")
+        };
+        let mut s = Saved::default();
+        assert_eq!(s.arrived(&text(""), on(false), true), Some(on(false)));
+        assert_eq!(s.save(on(false)), None);
+        assert_eq!(s.save(on(true)), Some(Request::SetUnsent(on(true))));
+        // Its own echo, then another device's choice.
+        assert_eq!(s.arrived(&on(true), on(true), false), None);
+        assert_eq!(s.arrived(&on(true), on(false), false), Some(on(false)));
+    }
+
+    #[test]
+    fn typing_here_is_not_undone_by_a_change_from_elsewhere() {
+        let mut s = Saved::default();
+        s.arrived(&text(""), text("a"), true);
+        // Typed a letter and took it back. Both saves are on their way, so they come after "x".
+        s.save(text("ab"));
+        s.save(text("a"));
+        for theirs in ["x", "ab", "a"] {
+            assert_eq!(s.arrived(&text("a"), text(theirs), false), None);
+        }
+        // Not saved yet, then unchanged.
+        assert_eq!(s.arrived(&text("ab"), text("y"), false), None);
+        let put = s.arrived(&text("y"), text("z"), false);
+        assert_eq!(put, Some(text("z")));
+    }
+
+    #[test]
+    fn a_message_without_an_answer_comes_back_unless_it_arrived() {
+        let (to, message) = (text("").to, text("do it"));
+        let after_a_drop = |theirs: &str| {
+            let mut s = Saved::default();
+            s.save(message.clone());
+            s.arrived(&message, message.clone(), false);
+            s.sending(&to);
+            s.sending(&to);
+            s.sent(&to);
+            // One is still on its way: the server empties the box, not this client.
+            assert_eq!(s.save(text("")), None);
+            s.sent(&to);
+            s.arrived(&message, text(theirs), true)
+        };
+        assert_eq!(after_a_drop("do it"), None);
+        assert_eq!(after_a_drop(""), Some(text("")));
+    }
+
+    enum Up {
+        Save(Unsent),
+        Send(String),
+    }
+
+    enum Down {
+        Kept(Unsent),
+        Answer(Result<(), String>),
+    }
+
+    /// An app and its connection: what is on its way to the server and back.
+    #[derive(Default)]
+    struct Device {
+        saved: Saved,
+        now: String,
+        /// Messages without an answer yet.
+        open: Vec<String>,
+        up: VecDeque<Up>,
+        down: VecDeque<Down>,
+    }
+
+    impl Device {
+        fn save(&mut self) {
+            if let Some(Request::SetUnsent(u)) = self.saved.save(text(&self.now)) {
+                self.up.push_back(Up::Save(u));
+            }
+        }
+
+        fn send(&mut self) {
+            if !self.now.is_empty() {
+                self.save();
+                let message = std::mem::take(&mut self.now);
+                self.saved.sending(&text("").to);
+                self.open.push(message.clone());
+                self.up.push_back(Up::Send(message));
+            }
+        }
+
+        /// True if a change made elsewhere got into the box.
+        fn hear(&mut self, d: Down) -> bool {
+            match d {
+                Down::Kept(theirs) => return self.meet(theirs, false),
+                Down::Answer(a) => {
+                    self.open.remove(0);
+                    self.saved.sent(&text("").to);
+                    if let Err(back) = a {
+                        self.now = both(&back, &self.now);
+                    }
+                }
+            }
+            false
+        }
+
+        fn meet(&mut self, theirs: Unsent, apart: bool) -> bool {
+            let put = self.saved.arrived(&text(&self.now), theirs, apart);
+            put.map(|u| self.now = u.text).is_some()
+        }
+
+        /// The connection drops and comes back: messages without an answer return to the box.
+        /// True if a change made elsewhere got into the box.
+        fn reconnect(&mut self, kept: &str) -> bool {
+            let sent = !self.open.is_empty();
+            self.up.clear();
+            self.down.clear();
+            for back in std::mem::take(&mut self.open).into_iter().rev() {
+                self.now = both(&back, &self.now);
+                self.saved.sent(&text("").to);
+            }
+            let list = [text(kept)].into_iter().filter(|u| !u.text.is_empty());
+            let list = self.saved.listed(list.collect(), |_| true);
+            let changed = list.into_iter().any(|theirs| self.meet(theirs, true));
+            changed && !sent
+        }
+    }
+
+    /// Two devices with slow connections that drop, in many random orders, and a server that
+    /// refuses some messages: both end with the same text. With only one that is typed in, that
+    /// one never changes under the user, and nothing typed is lost: it was sent, or is still in
+    /// the box.
+    #[test]
+    fn two_devices_agree_and_nothing_typed_is_lost() {
+        for seed in 1..=3000u64 {
+            let mut rng = seed;
+            let mut pick = |n: u64| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (rng >> 33) % n
+            };
+            let mut devices = [Device::default(), Device::default()];
+            let (mut server, mut sent) = (String::new(), String::new());
+            // Every key types another letter, so that each can be followed.
+            let (mut typed, mut deleted) = (String::new(), String::new());
+            let alone = seed % 2 == 0;
+            for step in 0..300 {
+                // The last steps only deliver what is on its way.
+                let (d, act) = (pick(2) as usize, pick(if step < 80 { 11 } else { 6 }));
+                let mut undone = false;
+                match act {
+                    0 | 1 => devices[d].save(),
+                    2 | 3 => {
+                        let kept = match devices[d].up.pop_front() {
+                            Some(Up::Save(u)) => Some(u.text),
+                            Some(Up::Send(message)) => {
+                                let answer = if pick(3) == 0 {
+                                    Err(message.clone())
+                                } else {
+                                    sent.push_str(&message);
+                                    Ok(())
+                                };
+                                let emptied = answer.is_ok() && server == message;
+                                devices[d].down.push_back(Down::Answer(answer));
+                                emptied.then(String::new)
+                            }
+                            None => None,
+                        };
+                        if let Some(kept) = kept {
+                            server.clone_from(&kept);
+                            for d in &mut devices {
+                                d.down.push_back(Down::Kept(text(&kept)));
+                            }
+                        }
+                    }
+                    4 | 5 => {
+                        if let Some(m) = devices[d].down.pop_front() {
+                            undone = devices[d].hear(m);
+                        }
+                    }
+                    6 => undone = devices[d].reconnect(&server),
+                    _ if alone && d == 1 => {}
+                    7 => devices[d].send(),
+                    8 => deleted.extend(devices[d].now.pop()),
+                    _ => {
+                        let c = char::from_u32(0x4e00 + typed.chars().count() as u32).unwrap();
+                        typed.push(c);
+                        devices[d].now.push(c);
+                    }
+                }
+                assert!(!(alone && d == 0 && undone), "seed {seed}");
+            }
+            let [a, b] = &devices;
+            assert_eq!((&a.now, &b.now), (&server, &server), "seed {seed}");
+            let there = |c| [&sent, &server, &deleted].iter().any(|s| s.contains(c));
+            assert!(!alone || typed.chars().all(there), "seed {seed}");
+        }
+    }
+}

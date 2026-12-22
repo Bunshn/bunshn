@@ -3,9 +3,12 @@
 
 use std::collections::HashSet;
 
-use bunshn_protocol::{PrInfo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Workspace};
+use bunshn_protocol::{
+    ChildOf, MessageTo, PrInfo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent,
+    Workspace,
+};
 use gpui_kit::component::{
-    Icon, Selectable as _, Sizable as _, Size,
+    Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::Input,
     select::Select,
@@ -111,6 +114,8 @@ enum Row {
         env_chip: bool,
     },
     Thread(Box<ThreadRow>),
+    /// A new thread that is written but not sent, and the row's left padding.
+    Unsent(Unsent, f32),
     Gap,
 }
 
@@ -317,6 +322,8 @@ impl Emit<'_> {
 struct RowsIn<'a> {
     threads: &'a [Thread],
     projects: &'a [Project],
+    /// The new threads that are written but not sent, each with its project.
+    unsent: Vec<(ProjectId, Unsent)>,
     /// The global orchestrator, when it is switched on.
     orchestrator: Option<ThreadId>,
     show_archived: bool,
@@ -344,9 +351,20 @@ impl BunshnApp {
             let e = &self.env_of_project(p).cfg.id;
             self.envs.iter().position(|x| &x.cfg.id == e).unwrap_or(0)
         };
+        let mut unsent: Vec<_> = self
+            .boxes()
+            .into_iter()
+            .filter(|to| !matches!(to, MessageTo::Thread(_)))
+            .map(|to| self.typed(&to, cx))
+            .filter(|u| !u.text.trim().is_empty())
+            .filter_map(|u| Some((self.project_of(&u.to)?.clone(), u)))
+            .collect();
+        // Always in the same order.
+        unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
         rows(&RowsIn {
             threads: &self.threads,
             projects: &self.projects,
+            unsent,
             orchestrator: self.orchestrator().map(|t| t.id.clone()),
             show_archived: self.show_archived,
             collapsed: &self.collapsed,
@@ -412,6 +430,32 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         }
         .roots(roots, out)
     };
+    // What is not sent yet has no status to filter by.
+    let unsent = |p: Option<&Project>| -> Vec<&Unsent> {
+        let found = |(project, u): &&(ProjectId, Unsent)| {
+            i.filter == Filter::All
+                && p.is_none_or(|p| &p.id == project)
+                && u.text.to_lowercase().contains(&i.query)
+        };
+        i.unsent.iter().filter(found).map(|(_, u)| u).collect()
+    };
+    // Threads of a project, or of all: the ones that keep their place, what is not sent yet, then
+    // the rest.
+    let with_unsent = |p: Option<&Project>,
+                       chip: Chip,
+                       base_lp: f32,
+                       mut roots: Vec<&Thread>,
+                       out: &mut Vec<Row>| {
+        let stays =
+            |t: &Thread| t.pinned_at.is_some() || p.is_some_and(|p| p.default_thread_id == t.id);
+        let rest = roots.split_off(roots.iter().take_while(|t| stays(t)).count());
+        let mut n = mk(&base, &|_| false, chip, base_lp, roots, out);
+        for u in unsent(p) {
+            out.push(Row::Unsent(u.clone(), base_lp));
+            n += 1;
+        }
+        n + mk(&base, &|_| false, chip, base_lp, rest, out)
+    };
     // Default thread first, then by recency.
     let project_roots = |p: &Project| -> Vec<&Thread> {
         let mut r: Vec<&Thread> = forest
@@ -427,6 +471,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             .iter()
             .filter(|t| t.project_id == p.id && base(t) && forest.under_pin(t).is_none())
             .count()
+            + unsent(Some(p)).len()
     };
     // The orchestrator and the threads it started, above every grouping.
     if let Some(o) = orch
@@ -483,7 +528,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                 .take(15)
                 .collect();
             let mut rows = Vec::new();
-            let n = mk(&base, &|_| false, Chip::Name, 8., roots, &mut rows);
+            let n = with_unsent(None, Chip::Name, 8., roots, &mut rows);
             if n > 0 {
                 out.push(Row::Label {
                     text: "Recent",
@@ -525,19 +570,12 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                     env_chip: !env && i.envs > 1,
                 });
                 if open {
-                    mk(
-                        &base,
-                        &|_| false,
-                        Chip::None,
-                        20.,
-                        project_roots(p),
-                        &mut out,
-                    );
+                    with_unsent(Some(p), Chip::None, 20., project_roots(p), &mut out);
                 }
             }
         }
         Group::None => {
-            mk(&base, &|_| false, Chip::Env, 8., forest.roots(), &mut out);
+            with_unsent(None, Chip::Env, 8., forest.roots(), &mut out);
         }
     }
     out
@@ -568,6 +606,7 @@ impl BunshnApp {
                     env_chip,
                 } => self.project_row(&pal, pix, project, open, count, env_chip, cx),
                 Row::Thread(t) => self.thread_row(&pal, ix, &t, cx),
+                Row::Unsent(u, lp) => self.unsent_row(&pal, ix, u, lp, cx),
                 Row::Gap => div().h(px(6.)).into_any_element(),
             });
         }
@@ -682,6 +721,7 @@ impl BunshnApp {
                     "New thread",
                     Some(Cmd::NewThread),
                 )
+                .when(self.dictating(), |d| d.cursor_not_allowed().opacity(0.4))
                 .on_click(cx.listener(|app, _, window, cx| app.new_draft_here(window, cx))),
             )
             .child(
@@ -878,6 +918,7 @@ impl BunshnApp {
                             .icon(icon("plus"))
                             .ghost()
                             .xsmall()
+                            .disabled(self.dictating())
                             .tooltip("New thread")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
@@ -908,6 +949,8 @@ impl BunshnApp {
             && (show_project_chip(t) || t.branch.is_some() || t.pr.is_some());
         let (row_h, pad) = if two_lines { (44., 5.) } else { (30., 6.) };
         let selected = self.selected.as_ref() == Some(&t.id) || t.holds_selected;
+        // The open thread cannot be changed while dictating.
+        let held = self.dictating() && !selected;
         let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
@@ -1004,6 +1047,7 @@ impl BunshnApp {
             .w_full()
             .h(px(row_h + 1.))
             .cursor_pointer()
+            .when(held, |d| d.cursor_not_allowed().opacity(0.4))
             .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)));
         // One straight rail per indent level, under the parent's leading glyph; consecutive
         // children join into a continuous line.
@@ -1229,6 +1273,61 @@ impl BunshnApp {
         .children(actions)
         .into_any_element()
     }
+
+    /// A new thread that is written but not sent: its first line, and a pencil for its status.
+    fn unsent_row(
+        &self,
+        pal: &Palette,
+        ix: usize,
+        u: Unsent,
+        lp: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.unsent.to.as_ref() == Some(&u.to);
+        let hover = pal.accent.opacity(0.5);
+        let line = u.text.lines().map(str::trim).find(|l| !l.is_empty());
+        let title: String = line.unwrap_or_default().chars().take(200).collect();
+        let what = match &u.to {
+            MessageTo::Child(ChildOf::Spawn(_)) => "sub-thread",
+            MessageTo::Child(ChildOf::Fork(..)) => "fork",
+            _ => "thread",
+        };
+        div()
+            .id(("unsent", ix))
+            .w_full()
+            .h(px(31.))
+            .cursor_pointer()
+            .when(self.dictating() && !selected, |d| {
+                d.cursor_not_allowed().opacity(0.4)
+            })
+            .tooltip(crate::panel::tip(format!("New {what}, not sent yet")))
+            .on_click(cx.listener(move |app, _, window, cx| match u.to.clone() {
+                MessageTo::New(project) => app.start_draft(project, window, cx),
+                MessageTo::Child(child) => app.child_draft(child, None, window, cx),
+                MessageTo::Thread(id) => app.open_thread(id, window, cx),
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .pr_2()
+                    .pl(px(lp))
+                    .rounded(px(6.))
+                    .when(selected, |d| {
+                        d.bg(pal.accent).font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(
+                        icon("pencil")
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                            .text_color(pal.muted_fg),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 /// The "working" spinner, or a still glyph with reduced motion.
@@ -1428,6 +1527,7 @@ mod tests {
     struct Case {
         threads: Vec<Thread>,
         projects: Vec<Project>,
+        unsent: Vec<(ProjectId, Unsent)>,
         orchestrator: Option<ThreadId>,
         show_archived: bool,
         collapsed: HashSet<ThreadId>,
@@ -1446,6 +1546,7 @@ mod tests {
             Case {
                 threads,
                 projects,
+                unsent: Vec::new(),
                 orchestrator: None,
                 show_archived: false,
                 collapsed: HashSet::new(),
@@ -1466,6 +1567,7 @@ mod tests {
             rows(&RowsIn {
                 threads: &self.threads,
                 projects: &self.projects,
+                unsent: self.unsent.clone(),
                 orchestrator: self.orchestrator.clone(),
                 show_archived: self.show_archived,
                 collapsed: &self.collapsed,
@@ -1482,8 +1584,8 @@ mod tests {
             })
         }
 
-        /// Rows as short strings: `# label n`, `@env n`, `[project n]`, `-`, and threads as
-        /// two spaces per depth plus the id, with flags.
+        /// Rows as short strings: `# label n`, `@env n`, `[project n]`, `-`, `~unsent text`, and
+        /// threads as two spaces per depth plus the id, with flags.
         fn lines(&self) -> Vec<String> {
             self.rows().iter().map(line).collect()
         }
@@ -1506,6 +1608,7 @@ mod tests {
                 if *env_chip { " env" } else { "" }
             ),
             Row::Gap => "-".into(),
+            Row::Unsent(u, _) => format!("~{}", u.text),
             Row::Thread(t) => {
                 let mut s = format!("{}{}", "  ".repeat(t.depth), t.id.0);
                 if t.collapsed {
@@ -1669,6 +1772,40 @@ mod tests {
         c.threads[3].pinned_at = Some(1);
         c.threads[4].pinned_at = Some(2);
         assert_eq!(c.lines(), ["d2", "y", "x", "  x1", "d1"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn unsent_threads_come_after_the_ones_that_keep_their_place() {
+        let mut c = projects_case(Group::None);
+        c.threads[3].pinned_at = Some(1);
+        for (p, text) in [("p1", "Fix it"), ("p2", "Test it")] {
+            let p = ProjectId(p.into());
+            let u = Unsent {
+                text: text.into(),
+                ..Unsent::nothing(MessageTo::New(p.clone()))
+            };
+            c.unsent.push((p, u));
+        }
+        assert_eq!(
+            c.lines(),
+            ["d2", "~Fix it", "~Test it", "x", "  x1", "y", "d1"]
+        );
+        c.group = Group::Projects;
+        assert_eq!(
+            c.lines(),
+            [
+                "[p1 4]", "d1", "~Fix it", "x", "  x1", "[p2 3]", "d2", "~Test it", "y"
+            ]
+        );
+        // Alone, one still has its section.
+        c.group = Group::Inbox;
+        c.threads.clear();
+        assert_eq!(c.lines(), ["# Recent 2", "~Fix it", "~Test it"]);
+        // Searching finds them; a filter is about what threads do.
+        c.query = "test".into();
+        assert_eq!(c.lines(), ["# Recent 1", "~Test it"]);
+        c.filter = Filter::Idle;
+        assert!(c.lines().is_empty());
     }
 
     /// One thread per filter case under group None.
