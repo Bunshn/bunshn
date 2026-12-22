@@ -1213,7 +1213,7 @@ impl BunshnApp {
                 })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    cx.open_url(&url);
+                    crate::linked_image::open_web(&url, cx);
                 })
         });
         let line2 = div()

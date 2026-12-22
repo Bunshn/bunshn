@@ -179,7 +179,7 @@ impl SignInView {
 
     fn open_code_page(code: &DeviceCode, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(code.user_code.clone()));
-        cx.open_url(&code.verification_uri);
+        crate::linked_image::open_web(&code.verification_uri, cx);
     }
 
     /// Get a code, open the host's page with the code on the clipboard, and wait.
@@ -392,7 +392,9 @@ impl Render for SignInView {
                         Button::new("forge-token-page")
                             .small()
                             .label(format!("Open {host_name}'s token page"))
-                            .on_click(move |_, _, cx| cx.open_url(&page))
+                            .on_click(move |_, _, cx| {
+                                crate::linked_image::open_web(&page, cx);
+                            })
                             .into_any_element(),
                     ))
                     .child(step(

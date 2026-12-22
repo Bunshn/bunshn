@@ -780,6 +780,14 @@ impl Platform for WindowsPlatform {
         if url.is_empty() {
             return;
         }
+        // Bunshn patch: only web pages. `ShellExecuteW` runs any program or script it is given,
+        // and links come from agents' replies and from documentation.
+        if !url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
+            log::warn!("not opened, not a web page: {url}");
+            return;
+        }
         let url_string = url.to_string();
         self.background_executor()
             .spawn(async move {

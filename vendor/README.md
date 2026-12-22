@@ -2,7 +2,7 @@
 
 ## gpui-pre-windows 0.3.15
 
-GPUI's Windows backend, patched for window zoom (Ctrl/Cmd +, -, 0 in `bunshn-desktop`). GPUI has
+GPUI's Windows backend, patched for window zoom (Ctrl/Cmd +, -, 0 in `bunshn-desktop`) and for links. GPUI has
 no public zoom, and most of Bunshn's layout is in px, so zoom scales the window's DPI factor:
 layout, text rasterisation and mouse hit-testing then all agree.
 
@@ -13,6 +13,8 @@ Changes (search for "Bunshn patch"):
 - `src/window.rs`: the initial scale factor is multiplied by `zoom()`.
 - `src/events.rs`: `WM_DPICHANGED` multiplies by `zoom()`; `WM_BUNSHN_ZOOM_CHANGED` re-scales the
   window at its current size.
+- `src/platform.rs`: `open_url` opens only http and https. GPUI hands any link to Windows, which
+  would run a script a link names; gpui-kit's own popups (editor hover) go through it too.
 
 Upgrading GPUI: copy the new version from `~/.cargo/registry/src/*/gpui-pre-windows-<ver>`
-(drop `Cargo.lock`, `.cargo_vcs_info.json`, `Cargo.toml.orig`) and re-apply these three changes.
+(drop `Cargo.lock`, `.cargo_vcs_info.json`, `Cargo.toml.orig`) and re-apply these changes.

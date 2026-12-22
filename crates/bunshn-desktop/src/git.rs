@@ -803,10 +803,12 @@ impl PrView {
                     };
                     let u = url.clone();
                     window.push_notification(
-                        Notification::success(text).on_click(move |_, _, cx| cx.open_url(&u)),
+                        Notification::success(text).on_click(move |_, _, cx| {
+                            crate::linked_image::open_web(&u, cx);
+                        }),
                         cx,
                     );
-                    cx.open_url(&url);
+                    crate::linked_image::open_web(&url, cx);
                     window.close_dialog(cx);
                 }
                 Some(Ok(_)) => window.close_dialog(cx),

@@ -16,6 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     notification::Notification,
     text::{TextView, TextViewState},
+    tooltip::Tooltip,
 };
 use gpui_kit::*;
 use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReader, Limits};
@@ -57,6 +58,59 @@ fn image_path(path: &Path) -> bool {
         .is_some_and(supported)
 }
 
+/// The path a link names, if it is not a web page.
+fn local_path(link: &str) -> Option<PathBuf> {
+    let uri = Url::parse(link).ok();
+    if let Some(url) = uri.as_ref().filter(|url| url.scheme() == "file") {
+        return url.to_file_path().ok();
+    }
+    let path = link.split(['#', '?']).next()?;
+    let decoded = percent_decode_str(path).decode_utf8().ok()?;
+    let path = decoded.as_ref();
+    // Some harnesses put a leading slash on Markdown links to Windows drives.
+    #[cfg(windows)]
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[1..],
+        _ => path,
+    };
+    let path = PathBuf::from(path);
+    (uri.is_none() || path.is_absolute()).then_some(path)
+}
+
+/// The workspace file a link names (`src/a.rs:12`, `C:/project/src/a.rs#L12`): its path inside
+/// `root` and its line, from 0.
+fn workspace_file(link: &str, root: Option<&Path>) -> Option<(String, u32)> {
+    let mut path = link;
+    let mut line = None;
+    if let Some((file, at)) = link.split_once("#L") {
+        path = file;
+        line = at.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+    }
+    // `:line` or `:line:column`.
+    while let Some((file, at)) = path.rsplit_once(':')
+        && let Ok(n) = at.parse::<u32>()
+    {
+        (path, line) = (file, Some(n));
+    }
+    let path = local_path(path)?;
+    let path = workspace_relative(root?, &path)?.to_str()?;
+    (!path.is_empty()).then(|| {
+        let line = line.unwrap_or(1).saturating_sub(1);
+        (path.replace('\\', "/"), line)
+    })
+}
+
+/// Opens `link` in the browser if it is a web page, else says false. The system would run a
+/// program or script it is handed, and links come from agents' replies and from servers.
+pub(crate) fn open_web(link: &str, cx: &App) -> bool {
+    let url = Url::parse(link).ok();
+    let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
+    if let Some(url) = &url {
+        cx.open_url(url.as_str());
+    }
+    url.is_some()
+}
+
 impl Source {
     pub(crate) fn from_link(link: &str, root: Option<&Path>) -> Option<Self> {
         let uri = Url::parse(link).ok();
@@ -86,27 +140,7 @@ impl Source {
         }
 
         let root = root?.to_path_buf();
-        let path = match &uri {
-            Some(url) if url.scheme() == "file" => url.to_file_path().ok()?,
-            _ => {
-                let path = link.split(['#', '?']).next()?;
-                let decoded = percent_decode_str(path).decode_utf8().ok()?;
-                let path = decoded.as_ref();
-                // Some harnesses put a leading slash on Markdown links to Windows drives.
-                #[cfg(windows)]
-                let path = match path.as_bytes() {
-                    [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
-                        &path[1..]
-                    }
-                    _ => path,
-                };
-                let path = PathBuf::from(path);
-                if uri.is_some() && !path.is_absolute() {
-                    return None;
-                }
-                path
-            }
-        };
+        let path = local_path(link)?;
         image_path(&path).then_some(Self::File { root, path })
     }
 
@@ -655,14 +689,6 @@ impl Render for ImageTooltip {
     }
 }
 
-struct EmptyTooltip;
-
-impl Render for EmptyTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
 impl BunshnApp {
     pub(crate) fn image_workspace(&self) -> Option<PathBuf> {
         let thread = self.selected_thread()?;
@@ -743,13 +769,20 @@ impl BunshnApp {
                 }
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
-                } else {
-                    cx.open_url(url);
+                } else if let Some((path, line)) = workspace_file(url, click_root.as_deref()) {
+                    let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
+                } else if !open_web(url, cx) {
+                    window.push_notification(
+                        Notification::warning("Only web pages and this project's files open here"),
+                        cx,
+                    );
                 }
             })
-            .link_tooltip(move |url, _, cx| {
+            .link_tooltip(move |url, window, cx| {
                 let Some(source) = Source::from_link(url, root.as_deref()) else {
-                    return cx.new(|_| EmptyTooltip).into();
+                    // The words of a link can say anything, so show where it leads.
+                    let url: String = url.chars().take(120).collect();
+                    return Tooltip::new(url).build(window, cx);
                 };
                 let cache = cache.clone();
                 cx.new(|cx: &mut Context<ImageTooltip>| {
@@ -936,6 +969,33 @@ mod tests {
         ] {
             assert!(Source::from_link(url, None).is_none());
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn links_name_files_of_the_workspace_only() {
+        let root = std::env::temp_dir().join("bunshn-links");
+        let abs = root.join("src/a b.rs").display().to_string();
+        let file = |link: &str| workspace_file(link, Some(&root));
+        let at = |line| Some(("src/a b.rs".to_owned(), line));
+        assert_eq!(file("src/a%20b.rs"), at(0));
+        assert_eq!(file("src/a%20b.rs:12"), at(11));
+        assert_eq!(file("src/a%20b.rs:12:5"), at(11));
+        assert_eq!(file("src/a%20b.rs#L12-L20"), at(11));
+        assert_eq!(file(&format!("{abs}:3")), at(2));
+        for outside in [
+            "../a.rs",
+            ".git/config",
+            "C:/x/setup.cmd",
+            r"\\host\share\a.cmd",
+            "file://host/share/a.cmd",
+            "mailto:a@example.com",
+            "ms-settings:about",
+            "#heading",
+            "",
+        ] {
+            assert_eq!(file(outside), None, "{outside}");
+        }
+        assert_eq!(workspace_file("src/a.rs", None), None);
     }
 
     #[core::prelude::v1::test]
