@@ -118,7 +118,7 @@ fun AgentButton(app: App, runs: Runs, online: Boolean) {
     }
     if (open) {
         LaunchedEffect(Unit) { app.core.askPicks(Part.HARNESS) }
-        Sheet({ open = false }) { Agent(app) }
+        Sheet({ open = false }) { Agent(app, runs.begun) }
     }
 }
 
@@ -170,7 +170,7 @@ private fun ColumnScope.Picks(
 
 /** The harness, its model and how hard it thinks: all three can be changed before it is closed. */
 @Composable
-private fun ColumnScope.Agent(app: App) {
+private fun ColumnScope.Agent(app: App, begun: Boolean = false) {
     val colours = MaterialTheme.colorScheme
     val harnesses = picks(app, Part.HARNESS)
     Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
@@ -191,7 +191,8 @@ private fun ColumnScope.Agent(app: App) {
     }
     val listed = harnesses.find { it.listed }
     val note = when {
-        listed?.on == false -> "${listed.name} will not know what was said so far. Pick a model to switch."
+        listed?.on == false ->
+            (if (begun) "${listed.name} will not know what was said so far. " else "") + "Pick a model to switch."
         harnesses.any { !it.free && !it.missing } -> "Another agent can take over when this turn is done"
         else -> null
     }

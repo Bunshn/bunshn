@@ -13,6 +13,7 @@ use bunshn_protocol::{
 };
 use serde_json::{from_str, to_string};
 
+use crate::log::Row;
 use crate::model::State;
 use crate::{Inner, Link, Pending};
 
@@ -38,6 +39,8 @@ pub struct Runs {
     pub harness: String,
     /// "Opus 5.5 · High".
     pub model: String,
+    /// Something was said in it, which another harness would not know.
+    pub begun: bool,
 }
 
 /// A part of the setup that can be changed.
@@ -212,10 +215,16 @@ impl State {
 
     /// What the open thread runs on, if it is made.
     pub fn runs(&self) -> Option<Runs> {
-        let s = like(self.open_thread()?);
+        let t = self.open_thread()?;
+        let s = like(t);
+        let said = |r: &Row| !matches!(r, Row::Note(_));
         Some(Runs {
             harness: harness_key(s.provider).to_owned(),
             model: self.model(&s),
+            begun: self
+                .logs
+                .get(&t.id)
+                .is_some_and(|l| l.rows.iter().any(said)),
         })
     }
 
@@ -567,6 +576,13 @@ mod tests {
         let runs = s.runs().unwrap();
         assert_eq!((&*runs.harness, &*runs.model), ("codex", "gpt-6-luna"));
         let thread_id = tid("newest");
+        // A switch leaves a note, and that is nothing another one would miss.
+        let note = Row::Note("Switched to Codex".into());
+        for (row, begun) in [(note, false), (Row::User("Fix it".into()), true)] {
+            let log = s.logs.entry(thread_id.clone()).or_default();
+            log.rows.push(row);
+            assert_eq!(s.runs().unwrap().begun, begun);
+        }
         // The harnesses that are on, listed and free.
         let harnesses = |s: &State| {
             let all = s.picks(Part::Harness, "");
