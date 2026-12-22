@@ -1,4 +1,4 @@
-//! Child threads (PLAN §9): "New child thread" and "Fork" open a draft that becomes a child of
+//! Child threads (PLAN §9): "New sub-thread" and "Fork" open a draft that becomes a child of
 //! the selected thread on first send. A spawned child reports each finished turn back to its
 //! parent (the server adds a note there); a fork starts with the parent's conversation.
 
@@ -104,7 +104,7 @@ impl BunshnApp {
         };
         match &d.child {
             None => "New thread".to_owned(),
-            Some(ChildOf::Spawn(p)) => format!("New child of {}", name(p)),
+            Some(ChildOf::Spawn(p)) => format!("New sub-thread of {}", name(p)),
             Some(ChildOf::Fork(p, _)) => format!("Fork of {}", name(p)),
         }
     }

@@ -49,10 +49,10 @@ flowchart LR
 ┌───────────────┬──────────────────────────────────┬─────────────────────────┐
 │ Sidebar       │ Header: title · project · branch │ Tool panel tabs + ⤢ hide│
 │  search, +    ├──────────────────────────────────┼─────────────────────────┤
-│  filter chips │                                  │ Context | Activity |    │
+│  filter chips │                                  │ Session | Activity |    │
 │  projects     │  Chat timeline                   │ Diff | Files | Code |   │
 │   threads     │                                  │ Automations | Preview   │
-│    children   ├──────────────────────────────────┤                         │
+│    sub-threads├──────────────────────────────────┤                         │
 │               │  Composer                        │                         │
 │               ├──────────────────────────────────┤                         │
 │               │  Terminal drawer (Ctrl+J)        │                         │
@@ -102,35 +102,40 @@ in that project.
 - **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
   titled from the first line of its first prompt (up to 60 characters).
 
-### Child threads
+### Sub-threads
 
 ```mermaid
 flowchart TD
-  P[Parent thread] -->|New child thread| C1[Child]
+  P[Parent thread] -->|New sub-thread| C1[Sub-thread]
   P -->|Fork thread / Fork from here| F[Fork: starts with the parent's history]
-  P -->|agent calls spawn_thread| C2[Child started by an agent]
+  P -->|agent calls spawn_thread| C2[Sub-thread started by an agent]
   C1 -. report when its turn ends .-> P
 ```
 
-- **New child thread** (palette): a draft under the current thread. It can use a new worktree,
+- **New sub-thread** (palette): a draft under the current thread. It can use a new worktree,
   based on the parent's current commit.
 - **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
   with the conversation so far.
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
-  tools. What a thread's agent may reach is set in Context > Agent tools: Off, Its own children
-  (default), Threads in this project (default for default threads) or All threads.
-- Children report back to the parent when they finish a turn; the report shows as a card in
-  the parent.
+  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its own
+  sub-threads (default), Threads in this project (default for default threads) or All threads.
+- **Cards:** each sub-thread has a card in the parent's chat, where it was started. It says what
+  the sub-thread is doing, then its last reply. When the sub-thread needs you, its card asks, and
+  you answer there. A red cross means its last turn did not finish.
+- **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
+  message box. The arrows on the card open the sub-thread in full.
+- Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
+  tabs above the chat, or nowhere (Chat only).
 
 ### Archive, settle, delete
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its children as done. A new turn reopens it. | default threads, the orchestrator |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
-| Archive / Restore | hover button on a row, palette | Hides the thread and its children from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
+| Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
-| Delete thread… | hover trash, palette | Deletes the thread and its children, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
 | Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches.
@@ -139,7 +144,7 @@ Delete never touches your project folder or your own branches.
 
 Settings > Appearance > Sidebar > "Global orchestrator thread". This adds a thread with no
 project, pinned above everything, whose agent can see all threads and projects. It can start
-children in any project. It cannot be archived or deleted.
+sub-threads in any project. It cannot be archived or deleted.
 
 ## The composer
 
@@ -190,8 +195,9 @@ denies.
 
 ## The chat
 
-- Replies stream in. Tool calls are grouped into a work log; click a row to see input and
-  output.
+- Replies stream in. Tool calls are grouped into a work log ("3 steps 12s"); click a row to see
+  input and output. What a card beside them shows, such as the plan or a sub-thread, is not
+  listed again; the Activity tab lists every step.
 - **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
@@ -212,12 +218,13 @@ any tab. The maximise button lets the panel take the chat's place.
 
 | Tab | Shows |
 |---|---|
-| Context | harness, model, workspace, branch, status, changes this turn, cost, context usage, Agent tools access |
+| Session | tasks, sub-threads, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
+| Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline |
 | Code | the most important files and their definitions, plus symbol search |
-| Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a child finishes a turn, When a child needs approval) |
+| Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
@@ -300,13 +307,12 @@ Ctrl+, opens settings. Esc closes them.
 
 | Page | Contains |
 |---|---|
-| General | sidebar, details panel, close button and notifications (Windows), archive settled threads, connection, data folder, shortcuts |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat), Inbox mode, global orchestrator, "New thread opens" per project |
+| General | sidebar, details panel, close button and notifications (Windows), archive settled threads |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator, "New thread opens" per project |
 | Providers | each harness per environment: installed version or "not found", on or off |
-| Models | default model per harness |
-| Dictation | speech model, rewrite mode and custom instruction |
+| Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Keybindings | the shortcuts below (read-only) |
-| Environments | add, test and remove environments; this computer's address, certificate and data folder |
+| Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
 | Git & worktrees | the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
 | Advanced | versions, data folder, reset desktop settings |
 

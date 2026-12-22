@@ -1,6 +1,6 @@
 //! Timeline model (messages, tool calls, approvals, streaming text) and its rendering.
 
-use std::{path::Path, rc::Rc};
+use std::{ops::Range, path::Path, rc::Rc};
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, Event, PlanEntry, Question, Role, Timeline, TurnInfo,
@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::cards::own_tool;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -176,6 +177,8 @@ pub enum Row {
     Live,
     Working,
     Error,
+    /// A sub-thread's card, by the hash of its thread id.
+    Kid(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +202,74 @@ pub fn splice<T: PartialEq>(old: &[T], new: &[T]) -> Option<(std::ops::Range<usi
         .take_while(|(a, b)| a == b)
         .count();
     Some((p..old.len() - s, new.len() - p - s))
+}
+
+/// A sub-thread with a card in the chat.
+pub struct Kid<'a> {
+    pub id: &'a str,
+    pub created_at: i64,
+    pub title: &'a str,
+}
+
+/// `rows` with one card per sub-thread (oldest first), each put where the sub-thread was started:
+/// before the first message that came after it. What a card shows goes from the list: the steps
+/// [`TimelineState::steps`] leaves out, the "Allowed" notes of those steps, and the server's notes
+/// that a sub-thread ended (`Store::report_to_parent`).
+pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlRow> {
+    let msg = |r: &Row| match r {
+        Row::User(a, _) | Row::Item(a) => match tl.items.get(a.ix) {
+            Some(Item::Msg { role, text, at, .. }) => Some((*role, text.as_str(), *at)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_report = |text: &str| {
+        kids.iter().any(|k| {
+            text.strip_prefix('\u{201c}')
+                .and_then(|t| t.strip_prefix(k.title))
+                .and_then(|t| t.strip_prefix('\u{201d}'))
+                .is_some_and(|t| t.starts_with(" finished") || t == " stopped without finishing.")
+        })
+    };
+    let card = |k: &Kid| TlRow {
+        row: Row::Kid(hash(k.id)),
+        muted: false,
+    };
+    let mut out = Vec::with_capacity(rows.len() + kids.len());
+    let mut next = 0;
+    let mut turn = 0;
+    for r in rows {
+        let m = msg(&r.row);
+        if let Row::User(a, _) = r.row {
+            turn = a.ix;
+        }
+        let on_card = match r.row {
+            Row::Work(a, b) => tl.steps(a.ix..b.ix + 1, turn, kids).next().is_none(),
+            Row::Item(a) if tl.allowed(a.ix) => {
+                tl.steps(a.ix - 1..a.ix, turn, kids).next().is_none()
+            }
+            _ => m.is_some_and(|(role, text, _)| role == Role::System && is_report(text)),
+        };
+        if on_card {
+            continue;
+        }
+        // A streaming reply is newer than every card, as it will be once it is a message.
+        let tail = matches!(r.row, Row::Live | Row::Working | Row::Error);
+        while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].created_at)) {
+            out.push(card(&kids[next]));
+            next += 1;
+        }
+        // The steps on both sides of what went are one run.
+        if let (Some(Row::Work(_, end)), Row::Work(_, last)) =
+            (out.last_mut().map(|r| &mut r.row), r.row)
+        {
+            *end = last;
+            continue;
+        }
+        out.push(r);
+    }
+    out.extend(kids[next..].iter().map(card));
+    out
 }
 
 /// A streaming assistant message that its final `MessageAppended` will replace.
@@ -621,6 +692,82 @@ impl TimelineState {
             .collect()
     }
 
+    /// Where the turn holding item `ix` starts: at its user message.
+    pub(crate) fn turn_start(&self, ix: usize) -> usize {
+        let user = |i: &Item| {
+            matches!(
+                i,
+                Item::Msg {
+                    role: Role::User,
+                    ..
+                }
+            )
+        };
+        self.items[..ix].iter().rposition(user).unwrap_or(0)
+    }
+
+    /// The step at `ix` is on the card right below it: it waits for approval, or is a question.
+    pub(crate) fn asked(&self, ix: usize) -> bool {
+        matches!(
+            (self.items.get(ix), self.items.get(ix + 1)),
+            (Some(Item::Tool(t)), Some(Item::Approval(a)))
+                if a.call_id.as_ref() == Some(&t.call_id)
+                    && (a.resolved.is_none() || !a.questions.is_empty())
+        )
+    }
+
+    /// The approval at `ix` only says that the step right above it was allowed.
+    pub(crate) fn allowed(&self, ix: usize) -> bool {
+        let step = ix.checked_sub(1).and_then(|i| self.items.get(i));
+        matches!(
+            (step, self.items.get(ix)),
+            (Some(Item::Tool(t)), Some(Item::Approval(a)))
+                if a.call_id.as_ref().is_none_or(|id| *id == t.call_id)
+                    && a.questions.is_empty()
+                    && a.resolved.is_some_and(|d| d != ApprovalDecision::Deny)
+        )
+    }
+
+    /// The steps the chat lists among these items of the turn starting at `turn`. Left out is what
+    /// a card in the same turn shows: what [`Self::asked`] covers, the plan's updates, a
+    /// sub-thread's start and the waits on it (unless they failed).
+    pub(crate) fn steps<'a>(
+        &'a self,
+        range: Range<usize>,
+        turn: usize,
+        kids: &'a [Kid],
+    ) -> impl Iterator<Item = (usize, &'a ToolItem)> {
+        let since = match self.items.get(turn) {
+            Some(Item::Msg { at, .. }) => *at,
+            _ => 0,
+        };
+        let plan = self.plan_at.is_some_and(|at| at >= turn)
+            && self.plan.as_ref().is_some_and(|p| !p.is_empty());
+        let on_card = move |t: &ToolItem| {
+            if t.name.eq_ignore_ascii_case("todowrite") {
+                return plan;
+            }
+            // A start returns the sub-thread's id; a wait is given it. A start that has not
+            // returned is about to be a card.
+            let text = match own_tool(&t.name) {
+                Some("spawn_thread") => match &t.output {
+                    Some(out) => out,
+                    None => return true,
+                },
+                Some("wait_thread") => &t.input_json,
+                _ => return false,
+            };
+            kids.iter()
+                .any(|k| k.created_at >= since && text.contains(k.id))
+        };
+        range.filter_map(move |ix| match &self.items[ix] {
+            Item::Tool(t) if !self.asked(ix) && (t.ok == Some(false) || !on_card(t)) => {
+                Some((ix, t))
+            }
+            _ => None,
+        })
+    }
+
     /// When the current turn began: the last user message.
     pub fn working_since(&self) -> Option<i64> {
         self.items.iter().rev().find_map(|i| match i {
@@ -634,7 +781,19 @@ impl TimelineState {
     }
 }
 
-fn hash(s: &str) -> u64 {
+/// The error of a turn known only to have ended badly: the server does not keep the reason.
+pub(crate) const UNFINISHED: &str = "unfinished";
+
+/// Why a turn did not end well, from its error.
+pub(crate) fn error_text(err: &str) -> String {
+    match err {
+        "interrupted" => "Interrupted".to_owned(),
+        UNFINISHED => "Did not finish".to_owned(),
+        _ => format!("Turn failed: {err}"),
+    }
+}
+
+pub(crate) fn hash(s: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
@@ -729,7 +888,11 @@ impl BunshnApp {
     /// Bring the list in line with the timeline's rows in one splice, so measured heights and
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
-        let rows = self.tl.rows(&self.turns, working);
+        let rows = with_cards(
+            self.tl.rows(&self.turns, working),
+            &self.tl,
+            &self.kid_cards(),
+        );
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             self.tl_list.splice(range, count);
         }
@@ -813,7 +976,7 @@ impl BunshnApp {
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
-                Some(Item::Approval(ap)) => self.render_approval(ap, cx),
+                Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
                 // A child thread's report: a heading line, then its reply.
                 Some(Item::Msg {
                     role: Role::System,
@@ -904,10 +1067,19 @@ impl BunshnApp {
                     .into_any_element()
             }
             Row::Error => self.render_turn_error(cx),
+            Row::Kid(key) => self.render_kid(key, cx),
         };
+        self.chat_row()
+            .when(ix > 0, |d| d.pt(px(14.)))
+            .when(muted, |d| d.opacity(0.5))
+            .child(el)
+            .into_any_element()
+    }
+
+    /// An empty chat row, in the font picked for chats.
+    pub(crate) fn chat_row(&self) -> Div {
         div()
             .px_4()
-            .when(ix > 0, |d| d.pt(px(14.)))
             .font_family(if self.settings.chat_font.is_empty() {
                 theme::sans()
             } else {
@@ -915,20 +1087,12 @@ impl BunshnApp {
             })
             .text_size(px(self.settings.chat_font_size))
             .line_height(relative(self.settings.chat_line_height.factor()))
-            .when(muted, |d| d.opacity(0.5))
-            .child(el)
-            .into_any_element()
     }
 
     fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let Some(err) = &self.tl.turn_error else {
             return div().into_any_element();
-        };
-        let text = if err == "interrupted" {
-            "Interrupted".to_owned()
-        } else {
-            format!("Turn failed: {err}")
         };
         // Resend the turn's prompt as it was, or put it in the composer to change first.
         let actions = self
@@ -967,7 +1131,7 @@ impl BunshnApp {
             .text_size(px(crate::theme::text::MD))
             .text_color(pal.error_fg)
             .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
-            .child(text)
+            .child(error_text(err))
             .children(actions.into_iter().flatten())
             .into_any_element()
     }
@@ -1106,6 +1270,14 @@ mod tests {
             text: format!("m{id}"),
             created_at: 0,
             message_id: None,
+        }
+    }
+
+    fn kid<'a>(id: &'a str, created_at: i64, title: &'a str) -> Kid<'a> {
+        Kid {
+            id,
+            created_at,
+            title,
         }
     }
 
@@ -1271,6 +1443,10 @@ mod tests {
                     Row::Live => "live".to_owned(),
                     Row::Working => "working".to_owned(),
                     Row::Error => "error".to_owned(),
+                    Row::Kid(k) => {
+                        let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
+                        format!("kid-{}", id.unwrap_or("?"))
+                    }
                 };
                 if r.muted { format!("~{s}") } else { s }
             })
@@ -1324,6 +1500,135 @@ mod tests {
                 "error"
             ]
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn sub_thread_cards_sit_where_the_sub_thread_started() {
+        let at = |id: i64, role: Role, text: &str| Message {
+            role,
+            text: text.into(),
+            created_at: id * 10,
+            ..msg(id)
+        };
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                at(1, Role::User, "go"),
+                at(2, Role::Assistant, "started two"),
+                at(3, Role::System, "\u{201c}A\u{201d} finished:\n\nIts reply"),
+                at(
+                    4,
+                    Role::System,
+                    "\u{201c}B\u{201d} stopped without finishing.",
+                ),
+                // A deleted sub-thread has no card, so its report stays; so do other notes.
+                at(
+                    5,
+                    Role::System,
+                    "\u{201c}Gone\u{201d} finished:\n\nIts reply",
+                ),
+                at(6, Role::System, "Note\n\nwith two parts"),
+                at(7, Role::User, "more"),
+            ],
+            // Waiting on A, then on B: their reports fell between the calls.
+            tool_calls: vec![call("a", 2), call("b", 3), call("c", 4)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        });
+        st.live = Some(Live {
+            message_id: "8".into(),
+            text: "Both".into(),
+        });
+        // One started between the first prompt and the reply, one after every message.
+        let kids = [kid("a", 15, "A"), kid("b", 99, "B")];
+        let rows = with_cards(st.rows(&[], true), &st, &kids);
+        // The three calls are one run. The last card stays above the reply being streamed, where
+        // it will be once that is a message.
+        assert_eq!(
+            shape(&rows),
+            [
+                "user0#0", "kid-a", "item1", "work2-6", "item7", "item8", "user9#1", "kid-b",
+                "live", "working"
+            ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn steps_that_a_card_shows_are_not_listed() {
+        let at = |id: i64, role: Role| Message {
+            role,
+            created_at: id * 10,
+            ..msg(id)
+        };
+        let step = |id: &str, after: i64, name: &str| ToolCall {
+            name: name.into(),
+            input_json: r#"{"thread_id":"a"}"#.into(),
+            output_excerpt: Some(r#"{"thread_id":"a"}"#.into()),
+            ..call(id, after)
+        };
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![at(1, Role::User), at(2, Role::Assistant), at(3, Role::User)],
+            tool_calls: vec![
+                step("plan", 1, "TodoWrite"),
+                step("read", 1, "Read"),
+                step("start", 1, "mcp__bunshn__spawn_thread"),
+                step("wait", 2, "bunshn.wait_thread"),
+                step("again", 3, "mcp__bunshn__wait_thread"),
+                step("plan2", 3, "TodoWrite"),
+            ],
+            approvals: Vec::new(),
+            plan: Some(vec![PlanEntry {
+                content: "p".into(),
+                status: bunshn_protocol::PlanStatus::Pending,
+            }]),
+            plan_after_message_id: Some(1),
+        });
+        let kids = [kid("a", 15, "A")];
+        // The first turn has both cards. In the next one they are far up, so its steps stay.
+        let steps = |st: &TimelineState, range, turn| -> Vec<String> {
+            let listed = st.steps(range, turn, &kids);
+            listed.map(|(_, t)| t.call_id.clone()).collect()
+        };
+        assert_eq!(steps(&st, 1..4, st.turn_start(1)), ["read"]);
+        assert_eq!(steps(&st, 7..9, st.turn_start(7)), ["again", "plan2"]);
+        let rows = |st: &TimelineState| shape(&with_cards(st.rows(&[], false), st, &kids));
+        assert_eq!(
+            rows(&st),
+            [
+                "user0#0", "plan", "work1-3", "kid-a", "item4", "user6#1", "work7-8"
+            ]
+        );
+        // A start that has not returned is not listed either; a wait that failed is.
+        for (ix, ok, output) in [(3, None, None), (5, Some(false), Some("gone".to_owned()))] {
+            if let Item::Tool(t) = &mut st.items[ix] {
+                (t.ok, t.output) = (ok, output);
+            }
+        }
+        assert_eq!(steps(&st, 1..4, 0), ["read"]);
+        assert_eq!(rows(&st)[5], "work5-5");
+        // What waits for approval is on its card, and a step again once allowed.
+        for call in ["read", "start"] {
+            st.add_approval(ApprovalItem::new(
+                ApprovalId(call.into()),
+                Some(call.into()),
+                String::new(),
+                String::new(),
+                String::new(),
+            ));
+        }
+        let mut decide = |ix: usize, d| {
+            if let Item::Approval(a) = &mut st.items[ix] {
+                a.resolved = Some(d);
+            }
+            (steps(&st, 1..5, 0), rows(&st)[2..].to_vec())
+        };
+        let (listed, after) = decide(5, ApprovalDecision::AllowOnce);
+        assert!(listed.is_empty());
+        // The start that was allowed is gone with its note: the card says it.
+        assert_eq!(after[..2], ["item3", "kid-a"]);
+        let (listed, after) = decide(3, ApprovalDecision::AllowOnce);
+        assert_eq!(listed, ["read"]);
+        assert_eq!(after[..3], ["work1-2", "item3", "kid-a"]);
     }
 
     #[core::prelude::v1::test]

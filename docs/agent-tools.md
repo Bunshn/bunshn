@@ -89,5 +89,5 @@ Further limits:
 
 - Read-only Bunshn tools never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
-- The desktop shows Bunshn calls in words (`cards.rs` `bunshn_call`): "Start a child thread?" with the prompt, "Waiting on “title”" in the work log.
+- The desktop shows Bunshn calls in words (`cards.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

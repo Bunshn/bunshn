@@ -94,16 +94,24 @@ pub enum SubThreads {
     Folded,
     /// Never in the sidebar: tabs above the parent's chat.
     Tabs,
+    /// Never in the sidebar: only the cards in the parent's chat.
+    Chat,
 }
 
 impl SubThreads {
-    pub const ALL: [SubThreads; 3] = [SubThreads::Folded, SubThreads::Nested, SubThreads::Tabs];
+    pub const ALL: [SubThreads; 4] = [
+        SubThreads::Folded,
+        SubThreads::Nested,
+        SubThreads::Tabs,
+        SubThreads::Chat,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             SubThreads::Nested => "Always nested",
             SubThreads::Folded => "Folded",
             SubThreads::Tabs => "Tabs in the chat",
+            SubThreads::Chat => "Chat only",
         }
     }
 }
@@ -143,6 +151,8 @@ pub enum PanelTab {
     Automations,
     Preview,
     Code,
+    /// A sub-thread's chat beside its parent; shown only while one is picked.
+    Thread,
 }
 
 /// How the sidebar groups threads.
@@ -497,9 +507,10 @@ impl Settings {
         }
         s.version = SETTINGS_VERSION;
         // Preview needs a page from this session; the selected tab is always in the strip.
-        s.panel_tabs.retain(|&t| t != PanelTab::Preview);
+        s.panel_tabs
+            .retain(|&t| t != PanelTab::Preview && t != PanelTab::Thread);
         s.panel_tabs.dedup();
-        if s.panel_tab == PanelTab::Preview {
+        if matches!(s.panel_tab, PanelTab::Preview | PanelTab::Thread) {
             s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
         }
         if !s.panel_tabs.contains(&s.panel_tab) {

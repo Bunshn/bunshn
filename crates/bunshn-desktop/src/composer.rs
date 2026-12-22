@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use bunshn_protocol::{
-    AgentInfo, ModelInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadStatus,
+    AgentInfo, ModelInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadId,
+    ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -632,16 +633,20 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .children(self.render_queued(view, cx))
+            .children(
+                self.selected
+                    .as_ref()
+                    .filter(|_| !view.draft)
+                    .and_then(|id| self.render_queued(id, cx)),
+            )
             .child(self.complete_keys(card, cx))
             .child(ws_row)
             .into_any_element()
     }
 
-    /// The shown thread's queued prompts as chips: click to edit (take it back into the
-    /// composer), x to cancel.
-    fn render_queued(&self, view: &CView, cx: &mut Context<Self>) -> Option<Div> {
-        let id = self.selected.as_ref().filter(|_| !view.draft)?;
+    /// A thread's queued prompts as chips: click to edit (take it back into its message box), x
+    /// to cancel.
+    pub(crate) fn render_queued(&self, id: &ThreadId, cx: &mut Context<Self>) -> Option<Div> {
         let list = self.queued.get(id).filter(|l| !l.is_empty())?;
         let pal = crate::theme::palette(cx);
         Some(

@@ -1046,6 +1046,17 @@ impl BunshnApp {
             .filter(|l| Some(&l.thread_id) == self.selected.as_ref())?;
         let turn_id = latest.turn.turn_id.clone();
         let rows = latest.files.iter().take(5).map(|f| {
+            let mut name = basename(&f.path);
+            // Files of one name are told apart by their folder.
+            if latest
+                .files
+                .iter()
+                .filter(|o| basename(&o.path) == name)
+                .count()
+                > 1
+            {
+                name = &f.path;
+            }
             div()
                 .flex()
                 .items_center()
@@ -1063,7 +1074,7 @@ impl BunshnApp {
                         .min_w_0()
                         .truncate()
                         .font_family(theme::mono())
-                        .child(basename(&f.path).to_owned()),
+                        .child(name.to_owned()),
                 )
                 .child(counts(&pal, f.additions, f.deletions, 12.))
         });

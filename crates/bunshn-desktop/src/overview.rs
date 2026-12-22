@@ -1824,7 +1824,7 @@ impl BunshnApp {
             .when(wall >= 1000, |d| {
                 d.child(stat(span_text(wall), "wall time", None))
             })
-            .when(s.wait > 0, |d| {
+            .when(s.wait >= 1000, |d| {
                 d.child(stat(
                     span_text(s.wait),
                     "waiting on you",

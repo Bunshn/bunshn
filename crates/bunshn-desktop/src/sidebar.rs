@@ -254,7 +254,7 @@ impl Emit<'_> {
             && match self.subs {
                 SubThreads::Nested => self.collapsed.contains(&t.id),
                 SubThreads::Folded => !in_path && !self.open_all,
-                SubThreads::Tabs => true,
+                SubThreads::Tabs | SubThreads::Chat => true,
             };
         let status = if collapsed {
             self.forest.tree_status(t)

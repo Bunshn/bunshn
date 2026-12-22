@@ -225,6 +225,11 @@ fn kind(name: &str) -> Kind {
     }
 }
 
+/// A tool's name as shown.
+fn label(name: &str) -> &str {
+    crate::cards::own_tool(name).unwrap_or(name)
+}
+
 fn tool_tone(pal: &Palette, name: &str) -> Hsla {
     match kind(name) {
         Kind::Shell => pal.warning_fg,
@@ -321,7 +326,7 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
             } else {
                 tool_tone(pal, c.name)
             };
-            let mut text = format!("{} · {}", c.name, dur(c.end - c.start));
+            let mut text = format!("{} · {}", label(c.name), dur(c.end - c.start));
             if !c.summary.is_empty() {
                 let cmd = crate::cards::shorten_cmd(c.summary, root);
                 text.push('\n');
@@ -463,9 +468,9 @@ impl BunshnApp {
 
     /// Scroll the chat to a step picked in the Activity tab.
     fn reveal(&mut self, to: Target) {
-        let row = self.tl_rows.iter().position(|r| match (r.row, to) {
-            (Row::User(a, _) | Row::Item(a), Target::Item(ix)) => a.ix == ix,
-            (Row::Work(a, b), Target::Item(ix)) => (a.ix..=b.ix).contains(&ix),
+        // What the chat leaves out, since a card shows it, is found at the row before it.
+        let row = self.tl_rows.iter().rposition(|r| match (r.row, to) {
+            (Row::User(a, _) | Row::Item(a) | Row::Work(a, _), Target::Item(ix)) => a.ix <= ix,
             (Row::Thinking(i), Target::Thinking(t)) => i == t,
             _ => false,
         });
@@ -831,7 +836,11 @@ impl BunshnApp {
                         } else {
                             tool_tone(&pal, c.name)
                         },
-                        format!("{} {}", c.name, crate::cards::shorten_cmd(c.summary, &root)),
+                        format!(
+                            "{} {}",
+                            label(c.name),
+                            crate::cards::shorten_cmd(c.summary, &root)
+                        ),
                         true,
                         dur(c.end - c.start),
                         if bad { pal.error_fg } else { pal.muted_fg },
@@ -848,7 +857,7 @@ impl BunshnApp {
                         (a.ix, 1),
                         None,
                         pal.warning_fg,
-                        format!("Asked: {} {}", a.name, a.summary),
+                        format!("Asked: {} {}", label(a.name), a.summary),
                         false,
                         tail.to_owned(),
                         tone,
@@ -1035,7 +1044,7 @@ impl BunshnApp {
                 let summary = by
                     .iter()
                     .take(3)
-                    .map(|(name, n, _)| format!("{name} {n}"))
+                    .map(|(name, n, _)| format!("{} {n}", label(name)))
                     .collect::<Vec<_>>()
                     .join(" · ");
                 let by_tool = div()
@@ -1052,7 +1061,7 @@ impl BunshnApp {
                                     .flex()
                                     .justify_between()
                                     .text_size(px(crate::theme::text::SM))
-                                    .child(div().truncate().child(name.to_string()))
+                                    .child(div().truncate().child(label(name).to_owned()))
                                     .child(small(format!("{n} · {}", dur(*ms)))),
                             )
                             .child(
@@ -1085,7 +1094,11 @@ impl BunshnApp {
 
                 let mut slow = calls.clone();
                 slow.sort_by_key(|c| std::cmp::Reverse(c.end - c.start));
-                let summary = format!("{} · {}", slow[0].name, dur(slow[0].end - slow[0].start));
+                let summary = format!(
+                    "{} · {}",
+                    label(slow[0].name),
+                    dur(slow[0].end - slow[0].start)
+                );
                 let slowest =
                     div()
                         .flex()
@@ -1104,7 +1117,7 @@ impl BunshnApp {
                                         .rounded(px(2.))
                                         .bg(tool_tone(&pal, c.name)),
                                 )
-                                .child(div().flex_none().child(c.name.to_owned()))
+                                .child(div().flex_none().child(label(c.name).to_owned()))
                                 .child(
                                     div()
                                         .flex_1()

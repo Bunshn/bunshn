@@ -926,7 +926,7 @@ impl Store {
             )
             .map_err(internal)?;
         if live as usize >= MAX_BUSY_CHILDREN {
-            return Err(bad("this thread already has 8 child threads running"));
+            return Err(bad("this thread already has 8 sub-threads running"));
         }
         let what = match origin {
             ThreadOrigin::Fork => "Forked from",
@@ -2141,7 +2141,9 @@ impl Store {
         if archived {
             for id in &ids {
                 if self.ctx(&ThreadId(id.clone()))?.thread.status != ThreadStatus::Idle {
-                    return Err(bad("stop the thread (and its children) before archiving"));
+                    return Err(bad(
+                        "stop the thread (and its sub-threads) before archiving",
+                    ));
                 }
             }
         }
@@ -2240,7 +2242,7 @@ impl Store {
                 }
             }
             if t.status != ThreadStatus::Idle {
-                return Err(bad("stop the thread (and its children) before deleting"));
+                return Err(bad("stop the thread (and its sub-threads) before deleting"));
             }
             doomed
                 .checkpoints

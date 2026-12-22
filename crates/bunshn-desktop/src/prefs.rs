@@ -33,7 +33,6 @@ pub enum Page {
     General,
     Appearance,
     Providers,
-    Models,
     Dictation,
     Keybindings,
     Environments,
@@ -42,11 +41,10 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 8] = [
         Page::General,
         Page::Appearance,
         Page::Providers,
-        Page::Models,
         Page::Dictation,
         Page::Keybindings,
         Page::Environments,
@@ -59,7 +57,6 @@ impl Page {
             Page::General => "General",
             Page::Appearance => "Appearance",
             Page::Providers => "Providers",
-            Page::Models => "Models",
             Page::Dictation => "Dictation",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
@@ -73,7 +70,6 @@ impl Page {
             Page::General => "settings",
             Page::Appearance => "palette",
             Page::Providers => "plug",
-            Page::Models => "globe",
             Page::Dictation => "mic",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
@@ -598,7 +594,6 @@ impl BunshnApp {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
-            Page::Models => self.page_models(&pal),
             Page::Dictation => self.page_dictation(&pal, cx),
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
@@ -754,75 +749,32 @@ impl BunshnApp {
                     .into_any_element(),
             );
         }
-        let model_note = if crate::dictate::model_ready(&self.data_dir) {
-            "Parakeet TDT 0.6B v3, on this computer".to_owned()
-        } else {
+        // The download size matters only until the model is on disk.
+        let download = (!crate::dictate::model_ready(&self.data_dir)).then(|| {
             format!(
-                "Parakeet TDT 0.6B v3, downloaded on first use ({} MB)",
+                "{} MB, downloaded on first use",
                 bunshn_dictate::MODEL_BYTES >> 20
             )
-        };
-        div()
-            .child(heading("Speech", pal))
-            .child(card(
+        });
+        let mono = div()
+            .font_family(theme::mono())
+            .text_size(px(crate::theme::text::SM))
+            .text_color(pal.muted_fg)
+            .child("Parakeet TDT 0.6B v3");
+        let mut rows = vec![
+            row(pal, "Dictate", None, kbd(pal, key)),
+            row(pal, "Speech model", download.as_deref(), mono),
+        ];
+        rows.extend(mode_rows);
+        if rewrites {
+            rows.push(row(
                 pal,
-                vec![
-                    row(
-                        pal,
-                        "Dictate",
-                        Some(&format!(
-                            "Microphone button in the composer, or {key}; press again to finish"
-                        )),
-                        div(),
-                    ),
-                    row(pal, "Speech model", Some(&model_note), div()),
-                ],
-            ))
-            .child(heading("Mode", pal))
-            .child(card(pal, mode_rows))
-            .child(heading("Post-processing", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(
-                        pal,
-                        "Harness, model and effort",
-                        Some(if rewrites {
-                            "Rewrites the transcript on this computer, with no tools; lower effort is faster"
-                        } else {
-                            "Not used by this mode"
-                        }),
-                        self.render_settings_pick(PickTarget::Dictation, 300., cx),
-                    ),
-                ],
-            ))
-            .into_any_element()
-    }
-
-    fn page_models(&self, pal: &Palette) -> AnyElement {
-        div()
-            .child(heading("Defaults", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(
-                        pal,
-                        "Default model per harness",
-                        Some("Set on the Providers page; new threads start with it"),
-                        div(),
-                    ),
-                    row(
-                        pal,
-                        "Model lists",
-                        Some(
-                            "The composer asks each harness for its own models (OpenCode, Codex, \
-                             Grok); Claude Code uses aliases",
-                        ),
-                        div(),
-                    ),
-                ],
-            ))
-            .into_any_element()
+                "Rewrite with",
+                None,
+                self.render_settings_pick(PickTarget::Dictation, 300., cx),
+            ));
+        }
+        div().mt(px(22.)).child(card(pal, rows)).into_any_element()
     }
 
     fn page_environments(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -841,14 +793,12 @@ impl BunshnApp {
             .enumerate()
             .map(|(i, e)| {
                 let (dot, state) = match &e.status {
-                    crate::net::Status::Connected => (
-                        pal.success,
-                        e.version
-                            .as_ref()
-                            .map_or("Connected".to_owned(), |v| format!("bunshn-server {v}")),
-                    ),
-                    crate::net::Status::Connecting => (pal.warning_fg, "Connecting…".to_owned()),
-                    crate::net::Status::Disconnected(r) => (pal.error, r.clone()),
+                    // The green dot says connected; the version is on Advanced.
+                    crate::net::Status::Connected => (pal.success, None),
+                    crate::net::Status::Connecting => {
+                        (pal.warning_fg, Some("Connecting…".to_owned()))
+                    }
+                    crate::net::Status::Disconnected(r) => (pal.error, Some(r.clone())),
                 };
                 let detail = match &e.cfg.kind {
                     crate::env::Kind::Quic { cert_sha256, .. } => format!(
@@ -903,13 +853,15 @@ impl BunshnApp {
                                     ),
                             )
                             .child(mono(detail))
-                            .child(
-                                div()
-                                    .text_size(px(crate::theme::text::SM))
-                                    .text_color(pal.muted_fg)
-                                    .truncate()
-                                    .child(state),
-                            ),
+                            .when_some(state, |d, state| {
+                                d.child(
+                                    div()
+                                        .text_size(px(crate::theme::text::SM))
+                                        .text_color(pal.muted_fg)
+                                        .truncate()
+                                        .child(state),
+                                )
+                            }),
                     )
                     .child(action)
                     .into_any_element()
@@ -920,7 +872,7 @@ impl BunshnApp {
             row(
                 pal,
                 "Server address",
-                Some("Where this machine's bunshn-server listens"),
+                None,
                 mono(
                     pairing
                         .as_ref()
@@ -930,25 +882,15 @@ impl BunshnApp {
             row(
                 pal,
                 "Certificate",
-                Some("What other machines pin when they pair"),
+                None,
                 mono(pairing.as_ref().map_or("unknown".into(), |p| {
                     crate::env::short_fingerprint(&p.cert_sha256)
                 })),
             ),
             row(
                 pal,
-                "Data directory",
-                None,
-                mono(crate::palette::short_path(&self.data_dir.to_string_lossy())),
-            ),
-            row(
-                pal,
                 "Allow other devices",
-                Some(
-                    "Phones and other machines on your networks can connect (they still need \
-                     the pairing token). Applies when Bunshn next starts: Quit from the tray, \
-                     then reopen",
-                ),
+                Some("Applies when Bunshn next starts"),
                 self.switch(
                     "set-listen-public",
                     self.settings.listen_public,
@@ -969,7 +911,8 @@ impl BunshnApp {
                 div()
                     .flex()
                     .items_center()
-                    .child(heading("Environments", pal))
+                    .mt(px(22.))
+                    .mb(px(8.))
                     .child(div().flex_1())
                     .child(
                         Button::new("env-add")
@@ -1007,7 +950,7 @@ impl BunshnApp {
             row(
                 pal,
                 "Protocol",
-                Some("Desktop and servers must speak the same version"),
+                None,
                 mono(format!("v{}", bunshn_protocol::PROTOCOL_VERSION)),
             ),
         ];
@@ -1017,8 +960,8 @@ impl BunshnApp {
                 &format!("{} server", e.cfg.name),
                 None,
                 mono(match (&e.version, e.connected()) {
-                    (Some(v), true) => format!("bunshn-server {v}"),
-                    (Some(v), false) => format!("bunshn-server {v} (offline)"),
+                    (Some(v), true) => v.to_string(),
+                    (Some(v), false) => format!("{v} (offline)"),
                     (None, _) => "not connected yet".to_owned(),
                 }),
             ));
@@ -1028,7 +971,7 @@ impl BunshnApp {
             row(
                 pal,
                 "Data directory",
-                Some("desktop.json (settings and paired environments) lives here"),
+                None,
                 div()
                     .flex()
                     .items_center()
@@ -1044,18 +987,23 @@ impl BunshnApp {
             row(
                 pal,
                 "ssh",
-                Some("BUNSHN_SSH_BIN overrides it"),
+                None,
                 mono(
                     std::env::var("BUNSHN_SSH_BIN")
                         .unwrap_or_else(|_| "ssh (from PATH)".to_owned()),
-                ),
+                )
+                .id("adv-ssh")
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new("BUNSHN_SSH_BIN overrides it")
+                        .build(window, cx)
+                }),
             ),
         ];
         let app = cx.entity();
         let reset = row(
             pal,
             "Reset desktop settings",
-            Some("Theme, layout and harness choices go back to defaults; paired environments stay"),
+            None,
             Button::new("adv-reset")
                 .label("Reset…")
                 .small()
@@ -1084,8 +1032,7 @@ impl BunshnApp {
             .child(card(pal, about))
             .child(heading("Files", pal))
             .child(card(pal, files))
-            .child(heading("Reset", pal))
-            .child(card(pal, vec![reset]))
+            .child(div().mt(px(22.)).child(card(pal, vec![reset])))
             .into_any_element()
     }
 
@@ -1291,22 +1238,6 @@ impl BunshnApp {
     }
 
     fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.current_env().cfg.name.clone();
-        let status = match (self.status(), &self.error) {
-            (crate::net::Status::Connected, None) => format!("{name} · Connected"),
-            (crate::net::Status::Connected, Some(e)) => format!("{name} · Connected: {e}"),
-            (crate::net::Status::Connecting, _) => format!("{name} · Connecting…"),
-            (crate::net::Status::Disconnected(r), _) => format!("{name} · Disconnected: {r}"),
-        };
-        let mono = |t: String| {
-            div()
-                .max_w(px(360.))
-                .truncate()
-                .font_family(theme::mono())
-                .text_size(px(crate::theme::text::SM))
-                .text_color(pal.muted_fg)
-                .child(t)
-        };
         let details = self.switch(
             "set-details",
             self.settings.details_open,
@@ -1319,8 +1250,6 @@ impl BunshnApp {
             cx,
             |a, v, _, _| a.settings.sidebar_open = v,
         );
-        let data = crate::palette::short_path(&self.data_dir.to_string_lossy());
-        let keys = self.shortcut_rows(pal);
         let mut rows = vec![
             row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
             row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
@@ -1363,12 +1292,7 @@ impl BunshnApp {
                     app.save_settings();
                     cx.notify();
                 }));
-            rows.push(row(
-                pal,
-                "Notifications",
-                Some("While Bunshn is in the background: approvals, and with All also finished turns"),
-                notify,
-            ));
+            rows.push(row(pal, "Notifications", None, notify));
         }
         const ARCHIVE_DAYS: [(u32, &str); 4] =
             [(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")];
@@ -1388,20 +1312,8 @@ impl BunshnApp {
                 app.send_auto_archive(None);
                 cx.notify();
             }));
-        rows.push(row(
-            pal,
-            "Archive settled threads",
-            Some("After a thread is settled (by you or an agent) and left alone"),
-            auto,
-        ));
-        rows.push(row(pal, "Connection", None, mono(status)));
-        rows.push(row(pal, "Data directory", None, mono(data)));
-        div()
-            .child(heading("Workspace", pal))
-            .child(card(pal, rows))
-            .child(heading("Shortcuts", pal))
-            .child(card(pal, keys))
-            .into_any_element()
+        rows.push(row(pal, "Archive settled threads", None, auto));
+        div().mt(px(22.)).child(card(pal, rows)).into_any_element()
     }
 
     fn theme_card(
@@ -1750,7 +1662,7 @@ impl BunshnApp {
             row(
                 pal,
                 "Inbox: show a thread in",
-                Some("A thread whose child needs you appears once, under Needs you"),
+                Some("A thread whose sub-thread needs you appears once, under Needs you"),
                 pick(&self.prefs.inbox, 270.),
             ),
             row(pal, "Default grouping", None, pick(&self.prefs.group, 270.)),

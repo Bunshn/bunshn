@@ -407,7 +407,7 @@ impl BunshnApp {
                 );
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
-                    cmd("New child thread", "list-tree", Right::None, Act::NewChild);
+                    cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
                     if let Some(t) = self.selected_thread().filter(|t| !t.archived) {
                         let on = t.settled_at.is_none();

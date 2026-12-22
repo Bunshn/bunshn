@@ -74,6 +74,7 @@ impl PanelTab {
             PanelTab::Automations => "Automations",
             PanelTab::Preview => "Preview",
             PanelTab::Code => "Code",
+            PanelTab::Thread => "Sub-thread",
         }
     }
 
@@ -86,6 +87,7 @@ impl PanelTab {
             PanelTab::Automations => "zap",
             PanelTab::Preview => "globe",
             PanelTab::Code => "braces",
+            PanelTab::Thread => "list-tree",
         }
     }
 }
@@ -203,7 +205,7 @@ impl BunshnApp {
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity => self.activity_sync(cx),
-            PanelTab::Automations | PanelTab::Preview => {}
+            PanelTab::Automations | PanelTab::Preview | PanelTab::Thread => {}
         }
         self.save_settings();
         cx.notify();
@@ -218,6 +220,9 @@ impl BunshnApp {
     ) {
         if tab == PanelTab::Preview {
             self.clear_preview(cx);
+        }
+        if tab == PanelTab::Thread {
+            self.kids.panel = None;
         }
         let tabs = &mut self.settings.panel_tabs;
         let Some(i) = tabs.iter().position(|&t| t == tab) else {
@@ -249,6 +254,7 @@ impl BunshnApp {
         // Show the Preview tab while it has content.
         let tab = match self.settings.panel_tab {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
+            PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
             t if !self.settings.panel_tabs.contains(&t) => self
                 .settings
                 .panel_tabs
@@ -258,6 +264,10 @@ impl BunshnApp {
             t => t,
         };
         let max = self.settings.panel_max;
+        // The sub-thread tab is named after the sub-thread it shows.
+        let kid_title = self
+            .kid_in_panel()
+            .map(|t| SharedString::from(t.title.clone()));
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
@@ -266,10 +276,11 @@ impl BunshnApp {
             .panel_tabs
             .iter()
             .copied()
-            .filter(|&t| t != PanelTab::Preview || self.preview.is_some());
+            .filter(|&t| t != PanelTab::Preview || self.preview.is_some())
+            .filter(|&t| t != PanelTab::Thread || kid_title.is_some());
         let has_tabs = shown.clone().next().is_some();
         let labels = self.settings.tab_labels;
-        let tabs = div().flex().h_full().children(shown.map(|t| {
+        let tabs = div().flex().h_full().min_w_0().children(shown.map(|t| {
             let on = t == tab;
             // A narrow panel names only the open tab, so the strip clears the caption buttons.
             let named = match labels {
@@ -277,15 +288,20 @@ impl BunshnApp {
                 crate::settings::TabLabels::Icons => false,
                 crate::settings::TabLabels::Both => on || !compact,
             };
+            let name = match (&kid_title, t) {
+                (Some(title), PanelTab::Thread) => title.clone(),
+                _ => SharedString::from(t.label()),
+            };
             let group = SharedString::from(format!("panel-tab-{}", t.label()));
             let close = div()
                 .id(SharedString::from(format!("close-tab-{}", t.label())))
                 .flex()
+                .flex_none()
                 .items_center()
                 .rounded(px(4.))
                 .text_color(pal.muted_fg)
                 .hover(|s| s.bg(pal.border).text_color(pal.foreground))
-                .tooltip(tip(format!("Close {}", t.label())))
+                .tooltip(tip(format!("Close {name}")))
                 .on_click(cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
                     app.close_panel_tab(t, window, cx)
@@ -300,6 +316,8 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(6.))
                 .h_full()
+                // The sub-thread's name gives way, so its close button stays in view.
+                .when(t == PanelTab::Thread, |d| d.min_w_0())
                 .px(px(if compact { 10. } else { 8. }))
                 .border_b_2()
                 .border_color(if on { pal.primary } else { transparent_black() })
@@ -315,8 +333,19 @@ impl BunshnApp {
                         ))),
                     )
                 })
-                .when(named, |d| d.child(t.label()))
-                .when(!named, |d| d.tooltip(tip(t.label().to_owned())))
+                .when(named, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("tab-name-{}", t.label())))
+                            .max_w(px(180.))
+                            .min_w_0()
+                            .truncate()
+                            .child(name.clone())
+                            // A sub-thread's name is often cut short.
+                            .when(t == PanelTab::Thread, |d| d.tooltip(tip(name.to_string()))),
+                    )
+                })
+                .when(!named, |d| d.tooltip(tip(name.to_string())))
                 // Only the selected tab carries a close button; middle-click closes any tab.
                 .when(on, |d| d.child(close))
                 .on_mouse_down(
@@ -327,6 +356,7 @@ impl BunshnApp {
         }));
         let body: AnyElement = match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
+            _ if tab == PanelTab::Thread => self.render_kid_panel(cx),
             None => div()
                 .p_4()
                 .text_size(px(crate::theme::text::MD))
@@ -343,16 +373,18 @@ impl BunshnApp {
                 PanelTab::Files => self.render_files(cx),
                 PanelTab::Code => self.render_code(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
-                PanelTab::Context | PanelTab::Activity | PanelTab::Preview => div()
-                    .id("panel-body")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .child(if tab == PanelTab::Context {
-                        self.render_context(t, cx)
-                    } else {
-                        self.render_activity(cx)
-                    })
-                    .into_any_element(),
+                PanelTab::Context | PanelTab::Activity | PanelTab::Preview | PanelTab::Thread => {
+                    div()
+                        .id("panel-body")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .child(if tab == PanelTab::Context {
+                            self.render_context(t, cx)
+                        } else {
+                            self.render_activity(cx)
+                        })
+                        .into_any_element()
+                }
             },
         };
         div()

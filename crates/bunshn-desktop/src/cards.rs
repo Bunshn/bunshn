@@ -1,7 +1,9 @@
 //! Work log (grouped tool calls), approval cards and the plan card.
 //! Sizes follow `docs/design/cards.js`.
 
-use bunshn_protocol::{ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request};
+use bunshn_protocol::{
+    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
+};
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -18,13 +20,13 @@ use crate::BunshnApp;
 use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
-use crate::timeline::{ApprovalItem, Item, ToolItem, now_ms};
+use crate::timeline::{ApprovalItem, Item, TimelineState, ToolItem, now_ms};
 
-fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
+pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
 }
 
-fn mono(text: impl Into<SharedString>, size: f32) -> Div {
+pub(crate) fn mono(text: impl Into<SharedString>, size: f32) -> Div {
     div()
         .font_family(theme::mono())
         .text_size(px(size))
@@ -103,16 +105,16 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
     out
 }
 
-struct Described {
-    icon: &'static str,
-    verb: &'static str,
+pub(crate) struct Described {
+    pub(crate) icon: &'static str,
+    pub(crate) verb: &'static str,
     /// Past or present participle for a running call.
-    verb_run: &'static str,
-    target: String,
+    pub(crate) verb_run: &'static str,
+    pub(crate) target: String,
     /// Text between target and `extra` (grep's path).
-    scope: Option<String>,
-    added: usize,
-    removed: usize,
+    pub(crate) scope: Option<String>,
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
 }
 
 fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -131,14 +133,18 @@ pub(crate) struct BunshnCall {
     pub fields: Vec<(&'static str, String)>,
 }
 
-/// The Bunshn tool a harness tool call is: `mcp__bunshn__x` (Claude), `bunshn__x` (Grok and
-/// approvals), `bunshn_x` (OpenCode), or OpenCode's code-mode `execute` running `tools.bunshn.x(..)`.
+/// One of Bunshn's own tools without its harness's prefix: `mcp__bunshn__x` (Claude), `bunshn__x`
+/// (Grok and approvals), `bunshn_x` (OpenCode), `bunshn.x` (Codex).
+pub(crate) fn own_tool(name: &str) -> Option<&str> {
+    ["mcp__bunshn__", "bunshn__", "bunshn_", "bunshn."]
+        .iter()
+        .find_map(|p| name.strip_prefix(p))
+}
+
+/// The Bunshn tool a harness tool call is: [`own_tool`], or OpenCode's code-mode `execute`
+/// running `tools.bunshn.x(..)`.
 fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
-    let bare = name
-        .strip_prefix("mcp__bunshn__")
-        .or_else(|| name.strip_prefix("bunshn__"))
-        .or_else(|| name.strip_prefix("bunshn_"));
-    if let Some(b) = bare {
+    if let Some(b) = own_tool(name) {
         return Some(b.to_owned());
     }
     let code = field(v, &["code"])?;
@@ -184,12 +190,15 @@ pub(crate) fn bunshn_call(
                     fields.push((label, s(key)));
                 }
             }
+            if v["worktree"] == true {
+                fields.push(("Worktree", "its own".to_owned()));
+            }
             let title = s("title");
             (
                 "split",
-                "Start a child thread?",
-                "Started child",
-                "Starting child",
+                "Start a sub-thread?",
+                "Started sub-thread",
+                "Starting sub-thread",
                 if title.is_empty() {
                     first_line(s("prompt"))
                 } else {
@@ -280,7 +289,7 @@ fn nlines(s: &str) -> usize {
     if s.is_empty() { 0 } else { s.lines().count() }
 }
 
-fn describe(t: &ToolItem, root: &str, thread: &dyn Fn(&str) -> String) -> Described {
+pub(crate) fn describe(t: &ToolItem, root: &str, thread: &dyn Fn(&str) -> String) -> Described {
     let v: Value = serde_json::from_str(&t.input_json).unwrap_or(Value::Null);
     if let Some(c) = bunshn_call(&t.name, &v, thread) {
         return Described {
@@ -332,6 +341,21 @@ fn describe(t: &ToolItem, root: &str, thread: &dyn Fn(&str) -> String) -> Descri
                 None,
             )
         }
+        // The plan card shows the entries.
+        "todowrite" => (
+            "list-checks",
+            "Updated",
+            "Updating",
+            "the plan".into(),
+            None,
+        ),
+        "askuserquestion" => (
+            "message-circle-question-mark",
+            "Asked",
+            "Asking",
+            t.summary.clone(),
+            None,
+        ),
         "bash" | "shell" | "execute" | "run" => (
             "terminal",
             "Ran",
@@ -441,6 +465,18 @@ impl BunshnApp {
             .unwrap_or_default()
     }
 
+    /// The folder a thread's agent works in: its own worktree, else the project's.
+    pub(crate) fn thread_dir(&self, t: &Thread) -> String {
+        if let Workspace::Worktree { path, .. } = &t.workspace {
+            return path.clone();
+        }
+        self.projects
+            .iter()
+            .find(|p| p.id == t.project_id)
+            .map(|p| p.path.clone())
+            .unwrap_or_default()
+    }
+
     /// A "Thinking… Ns" row (`i` in `tl.thinking`) that opens to the streamed reasoning.
     /// No animation: the elapsed time moves with the one-second working tick.
     pub(crate) fn render_thinking(
@@ -499,7 +535,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// One "Worked for Ns" row over the tool calls at `range` of the item list.
+    /// One "N steps" row over the tool calls at `range` of the item list.
     pub(crate) fn render_work_group(
         &self,
         range: Range<usize>,
@@ -508,31 +544,24 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let tools: Vec<(usize, &ToolItem)> = range
-            .clone()
-            .filter_map(|ix| match &self.tl.items[ix] {
-                Item::Tool(t) => Some((ix, t)),
-                _ => None,
-            })
-            .collect();
-        let running = tools.iter().any(|(_, t)| t.ok.is_none());
+        let kids = self.kid_cards();
+        let turn = self.tl.turn_start(range.start);
+        let tools: Vec<(usize, &ToolItem)> = self.tl.steps(range.clone(), turn, &kids).collect();
+        // A step that a stopped turn left open is not running.
+        let working = working && turn == self.tl.turn_start(self.tl.items.len());
+        let running = working && tools.iter().any(|(_, t)| t.ok.is_none());
         let key = tools
             .first()
             .map(|(_, t)| t.call_id.clone())
             .unwrap_or_default();
         let open = self.tl.group_open.get(&key).copied().unwrap_or(running);
         let start = tools.iter().map(|(_, t)| t.started_at).min().unwrap_or(0);
-        let end = tools
-            .iter()
-            .map(|(_, t)| t.finished_at.unwrap_or_else(now_ms))
-            .max()
-            .unwrap_or(start);
+        let end = tools.iter().filter_map(|(_, t)| t.finished_at).max();
         let steps = tools.len();
-        let title = format!(
-            "{} for {}",
-            if running { "Working" } else { "Worked" },
-            fmt_secs((end - start).max(0) / 1000)
-        );
+        // While steps run, the chat's last row says for how long.
+        let took = end
+            .map(|e| (e - start) / 1000)
+            .filter(|s| !running && *s > 0);
         let header = div()
             .id(("group", range.start))
             .flex()
@@ -555,8 +584,12 @@ impl BunshnApp {
                 14.,
                 pal.muted_fg,
             ))
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
-            .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" }));
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })),
+            )
+            .children(took.map(fmt_secs));
         div()
             .flex()
             .flex_col()
@@ -585,7 +618,7 @@ impl BunshnApp {
         let failed = t.ok == Some(false);
         let dur = t
             .finished_at
-            .or(t.ok.is_none().then(now_ms))
+            .or((t.ok.is_none() && working).then(now_ms))
             .map(|e| fmt_ms(e - t.started_at));
         let code = failed
             .then(|| t.output.as_deref().and_then(exit_code))
@@ -785,9 +818,15 @@ impl BunshnApp {
         }
     }
 
-    pub(crate) fn render_approval(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AnyElement {
+    /// An approval of `thread`: the open thread or one of its sub-threads.
+    pub(crate) fn render_approval(
+        &self,
+        a: &ApprovalItem,
+        thread: Option<&Thread>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let root = self.project_root();
+        let root = thread.map(|t| self.thread_dir(t)).unwrap_or_default();
         let lower = a.tool_name.to_ascii_lowercase();
         let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
         let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
@@ -1018,6 +1057,8 @@ impl BunshnApp {
                 .text_size(px(crate::theme::text::XS))
                 .child(label)
         };
+        // Enter and Esc answer the open thread only, so a sub-thread's approval does not show them.
+        let keys = self.tl.pending_approval().is_some_and(|p| p.id == a.id);
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
         let allow = Button::new("once")
@@ -1028,7 +1069,9 @@ impl BunshnApp {
                     .items_center()
                     .gap(px(8.))
                     .child("Allow once")
-                    .child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg)),
+                    .when(keys, |d| {
+                        d.child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg))
+                    }),
             )
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id.clone(), ApprovalDecision::AllowOnce, None, cx)
@@ -1049,7 +1092,7 @@ impl BunshnApp {
                     .items_center()
                     .gap(px(8.))
                     .child("Deny")
-                    .child(chip("Esc", pal.accent, pal.muted_fg)),
+                    .when(keys, |d| d.child(chip("Esc", pal.accent, pal.muted_fg))),
             )
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
@@ -1086,20 +1129,22 @@ impl BunshnApp {
                     .gap(px(8.))
                     .px(px(14.))
                     .pt(px(10.))
-                    .pb(px(6.))
+                    .pb(px(if keys { 6. } else { 10. }))
                     .child(allow)
                     .child(always)
                     .child(div().flex_1())
                     .child(deny),
             )
-            .child(
-                div()
-                    .px(px(14.))
-                    .pb(px(10.))
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child("Type a reply and press Enter to deny with feedback"),
-            )
+            .when(keys, |d| {
+                d.child(
+                    div()
+                        .px(px(14.))
+                        .pb(px(10.))
+                        .text_size(px(crate::theme::text::XS))
+                        .text_color(pal.muted_fg)
+                        .child("Type a reply and press Enter to deny with feedback"),
+                )
+            })
             .into_any_element()
     }
 
@@ -1335,11 +1380,18 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// The loaded chats: the open thread's, then its sub-threads'.
+    fn chats_mut(&mut self) -> impl Iterator<Item = &mut TimelineState> {
+        std::iter::once(&mut self.tl).chain(self.kids.tl.values_mut())
+    }
+
     fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
-        self.tl.items.iter_mut().find_map(|i| match i {
-            Item::Approval(a) if &a.id == id && a.resolved.is_none() => Some(a),
-            _ => None,
-        })
+        self.chats_mut()
+            .flat_map(|tl| &mut tl.items)
+            .find_map(|i| match i {
+                Item::Approval(a) if &a.id == id && a.resolved.is_none() => Some(a),
+                _ => None,
+            })
     }
 
     fn toggle_pick(
@@ -1366,7 +1418,7 @@ impl BunshnApp {
 
     /// Give pending questions that take free text their "Other" field.
     pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for i in &mut self.tl.items {
+        for i in self.chats_mut().flat_map(|tl| &mut tl.items) {
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
                 && a.other.len() != a.questions.len()
@@ -1518,15 +1570,13 @@ mod tests {
         // Claude: arguments as the input.
         let c = bunshn_call(
             "mcp__bunshn__spawn_thread",
-            &serde_json::json!({"prompt": "Do it\nnow", "harness": "codex"}),
+            &serde_json::json!({"prompt": "Do it\nnow", "harness": "codex", "worktree": true}),
             &name,
         )
         .unwrap();
-        assert_eq!(
-            (c.ask, c.target.as_str()),
-            ("Start a child thread?", "Do it")
-        );
+        assert_eq!((c.ask, c.target.as_str()), ("Start a sub-thread?", "Do it"));
         assert_eq!(c.fields[1], ("Harness", "codex".to_owned()));
+        assert_eq!(c.fields[2], ("Worktree", "its own".to_owned()));
         // Grok: wrapped arguments.
         let c = bunshn_call(
             "bunshn__wait_thread",
@@ -1535,6 +1585,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.verb_run, c.target.as_str()), ("Waiting on", "<t1>"));
+        // Codex: the server and the tool joined by a dot.
+        let c = bunshn_call(
+            "bunshn.read_thread",
+            &serde_json::json!({"thread_id": "t1"}),
+            &name,
+        )
+        .unwrap();
+        assert_eq!((c.verb, c.target.as_str()), ("Read thread", "<t1>"));
         // OpenCode code mode: the code is shown.
         let c = bunshn_call(
             "execute",

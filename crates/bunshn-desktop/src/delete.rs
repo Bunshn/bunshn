@@ -49,7 +49,7 @@ impl BunshnApp {
         if ids.len() > 1 {
             what = format!(
                 "It and its {} are deleted with their conversations, checkpoints and history",
-                count(ids.len() - 1, "child thread")
+                count(ids.len() - 1, "sub-thread")
             );
         }
         if worktree {

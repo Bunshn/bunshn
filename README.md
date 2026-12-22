@@ -19,7 +19,7 @@ Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast an
   rewind a whole thread.
 - **Git built in:** a worktree per thread, commit with a generated message, push, open a pull
   request.
-- **Threads that work together:** child threads and forks; agents can start, message and wait on
+- **Threads that work together:** sub-threads and forks; agents can start, message and wait on
   other threads and set up automations.
 - **Understands your code:** syntax highlighting, language-server diagnostics and hover, a code
   map and symbol search, all also available to agents.

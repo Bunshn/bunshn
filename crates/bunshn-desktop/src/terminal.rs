@@ -802,16 +802,7 @@ impl BunshnApp {
         let view = id.as_ref().and_then(|i| self.terms.get(i));
         let cwd = self
             .selected_thread()
-            .and_then(|t| {
-                self.projects
-                    .iter()
-                    .find(|p| p.id == t.project_id)
-                    .map(|p| (t, p))
-            })
-            .map(|(t, p)| match &t.workspace {
-                bunshn_protocol::Workspace::Worktree { path, .. } => path.clone(),
-                _ => p.path.clone(),
-            })
+            .map(|t| self.thread_dir(t))
             .unwrap_or_default();
         let lines: Vec<AnyElement> = view
             .map(|v| v.lines(&tpal, &mono))
@@ -842,7 +833,6 @@ impl BunshnApp {
                 icon("terminal")
                     .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
             )
-            .child(div().text_color(pal.foreground).child("Terminal"))
             .child(
                 div()
                     .min_w_0()

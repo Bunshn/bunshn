@@ -53,8 +53,8 @@ impl Kind {
         match self {
             Kind::Every => "Every N minutes",
             Kind::Daily => "Daily at",
-            Kind::TurnEnded => "When a child finishes a turn",
-            Kind::NeedsApproval => "When a child needs approval",
+            Kind::TurnEnded => "When a sub-thread finishes a turn",
+            Kind::NeedsApproval => "When a sub-thread needs approval",
         }
     }
 }
@@ -72,7 +72,7 @@ impl Target {
     fn label(self) -> &'static str {
         match self {
             Target::This => "To this thread",
-            Target::NewChild => "To a new child each run",
+            Target::NewChild => "To a new sub-thread each run",
             Target::NewThread => "To a new thread each run",
         }
     }
@@ -81,7 +81,7 @@ impl Target {
 pub(crate) fn access_label(a: AgentAccess) -> &'static str {
     match a {
         AgentAccess::Off => "Off",
-        AgentAccess::Tree => "Its own children",
+        AgentAccess::Tree => "Its own sub-threads",
         AgentAccess::Project => "Threads in this project",
         AgentAccess::All => "All threads",
     }
@@ -114,7 +114,7 @@ fn trigger_text(t: &Trigger, title_of: impl Fn(&ThreadId) -> String) -> String {
         } => format!(
             "When {}{} {}",
             title_of(source),
-            if *children { " or a child" } else { "" },
+            if *children { " or a sub-thread" } else { "" },
             match ok {
                 Some(true) => "finishes a turn",
                 Some(false) => "fails a turn",
@@ -124,7 +124,7 @@ fn trigger_text(t: &Trigger, title_of: impl Fn(&ThreadId) -> String) -> String {
         Trigger::NeedsApproval { source, children } => format!(
             "When {}{} needs approval",
             title_of(source),
-            if *children { " or a child" } else { "" }
+            if *children { " or a sub-thread" } else { "" }
         ),
     }
 }
@@ -207,7 +207,7 @@ impl BunshnApp {
         let auto = Switch::new("auto-continue")
             .checked(t.auto_continue)
             .small()
-            .label("Continue when a child finishes")
+            .label("Continue when a sub-thread finishes")
             .on_click(cx.listener(move |app, on: &bool, _, cx| {
                 let req = Request::SetAutoContinue {
                     thread_id: tid.clone(),
@@ -448,7 +448,9 @@ impl BunshnApp {
             .collect();
         let target_text = |a: &Automation| match &a.target {
             AutomationTarget::Thread(id) => format!("Prompts {}", self.title_of(id)),
-            AutomationTarget::NewChild(id) => format!("Starts a child of {}", self.title_of(id)),
+            AutomationTarget::NewChild(id) => {
+                format!("Starts a sub-thread of {}", self.title_of(id))
+            }
             AutomationTarget::NewThread => "Starts a new thread".into(),
         };
         let form = self.render_auto_form(cx);

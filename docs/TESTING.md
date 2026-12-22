@@ -129,7 +129,10 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Appearance: Latte / Mocha / System, font size, reduce motion, density.
 - [ ] Appearance › Palette: Ai, Sumi or Catppuccin; all follow Light / Dark / System.
 - [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is None (a flat list).
-- [ ] Appearance › Sidebar › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat.
+- [ ] Appearance › Sidebar › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat. Chat only takes them out of the sidebar and leaves the cards in the chat.
+- [ ] A thread with sub-threads shows one card per sub-thread in its chat, where the sub-thread was started: a spinner and its current step while it works, its approval or question when it needs you (without the Enter and Esc hints), the start of its last reply when done, a red cross and the reason when its turn failed. The arrows button opens the sub-thread.
+- [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. No step says "Waiting on…", "Starting sub-thread…" or "Updated the plan" beside the card that shows the same. The cards stay above the reply while it streams in.
+- [ ] Click a card: the sub-thread opens in a side panel tab. A message typed there goes to it (a chip while it is busy) and the reply streams in. What it asks moves to the panel; its card keeps one line. A draft stays with its sub-thread, also after a look at another thread.
 - [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
 - [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens it, and its agent starts a sub-thread for a piece of work.
 - [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
@@ -137,20 +140,20 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
 - [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Ai for Ai and Sumi, Catppuccin for Catppuccin) and light/dark.
 
-### 8. Threads: settle, archive, children
+### 8. Threads: settle, archive, sub-threads
 
 - [ ] Hover tick settles a finished thread (chip **Settled**); a new prompt reopens it.
 - [ ] Archive a thread (hover button or palette); the header toggle shows archived threads muted; restore works.
-- [ ] Palette **New child thread** and **Fork from here** on a user message: the child appears nested and reports back when done.
-- [ ] New child thread with **New worktree** chosen in the composer: the child runs in its own worktree, based on the parent's HEAD (or the base you pick).
-- [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its children leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
+- [ ] Palette **New sub-thread** and **Fork from here** on a user message: the sub-thread appears nested and reports back when done.
+- [ ] New sub-thread with **New worktree** chosen in the composer: the sub-thread runs in its own worktree, based on the parent's HEAD (or the base you pick).
+- [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its sub-threads leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
 - [ ] **Remove project…** (hover trash on the project header or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
 
 ### 8a. Notifications (Windows)
 
 - [ ] Settings › General › Notifications is **Needs you only** by default.
 - [ ] Close the window (it hides to the tray), start a turn that needs an approval: a tray balloon appears and the taskbar button flashes. Clicking the balloon opens the window on that thread, in the chat view (also from Overview).
-- [ ] With **All**, a finished or failed turn on a top-level thread also notifies; child threads do not. Several events within 5 s give one balloon with a count.
+- [ ] With **All**, a finished or failed turn on a top-level thread also notifies; sub-threads do not. Several events within 5 s give one balloon with a count.
 - [ ] With the window focused, or with **Off**, nothing appears.
 
 ### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
@@ -166,11 +169,11 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 10. Tool panel: Context, Activity, Automations
 
 - [ ] "+" lists the tabs to open; open tabs show in the header, the selected one has an x, middle-click closes any; closing the last hides the panel. Maximise makes the panel take the chat's place.
-- [ ] **Session**: folding cards. **Tasks** (the plan), **Sub-threads** (click one to open it) and **Changes** are open; **Usage** (total, tokens, a column per turn; hover a column for that turn) and **Details** (Provider, Workspace, Branch, **Agent tools**) are closed and show a one-line summary. A card with nothing to show is absent. Agent tools: (access Off / Its own children / Threads in this project / All threads, and "Continue when a child finishes").
+- [ ] **Session**: folding cards. **Tasks** (the plan), **Sub-threads** (click one to open it) and **Changes** are open; **Usage** (total, tokens, a column per turn; hover a column for that turn) and **Details** (Provider, Workspace, Branch, **Agent tools**) are closed and show a one-line summary. A card with nothing to show is absent. Agent tools: (access Off / Its own sub-threads / Threads in this project / All threads, and "Continue when a sub-thread finishes").
 - [ ] **Activity**: The whole thread's tiles and cards are always at the top, above the list; a picked turn's appear under the list. The list is always shown: each turn with its calls on a time axis, then a row per sub-thread, at any depth (click one to open it), under an "Include sub-threads" switch. With the switch on, the top adds every sub-thread's calls, time, cost and files into the tiles and cards; off, it covers this thread alone. The switch is remembered. With no turn picked, the tiles and cards (Where the time went, Receipt, By tool, Slowest calls) cover the whole thread. Click a turn: they narrow to it and a Timeline card lists its steps; click a step and the chat scrolls to it. Click the turn again to let go of it. On a long thread, turn numbers still match the whole thread after "Load earlier messages".
-- [ ] **Automations**: **New automation** with a name, a prompt and each trigger (Every N minutes, at least 5; Daily at HH:MM; When a child finishes a turn; When a child needs approval) and target (this thread, a new child, a new thread). The row shows Next / Last times; **Run now** runs it; Delete removes it.
-- [ ] With access set to Its own children, ask the agent to "spawn a child thread that lists the files here and wait for it": the child appears nested and the parent continues with its report. A runaway loop stops after 25 automatic turns.
-- [ ] Restart the server while the agent waits on a child: the agent's Bunshn tools reconnect and keep working.
+- [ ] **Automations**: **New automation** with a name, a prompt and each trigger (Every N minutes, at least 5; Daily at HH:MM; When a sub-thread finishes a turn; When a sub-thread needs approval) and target (this thread, a new sub-thread, a new thread). The row shows Next / Last times; **Run now** runs it; Delete removes it.
+- [ ] With access set to Its own sub-threads, ask the agent to "start a sub-thread that lists the files here and wait for it": the sub-thread appears nested and the parent continues with its report. A runaway loop stops after 25 automatic turns.
+- [ ] Restart the server while the agent waits on a sub-thread: the agent's Bunshn tools reconnect and keep working.
 
 ### 11. Global orchestrator
 

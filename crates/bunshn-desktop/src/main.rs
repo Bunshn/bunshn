@@ -38,6 +38,7 @@ mod remote;
 mod settings;
 mod shell;
 mod sidebar;
+mod subthread;
 mod terminal;
 mod theme;
 mod timeline;
@@ -118,6 +119,7 @@ struct BunshnApp {
     auto_form: Option<automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
+    kids: subthread::Kids,
     usage: HashMap<ThreadId, Usage>,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
@@ -499,6 +501,7 @@ impl BunshnApp {
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),
+            kids: subthread::Kids::default(),
             usage: HashMap::new(),
             loading: false,
             error: None,
@@ -859,6 +862,8 @@ impl BunshnApp {
             return;
         };
         self.loading = true;
+        self.kids.tl.clear();
+        self.load_kids(cx);
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -1082,8 +1087,9 @@ impl BunshnApp {
         .detach();
     }
 
-    /// Put an unsent prompt for thread `to` (`None`: a draft) back, keeping anything typed since.
-    /// If the user has moved to another thread or draft, it goes into a notification instead.
+    /// Put an unsent prompt for thread `to` (`None`: a draft) back into the box it came from: the
+    /// composer, or a sub-thread's in the side panel. Anything typed since is kept. If the user has
+    /// moved to another thread or draft, it goes into a notification instead.
     fn restore_prompt(
         &mut self,
         to: Option<&ThreadId>,
@@ -1091,11 +1097,12 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = match to {
-            Some(id) => self.selected.as_ref() == Some(id),
-            None => self.selected.is_none() && self.draft.is_some(),
+        let input = match to {
+            Some(id) if self.selected.as_ref() != Some(id) => self.kids.inputs.get(id),
+            None if self.selected.is_some() || self.draft.is_none() => None,
+            _ => Some(&self.input),
         };
-        if !shown {
+        let Some(input) = input.cloned() else {
             window.push_notification(
                 gpui_kit::component::notification::Notification::error(format!(
                     "Prompt not sent: {lost}"
@@ -1103,11 +1110,11 @@ impl BunshnApp {
                 cx,
             );
             return;
-        }
-        let now = self.input.read(cx).value().to_string();
+        };
+        let now = input.read(cx).value().to_string();
         let text = restored_prompt(lost, &now);
         if text != now {
-            self.input.update(cx, |i, cx| i.set_value(text, window, cx));
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
         }
     }
 
@@ -1141,6 +1148,14 @@ impl BunshnApp {
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
             cx.notify();
+        } else if self.kids.panel.as_ref() == Some(&thread_id)
+            && let Some(kid) = self.kids.tl.get_mut(&thread_id)
+        {
+            kid.delta(&message_id, &text);
+            self.sync_kid_list();
+            if self.kid_beside(&thread_id) {
+                cx.notify();
+            }
         }
     }
 
@@ -1240,6 +1255,7 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
                 upsert(&mut self.threads, t, |t| &t.id);
+                self.load_kids(cx);
                 if is_selected {
                     self.sync_selects(window, cx);
                 }
@@ -1349,6 +1365,9 @@ impl BunshnApp {
                         self.stick_bottom();
                     }
                     self.tl.apply(ev);
+                } else if let Some(kid) = self.kids.tl.get_mut(&thread_id) {
+                    kid.apply(ev);
+                    self.sync_kid_list();
                 }
             }
         }
@@ -1810,6 +1829,7 @@ impl BunshnApp {
     fn save_settings(&self) {
         // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
         self.tl_list.remeasure();
+        self.kids.list.remeasure();
         #[cfg(windows)]
         tray::set_close_to_tray(self.settings.close_to_tray);
         match self.settings.save(&self.data_dir) {
