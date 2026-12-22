@@ -479,6 +479,8 @@ impl Store {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
+        // What is deleted is overwritten, not only marked as free.
+        db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::devices::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
@@ -2439,6 +2441,7 @@ impl Store {
                     "waits",
                     "prompt_queue",
                     "auto_turns",
+                    "queue_hold",
                     "unsent",
                 ] {
                     tx.execute(
@@ -2462,7 +2465,7 @@ impl Store {
                     },
                 )?;
             }
-            for id in automations {
+            for id in automations.iter().cloned() {
                 tx.execute("DELETE FROM automations WHERE id = ?1", [&id])
                     .map_err(internal)?;
                 append(tx, events, Event::AutomationDeleted { id })?;
@@ -2484,6 +2487,19 @@ impl Store {
                     },
                 )?;
             }
+            // The log has their texts too. An event about one of these starts with its id
+            // (postcard: the variant, the length, the id).
+            let gone: Vec<&String> = (doomed.ids.iter().map(|t| &t.0))
+                .chain(doomed.project.iter().map(|p| &p.id.0))
+                .chain(&automations)
+                .collect();
+            let first_new = events.first().map_or(0, |(seq, _)| *seq as i64);
+            tx.execute(
+                "DELETE FROM events WHERE seq < ?1 AND substr(payload, 3, 36) IN
+                    (SELECT CAST(value AS BLOB) FROM json_each(?2))",
+                params![first_new, serde_json::json!(gone).to_string()],
+            )
+            .map_err(internal)?;
             Ok(())
         });
         self.release_doomed(doomed);
@@ -3472,6 +3488,65 @@ mod tests {
         assert!(s.handle(create.clone()).is_err());
         s.release_doomed(&doomed);
         assert!(s.handle(create).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What was said in a deleted thread is in no table any more, nor in the file.
+    #[test]
+    fn a_deleted_threads_texts_are_gone() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.db");
+        let mut s = Store::open(&file).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let Response::Thread(gone) = s
+            .handle(Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "secret title".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        let before = s.head().unwrap();
+        let mut say = |thread: &ThreadId, text: String| {
+            s.mutate(|tx, events| {
+                let said = Event::MessageAppended {
+                    thread_id: thread.clone(),
+                    role: Role::User,
+                    text,
+                    message_id: None,
+                };
+                record(tx, events, said)
+            })
+            .unwrap();
+        };
+        // The other thread's message names the deleted one.
+        say(&p.default_thread_id, format!("about {}", gone.id.0));
+        say(&gone.id, "a secret text".into());
+        s.hold_queue(&gone.id, true).unwrap();
+
+        let last = s.head().unwrap();
+        let doomed = s.doom_thread(&gone.id).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        let log = s.events_after(before).unwrap();
+        assert!(matches!(&log[..], [
+            (_, Event::MessageAppended { thread_id, .. }),
+            (seq, Event::ThreadDeleted { .. }),
+        ] if *thread_id == p.default_thread_id && *seq == last + 1));
+        let held = |r: &rusqlite::Row<'_>| r.get::<_, i64>(0);
+        let held = s.db.query_row("SELECT COUNT(*) FROM queue_hold", [], held);
+        assert_eq!(held.unwrap(), 0);
+        drop(s);
+        let bytes = std::fs::read(&file).unwrap();
+        let has = |text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+        assert!(has("about ") && !has("a secret text") && !has("secret title"));
         std::fs::remove_dir_all(dir).ok();
     }
 

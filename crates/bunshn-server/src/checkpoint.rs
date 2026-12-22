@@ -26,6 +26,8 @@ use crate::store::{Store, bad, internal, lock};
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Git output kept per command; the rest is discarded.
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+/// The file in a shadow repository whose time says when it was last maintained.
+const MAINTAINED: &str = "bunshn-maintained";
 const MAX_FILE_LINES: usize = 2000;
 const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -119,6 +121,15 @@ impl Repo {
 
     /// Stage the whole work tree into the private index and write it as a tree.
     fn write_tree(&self) -> Result<String> {
+        self.stage().or_else(|e| {
+            // An index can be broken, or name files that `maintain` dropped: start a new one.
+            eprintln!("checkpoint: {e:#}");
+            let _ = std::fs::remove_file(&self.index);
+            self.stage()
+        })
+    }
+
+    fn stage(&self) -> Result<String> {
         // A file git cannot read (locked, permissions) must not sink the snapshot.
         let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
         if !add.ok {
@@ -127,16 +138,23 @@ impl Repo {
         self.ok(&["write-tree"])
     }
 
+    /// Without a parent: a snapshot that led to another thread's would keep that thread's files
+    /// after its deletion.
     fn commit(&self, tree: &str, message: &str) -> Result<String> {
-        let parent = self.git(&["rev-parse", "-q", "--verify", "refs/bunshn/head"], None)?;
-        let mut args = vec!["commit-tree", tree, "-m", message];
-        let parent_id = parent.text();
-        if parent.ok && !parent_id.is_empty() {
-            args.extend(["-p", &parent_id]);
+        self.ok(&["commit-tree", tree, "-m", message])
+    }
+
+    /// Snapshots used to have the one before them as their parent, whichever thread that was of.
+    /// Tell git to stop at each, as in a shallow clone.
+    fn unchain(&self) -> Result<()> {
+        const LAST: &str = "refs/bunshn/head";
+        if !self.git(&["rev-parse", "-q", "--verify", LAST], None)?.ok {
+            return Ok(());
         }
-        let commit = self.ok(&args)?;
-        self.ok(&["update-ref", "refs/bunshn/head", &commit])?;
-        Ok(commit)
+        let snapshots = self.ok(&["for-each-ref", "--format=%(objectname)", "refs/bunshn/"])?;
+        std::fs::write(self.git_dir.join("shallow"), snapshots + "\n")?;
+        self.ok(&["update-ref", "-d", LAST])?;
+        Ok(())
     }
 
     /// Keep the work tree as it is, about to be changed, under
@@ -306,20 +324,25 @@ impl Checkpoints {
         Ok(repo)
     }
 
-    /// Drop a deleted thread's checkpoint refs and private index (`refs/bunshn/head` still
-    /// chains through its commits).
-    pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
-        let lock = self.lock_for(project_id);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    /// The project's shadow repository if it has one, for work that needs no work tree.
+    fn existing(&self, project_id: &str, thread_id: &str) -> Option<Repo> {
         let git_dir = self.root.join(format!("{project_id}.git"));
-        if !git_dir.join("HEAD").exists() {
-            return Ok(());
-        }
-        let repo = Repo {
+        git_dir.join("HEAD").exists().then(|| Repo {
             index: git_dir.join(format!("bunshn-index-{thread_id}")),
             work_tree: git_dir.clone(),
             git_dir,
+        })
+    }
+
+    /// Drop a deleted thread's checkpoint refs and private index. Its files go with the next
+    /// [`Self::maintain`], which is due from now on.
+    pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
+        let lock = self.lock_for(project_id);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(repo) = self.existing(project_id, thread_id) else {
+            return Ok(());
         };
+        let _ = std::fs::remove_file(repo.git_dir.join(MAINTAINED));
         let refs = repo.ok(&[
             "for-each-ref",
             "--format=%(refname)",
@@ -349,38 +372,42 @@ impl Checkpoints {
         }
     }
 
-    /// At most once a day per project: copy the objects borrowed from the user's repository into
-    /// the shadow one (after a rebase and the user's own gc, old checkpoints would lose blobs) and
-    /// pack loose objects and the per-turn refs. Slow on a big repository; run after a turn.
-    pub fn maintain(&self, target: &Target) {
+    /// At most once a day per project, and after a thread's deletion: copy the objects borrowed
+    /// from the user's repository into the shadow one (after a rebase and the user's own gc, old
+    /// checkpoints would lose blobs), pack loose objects and the per-turn refs, and drop what no
+    /// snapshot needs. Slow on a big repository; run after a turn.
+    pub fn maintain(&self, project_id: &str) {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-        let lock = self.lock_for(&target.project_id);
+        let lock = self.lock_for(project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        // The project may have been removed since the turn ended: don't re-create its repository.
-        if !self
-            .root
-            .join(format!("{}.git", target.project_id))
-            .exists()
-        {
+        // The project may have been removed since the turn ended.
+        let Some(repo) = self.existing(project_id, "none") else {
             return;
-        }
-        let Ok(repo) = self.repo(target) else { return };
-        let mark = repo.git_dir.join("bunshn-maintained");
+        };
+        let mark = repo.git_dir.join(MAINTAINED);
         let recent = std::fs::metadata(&mark)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < DAY));
         if recent {
             return;
         }
+        // Also if it fails: not again after every turn.
+        let _ = std::fs::write(&mark, b"");
+        if let Err(e) = repo.unchain() {
+            return eprintln!("checkpoint: {e:#}");
+        }
         // Without `-l`, `repack` copies objects from the alternates in too.
-        for args in [&["repack", "-a", "-d", "-q"][..], &["pack-refs", "--all"]] {
+        for args in [
+            &["repack", "-a", "-d", "-q"][..],
+            &["prune", "--expire=now"],
+            &["pack-refs", "--all"],
+        ] {
             match run_with(repo.cmd(args), None, Duration::from_secs(600)) {
                 Ok(out) if out.ok => {}
                 Ok(out) => return eprintln!("checkpoint: git {}: {}", args[0], out.stderr.trim()),
                 Err(e) => return eprintln!("checkpoint: git {}: {e:#}", args[0]),
             }
         }
-        let _ = std::fs::write(&mark, b"");
     }
 
     /// Record the work tree as a commit under `refs/bunshn/<thread>/<turn>/<which>`.
@@ -876,7 +903,7 @@ fn finish_turn(
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {
-        cp.maintain(target);
+        cp.maintain(&target.project_id);
     }
 }
 
@@ -1007,6 +1034,90 @@ mod tests {
             .sum()
     }
 
+    /// Everything the shadow repository of project "p" can still give back.
+    fn all_objects(data: &Path) -> String {
+        let out = Command::new("git")
+            .args(["cat-file", "--batch-all-objects", "--batch"])
+            .env("GIT_DIR", data.join("checkpoints/p.git"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A deleted thread's files go; the other threads' snapshots stay, also those made when every
+    /// snapshot had the one before it as its parent.
+    #[test]
+    fn a_deleted_thread_takes_its_files_along() {
+        for chained in [false, true] {
+            let (data, proj) = (tmp("data"), tmp("proj"));
+            let cp = Checkpoints::new(&data);
+            let of = |thread: &str| Target {
+                project_id: "p".into(),
+                thread_id: thread.into(),
+                path: proj.clone(),
+                project_path: proj.clone(),
+            };
+            let snap = |thread: &str, turn: &str| {
+                let (id, turn) = (ThreadId(thread.into()), TurnId(turn.into()));
+                cp.snapshot(&of(thread), &id, &turn, "after").unwrap()
+            };
+            write(&proj, "kept.txt", "kept text\n");
+            write(&proj, ".env", "KEY=first\n");
+            let first = snap("gone", "a");
+            cp.maintain("p");
+            write(&proj, ".env", "KEY=second\n");
+            snap("gone", "b");
+            std::fs::remove_file(proj.join(".env")).unwrap();
+            let mut last = snap("stays", "c");
+            if chained {
+                let git = |args: &[&str]| cp.repo(&of("stays")).unwrap().ok(args).unwrap();
+                let tree = format!("{last}^{{tree}}");
+                last = git(&["commit-tree", &tree, "-p", &first, "-m", "old"]);
+                git(&["update-ref", "refs/bunshn/stays/c/after", &last]);
+                git(&["update-ref", "refs/bunshn/head", &last]);
+            }
+            assert!(all_objects(&data).contains("KEY=first"));
+
+            cp.forget_thread("p", "gone").unwrap();
+            cp.maintain("p");
+            let left = all_objects(&data);
+            assert!(!left.contains("KEY="), "chained: {chained}");
+            assert!(left.contains("kept text"));
+            write(&proj, "kept.txt", "new text\n");
+            let next = snap("stays", "d");
+            assert_eq!(cp.diff(&of("stays"), &last, &next).unwrap().len(), 1);
+            std::fs::remove_dir_all(data).ok();
+            std::fs::remove_dir_all(proj).ok();
+        }
+    }
+
+    /// A staged file that no snapshot has is dropped by the maintenance, but not from the index.
+    #[test]
+    fn a_snapshot_survives_an_index_that_names_dropped_files() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        write(&proj, "a.txt", "one\n");
+        // Older than the index, or git reads it again to be sure.
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(proj.join("a.txt"));
+        file.unwrap().set_modified(hour_ago).unwrap();
+        cp.repo(&t).unwrap().ok(&["add", "-A"]).unwrap();
+        cp.maintain("p");
+        let a = snap(&cp, &t, "a");
+        let files = cp.repo(&t).unwrap().ok(&["ls-tree", "--name-only", &a]);
+        assert_eq!(files.unwrap(), "a.txt");
+        std::fs::remove_dir_all(data).ok();
+        std::fs::remove_dir_all(proj).ok();
+    }
+
     #[test]
     fn maintenance_after_removal_does_not_recreate_the_repository() {
         let (data, proj) = (tmp("data"), tmp("proj"));
@@ -1023,7 +1134,7 @@ mod tests {
         };
         snap(&cp, &t, "a");
         cp.forget_project("p").unwrap();
-        cp.maintain(&t);
+        cp.maintain("p");
         assert!(!data.join("checkpoints/p.git").exists());
         std::fs::remove_dir_all(data).ok();
         std::fs::remove_dir_all(proj).ok();
@@ -1044,7 +1155,7 @@ mod tests {
             project_path: proj.clone(),
         };
         let a = snap(&cp, &t, "a");
-        cp.maintain(&t);
+        cp.maintain("p");
         assert!(data.join("checkpoints/p.git/bunshn-maintained").exists());
         // The user's objects go (as after a rebase and gc): the checkpoint still reads.
         std::fs::remove_dir_all(proj.join(".git")).unwrap();

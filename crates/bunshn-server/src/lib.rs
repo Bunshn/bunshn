@@ -641,6 +641,9 @@ impl Core {
                 return Err(bad(format!("{e:#}")));
             }
             lock(&store).delete_rows(&doomed)?;
+            for id in &doomed.ids {
+                let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
+            }
             let forgot = match &doomed.project {
                 Some(p) => {
                     // The worktrees folder is per project folder name, so it may be shared.
@@ -653,10 +656,17 @@ impl Core {
                     }
                     cp.forget_project(&p.id.0)
                 }
-                None => doomed
-                    .checkpoints
-                    .iter()
-                    .try_for_each(|(p, t)| cp.forget_thread(p, t)),
+                None => {
+                    let mut threads = doomed.checkpoints.iter();
+                    let forgot = threads.try_for_each(|(p, t)| cp.forget_thread(p, t));
+                    // Can take minutes in a big project; the answer does not wait for it.
+                    std::thread::spawn(move || {
+                        for (project, _) in &doomed.checkpoints {
+                            cp.maintain(project);
+                        }
+                    });
+                    forgot
+                }
             };
             if let Err(e) = forgot {
                 eprintln!("delete: checkpoints left behind: {e:#}");

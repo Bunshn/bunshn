@@ -140,7 +140,8 @@ flowchart TD
 | Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
 | Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
-Delete never touches your project folder or your own branches.
+Delete never touches your project folder or your own branches. An agent keeps its own copy of a
+conversation, such as Claude in `~/.claude`; Bunshn does not delete that one.
 
 An agent nobody has used for 30 minutes stops, which frees its memory. Your next message starts it
 again where it left off. It stays while a command it started still runs, such as a development

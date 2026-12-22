@@ -4077,11 +4077,20 @@ async fn delete_thread_removes_its_subtree_rows_worktree_and_refs() {
     let gone = [&t, &child.id];
     assert!(rows_for(&data, "turns", "thread_id", &gone) > 0);
     assert!(!shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", t.0)).is_empty());
-    let index = data
-        .join("checkpoints")
-        .join(format!("{pid}.git"))
-        .join(format!("bunshn-index-{}", t.0));
-    assert!(index.exists());
+    let shadow = data.join("checkpoints").join(format!("{pid}.git"));
+    let index = shadow.join(format!("bunshn-index-{}", t.0));
+    let config = data.join("mcp").join(format!("{}.json", t.0));
+    assert!(index.exists() && config.exists());
+    let refs = shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", t.0));
+    let has_files = || {
+        let mut git = std::process::Command::new("git");
+        git.arg("--git-dir")
+            .arg(&shadow)
+            .args(["log", "-p", "--all"]);
+        let out = git.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("w.txt")
+    };
+    assert!(!refs.is_empty() && has_files());
 
     rig.events.clear();
     let r = rig
@@ -4118,7 +4127,16 @@ async fn delete_thread_removes_its_subtree_rows_worktree_and_refs() {
         ""
     );
     assert!(!shadow_refs(&data, &pid, &format!("refs/bunshn/{}/", keep.0)).is_empty());
-    assert!(!index.exists());
+    assert!(!index.exists() && !config.exists() && !has_files());
+    // The objects themselves go a moment later.
+    let loose = || std::fs::read_dir(shadow.join("objects")).unwrap().count();
+    for _ in 0..200 {
+        if loose() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(loose(), 2, "only info and pack");
     assert!(rig.snapshot_thread_opt(&t).await.is_none());
     assert!(
         rig.try_call(Request::GetTimeline { thread_id: t })

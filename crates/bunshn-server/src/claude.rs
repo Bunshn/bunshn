@@ -109,6 +109,11 @@ struct Inner {
     next_generation: std::sync::atomic::AtomicU64,
 }
 
+/// Where the thread's agent reads how to reach the Bunshn tools.
+pub fn mcp_file(data_dir: &std::path::Path, thread: &ThreadId) -> std::path::PathBuf {
+    data_dir.join("mcp").join(format!("{}.json", thread.0))
+}
+
 #[derive(Clone)]
 pub struct ClaudeAdapter(Arc<Inner>);
 
@@ -161,9 +166,8 @@ impl ClaudeAdapter {
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Read-only tools run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
-            let dir = spec.data_dir.join("mcp");
-            let file = dir.join(format!("{}.json", ctx.thread.id.0));
-            let written = std::fs::create_dir_all(&dir)
+            let file = mcp_file(&spec.data_dir, &ctx.thread.id);
+            let written = std::fs::create_dir_all(file.parent().expect("has parent"))
                 .and_then(|()| std::fs::write(&file, spec.claude_config().to_string()));
             match written {
                 Ok(()) => {
