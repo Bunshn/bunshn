@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
 use crate::setup::Setup;
-use crate::{Inner, Status, key, now_ms};
+use crate::{Hold, Inner, Status, key, now_ms};
 
 /// One item of the open thread.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
@@ -129,6 +129,8 @@ pub struct Chat {
     pub items: Vec<Shown>,
     /// The last request that failed, "" if none.
     pub error: String,
+    /// What was said, in any chat, waits for this.
+    pub hold: Option<Hold>,
     /// Subagents still running, each by what it was asked to do.
     pub agents: Vec<String>,
     /// The agent's plan while some of it is left.
@@ -249,6 +251,7 @@ impl Inner {
             first: log.earlier,
             items,
             error: self.error.clone(),
+            hold: self.hold.clone(),
             // A turn cut short leaves its calls unfinished: no subagent outlives the turn.
             agents: if status == Status::Idle {
                 Vec::new()

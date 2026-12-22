@@ -9,6 +9,7 @@ use bunshn_protocol::{
     Snapshot, Thread, ThreadId, Unsent,
 };
 
+use crate::Link;
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
 
@@ -28,17 +29,9 @@ pub enum Diagram {
     Failed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum Conn {
-    #[default]
-    Connecting,
-    Online,
-    Offline(String),
-}
-
 #[derive(Default)]
 pub struct State {
-    pub conn: Conn,
+    pub conn: Link,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     /// The messages that wait for the end of their thread's turn, oldest first.

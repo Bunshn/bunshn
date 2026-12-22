@@ -4,12 +4,14 @@
 
 use std::time::Duration;
 
-use bunshn_client::connect;
+use bunshn_client::{Refused, Unauthorized, connect};
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
     ServerMsg, Snapshot, Unsent,
 };
 use smol::channel::{Receiver, Sender, unbounded};
+
+use crate::Link;
 
 /// What the network thread tells the app, through the sink given to `Net::start`.
 #[derive(Debug)]
@@ -17,14 +19,14 @@ pub enum NetMsg {
     /// Connected. A snapshot replaces what the app holds; `None` means the missed events
     /// follow. With every message box's unsent text.
     Online(Option<Snapshot>, Vec<Unsent>),
-    Offline(String),
+    Offline(Link),
     Event(Event),
     Ephemeral(EphemeralEvent),
     Response(u64, Result<Response, ProtoError>),
     /// The server gave a new token (the first swaps the pairing code): keep this pairing.
     Paired(Pairing),
-    /// The pairing code was refused (used or expired); the thread has stopped.
-    PairFailed(String),
+    /// The pairing code did not get a token; the thread has stopped.
+    PairFailed(Link),
 }
 
 /// The id of the request that swaps a pairing code for the token. The UI's ids start at 1.
@@ -61,22 +63,36 @@ impl Net {
 async fn run(mut pairing: Pairing, requests: Receiver<(u64, Request)>, sink: &dyn Fn(NetMsg)) {
     let mut last_seq = None;
     loop {
-        let why = match session(&mut pairing, &requests, &mut last_seq, sink).await {
+        let link = match session(&mut pairing, &requests, &mut last_seq, sink).await {
             // The UI dropped its handle.
             Ok(()) => return,
-            Err(e) => format!("{e:#}"),
+            Err(e) => lost(&e),
         };
         // A code works once: trying it again cannot succeed.
         if pairing.token.starts_with(PAIR_CODE_PREFIX) {
-            return sink(NetMsg::PairFailed(why));
+            return sink(NetMsg::PairFailed(link));
         }
-        sink(NetMsg::Offline(why));
+        // A refusal stays until the user has done something about it.
+        let refused = !matches!(link, Link::Offline { .. });
+        sink(NetMsg::Offline(link));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
-        smol::Timer::after(Duration::from_secs(2)).await;
+        smol::Timer::after(Duration::from_secs(if refused { 30 } else { 2 })).await;
         if requests.is_closed() {
             return;
         }
+    }
+}
+
+/// What the end of a connection means for the user.
+fn lost(e: &anyhow::Error) -> Link {
+    match e.downcast_ref::<Refused>() {
+        Some(refused) if refused.app_is_old() => Link::OldApp,
+        Some(_) => Link::OldComputer,
+        None if e.is::<Unauthorized>() => Link::Unknown,
+        None => Link::Offline {
+            why: format!("{e:#}"),
+        },
     }
 }
 
@@ -126,4 +142,21 @@ async fn session(
         }
     };
     smol::future::or(writer, reader).await
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::version_mismatch;
+
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_what_to_do() {
+        let refused = |server, app| lost(&Refused(version_mismatch(server, app)).into());
+        assert_eq!(refused(7, 6), Link::OldApp);
+        assert_eq!(refused(5, 6), Link::OldComputer);
+        assert_eq!(lost(&Unauthorized.into()), Link::Unknown);
+        let why = "timed out".to_owned();
+        assert_eq!(lost(&anyhow::anyhow!("timed out")), Link::Offline { why });
+    }
 }

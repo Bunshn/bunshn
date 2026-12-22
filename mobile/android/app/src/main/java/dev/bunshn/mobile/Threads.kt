@@ -93,11 +93,14 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceDim, contentColor = MaterialTheme.colorScheme.onSurface,
         bottomBar = {
-            Column(Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp)) {
-                LinkNote(link)
-                if (error.isNotEmpty()) Note(R.drawable.circle_x, error)
+            Column(
+                Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp),
+                Arrangement.spacedBy(10.dp),
+            ) {
+                LinkNote(app, link)
+                ErrorNote(error)
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }

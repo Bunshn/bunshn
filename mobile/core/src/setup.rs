@@ -12,8 +12,8 @@ use bunshn_protocol::{
 };
 use serde_json::{from_str, to_string};
 
-use crate::model::{Conn, State};
-use crate::{Inner, Pending};
+use crate::model::State;
+use crate::{Inner, Link, Pending};
 
 /// What a new thread starts with, in words.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -299,7 +299,7 @@ impl State {
 impl Inner {
     /// Ask the computer for something to choose from, once per connection.
     fn learn(&mut self, req: Request, take: impl FnOnce(&mut Offers, Response) + Send + 'static) {
-        if self.state.conn == Conn::Online && !self.state.offers.asked.contains(&req) {
+        if self.state.conn == Link::Online && !self.state.offers.asked.contains(&req) {
             self.state.offers.asked.push(req.clone());
             self.request(req, Pending::Offer(Box::new(take)));
         }

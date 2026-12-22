@@ -26,7 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -382,24 +382,17 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
     }
 }
 
-private val BUTTON = 38.dp
-private val BOX = RoundedCornerShape(10.dp)
-private val PADDING = PaddingValues(horizontal = 13.dp)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Actions(content: @Composable RowScope.() -> Unit) =
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
 
-@Composable
-private fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
-    Button(onClick, Modifier.height(BUTTON), enabled, BOX, contentPadding = PADDING) { Text(text) }
-
 /** The way out, at the other end of the line. */
 @Composable
 private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) = TextButton(
-    onClick, Modifier.weight(1f).wrapContentWidth(Alignment.End).height(BUTTON), enabled, BOX, contentPadding = PADDING,
-) { Text(text, color = MaterialTheme.colorScheme.onSurface) }
+    onClick, Modifier.weight(1f).wrapContentWidth(Alignment.End).height(BUTTON), enabled, BOX,
+    ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), contentPadding = PADDING,
+) { Text(text) }
 
 /** Each question with its options and a field for an answer of one's own. */
 @Composable

@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.Hold
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Queued
 import uniffi.bunshn_mobile_core.Status
@@ -222,7 +223,7 @@ fun Composer(
     val working = chat.status != Status.IDLE
     val stop = @Composable {
         // A new thread has no turn to stop until its first message has made it.
-        RoundButton(R.drawable.stop, "Stop", chat.threadId.isNotEmpty(), quiet = true) { app.core.stop() }
+        RoundButton(R.drawable.stop, "Stop", online && chat.threadId.isNotEmpty(), quiet = true) { app.core.stop() }
     }
     Column(
         Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
@@ -230,14 +231,18 @@ fun Composer(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Progress(chat.agents, chat.tasks)
-        LinkNote(link)
-        if (error.isNotEmpty()) {
-            Text(
-                error, Modifier.padding(horizontal = 8.dp), color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        if (dictation.writing) {
+        LinkNote(app, link)
+        ErrorNote(error)
+        val hold = chat.hold
+        if (dictation.writing && hold != null) {
+            val why = if (hold is Hold.Failed) hold.why.trimEnd('.')
+            else "Your computer is downloading the speech model, once (680 MB)"
+            Note(if (hold is Hold.Failed) R.drawable.circle_alert else R.drawable.download, "$why. Your words are kept.") {
+                IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+                    Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
+                }
+            }
+        } else if (dictation.writing) {
             Row(
                 Modifier.align(Alignment.CenterHorizontally).height(34.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,

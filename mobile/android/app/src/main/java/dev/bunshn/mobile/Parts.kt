@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -17,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -34,8 +37,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,26 +69,61 @@ fun Dot() = Box(
         .background(MaterialTheme.colorScheme.tertiary, CircleShape),
 )
 
-/** Something is not as it should be. */
+/** Something is not as it should be; `act` is what to do about it. */
 @Composable
-fun Note(icon: Int, text: String) = Surface(
+fun Note(
+    icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, act: @Composable () -> Unit = {},
+) = Surface(
     Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
 ) {
     Row(
-        Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+        Modifier.heightIn(min = 44.dp).padding(horizontal = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(painterResource(icon), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(text, style = MaterialTheme.typography.bodyMedium)
+        Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tint)
+        Text(text, Modifier.weight(1f).padding(vertical = 11.dp), style = MaterialTheme.typography.bodyMedium)
+        act()
     }
+}
+
+/** Something did not work. */
+@Composable
+fun ErrorNote(why: String) {
+    if (why.isNotEmpty()) Note(R.drawable.circle_alert, why, MaterialTheme.colorScheme.error)
 }
 
 /** What is wrong with the connection, if anything. */
 @Composable
-fun LinkNote(link: Link) {
-    if (link is Link.Offline) Note(R.drawable.cloud_off, "Offline: ${link.why}")
+fun LinkNote(app: App, link: Link) {
+    when (link) {
+        is Link.Offline -> Note(R.drawable.cloud_off, "Offline")
+        Link.OldApp -> {
+            val web = LocalUriHandler.current
+            Note(R.drawable.smartphone, "Your computer has a newer Bunshn") {
+                Primary("Update", true) { web.openUri("https://github.com/Bunshn/mobile/releases") }
+            }
+        }
+
+        Link.OldComputer -> Note(R.drawable.laptop, "Update Bunshn on your computer")
+        Link.Unknown -> Note(R.drawable.smartphone, "Your computer no longer knows this phone") {
+            Primary("Pair again", true) {
+                app.core.unpair()
+                app.keepLink()
+            }
+        }
+
+        else -> {}
+    }
 }
+
+val BUTTON = 38.dp
+val BOX = RoundedCornerShape(10.dp)
+val PADDING = PaddingValues(horizontal = 13.dp)
+
+@Composable
+fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
+    Button(onClick, Modifier.height(BUTTON), enabled, BOX, contentPadding = PADDING) { Text(text) }
 
 /** A sheet from the bottom of the screen; its content can close it. */
 @OptIn(ExperimentalMaterial3Api::class)

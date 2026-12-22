@@ -16,8 +16,8 @@ anyhow = "1"
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
 # Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
 # protocol gains something the app needs.
-bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "869f08a56ed418208127e8261f787e349ce7b70a", features = ["smol"] }
-bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "869f08a56ed418208127e8261f787e349ce7b70a" }
+bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "5316735626df47c61e22b041314f484156b4715e", features = ["smol"] }
+bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "5316735626df47c61e22b041314f484156b4715e" }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = "0.49"
 # Reads the pairing QR code from camera frames.

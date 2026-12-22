@@ -48,6 +48,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.bunshn_mobile_core.Link
 
 /** A value of a setting; `hint` where its name is not enough. */
 private class Option<T>(val value: T, val name: String, val hint: String = "")
@@ -69,7 +70,7 @@ private val MICS = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(app: App, onBack: () -> Unit) {
+fun SettingsScreen(app: App, link: Link, onBack: () -> Unit) {
     val prefs = app.prefs
     var unpair by remember { mutableStateOf(false) }
     BackHandler(onBack = onBack)
@@ -119,7 +120,9 @@ fun SettingsScreen(app: App, onBack: () -> Unit) {
             Choice("Microphone", MICS, prefs.mic) { prefs.mic = it }
 
             Gap()
-            Setting(remember { app.core.address() }) { TextButton({ unpair = true }) { Text("Unpair") } }
+            // Who looks for the cause of "Offline" finds it here.
+            val why = (link as? Link.Offline)?.why ?: ""
+            Setting(remember { app.core.address() }, hint = why) { TextButton({ unpair = true }) { Text("Unpair") } }
         }
     }
     if (unpair) {

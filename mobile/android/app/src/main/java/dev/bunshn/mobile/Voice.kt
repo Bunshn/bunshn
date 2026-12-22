@@ -35,7 +35,7 @@ import kotlin.concurrent.thread
 class Dictation(private val app: App) {
     private val recorder = Recorder()
     private val scope = MainScope()
-    private var clips by mutableIntStateOf(0)
+    private val clips = mutableStateListOf<Job>()
     private var limit: Job? = null
 
     /** The mic is on. */
@@ -52,7 +52,7 @@ class Dictation(private val app: App) {
         private set
 
     /** What was said is on its way to text. */
-    val writing get() = clips > 0
+    val writing get() = clips.isNotEmpty()
 
     fun start() {
         levels.clear()
@@ -82,16 +82,19 @@ class Dictation(private val app: App) {
             "custom" -> Polish.CUSTOM
             else -> Polish.CLEAN
         }
-        scope.launch {
-            clips += 1
+        val clip = scope.launch {
             try {
                 app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
             } catch (e: CoreException.Failed) {
                 error = e.why
             }
-            clips -= 1
         }
+        clips += clip
+        clip.invokeOnCompletion { clips -= clip }
     }
+
+    /** Throw away what was said and is not written down yet. */
+    fun forget() = clips.toList().forEach { it.cancel() }
 
     /** Turn the mic off and return what was recorded, if it was on. */
     fun stop(): ByteArray? {

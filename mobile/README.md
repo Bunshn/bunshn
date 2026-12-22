@@ -21,7 +21,8 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
 - Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
-- Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in, and wait for a connection if there is none.
+- Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in. If the computer cannot write them down yet (no connection, or it is still downloading the speech model), the phone keeps the recording and tries again.
+- When something is wrong, one note says what to do: update the phone, update the computer or pair again. The technical reason is in the settings, under the computer's address.
 - Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
 - Settings: the desktop's themes and palettes, fonts, text size, grouping, notifications and voice.
 

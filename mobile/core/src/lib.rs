@@ -22,14 +22,14 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, MAX_TRANSCRIBE_SAMPLES,
-    MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider, QueuedPrompt, Request, Response,
-    Thread, ThreadId, ThreadStatus, Unsent,
+    Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
+    MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
+    QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
 };
 use chat::Chat;
 use list::{ListRow, Menu};
 use log::{Log, Row};
-use model::{Conn, Diagram, DiagramKind, State};
+use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
 use setup::{Learn, Offers, Part, Pick};
 
@@ -49,12 +49,33 @@ pub trait Listener: Send + Sync {
     fn attention(&self, thread_id: String, title: String, needs_you: bool);
 }
 
-#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+/// The connection to the computer.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Default)]
 pub enum Link {
     Unpaired,
+    #[default]
     Connecting,
     Online,
-    Offline { why: String },
+    /// It is tried again and again. `why` is in technical words.
+    Offline {
+        why: String,
+    },
+    /// The computer has a newer Bunshn, which this app cannot talk to.
+    OldApp,
+    /// The Bunshn on the computer is too old for this app.
+    OldComputer,
+    /// The computer does not know this phone, or no longer: only pairing again helps.
+    Unknown,
+}
+
+/// Why what was said is not written down yet. It is kept, and tried again.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+pub enum Hold {
+    /// The computer fetches its speech model, once.
+    Download,
+    Failed {
+        why: String,
+    },
 }
 
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
@@ -183,6 +204,12 @@ fn failed(why: impl Into<String>) -> CoreError {
     CoreError::Failed { why: why.into() }
 }
 
+impl From<ProtoError> for CoreError {
+    fn from(e: ProtoError) -> Self {
+        failed(e.message)
+    }
+}
+
 type Reply = Result<Response, ProtoError>;
 
 /// What to do with a response when it arrives.
@@ -212,6 +239,7 @@ struct Inner {
     saving: bool,
     pair_error: String,
     error: String,
+    hold: Option<Hold>,
 }
 
 impl Inner {
@@ -260,7 +288,7 @@ impl Inner {
     /// it comes back with the next one.
     fn answer(&mut self, id: String, req: impl FnOnce(ApprovalId, Approval) -> Request) {
         let id = ApprovalId(id);
-        if self.state.conn != Conn::Online {
+        if self.state.conn != Link::Online {
             return;
         }
         let asks = |log: &mut Log| {
@@ -275,7 +303,7 @@ impl Inner {
     /// Give the server every text it does not have yet.
     fn save(&mut self) {
         self.saving = false;
-        if self.state.conn == Conn::Online {
+        if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
             }
@@ -297,7 +325,7 @@ impl Inner {
         let mut u = self.state.typed(to);
         u.text = u.text.trim().to_owned();
         // While a new thread starts, its next message waits in the box.
-        if u.text.is_empty() || self.state.conn != Conn::Online || self.starting(to).is_some() {
+        if u.text.is_empty() || self.state.conn != Link::Online || self.starting(to).is_some() {
             return;
         }
         self.error.clear();
@@ -400,6 +428,26 @@ fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// When it goes, what was said is written down or thrown away: nothing holds it any more.
+struct Release<'a>(&'a Core);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        if lock(&self.0.inner).hold.take().is_some() {
+            self.0.listener.changed();
+        }
+    }
+}
+
+/// The time before something is tried again; the tests do not wait for it.
+fn pause(secs: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(secs)
+    } else {
+        Duration::from_secs(secs)
+    }
+}
+
 /// Unix milliseconds.
 fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -442,7 +490,7 @@ impl Core {
     /// Change a thread of the list. The event that says so changes the list.
     fn change(&self, req: Request) {
         let mut me = lock(&self.inner);
-        if me.state.conn == Conn::Online {
+        if me.state.conn == Link::Online {
             me.error.clear();
             me.request(req, Pending::Other);
         }
@@ -459,6 +507,7 @@ impl Core {
         polish: Polish,
         custom: &str,
     ) -> Result<String, CoreError> {
+        let _release = Release(self);
         let samples = pcm.as_chunks::<2>().0.iter();
         let samples: Vec<i16> = samples.map(|b| i16::from_le_bytes(*b)).collect();
         let mut said = Vec::new();
@@ -486,37 +535,65 @@ impl Core {
         })
     }
 
-    /// The words of one clip. Without a connection it waits for one: what was said must not be
-    /// lost to a weak signal.
+    /// The words of one clip. What was said must not be lost: whatever is wrong, it is tried
+    /// again until it works or the user throws the recording away, which drops this.
     async fn hear(&self, clip: &[i16]) -> Result<String, CoreError> {
+        let mut hold = None;
         loop {
-            let answer = self.ask(Request::Transcribe { pcm: clip.to_vec() }).await;
-            let away = {
-                let me = lock(&self.inner);
-                me.net.is_some() && me.state.conn != Conn::Online
-            };
-            match answer {
+            // A tenth of a second of silence finds out if it works now, without sending it all.
+            let held = hold.is_some();
+            let pcm = if held { vec![0; 1600] } else { clip.to_vec() };
+            let why = match self.ask(Request::Transcribe { pcm }).await {
+                Ok(Response::Text(_)) if held => {
+                    hold = None;
+                    lock(&self.inner).hold = None;
+                    self.listener.changed();
+                    continue;
+                }
                 Ok(Response::Text(text)) => return Ok(text),
-                Ok(_) => return Err(failed("Unexpected answer")),
-                Err(e) if !away => return Err(e),
-                Err(_) => smol::Timer::after(Duration::from_secs(1)).await,
+                Ok(_) => Hold::Failed {
+                    why: "Unexpected answer".to_owned(),
+                },
+                Err(e) if e.code == ErrorCode::Downloading => Hold::Download,
+                Err(e) => Hold::Failed { why: e.message },
             };
+            {
+                let mut me = lock(&self.inner);
+                if me.net.is_none() {
+                    return Err(failed("Not connected"));
+                }
+                // Without a connection, the screen says that already.
+                hold = (me.state.conn == Link::Online).then_some(why);
+                me.hold = hold.clone();
+            }
+            self.listener.changed();
+            let wait = match &hold {
+                None => 1,
+                Some(Hold::Download) => 5,
+                Some(Hold::Failed { .. }) => 30,
+            };
+            smol::Timer::after(pause(wait)).await;
         }
     }
 
     /// Send `req` and wait for its answer.
-    async fn ask(&self, req: Request) -> Result<Response, CoreError> {
+    async fn ask(&self, req: Request) -> Reply {
+        let lost = |why: &str| {
+            Err(ProtoError {
+                code: ErrorCode::Internal,
+                message: why.to_owned(),
+            })
+        };
         let (tx, rx) = smol::channel::bounded(1);
         {
             let mut me = lock(&self.inner);
-            if me.net.is_none() || me.state.conn != Conn::Online {
-                return Err(failed("Not connected"));
+            if me.net.is_none() || me.state.conn != Link::Online {
+                return lost("Not connected");
             }
             me.request(req, Pending::Reply(tx));
         }
         // The sender is dropped when the connection goes.
-        let reply = rx.recv().await.map_err(|_| failed("Connection lost"))?;
-        reply.map_err(|e| failed(e.message))
+        rx.recv().await.unwrap_or_else(|_| lost("Connection lost"))
     }
 }
 
@@ -561,7 +638,7 @@ fn on_net(
         let me = &mut *guard;
         match msg {
             NetMsg::Online(snapshot, unsent) => {
-                me.state.conn = Conn::Online;
+                me.state.conn = Link::Online;
                 if let Some(s) = snapshot {
                     me.state.apply_snapshot(s);
                 }
@@ -572,8 +649,8 @@ fn on_net(
                 // Streaming text is not replayed, so read the chats again.
                 me.load(true);
             }
-            NetMsg::Offline(why) => {
-                me.state.conn = Conn::Offline(why);
+            NetMsg::Offline(link) => {
+                me.state.conn = link;
                 me.hang_up();
             }
             NetMsg::Paired(pairing) => {
@@ -581,13 +658,25 @@ fn on_net(
                     me.pair_error = format!("Could not save the pairing: {e}");
                 }
             }
-            NetMsg::PairFailed(why) => {
+            NetMsg::PairFailed(link) => {
                 me.net = None;
                 me.pending.clear();
-                me.pair_error = format!(
-                    "That code did not work. A code lasts 5 minutes and works once: show a \
-                     new one and scan again. ({why})"
-                );
+                me.pair_error = match link {
+                    Link::OldApp => "Your computer has a newer Bunshn. Update this app, then scan \
+                         again."
+                        .to_owned(),
+                    Link::OldComputer => "Your computer has an older Bunshn. Update that, then \
+                         scan again."
+                        .to_owned(),
+                    Link::Offline { why } => format!(
+                        "Your phone cannot reach your computer at {}. Both must be on the same \
+                         network. ({why})",
+                        me.address
+                    ),
+                    _ => "That code did not work. A code lasts 5 minutes and works once: show a \
+                         new one and scan again."
+                        .to_owned(),
+                };
             }
             NetMsg::Event(e) => {
                 if let Event::ThreadUpdated(t) = &e
@@ -701,11 +790,9 @@ impl Core {
 
     pub fn link(&self) -> Link {
         let me = lock(&self.inner);
-        match (&me.net, &me.state.conn) {
-            (None, _) => Link::Unpaired,
-            (_, Conn::Connecting) => Link::Connecting,
-            (_, Conn::Online) => Link::Online,
-            (_, Conn::Offline(why)) => Link::Offline { why: why.clone() },
+        match &me.net {
+            None => Link::Unpaired,
+            Some(_) => me.state.conn.clone(),
         }
     }
 
@@ -965,7 +1052,7 @@ impl Core {
         let Some(p) = me.state.queued.iter().find(its).cloned() else {
             return;
         };
-        if me.state.conn != Conn::Online {
+        if me.state.conn != Link::Online {
             return;
         }
         let thread_id = p.thread_id.clone();
@@ -1085,12 +1172,17 @@ impl Core {
     /// Text to speech on the server.
     pub async fn speak(&self, text: String) -> Result<Audio, CoreError> {
         let voice = VOICE.to_owned();
-        match self.ask(Request::Speak { text, voice }).await? {
-            Response::Audio { rate, pcm } => Ok(Audio {
+        match self.ask(Request::Speak { text, voice }).await {
+            Ok(Response::Audio { rate, pcm }) => Ok(Audio {
                 rate,
                 pcm: pcm.into_iter().flat_map(i16::to_le_bytes).collect(),
             }),
-            _ => Err(failed("Unexpected answer")),
+            Ok(_) => Err(failed("Unexpected answer")),
+            Err(e) if e.code == ErrorCode::Downloading => Err(failed(
+                "Your computer is downloading a voice, once (312 MB). Replies are read aloud when \
+                 it is there.",
+            )),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -1223,7 +1315,8 @@ mod tests {
     }
 
     fn gone() -> NetMsg {
-        NetMsg::Offline("gone".into())
+        let why = "gone".into();
+        NetMsg::Offline(Link::Offline { why })
     }
 
     #[test]
@@ -1500,6 +1593,52 @@ mod tests {
         };
         smol::block_on(smol::future::zip(words, server)).0.unwrap();
         assert_eq!(core.text(), "hello");
+    }
+
+    #[test]
+    fn what_was_said_waits_for_the_speech_model() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        core.open("a".into());
+        phone.asked();
+        let error = |code, why: &str| {
+            let message = why.to_owned();
+            Err(ProtoError { code, message })
+        };
+        // How long the next clip is that comes in, and what is held after this answer to it.
+        let clip = async |answer| {
+            let (id, pcm) = loop {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                if let Request::Transcribe { pcm } = req {
+                    break (id, pcm);
+                }
+            };
+            phone.hear(NetMsg::Response(id, answer));
+            smol::future::yield_now().await;
+            (pcm.len(), phone.chat().hold)
+        };
+        let say = || core.dictate(vec![1; 4000], Polish::Verbatim, String::new(), false);
+        let text = |text: &str| Ok(Response::Text(text.into()));
+        let server = async {
+            let loading = error(ErrorCode::Downloading, "wait");
+            assert_eq!(clip(loading).await, (2000, Some(Hold::Download)));
+            let why = "no memory".to_owned();
+            let broken = error(ErrorCode::BadRequest, &why);
+            assert_eq!(clip(broken).await, (1600, Some(Hold::Failed { why })));
+            assert_eq!(clip(text("")).await.0, 1600);
+            assert_eq!(clip(text("hello")).await.0, 2000);
+        };
+        smol::block_on(smol::future::zip(say(), server)).0.unwrap();
+        assert_eq!((core.text().as_str(), phone.chat().hold), ("hello", None));
+
+        // Thrown away while it is held.
+        let thrown = async {
+            let loading = error(ErrorCode::Downloading, "wait");
+            assert_eq!(clip(loading).await.1, Some(Hold::Download));
+            Ok(())
+        };
+        smol::block_on(smol::future::or(say(), thrown)).unwrap();
+        assert_eq!((core.text().as_str(), phone.chat().hold), ("hello", None));
     }
 
     #[test]

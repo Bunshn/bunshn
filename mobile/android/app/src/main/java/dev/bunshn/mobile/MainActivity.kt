@@ -99,7 +99,7 @@ private fun Root(app: App) {
     // The thread was deleted elsewhere: there is nowhere for the words to go.
     LaunchedEffect(chat == null) { if (chat == null) app.dictation.stop() }
     when {
-        settings -> SettingsScreen(app) { settings = false }
+        settings -> SettingsScreen(app, link) { settings = false }
         link == Link.Unpaired -> PairScreen(app, version)
         chat != null -> ChatScreen(app, chat, link, version)
         else -> ThreadsScreen(app, link, version) { settings = true }
@@ -108,8 +108,8 @@ private fun Root(app: App) {
     app.offered?.let { offered ->
         AlertDialog(
             onDismissRequest = { app.offered = null },
-            title = { Text("Pair with ${Uri.parse(offered).getQueryParameter("addr") ?: "this server"}?") },
-            text = if (link == Link.Unpaired) null else ({ Text("It takes the place of the server you are paired with.") }),
+            title = { Text("Pair with ${Uri.parse(offered).getQueryParameter("addr") ?: "this computer"}?") },
+            text = if (link == Link.Unpaired) null else ({ Text("It takes the place of the computer you are paired with.") }),
             confirmButton = {
                 TextButton({
                     app.offered = null
@@ -156,7 +156,7 @@ private fun PairScreen(app: App, version: Int) {
                     Text("Pair")
                 }
             }
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            ErrorNote(error)
         }
     }
 }
