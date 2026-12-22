@@ -112,6 +112,8 @@ pub enum ListItem {
         pinned: bool,
         /// The user is done with it.
         settled: bool,
+        /// One of those that end the list.
+        archived: bool,
         /// How many threads it sits under, two at most.
         depth: u32,
         /// Sub-threads that are not listed, as none of them is busy.
@@ -866,6 +868,7 @@ impl Core {
                 pinned: list::pin(t).is_some(),
                 // The archived ones are all done.
                 settled: t.settled_at.is_some() && !t.archived,
+                archived: t.archived,
                 depth: depth.min(2),
                 folded,
             },
