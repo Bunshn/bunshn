@@ -34,6 +34,8 @@ url = "2"
 # Mermaid fences in chat (diagram.rs): a pure Rust SVG renderer. No PlantUML: plantuml-core
 # embeds a GPL-3+ theme and needs graphviz-pure (EPL-2.0) for most diagram kinds.
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+# Reads an SVG's links before it is drawn (diagram.rs); already in the lock file through gpui.
+roxmltree = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 # Window zoom (`zoom.rs`): the patched GPUI Windows backend (vendor/README.md).

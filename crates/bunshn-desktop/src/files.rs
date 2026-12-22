@@ -18,6 +18,17 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// Hover text without its pictures. The popup draws them by itself, and an SVG in a `data:`
+/// address can name a file on another computer (see `diagram::closed`).
+fn no_pictures(md: &str) -> String {
+    let mut out = md.replace("![", "[");
+    // `<image>` counts as `<img>`; `< img` is plain text.
+    for (i, _) in out.to_ascii_lowercase().rmatch_indices("<im") {
+        out.insert(i + 1, ' ');
+    }
+    out
+}
+
 /// Hover text from the thread's server (`Request::LspHover`).
 struct ServerHover {
     cmds: async_channel::Sender<crate::net::Cmd>,
@@ -66,7 +77,7 @@ impl HoverProvider for ServerHover {
                 Ok(Ok(Response::Text(t))) if !t.is_empty() => Some(lsp_types::Hover {
                     contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
                         kind: lsp_types::MarkupKind::Markdown,
-                        value: t,
+                        value: no_pictures(&t),
                     }),
                     range: None,
                 }),
@@ -914,4 +925,16 @@ fn problems_list(
                 )
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    #[core::prelude::v1::test]
+    fn hover_text_has_no_pictures() {
+        let md = "é ![a](data:image/svg+xml,x) <IMG src=x> <image href=x> <i>b</i> [c](d)";
+        assert_eq!(
+            super::no_pictures(md),
+            "é [a](data:image/svg+xml,x) < IMG src=x> < image href=x> <i>b</i> [c](d)"
+        );
+    }
 }

@@ -117,7 +117,8 @@ pub const IMAGE_MAX: u64 = 8 << 20;
 /// The bytes of an image a reply points to, for a client that cannot open the server's files
 /// (the phone). `path` is absolute or relative to `root`. Unlike `read_file` it may lie outside
 /// the workspace, as agents save screenshots in temp folders, so only images are served: the
-/// name and the first bytes must both say image, and the file is at most `IMAGE_MAX`.
+/// name and the first bytes must both say image, and the file is at most `IMAGE_MAX`. Not on
+/// another computer, though: Windows offers whoever runs that one the user's login.
 pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
     let ext = Path::new(path)
         .extension()
@@ -130,6 +131,16 @@ pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
     );
     if !named {
         bail!("not an image: {path}");
+    }
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(p)) = Path::new(path).components().next()
+        && !matches!(
+            p.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+        && !Path::new(path).starts_with(root)
+    {
+        bail!("not a file on this computer: {path}");
     }
     // Joining an absolute path replaces `root`.
     let full = root.join(path);
@@ -174,6 +185,15 @@ mod tests {
         );
         assert!(read_image(&d, "README.md").is_err(), "name is not an image");
         assert!(read_image(&d, "none.png").is_err());
+        #[cfg(windows)]
+        for path in [
+            r"\\127.0.0.1\x\a.png",
+            "//127.0.0.1/x/a.png",
+            r"\\?\UNC\127.0.0.1\x\a.png",
+        ] {
+            let e = read_image(&d, path).unwrap_err().to_string();
+            assert!(e.starts_with("not a file on this computer"), "{e}");
+        }
         std::fs::remove_dir_all(d).ok();
     }
 

@@ -346,10 +346,48 @@ pub fn catching_panic() -> bool {
     CATCHING.with(|c| c.get())
 }
 
+/// Where in `svg` the links are that lead outside it.
+fn outside_links(svg: &str) -> Result<Vec<std::ops::Range<usize>>, String> {
+    // As the renderer reads it.
+    let opt = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(svg, opt).map_err(|e| e.to_string())?;
+    let inside = |v: &str| {
+        v.is_empty()
+            || (v.starts_with("data:") && v.contains(','))
+            || (v.starts_with('#') && !v.contains(['/', '\\']))
+    };
+    let mut out: Vec<_> = doc
+        .descendants()
+        .flat_map(|n| n.attributes())
+        .filter(|a| a.name() == "href" && !inside(a.value()))
+        .map(|a| a.range_value())
+        .collect();
+    out.sort_by_key(|r| r.start);
+    out.dedup();
+    Ok(out)
+}
+
+/// `svg` without links to anything outside it. The renderer opens every picture an SVG names,
+/// and a name like `\\host\share\a.png` makes Windows offer that host the user's login.
+fn closed(mut svg: String) -> Result<String, String> {
+    for link in outside_links(&svg)?.into_iter().rev() {
+        svg.replace_range(link, "");
+    }
+    // One put together from XML entities can survive that.
+    if outside_links(&svg)?.is_empty() {
+        Ok(svg)
+    } else {
+        Err("it links to files outside it".into())
+    }
+}
+
 /// The diagram as SVG.
 fn svg(kind: Kind, src: &str, colours: &Colours) -> Result<String, String> {
     CATCHING.with(|c| c.set(true));
-    let r = std::panic::catch_unwind(|| to_svg(kind, src, colours));
+    let r = std::panic::catch_unwind(|| to_svg(kind, src, colours).and_then(closed));
     CATCHING.with(|c| c.set(false));
     match r {
         Ok(r) => r,
@@ -976,6 +1014,40 @@ mod tests {
         let (w, h) = view_box(&svg).unwrap();
         assert!(w > 0. && h > 0.);
         assert!(super::svg(Kind::Mermaid, "not a diagram", &test_colours()).is_err());
+    }
+
+    #[test]
+    fn drawings_open_nothing_outside_them() {
+        let head =
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
+        let draw = |body: &str| svg(Kind::Svg, &format!("{head}{body}</svg>"), &test_colours());
+        for href in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            "C:/a.png",
+            "a.png",
+            "file:///a.png",
+            "data:/../a.png",
+            "#/../a.png",
+        ] {
+            for attr in ["href", "xlink:href"] {
+                let out = draw(&format!("<image {attr}='{href}'/><rect/>")).unwrap();
+                assert_eq!(out, format!("{head}<image {attr}=''/><rect/></svg>"));
+            }
+        }
+        let inside = "<image href='data:image/png;base64,AAAA'/><use href='#a'/>";
+        assert!(draw(inside).unwrap().contains(inside));
+        // Written as an entity, in one piece and in two.
+        for dtd in [
+            r#"<!ENTITY i "<image href='C:/a.png'/>">"#,
+            r#"<!ENTITY p "C:/a.png"><!ENTITY i "<image href='&p;'/>">"#,
+        ] {
+            let src =
+                format!("<!DOCTYPE svg [{dtd}]><svg xmlns='http://www.w3.org/2000/svg'>&i;</svg>");
+            if let Ok(out) = svg(Kind::Svg, &src, &test_colours()) {
+                assert!(super::outside_links(&out).unwrap().is_empty(), "{out}");
+            }
+        }
     }
 
     #[test]
