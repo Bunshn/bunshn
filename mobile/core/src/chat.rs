@@ -105,6 +105,8 @@ pub struct Choice {
 pub struct Shown {
     pub key: String,
     pub item: Item,
+    /// Its turn was rewound: what it did to the files is undone.
+    pub undone: bool,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -181,42 +183,45 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
-        let mut add = |item: Option<Item>| {
+        let mut add = |item: Option<Item>, undone: bool| {
             if let Some(item) = item {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     _ => number.to_string(),
                 };
-                items.push(Shown { key, item });
+                items.push(Shown { key, item, undone });
             }
             number += 1;
         };
-        for (row, work) in log.rows.iter().zip(model::work(&log.rows)) {
-            add(if work && !show_work {
+        let marks = model::work(&log.rows).into_iter().zip(log.undone());
+        for (row, (work, undone)) in log.rows.iter().zip(marks) {
+            let item = if work && !show_work {
                 None
             } else {
                 self.state.item(row, log)
-            });
+            };
+            add(item, undone);
         }
+        let mut last = |item| add(Some(item), false);
         if let Some(u) = starting {
             let text = u.text.clone();
-            add(Some(Item::User { text }));
+            last(Item::User { text });
         }
         for text in log.live_rows() {
-            add(Some(Item::Assistant {
+            last(Item::Assistant {
                 text,
                 images: Vec::new(),
                 files: Vec::new(),
-            }));
+            });
         }
         if let Some(e) = &log.failed {
             let why = error_text(e);
-            add(Some(Item::Failed { why }));
+            last(Item::Failed { why });
         }
         for a in &log.asks {
             let ask = Ask::new(a, &self.state.place(&a.thread_id));
-            add(Some(Item::Asks { ask }));
+            last(Item::Asks { ask });
         }
         let project = self.state.project_of(to);
         let mut projects = self.state.projects.iter();

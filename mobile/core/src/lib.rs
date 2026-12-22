@@ -281,11 +281,15 @@ impl Inner {
                 limit,
             };
             self.request(page, Pending::Timeline(thread_id.clone()));
-            let turns = Request::GetTurns {
-                thread_id: thread_id.clone(),
-            };
-            self.request(turns, Pending::Turns(thread_id));
+            self.ask_turns(thread_id);
         }
+    }
+
+    fn ask_turns(&mut self, thread_id: ThreadId) {
+        let turns = Request::GetTurns {
+            thread_id: thread_id.clone(),
+        };
+        self.request(turns, Pending::Turns(thread_id));
     }
 
     /// Answer what an agent asks. It is gone from the screen at once; if the connection goes too,
@@ -694,6 +698,11 @@ fn on_net(
                         attention = Some((t.id.0.clone(), t.title.clone(), needs_you));
                     }
                 }
+                if let Event::ThreadRewound { thread_id, .. } = &e
+                    && me.state.logs.contains_key(thread_id)
+                {
+                    me.ask_turns(thread_id.clone());
+                }
                 me.state.apply_event(e);
                 // Of a sub-thread that has just been started.
                 me.load(false);
@@ -718,23 +727,30 @@ fn on_net(
                     }
                     (
                         Pending::Timeline(thread),
-                        Ok(Response::TimelinePage { timeline, more, .. }),
-                    ) => {
-                        me.state
-                            .on_log(&thread, |log, at| log.load(timeline, more, at));
-                    }
+                        Ok(Response::TimelinePage {
+                            timeline,
+                            more,
+                            users_before,
+                        }),
+                    ) => me.state.on_log(&thread, |log, at| {
+                        log.load(timeline, more, users_before, at);
+                    }),
                     (
                         Pending::Earlier(thread, before),
-                        Ok(Response::TimelinePage { timeline, more, .. }),
+                        Ok(Response::TimelinePage {
+                            timeline,
+                            more,
+                            users_before,
+                        }),
                     ) => me.state.on_log(&thread, |log, at| {
                         if log.earlier == Some(before) {
-                            log.prepend(&timeline, more, at);
+                            log.prepend(&timeline, more, users_before, at);
                         }
                     }),
                     (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
                     (Pending::Offer(_), Err(_)) => {}
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
-                        me.state.on_log(&thread, |log, _| log.ended(&turns));
+                        me.state.on_log(&thread, |log, _| log.turns(&turns));
                     }
                     (_, Err(e)) => me.error = e.message,
                     _ => {}
@@ -1726,6 +1742,34 @@ mod tests {
         }));
         assert_eq!(chat.items.len(), 6);
         assert_eq!(phone.chat().items, chat.items);
+    }
+
+    #[test]
+    fn a_rewind_on_the_computer_shows_here() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.asked();
+        let tell = |e| phone.hear(NetMsg::Event(e));
+        for text in ["one", "two"] {
+            tell(Event::MessageAppended {
+                thread_id: tid("a"),
+                role: Role::User,
+                text: text.into(),
+                message_id: None,
+            });
+        }
+        let undone = || phone.chat().items.into_iter().map(|i| i.undone);
+        assert!(undone().eq([false, false]));
+        tell(Event::ThreadRewound {
+            thread_id: tid("a"),
+            turn_id: bunshn_protocol::TurnId("x".into()),
+        });
+        let (id, req) = phone.requests.try_recv().unwrap();
+        let thread_id = tid("a");
+        assert_eq!(req, Request::GetTurns { thread_id });
+        let turns = [false, true].map(|reverted| log::tests::turn(Some(true), reverted));
+        phone.hear(NetMsg::Response(id, Ok(Response::Turns(turns.to_vec()))));
+        assert!(undone().eq([false, true]));
     }
 
     #[test]

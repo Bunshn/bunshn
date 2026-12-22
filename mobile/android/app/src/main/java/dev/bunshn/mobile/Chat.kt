@@ -53,12 +53,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -206,7 +209,10 @@ private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: 
     ) {
         // The list stays where its lowest item is: at the end, that is this one.
         item("end") { if (chat.status == Status.WORKING) Working(app) }
-        items(chat.items.asReversed(), { it.key }) { ItemRow(app, it.item, online, version) }
+        items(chat.items.asReversed(), { it.key }) {
+            val undone = Modifier.alpha(.5f).semantics(true) { stateDescription = "Rewound" }
+            Box(if (it.undone) undone else Modifier) { ItemRow(app, it.item, online, version) }
+        }
         chat.first?.let { first ->
             item {
                 LaunchedEffect(first) { app.core.earlier() }

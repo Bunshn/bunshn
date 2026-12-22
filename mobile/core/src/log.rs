@@ -129,6 +129,10 @@ pub struct Log {
     pub earlier: Option<i64>,
     /// How many `rows` came in front of those the chat opened with.
     pub prepended: i64,
+    /// How many messages of the user are before `rows`.
+    users_before: usize,
+    /// For each turn, the oldest first, whether it was rewound.
+    rewound: Vec<bool>,
     /// Assistant text still streaming: provider message id and the text so far.
     pub live: Option<(String, String)>,
     /// What the agent waits for, the newest last.
@@ -153,8 +157,9 @@ impl Log {
         }
     }
 
-    /// The newest page of the thread. `more`: the server has earlier messages.
-    pub fn load(&mut self, t: Timeline, more: bool, at: &Place) {
+    /// The newest page of the thread. `more`: the server has earlier messages, `users_before` of
+    /// them the user's.
+    pub fn load(&mut self, t: Timeline, more: bool, users_before: u32, at: &Place) {
         let last = |role| t.messages.iter().rev().find(|m| m.role == role);
         *self = Log {
             rows: rows(&t, &at.kids(), at),
@@ -163,13 +168,15 @@ impl Log {
             reply: last(Role::Assistant).map_or(String::new(), |m| one_line(&m.text)),
             asks: t.approvals,
             plan: t.plan.unwrap_or_default(),
+            users_before: users_before as usize,
             failed: self.failed.take(),
+            rewound: std::mem::take(&mut self.rewound),
             ..Default::default()
         };
     }
 
     /// The page before the first message.
-    pub fn prepend(&mut self, t: &Timeline, more: bool, at: &Place) {
+    pub fn prepend(&mut self, t: &Timeline, more: bool, users_before: u32, at: &Place) {
         // Sub-threads older than that message are at the top until their place is there.
         let old = self.rows.iter().take_while(|r| matches!(r, Row::Kid(_)));
         let old: Vec<Row> = self.rows.drain(..old.count()).collect();
@@ -179,10 +186,12 @@ impl Log {
         self.prepended += rows.len() as i64 - old.len() as i64;
         self.rows.splice(0..0, rows);
         self.earlier = first(t, more);
+        self.users_before = users_before as usize;
     }
 
-    /// How the last turn ended. A page does not say.
-    pub fn ended(&mut self, turns: &[TurnInfo]) {
+    /// What a page does not say of the turns: how the last one ended, and which were rewound.
+    pub fn turns(&mut self, turns: &[TurnInfo]) {
+        self.rewound = turns.iter().map(|t| t.reverted).collect();
         if turns.last().is_none_or(|t| t.ok != Some(false)) {
             self.failed = None;
         } else if self.failed.is_none() {
@@ -270,6 +279,18 @@ impl Log {
             }
             _ => {}
         }
+    }
+
+    /// For each of `rows`, whether its turn was rewound: what it did to the files is undone. The
+    /// n-th message of the user began the n-th turn.
+    pub fn undone(&self) -> Vec<bool> {
+        let mut turn = self.users_before;
+        let one = |r: &Row| {
+            turn += usize::from(matches!(r, Row::User(_)));
+            let its = turn.checked_sub(1).and_then(|n| self.rewound.get(n));
+            its == Some(&true)
+        };
+        self.rows.iter().map(one).collect()
     }
 
     /// More of a streaming reply.
@@ -496,6 +517,22 @@ pub mod tests {
         }
     }
 
+    pub fn turn(ok: Option<bool>, reverted: bool) -> TurnInfo {
+        TurnInfo {
+            turn_id: TurnId("x".into()),
+            thread_id: tid("t"),
+            started_at: 0,
+            finished_at: None,
+            ok,
+            has_checkpoint: false,
+            reverted,
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        }
+    }
+
     fn call(id: &str, after: i64) -> ToolCall {
         ToolCall {
             thread_id: tid("t"),
@@ -532,16 +569,41 @@ pub mod tests {
             tool_calls: vec![call("a", 2), call("b", 3)],
             ..page(2..4)
         };
-        chat.with(|log, at| log.load(newest, true, at));
+        chat.with(|log, at| log.load(newest, true, 2, at));
         // "early" is from before this page, so it waits at the top.
         let shown = ["[early]", "2", "Ran a", "[late]", "3", "Ran b"];
         assert_eq!(chat.shows(), shown);
         assert_eq!((chat.log.earlier, chat.log.since), (Some(2), 30));
-        chat.with(|log, at| log.prepend(&page(0..2), false, at));
+        chat.with(|log, at| log.prepend(&page(0..2), false, 0, at));
         let shown = ["0", "[early]", "1", "2", "Ran a", "[late]", "3", "Ran b"];
         assert_eq!(chat.shows(), shown);
         // Two rows came in front of "2", which was the second.
         assert_eq!((chat.log.earlier, chat.log.prepended), (None, 2));
+    }
+
+    #[test]
+    fn all_of_a_rewound_turn_is_marked() {
+        let mut chat = Chat::new();
+        let newest = Timeline {
+            tool_calls: vec![call("a", 2), call("b", 3)],
+            ..page(2..4)
+        };
+        // It may be known before the page is there.
+        let turns = [false, false, true, true].map(|r| turn(Some(true), r));
+        chat.log.turns(&turns[..3]);
+        chat.with(|log, at| log.load(newest, true, 2, at));
+        let undone = |chat: &Chat| {
+            let rows = chat.shows().into_iter().zip(chat.log.undone());
+            let its: Vec<_> = rows.filter(|(_, u)| *u).map(|(row, _)| row).collect();
+            its.join(", ")
+        };
+        assert_eq!(undone(&chat), "2, Ran a, [late]");
+        chat.log.turns(&turns);
+        assert_eq!(undone(&chat), "2, Ran a, [late], 3, Ran b");
+        // What comes in front or after it is not.
+        chat.with(|log, at| log.prepend(&page(0..2), false, 0, at));
+        chat.hear(vec![say(Role::User, "Again"), start("c", "Bash", "")]);
+        assert_eq!(undone(&chat), "2, Ran a, [late], 3, Ran b");
     }
 
     #[test]
@@ -608,34 +670,22 @@ pub mod tests {
 
     #[test]
     fn how_the_last_turn_ended_is_known_after_a_restart() {
-        let turn = |ok| TurnInfo {
-            turn_id: TurnId("x".into()),
-            thread_id: tid("t"),
-            started_at: 0,
-            finished_at: None,
-            ok,
-            has_checkpoint: false,
-            reverted: false,
-            files_changed: 0,
-            additions: 0,
-            deletions: 0,
-            usage: None,
-        };
+        let [broke, went_well] = [false, true].map(|ok| turn(Some(ok), false));
         let mut chat = Chat::new();
         let mut line = |turns: &[TurnInfo]| {
             chat.with(|log, at| {
-                log.load(page(1..2), false, at);
-                log.ended(turns);
+                log.load(page(1..2), false, 0, at);
+                log.turns(turns);
             });
             chat.log.line(false)
         };
-        assert_eq!(line(&[turn(Some(false))]), "Did not finish");
-        assert_eq!(line(&[turn(Some(false)), turn(Some(true))]), "");
+        assert_eq!(line(std::slice::from_ref(&broke)), "Did not finish");
+        assert_eq!(line(&[broke.clone(), went_well]), "");
         assert_eq!(line(&[]), "");
         // The reason stays when it is known.
         chat.hear(vec![end(Some("no credit"))]);
-        chat.with(|log, at| log.load(page(1..2), false, at));
-        chat.log.ended(&[turn(Some(false))]);
+        chat.with(|log, at| log.load(page(1..2), false, 0, at));
+        chat.log.turns(&[broke]);
         assert_eq!(chat.log.line(false), "Turn failed: no credit");
     }
 
@@ -657,7 +707,7 @@ pub mod tests {
             approvals: vec![ask],
             ..page(1..3)
         };
-        chat.with(|log, at| log.load(newest, false, at));
+        chat.with(|log, at| log.load(newest, false, 0, at));
         assert_eq!(chat.shows(), ["Ran a", "1", "Ran b", "2"]);
         assert_eq!(chat.log.asks.len(), 1);
         chat.hear(vec![Event::ApprovalResolved {
