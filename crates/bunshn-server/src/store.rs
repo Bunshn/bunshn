@@ -1582,9 +1582,10 @@ impl Store {
                 [&thread_id.0],
             )
             .map_err(internal)?;
-            // New work reopens a settled thread (`set_status` broadcasts the change).
+            // New work reopens a settled thread, and restores an archived one: its agent would be
+            // stopped when the next thread is archived (`set_status` broadcasts the change).
             tx.execute(
-                "UPDATE threads SET settled_at = NULL WHERE id = ?1",
+                "UPDATE threads SET settled_at = NULL, archived = 0 WHERE id = ?1",
                 [&thread_id.0],
             )
             .map_err(internal)?;
@@ -2222,7 +2223,8 @@ impl Store {
         })
     }
 
-    /// Archive or restore a thread and everything below it.
+    /// Archive or restore a thread and everything below it. A restored thread that is settled
+    /// waits its days again, or `auto_archive` would take it back at once.
     fn archive_thread(
         &mut self,
         thread_id: &ThreadId,
@@ -2256,8 +2258,9 @@ impl Store {
             for id in ids {
                 let id = ThreadId(id);
                 tx.execute(
-                    "UPDATE threads SET archived = ?2 WHERE id = ?1",
-                    params![id.0, i64::from(archived)],
+                    "UPDATE threads SET archived = ?2,
+                     settled_at = iif(?2 OR settled_at IS NULL, settled_at, ?3) WHERE id = ?1",
+                    params![id.0, i64::from(archived), now_ms()],
                 )
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
@@ -3935,17 +3938,28 @@ mod tests {
         assert!(s.ctx(&t.id).unwrap().thread.archived);
         assert!(!s.ctx(&c.id).unwrap().thread.archived);
         assert!(!s.ctx(&p.default_thread_id).unwrap().thread.archived);
+        // Restored, it waits its days again.
+        let long_ago = params![t.id.0, at - 8 * day];
+        s.db.execute("UPDATE threads SET settled_at = ?2 WHERE id = ?1", long_ago)
+            .unwrap();
+        s.handle(Request::ArchiveThread {
+            thread_id: t.id.clone(),
+            archived: false,
+        })
+        .unwrap();
+        assert!(settled(&s, &t.id).is_some());
+        assert_eq!(s.auto_archive(at + day).unwrap(), 0);
         // Off.
         settle(&mut s, &t.id, false);
         settle(&mut s, &t.id, true);
         s.handle(Request::SetAutoArchive { days: 0 }).unwrap();
         let t2 = settled(&s, &t.id).unwrap();
-        s.handle(Request::ArchiveThread {
-            thread_id: t.id.clone(),
-            archived: false,
-        })
-        .ok();
         assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 0);
+        // New work restores an archived thread.
+        s.handle(Request::SetAutoArchive { days: 1 }).unwrap();
+        assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 1);
+        s.begin_turn(&t.id, "again").unwrap();
+        assert!(!s.ctx(&t.id).unwrap().thread.archived);
         std::fs::remove_dir_all(dir).ok();
     }
 
