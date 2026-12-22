@@ -1,6 +1,7 @@
 //! Activity tab: what the agent did, built from the timeline. The turn list is always shown;
 //! picking a turn narrows everything under it to that turn, otherwise it covers the whole thread.
 
+use bunshn_client::words::{own_tool, shorten_cmd};
 use bunshn_protocol::{ApprovalDecision, Request, Response, Role, Thread, ThreadId, TurnInfo};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -227,7 +228,7 @@ fn kind(name: &str) -> Kind {
 
 /// A tool's name as shown.
 fn label(name: &str) -> &str {
-    crate::cards::own_tool(name).unwrap_or(name)
+    own_tool(name).unwrap_or(name)
 }
 
 fn tool_tone(pal: &Palette, name: &str) -> Hsla {
@@ -328,7 +329,7 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
             };
             let mut text = format!("{} · {}", label(c.name), dur(c.end - c.start));
             if !c.summary.is_empty() {
-                let cmd = crate::cards::shorten_cmd(c.summary, root);
+                let cmd = shorten_cmd(c.summary, root);
                 text.push('\n');
                 text.extend(cmd.chars().take(120));
             }
@@ -836,11 +837,7 @@ impl BunshnApp {
                         } else {
                             tool_tone(&pal, c.name)
                         },
-                        format!(
-                            "{} {}",
-                            label(c.name),
-                            crate::cards::shorten_cmd(c.summary, &root)
-                        ),
+                        format!("{} {}", label(c.name), shorten_cmd(c.summary, &root)),
                         true,
                         dur(c.end - c.start),
                         if bad { pal.error_fg } else { pal.muted_fg },
@@ -1125,7 +1122,7 @@ impl BunshnApp {
                                         .truncate()
                                         .text_color(pal.muted_fg)
                                         .font_family(crate::theme::mono())
-                                        .child(crate::cards::shorten_cmd(c.summary, &root)),
+                                        .child(shorten_cmd(c.summary, &root)),
                                 )
                                 .child(
                                     div()

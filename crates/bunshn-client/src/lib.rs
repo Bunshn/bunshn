@@ -3,6 +3,7 @@
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
 pub mod unsent;
+pub mod words;
 
 use std::{
     net::{SocketAddr, ToSocketAddrs},

@@ -2,6 +2,7 @@
 
 use std::{ops::Range, path::Path, rc::Rc};
 
+use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, Event, PlanEntry, Question, Role, Timeline, TurnInfo,
 };
@@ -16,7 +17,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::cards::own_tool;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -224,14 +224,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
         },
         _ => None,
     };
-    let is_report = |text: &str| {
-        kids.iter().any(|k| {
-            text.strip_prefix('\u{201c}')
-                .and_then(|t| t.strip_prefix(k.title))
-                .and_then(|t| t.strip_prefix('\u{201d}'))
-                .is_some_and(|t| t.starts_with(" finished") || t == " stopped without finishing.")
-        })
-    };
+    let reports = |text: &str| kids.iter().any(|k| is_report(text, k.title));
     let card = |k: &Kid| TlRow {
         row: Row::Kid(hash(k.id)),
         muted: false,
@@ -249,7 +242,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
             Row::Item(a) if tl.allowed(a.ix) => {
                 tl.steps(a.ix - 1..a.ix, turn, kids).next().is_none()
             }
-            _ => m.is_some_and(|(role, text, _)| role == Role::System && is_report(text)),
+            _ => m.is_some_and(|(role, text, _)| role == Role::System && reports(text)),
         };
         if on_card {
             continue;
@@ -782,18 +775,6 @@ impl TimelineState {
     }
 }
 
-/// The error of a turn known only to have ended badly: the server does not keep the reason.
-pub(crate) const UNFINISHED: &str = "unfinished";
-
-/// Why a turn did not end well, from its error.
-pub(crate) fn error_text(err: &str) -> String {
-    match err {
-        "interrupted" => "Interrupted".to_owned(),
-        UNFINISHED => "Did not finish".to_owned(),
-        _ => format!("Turn failed: {err}"),
-    }
-}
-
 pub(crate) fn hash(s: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -1064,7 +1045,7 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
                     .child(crate::sidebar::spinner(&pal, 14.))
-                    .child(format!("Working for {}", crate::cards::fmt_secs(secs)))
+                    .child(format!("Working for {}", fmt_secs(secs)))
                     .into_any_element()
             }
             Row::Error => self.render_turn_error(cx),

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use bunshn_client::words::{UNFINISHED, describe, error_text, one_line, shorten};
 use bunshn_protocol::{MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Sizable as _,
@@ -12,11 +13,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::{describe, glyph, mono, shorten};
+use crate::cards::{glyph, mono};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
-use crate::timeline::{Item, Kid, TimelineState, ToolItem, UNFINISHED, error_text, hash};
+use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash};
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
@@ -41,17 +42,6 @@ impl Default for Kids {
             list: ListState::new(0, ListAlignment::Top, px(600.)),
         }
     }
-}
-
-/// A message in one line: its closing question if it ends on one, else its first line of prose.
-fn one_line(text: &str) -> String {
-    let mut lines = text
-        .lines()
-        .map(|l| l.trim_start_matches(['#', '>', '-', '*', ' ']).trim())
-        .filter(|l| !l.is_empty() && !l.starts_with(['|', '`']));
-    let first = lines.next().unwrap_or_default();
-    let last = lines.next_back().filter(|l| l.ends_with('?'));
-    last.unwrap_or(first).replace("**", "").replace('`', "")
 }
 
 /// Where a sub-thread stands, in one line. While it works: the step it is on, else the latest
@@ -306,7 +296,9 @@ impl BunshnApp {
                 })
             }
             (status, Some(tl)) => state_line(tl, status == ThreadStatus::Working, |tool| {
-                let d = describe(tool, &root, &|id| self.thread_label(id));
+                let d = describe(&tool.name, &tool.summary, &tool.input_json, &root, &|id| {
+                    self.thread_label(id)
+                });
                 let verb = if tool.ok.is_none() {
                     d.verb_run
                 } else {
@@ -474,7 +466,13 @@ impl BunshnApp {
                 .child(text.clone())
                 .into_any_element(),
             (Some(Item::Tool(tool)), _) => {
-                let d = describe(tool, &self.thread_dir(t), &|id| self.thread_label(id));
+                let d = describe(
+                    &tool.name,
+                    &tool.summary,
+                    &tool.input_json,
+                    &self.thread_dir(t),
+                    &|id| self.thread_label(id),
+                );
                 let failed = tool.ok == Some(false);
                 div()
                     .flex()
@@ -506,18 +504,7 @@ impl BunshnApp {
 mod tests {
     use bunshn_protocol::{Event, Role, ThreadId, TurnId};
 
-    use super::{TimelineState, one_line, state_line};
-
-    #[core::prelude::v1::test]
-    fn a_reply_becomes_one_line() {
-        let table = "| Case | Before |\n|---|---|\n| a | b |\n\nThe **gain** is from `streaming`.";
-        assert_eq!(one_line(table), "The gain is from streaming.");
-        assert_eq!(
-            one_line("## Done\n\nAll pass.\n\nShall I push?"),
-            "Shall I push?"
-        );
-        assert_eq!(one_line(""), "");
-    }
+    use super::{TimelineState, state_line};
 
     #[core::prelude::v1::test]
     fn the_state_line_follows_the_turn() {
