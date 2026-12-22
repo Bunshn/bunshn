@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use bunshn_client::{Refused, Unauthorized, connect};
+use bunshn_client::{OtherServer, Refused, Unauthorized, connect};
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
     ServerMsg, Snapshot, Unsent,
@@ -89,7 +89,7 @@ fn lost(e: &anyhow::Error) -> Link {
     match e.downcast_ref::<Refused>() {
         Some(refused) if refused.app_is_old() => Link::OldApp,
         Some(_) => Link::OldComputer,
-        None if e.is::<Unauthorized>() => Link::Unknown,
+        None if e.is::<Unauthorized>() || e.is::<OtherServer>() => Link::Unknown,
         None => Link::Offline {
             why: format!("{e:#}"),
         },
@@ -156,6 +156,7 @@ mod tests {
         assert_eq!(refused(7, 6), Link::OldApp);
         assert_eq!(refused(5, 6), Link::OldComputer);
         assert_eq!(lost(&Unauthorized.into()), Link::Unknown);
+        assert_eq!(lost(&OtherServer.into()), Link::Unknown);
         let why = "timed out".to_owned();
         assert_eq!(lost(&anyhow::anyhow!("timed out")), Link::Offline { why });
     }

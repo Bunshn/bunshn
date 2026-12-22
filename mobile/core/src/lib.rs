@@ -922,6 +922,11 @@ impl Core {
         self.listener.changed();
     }
 
+    /// There is a project to start a thread in.
+    pub fn can_start(&self) -> bool {
+        lock(&self.inner).state.project_for_new(None).is_some()
+    }
+
     /// Go on with a new thread that is written but not sent (`ListItem::Unsent`).
     pub fn open_unsent(&self, key: String) {
         if let Ok(to) = serde_json::from_str(&key) {

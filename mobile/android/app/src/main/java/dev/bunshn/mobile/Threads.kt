@@ -80,6 +80,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         }
     }
     val rows = remember(version, minute, grouped) { app.core.threads(grouped) }
+    val canStart = remember(version) { app.core.canStart() }
     val error = remember(version) { app.core.error() }
     var held by remember { mutableStateOf<ListItem.Thread?>(null) }
     var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
@@ -104,7 +105,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
-                    if (rows.isNotEmpty()) {
+                    if (canStart) {
                         Button({ app.core.newThread(null) }, Modifier.height(48.dp), shape = CircleShape) {
                             Icon(painterResource(R.drawable.square_pen), null, Modifier.size(20.dp))
                             Text("New thread", Modifier.padding(start = 8.dp))
@@ -135,7 +136,10 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                 }
             }
         }
-        if (rows.isEmpty() && link == Link.Online) {
+        if (rows.isEmpty() && link == Link.Connecting) {
+            Box(Modifier.padding(inner).fillMaxSize(), Alignment.Center) { Spinner(24.dp) }
+        }
+        if (rows.isEmpty() && !canStart && link == Link.Online) {
             Text(
                 "Add a project in Bunshn on your computer", Modifier.padding(inner).padding(20.dp), color = muted,
             )

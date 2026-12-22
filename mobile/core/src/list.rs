@@ -265,6 +265,9 @@ mod tests {
         write(&mut s, spawn("lost"), "lost");
         let new = |id| s.project_for_new(id).map(|p| &*p.name);
         assert_eq!([new(None), new(Some("p3"))], [Some("zeta"), Some("empty")]);
+        // The first thread of all can be started here too.
+        let fresh = state(vec![project("p1", "Alpha")], vec![]);
+        assert!(fresh.list(false).is_empty() && fresh.project_for_new(None).is_some());
         let top = ["orchestrator", "early", "late"];
         let flat = lines(&s, false);
         assert_eq!(flat[..3], top);
