@@ -3,6 +3,7 @@ package dev.bunshn.mobile
 import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -102,7 +104,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handle(intent)
+        // Not again after a turn of the phone.
+        if (savedInstanceState == null) handle(intent)
         setContent {
             // The bars' icons follow the app's theme, not the phone's.
             val dark = app.prefs.isDark()
@@ -120,9 +123,9 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
-    /** A `bunshn://pair` link pairs; a notification opens its thread. */
+    /** A `bunshn://pair` link offers to pair; a notification opens its thread. */
     private fun handle(intent: Intent) {
-        intent.dataString?.let { pair(app, it) }
+        intent.data?.takeIf { it.isHierarchical }?.let { app.offered = it.toString() }
         intent.getStringExtra(App.THREAD)?.let { app.core.open(it) }
     }
 
@@ -153,6 +156,21 @@ private fun Root(app: App) {
         link == Link.Unpaired -> PairScreen(app, version)
         chat != null -> ChatScreen(app, chat, link, version)
         else -> ListScreen(app, link, version) { settings = true }
+    }
+    // Any web page can open such a link, and the server hears what is dictated: ask first.
+    app.offered?.let { offered ->
+        AlertDialog(
+            onDismissRequest = { app.offered = null },
+            title = { Text("Pair with ${Uri.parse(offered).getQueryParameter("addr") ?: "this server"}?") },
+            text = if (link == Link.Unpaired) null else ({ Text("It takes the place of the server you are paired with.") }),
+            confirmButton = {
+                TextButton({
+                    app.offered = null
+                    pair(app, offered)
+                }) { Text("Pair") }
+            },
+            dismissButton = { TextButton({ app.offered = null }) { Text("Cancel") } },
+        )
     }
 }
 

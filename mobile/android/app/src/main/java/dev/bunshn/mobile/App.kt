@@ -6,6 +6,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.MutableStateFlow
 import uniffi.bunshn_mobile_core.Core
 import uniffi.bunshn_mobile_core.Link
@@ -21,6 +24,9 @@ class App : Application(), Listener {
 
     /** The activity is on screen. */
     var visible = false
+
+    /** A pairing link that another app opened: used once the user says so. */
+    var offered by mutableStateOf<String?>(null)
 
     override fun onCreate() {
         super.onCreate()
