@@ -440,7 +440,7 @@ impl BunshnApp {
                         if t.status == bunshn_protocol::ThreadStatus::Idle {
                             cmd(
                                 "Delete thread…",
-                                "trash-2",
+                                "trash",
                                 Right::None,
                                 Act::DeleteThread(t.id.clone()),
                             );
@@ -449,7 +449,7 @@ impl BunshnApp {
                     if let Some(t) = self.selected_thread().filter(|t| !t.projectless()) {
                         cmd(
                             "Remove project…",
-                            "trash-2",
+                            "trash",
                             Right::None,
                             Act::RemoveProject(t.project_id.clone()),
                         );
@@ -563,7 +563,7 @@ impl BunshnApp {
                 }) {
                     cmd(
                         "Remove worktree…",
-                        "trash-2",
+                        "trash",
                         Right::None,
                         Act::Git(crate::git::GitCmd::RemoveWorktree),
                     );

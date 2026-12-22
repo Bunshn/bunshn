@@ -391,7 +391,7 @@ impl BunshnApp {
         if is_worktree {
             menu = menu.separator().item(
                 PopupMenuItem::new("Remove worktree…")
-                    .icon(icon("trash-2"))
+                    .icon(icon("trash"))
                     .danger()
                     .on_click(go(GitCmd::RemoveWorktree)),
             );

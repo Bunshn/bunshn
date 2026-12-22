@@ -864,7 +864,7 @@ impl BunshnApp {
                     .group_hover("project", |s| s.visible())
                     .child(
                         Button::new(("remove-project", pix))
-                            .icon(icon("trash-2"))
+                            .icon(icon("trash"))
                             .ghost()
                             .xsmall()
                             .tooltip("Remove project…")
@@ -954,7 +954,7 @@ impl BunshnApp {
             (!t.is_default && !t.orchestrator && t.status == ThreadStatus::Idle).then(|| {
                 let did = t.id.clone();
                 Button::new(("delete", ix))
-                    .icon(icon("trash-2"))
+                    .icon(icon("trash"))
                     .ghost()
                     .xsmall()
                     .tooltip("Delete thread…")
