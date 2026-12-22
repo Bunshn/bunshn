@@ -1287,6 +1287,8 @@ pub enum ErrorCode {
     BadRequest,
     NotFound,
     Internal,
+    /// The server is fetching a model that the request needs: ask again later.
+    Downloading,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

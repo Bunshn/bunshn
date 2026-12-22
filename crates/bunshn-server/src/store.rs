@@ -132,6 +132,16 @@ pub(crate) fn bad(msg: impl Into<String>) -> ProtoError {
     }
 }
 
+pub(crate) fn downloading(what: &str, bytes: u64) -> ProtoError {
+    ProtoError {
+        code: ErrorCode::Downloading,
+        message: format!(
+            "The server is downloading {what} ({} MB). Try again in a few minutes.",
+            bytes >> 20
+        ),
+    }
+}
+
 pub(crate) fn internal(e: impl std::fmt::Display) -> ProtoError {
     ProtoError {
         code: ErrorCode::Internal,

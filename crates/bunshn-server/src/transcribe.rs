@@ -14,7 +14,7 @@ use std::{
 use bunshn_dictate::{MODEL_BYTES, MODEL_FILE, Model, download};
 use bunshn_protocol::{MAX_TRANSCRIBE_SAMPLES, ProtoError, Response};
 
-use crate::store::bad;
+use crate::store::{bad, downloading};
 
 const IDLE: Duration = Duration::from_secs(300);
 
@@ -40,10 +40,7 @@ pub fn run(data: &Path, pcm: &[i16]) -> Result<Response, ProtoError> {
     let path = model_path(data);
     if !path.exists() {
         download(path)?;
-        return Err(bad(format!(
-            "The server is downloading the speech model ({} MB). Try again in a few minutes.",
-            MODEL_BYTES >> 20
-        )));
+        return Err(downloading("the speech model", MODEL_BYTES));
     }
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let model = model(&path)?;

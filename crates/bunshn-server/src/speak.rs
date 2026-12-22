@@ -16,7 +16,7 @@ use bunshn_dictate::download;
 use bunshn_protocol::{MAX_SPEAK_CHARS, ProtoError, Response};
 use bunshn_speak::{Fetch, MODEL_BYTES, RATE, Speaker};
 
-use crate::store::bad;
+use crate::store::{bad, downloading};
 
 const IDLE: Duration = Duration::from_secs(300);
 
@@ -52,10 +52,7 @@ pub fn run(data: &Path, text: &str, voice: &str) -> Result<Response, ProtoError>
         .collect();
     if !missing.is_empty() {
         fetch(missing);
-        return Err(bad(format!(
-            "The server is downloading the voice model ({} MB). Try again in a few minutes.",
-            MODEL_BYTES >> 20
-        )));
+        return Err(downloading("the voice model", MODEL_BYTES));
     }
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let speaker = speaker(&dir)?;

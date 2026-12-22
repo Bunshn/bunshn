@@ -44,7 +44,7 @@ enum ServerMsg {
 }
 ```
 
-`ProtoError { code: BadRequest | NotFound | Internal, message }`.
+`ProtoError { code: BadRequest | NotFound | Internal | Downloading, message }`. `Downloading`: the server fetches a model the request needs, so ask again later.
 
 ## Handshake
 
@@ -262,8 +262,8 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `ListAgents{thread_id}` | `Agents{agents, current}` | none |
 | `ListCommands{project_id, provider}` | `Commands` | none |
 | `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
-| `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `BadRequest` |
-| `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. Without the model files it starts the download and refuses with `BadRequest` |
+| `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `Downloading` |
+| `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. Without the model files it starts the download and refuses with `Downloading` |
 | `PairToken` | `Text` | none. The token to present at the next hello: a pairing code is swapped for the device's own token, an old device token for a fresh one; otherwise the one presented. Answered by the connection |
 | `ListClients` | `Clients` (`ClientInfo{addr, local, since}`) | none. Connections past their hello. Local token only; a paired device gets `BadRequest` |
 | `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
