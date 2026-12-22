@@ -22,8 +22,8 @@ use std::{
 
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, MAX_TRANSCRIBE_SAMPLES,
-    MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider, Request, Response, ThreadId,
-    ThreadStatus, Unsent,
+    MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider, QueuedPrompt, Request, Response,
+    Thread, ThreadId, ThreadStatus, Unsent,
 };
 use chat::Chat;
 use list::ListRow;
@@ -188,6 +188,8 @@ enum Pending {
     Earlier(ThreadId, i64),
     Turns(ThreadId),
     Sent(Unsent),
+    /// Out of the queue, to go back into its box.
+    Unqueued(Unsent),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -279,8 +281,9 @@ impl Inner {
         })
     }
 
-    /// Send what is typed for a thread; the first message of a new one makes it. If that fails
-    /// or the reply is lost, the text goes back into its box.
+    /// Send what is typed for a thread; the first message of a new one makes it, and while an
+    /// agent works the message waits for the end of its turn. If that fails or the reply is lost,
+    /// the text goes back into its box.
     fn send(&mut self, to: &MessageTo) {
         let mut u = self.state.typed(to);
         u.text = u.text.trim().to_owned();
@@ -294,13 +297,25 @@ impl Inner {
         self.state.put(Unsent::nothing(to.clone()));
         self.state.saved.sending(to);
         let req = match (to, &u.setup) {
-            (MessageTo::Thread(id), None) => Request::SendPrompt {
-                thread_id: id.clone(),
-                text: u.text.clone(),
-            },
+            (MessageTo::Thread(id), None) => {
+                let (thread_id, text) = (id.clone(), u.text.clone());
+                if self.busy(to) {
+                    Request::QueuePrompt { thread_id, text }
+                } else {
+                    Request::SendPrompt { thread_id, text }
+                }
+            }
             _ => Request::StartThread(u.clone()),
         };
         self.request(req, Pending::Sent(u));
+    }
+
+    /// A thread is on a message, or one is on its way to it.
+    fn busy(&self, to: &MessageTo) -> bool {
+        let sent = |p: &Pending| matches!(p, Pending::Sent(u) if u.to == *to);
+        let works = |t: &Thread| t.status != ThreadStatus::Idle;
+        let thread = to.thread().and_then(|id| self.state.thread(id));
+        thread.is_some_and(works) || self.pending.values().any(sent)
     }
 
     /// The server answered a message; `None` if the connection went first.
@@ -353,8 +368,11 @@ impl Inner {
         // The newest first: each goes in front of what is in its box.
         lost.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
         for (_, p) in lost {
-            if let Pending::Sent(u) = p {
-                self.sent(u, None);
+            match p {
+                Pending::Sent(u) => self.sent(u, None),
+                // Twice is better than lost.
+                Pending::Unqueued(u) => self.state.restore(u),
+                _ => {}
             }
         }
     }
@@ -577,6 +595,10 @@ fn on_net(
                         let _ = tx.try_send(result);
                     }
                     (Pending::Sent(u), result) => me.sent(u, Some(result)),
+                    (Pending::Unqueued(u), Ok(_)) => {
+                        me.state.restore(u);
+                        me.save();
+                    }
                     (
                         Pending::Timeline(thread),
                         Ok(Response::TimelinePage { timeline, more, .. }),
@@ -841,7 +863,7 @@ impl Core {
         }
     }
 
-    /// Send what is in the open chat's message box.
+    /// Send what is in the open chat's message box; while the agent works it waits (`Chat::queued`).
     pub fn send(&self) {
         let mut me = lock(&self.inner);
         if let Some(to) = me.state.open.clone() {
@@ -849,6 +871,28 @@ impl Core {
         }
         drop(me);
         self.listener.changed();
+    }
+
+    /// Take a waiting message out of the open chat's queue; to `edit` it, into the message box.
+    pub fn unqueue(&self, id: i64, edit: bool) {
+        let mut me = lock(&self.inner);
+        let its = |p: &&QueuedPrompt| p.id == id && me.state.is_open(&p.thread_id);
+        let Some(p) = me.state.queued.iter().find(its).cloned() else {
+            return;
+        };
+        if me.state.conn != Conn::Online {
+            return;
+        }
+        let thread_id = p.thread_id.clone();
+        let back = if edit {
+            Pending::Unqueued(Unsent {
+                text: p.text,
+                ..Unsent::nothing(MessageTo::Thread(p.thread_id))
+            })
+        } else {
+            Pending::Other
+        };
+        me.request(Request::CancelQueuedPrompt { thread_id, id }, back);
     }
 
     /// Interrupt the open thread's turn.
@@ -1199,6 +1243,64 @@ mod tests {
         phone.core.send();
         assert_eq!(phone.core.text(), "one\ntwo\nthree");
         assert!(phone.asked().0.is_empty());
+    }
+
+    #[test]
+    fn a_message_waits_while_the_agent_works() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let say = |text: &str| {
+            core.typed(text.into());
+            core.send();
+            assert_eq!(core.text(), "");
+            phone.asked().0.pop().unwrap()
+        };
+        let queue = |text: &str| Request::QueuePrompt {
+            thread_id: tid("a"),
+            text: text.into(),
+        };
+        core.open("a".into());
+        // The first one is still on its way: the agent does not work yet, but will.
+        assert!(matches!(say("one"), Request::SendPrompt { .. }));
+        assert_eq!(say("two"), queue("two"));
+        let mut busy = thread("a", "p", 3);
+        busy.status = ThreadStatus::Working;
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(busy)));
+        assert_eq!(say("three"), queue("three"));
+        let waits = |id, text: &str| QueuedPrompt {
+            thread_id: tid("a"),
+            id,
+            text: text.into(),
+            user: true,
+        };
+        let changed = |prompts| {
+            let thread_id = tid("a");
+            phone.hear(NetMsg::Event(Event::QueueChanged { thread_id, prompts }));
+            phone.chat().queued.into_iter().map(|q| q.text)
+        };
+        let queued = changed(vec![waits(1, "two"), waits(2, "three")]);
+        assert!(queued.eq(["two", "three"]));
+
+        // Taken back to be changed, it goes before what is typed since; else it is gone.
+        core.typed("four".into());
+        core.unqueue(1, true);
+        let (asked, id) = phone.asked();
+        let cancel = |id| Request::CancelQueuedPrompt {
+            thread_id: tid("a"),
+            id,
+        };
+        assert_eq!(asked, [cancel(1)]);
+        assert_eq!(core.text(), "four");
+        phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert_eq!(core.text(), "two\nfour");
+        assert!(changed(vec![waits(2, "three")]).eq(["three"]));
+        phone.asked();
+        core.unqueue(2, false);
+        let (asked, id) = phone.asked();
+        assert_eq!(asked, [cancel(2)]);
+        phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert_eq!(core.text(), "two\nfour");
+        assert_eq!(changed(vec![]).count(), 0);
     }
 
     #[test]

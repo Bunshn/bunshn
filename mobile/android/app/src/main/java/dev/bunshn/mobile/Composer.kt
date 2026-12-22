@@ -3,6 +3,7 @@ package dev.bunshn.mobile
 import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,37 +11,51 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.Queued
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Task
 import uniffi.bunshn_mobile_core.TaskState
@@ -85,6 +100,50 @@ private fun Progress(agents: List<String>, tasks: List<Task>) {
     }
 }
 
+/** Messages that wait for the end of the turn. A tap takes one back into the message box, which is
+ * right under them unless `alone`. */
+@Composable
+private fun Queue(app: App, waits: List<Queued>, online: Boolean, alone: Boolean) {
+    if (waits.isEmpty()) return
+    val colours = MaterialTheme.colorScheme
+    val low = if (alone) 14.dp else 0.dp
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 6.dp), RoundedCornerShape(14.dp, 14.dp, low, low),
+        color = Color.Transparent, contentColor = colours.onSurfaceVariant,
+        border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        Column(Modifier.heightIn(max = 150.dp).verticalScroll(rememberScrollState())) {
+            waits.forEachIndexed { i, message ->
+                if (i > 0) HorizontalDivider(color = colours.outlineVariant)
+                Row(
+                    Modifier.clickable(online, "Edit") { app.core.unqueue(message.id, true) }.height(42.dp).padding(start = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        message.text, Modifier.weight(1f), fontSize = 14.5.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        painterResource(R.drawable.x), "Do not send",
+                        Modifier.clickable(online, role = Role.Button) { app.core.unqueue(message.id, false) }.size(42.dp).padding(13.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** The round buttons at the end of the message box. */
+@Composable
+private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolean = false, onClick: () -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    FilledIconButton(
+        onClick, Modifier.size(44.dp), enabled, CircleShape,
+        if (quiet) IconButtonDefaults.filledIconButtonColors(colours.surfaceContainerHigh, colours.onSurface)
+        else IconButtonDefaults.filledIconButtonColors(),
+    ) { Icon(painterResource(icon), what, Modifier.size(if (quiet) 16.dp else 20.dp)) }
+}
+
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 fun Composer(
@@ -102,6 +161,9 @@ fun Composer(
     // A dark screen would mute the mic.
     LocalView.current.keepScreenOn = recording
     var typing by rememberSaveable { mutableStateOf(!app.prefs.voiceFirst) }
+    // The user asked for the text box, so its keyboard comes with it.
+    var wanted by remember { mutableStateOf(false) }
+    val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     // Dictated text shows up for a check before it is sent.
     LaunchedEffect(draft) { if (draft.isNotBlank()) typing = true }
@@ -109,18 +171,17 @@ fun Composer(
     val toggleMic = {
         if (recording) dictation.finish(app.prefs.sendDictation) else mic.launch(Manifest.permission.RECORD_AUDIO)
     }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    val online = link == Link.Online
     val working = chat.status != Status.IDLE
     val stop = @Composable {
-        FilledIconButton(
-            // A new thread has no turn to stop until its first message has made it.
-            { app.core.stop() }, enabled = chat.threadId.isNotEmpty(),
-            colors = IconButtonDefaults.filledIconButtonColors(MaterialTheme.colorScheme.surfaceVariant),
-        ) { Icon(painterResource(R.drawable.stop), "Stop", tint = MaterialTheme.colorScheme.onSurface) }
+        // A new thread has no turn to stop until its first message has made it.
+        RoundButton(R.drawable.stop, "Stop", chat.threadId.isNotEmpty(), quiet = true) { app.core.stop() }
     }
     Column(
         Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-            .padding(8.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Progress(chat.agents, chat.tasks)
@@ -131,39 +192,51 @@ fun Composer(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        if (typing) {
-            OutlinedTextField(
-                draft, onDraft, Modifier.fillMaxWidth(),
-                placeholder = { Text(if (recording) "Listening… tap the mic to finish" else if (busy) "Writing it down…" else "Message") },
-                minLines = 3, maxLines = 10, shape = MaterialTheme.shapes.extraLarge,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton({
-                    typing = false
-                    keyboard?.hide()
-                }) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
-                Spacer(Modifier.weight(1f))
-                IconButton(toggleMic) {
-                    Icon(
-                        painterResource(R.drawable.mic), "Dictate",
-                        tint = if (recording) MaterialTheme.colorScheme.primary else muted,
+        if (typing) Column {
+            Queue(app, chat.queued, online, alone = false)
+            Surface(
+                Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), colours.surfaceContainer,
+                border = BorderStroke(1.dp, colours.outline),
+            ) {
+                Column(Modifier.padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
+                    Typing(
+                        draft, onDraft,
+                        if (recording) "Listening… tap the mic to finish" else if (busy) "Writing it down…" else "Message",
+                        Modifier.fillMaxWidth().focusRequester(focus), Modifier.heightIn(min = 44.dp), maxLines = 10,
                     )
-                }
-                if (working) stop() else FilledIconButton(onSend, enabled = draft.isNotBlank() && link == Link.Online) {
-                    Icon(painterResource(R.drawable.arrow_up), "Send")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton({
+                            typing = false
+                            keyboard?.hide()
+                        }, Modifier.offset(x = (-12).dp)) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(toggleMic) {
+                            Icon(painterResource(R.drawable.mic), "Dictate", tint = if (recording) colours.primary else muted)
+                        }
+                        if (working) stop()
+                        val ready = draft.isNotBlank() && online
+                        if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
+                        else RoundButton(R.drawable.arrow_up, "Send", ready, onClick = onSend)
+                    }
                 }
             }
+            LaunchedEffect(wanted) {
+                if (wanted) focus.requestFocus()
+                wanted = false
+            }
         } else {
+            Queue(app, chat.queued, online, alone = true)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton({ typing = true }) {
+                IconButton({
+                    typing = true
+                    wanted = true
+                }) {
                     Icon(painterResource(R.drawable.keyboard), "Type a message", tint = muted)
                 }
                 Spacer(Modifier.weight(1f))
                 FilledIconButton(
                     toggleMic, Modifier.size(72.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        if (recording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                    ),
+                    colors = IconButtonDefaults.filledIconButtonColors(if (recording) colours.error else colours.primary),
                 ) { Icon(painterResource(R.drawable.mic), "Dictate", Modifier.size(34.dp)) }
                 Spacer(Modifier.weight(1f))
                 if (working) stop() else Spacer(Modifier.size(48.dp))

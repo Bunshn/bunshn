@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
     ChildOf, Effort, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, PermissionMode, Project,
-    ProjectId, Provider, Snapshot, Thread, ThreadId, Unsent,
+    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::log::{self, Log, Place, Row};
@@ -40,6 +40,8 @@ pub struct State {
     pub conn: Conn,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
+    /// The messages that wait for the end of their thread's turn, oldest first.
+    pub queued: Vec<QueuedPrompt>,
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     /// The chats that Back returns to, the last one first to come.
@@ -153,6 +155,7 @@ impl State {
     pub fn apply_snapshot(&mut self, s: Snapshot) {
         self.projects = s.projects;
         self.threads = s.threads;
+        self.queued = s.queued;
         if let Some(to) = &self.open
             && self.project_of(to).is_none()
         {
@@ -226,6 +229,10 @@ impl State {
             Event::ThreadDeleted { thread_id } => {
                 self.threads.retain(|t| t.id != thread_id);
                 self.forget(|to| to.thread() == Some(&thread_id));
+            }
+            Event::QueueChanged { thread_id, prompts } => {
+                self.queued.retain(|p| p.thread_id != thread_id);
+                self.queued.extend(prompts);
             }
             e => {
                 if let Some(id) = log::of(&e).cloned() {

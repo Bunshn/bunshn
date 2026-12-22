@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Link
@@ -68,18 +69,26 @@ fun LinkNote(link: Link) {
 
 /** A small text field. */
 @Composable
-fun Field(text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier) {
+fun Field(text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier) = Typing(
+    text, onText, hint, modifier,
+    Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
+        .padding(horizontal = 10.dp, vertical = 7.dp),
+    14.5.sp, Alignment.CenterStart,
+)
+
+/** A text field with nothing around it but `box`. */
+@Composable
+fun Typing(
+    text: String, onText: (String) -> Unit, hint: String, modifier: Modifier, box: Modifier,
+    size: TextUnit = 16.sp, at: Alignment = Alignment.TopStart, maxLines: Int = Int.MAX_VALUE,
+) {
     val colours = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.5.sp, color = colours.onSurface)
+    val style = MaterialTheme.typography.bodyLarge.copy(fontSize = size, color = colours.onSurface)
     BasicTextField(
-        text, onText, modifier, textStyle = style, cursorBrush = SolidColor(colours.primary),
+        text, onText, modifier, textStyle = style, cursorBrush = SolidColor(colours.primary), maxLines = maxLines,
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
     ) { field ->
-        Box(
-            Modifier.border(1.dp, colours.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
+        Box(box, contentAlignment = at) {
             if (text.isEmpty()) Text(hint, color = colours.onSurfaceVariant, style = style)
             field()
         }

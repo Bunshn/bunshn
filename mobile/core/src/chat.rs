@@ -3,7 +3,7 @@
 use bunshn_client::words::{
     bunshn_call, describe, edit_texts, error_text, field, fmt_secs, shorten, shorten_cmd,
 };
-use bunshn_protocol::{Approval, MessageTo, PlanStatus, ThreadId, Workspace};
+use bunshn_protocol::{Approval, MessageTo, PlanStatus, QueuedPrompt, ThreadId, Workspace};
 use serde_json::Value;
 
 use crate::log::{Log, Place, Row};
@@ -131,6 +131,15 @@ pub struct Chat {
     pub agents: Vec<String>,
     /// The agent's plan while some of it is left.
     pub tasks: Vec<Task>,
+    /// Messages that wait for the end of the turn, oldest first.
+    pub queued: Vec<Queued>,
+}
+
+/// A message that waits. `Core::unqueue` takes it back.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub id: i64,
+    pub text: String,
 }
 
 /// One task of the agent's plan.
@@ -208,6 +217,11 @@ impl Inner {
             Workspace::Worktree { branch, .. } => t.branch.as_ref().or(Some(branch)),
             Workspace::Main => t.branch.as_ref(),
         });
+        let waits = |p: &&QueuedPrompt| t.is_some_and(|t| t.id == p.thread_id);
+        let queued = |p: &QueuedPrompt| Queued {
+            id: p.id,
+            text: p.text.clone(),
+        };
         let task = |e: &bunshn_protocol::PlanEntry| Task {
             text: e.content.clone(),
             state: match e.status {
@@ -235,6 +249,7 @@ impl Inner {
                 log.subagents()
             },
             tasks: log.open_plan().iter().map(task).collect(),
+            queued: self.state.queued.iter().filter(waits).map(queued).collect(),
         })
     }
 
