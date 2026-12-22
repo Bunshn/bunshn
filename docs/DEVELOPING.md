@@ -33,7 +33,7 @@ cargo test --workspace          # fake harnesses; real smokes are #[ignore]d
 
 Toolchain 1.100.1 (pinned). Windows: MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
 
-Once per clone, turn on the dependency check (licences and sources, `deny.toml`):
+Once per clone, turn on the commit checks (dependencies against `deny.toml`, no user folder names):
 
 ```sh
 cargo install cargo-deny --locked
@@ -44,6 +44,8 @@ A commit that changes `Cargo.toml` or `Cargo.lock` then runs `cargo deny check l
 sources` and is refused if a dependency breaks the licence rule in `CLAUDE.md`. A pull that brings
 in new dependencies (such as a Dependabot PR merged on GitHub) runs it too, and warns. Run it by
 hand at any time with `.githooks/check-deps`.
+
+Any commit is refused if a new line names your user folder.
 
 ## Docs
 

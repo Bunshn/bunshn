@@ -1,4 +1,9 @@
 #!/bin/sh
+# Blocks a commit whose new lines name the user folder of whoever commits.
+if found=$(git diff --cached -U0 | grep -iE "^\+.*(Users|home)[\\/]+$(basename "$HOME")([^a-z0-9]|\$)"); then
+    printf 'These lines name your user folder, take it out:\n%s\n' "$found" >&2
+    exit 1
+fi
 # Blocks a commit that changes dependencies against deny.toml (licences, sources).
 git diff --cached --name-only | grep -qE '(^|/)Cargo\.(toml|lock)$' || exit 0
 exec "$(dirname "$0")/check-deps"
