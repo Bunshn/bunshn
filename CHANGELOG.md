@@ -89,6 +89,8 @@ All notable changes to Bunshn are listed here. The format follows
 - A failing harness listing no longer starts `claude` again for every request.
 - The dictation model's SHA-256 is checked after download; a bad or oversized file is deleted.
 - Diagram render errors are no longer logged as crashes; failed settings saves are reported.
+- Restoring a thread that was archived by itself lasts; it was archived again within seconds. New
+  work in an archived thread restores it, and is no longer stopped when another one is archived.
 
 ## [0.3.0] - 2026-12-09
 
