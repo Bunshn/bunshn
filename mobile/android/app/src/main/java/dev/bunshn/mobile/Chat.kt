@@ -123,7 +123,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 navigationIcon = {
                     IconButton(leave) { Icon(painterResource(R.drawable.arrow_left), "Back") }
                 },
-                title = { Title(chat) },
+                title = { if (chat.title.isNotEmpty()) Title(chat) },
                 actions = {
                     IconButton({ prefs.readAloud = !speakOn }) {
                         Icon(
@@ -150,8 +150,9 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
     ) { inner ->
+        if (chat.setup != null && chat.items.isEmpty()) Greeting(chat.project, Modifier.padding(inner))
         // Back from a sub-thread, its parent's chat is where it was.
-        rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
+        else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
             Messages(app, chat, online, version, sent, Modifier.padding(inner))
         }
     }
@@ -175,7 +176,6 @@ private fun Title(chat: Chat) = Column {
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        if (chat.about.isNotEmpty()) Text(chat.about, color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
         part(this, R.drawable.folder, chat.project)
         part(this, R.drawable.git_branch, chat.branch)
     }

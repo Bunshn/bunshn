@@ -11,6 +11,7 @@ mod log;
 mod model;
 mod net;
 mod scan;
+mod setup;
 mod unsent;
 
 use std::{
@@ -30,6 +31,7 @@ use list::ListRow;
 use log::{Log, Row};
 use model::{Conn, Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
+use setup::{Learn, Offers, Part, Pick};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
@@ -190,6 +192,8 @@ enum Pending {
     Sent(Unsent),
     /// Out of the queue, to go back into its box.
     Unqueued(Unsent),
+    /// What there is to choose from. If it fails, there is less.
+    Offer(Learn),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -224,6 +228,7 @@ impl Inner {
     /// of them `again`.
     fn load(&mut self, again: bool) {
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
+            self.learn_default();
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
@@ -545,6 +550,8 @@ fn on_net(
                 }
                 me.state.unsent_listed(unsent);
                 me.save();
+                // It may have been changed.
+                me.state.offers = Offers::default();
                 // Streaming text is not replayed, so read the chats again.
                 me.load(true);
             }
@@ -614,6 +621,8 @@ fn on_net(
                             log.prepend(&timeline, more, at);
                         }
                     }),
+                    (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
+                    (Pending::Offer(_), Err(_)) => {}
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.on_log(&thread, |log, _| log.ended(&turns));
                     }
@@ -778,6 +787,28 @@ impl Core {
             lock(&self.inner).open(to);
             self.listener.changed();
         }
+    }
+
+    /// What there is to choose for a part of the open chat's thread, which is still to be made
+    /// (`Chat::setup`). `ask_picks` gets what the computer knows about it.
+    pub fn picks(&self, part: Part) -> Vec<Pick> {
+        lock(&self.inner).state.picks(part)
+    }
+
+    pub fn ask_picks(&self, part: Part) {
+        lock(&self.inner).learn_picks(part);
+    }
+
+    /// Choose one of the `picks`. It is kept with the text, so the computer has it too.
+    pub fn pick(&self, part: Part, id: String) {
+        let mut me = lock(&self.inner);
+        me.state.pick(part, &id);
+        if part == Part::Harness {
+            me.learn_picks(part);
+        }
+        me.save();
+        drop(me);
+        self.listener.changed();
     }
 
     /// Back to the chat this one was opened from, else to the thread list.
@@ -1164,17 +1195,22 @@ mod tests {
         core.open_unsent(key.clone());
         let chat = phone.chat();
         assert_eq!((&chat.key, &*chat.thread_id), (&key, ""));
-        assert_eq!(chat.about, "Shop · Codex · Plan · New worktree");
+        assert_eq!((&*chat.title, &*chat.project), ("", "Shop"));
+        let setup = chat.setup.unwrap();
+        assert_eq!((&*setup.agent, &*setup.mode), ("Codex · Default", "Plan"));
+        assert_eq!(setup.checkout, "New worktree from dev");
         assert_eq!(core.text(), "fix the");
 
         // Its first message makes it, as set up on the computer, and shows at once.
         let send = || {
             core.send();
             assert_eq!(core.text(), "");
-            assert_eq!(phone.chat().status, Status::Working);
+            let chat = phone.chat();
+            assert_eq!((chat.status, chat.setup), (Status::Working, None));
             assert_eq!(phone.items(), [user("fix the tests")]);
             phone.asked()
         };
+        phone.asked();
         core.typed("fix the tests".into());
         let (asked, id) = send();
         let whole = begun("fix the tests");
@@ -1204,7 +1240,7 @@ mod tests {
         let made = Response::Thread(thread("new", "p", 3));
         phone.hear(NetMsg::Response(id, Ok(made)));
         let chat = phone.chat();
-        assert_eq!((&*chat.thread_id, &*chat.about), ("new", ""));
+        assert_eq!((&*chat.thread_id, chat.setup), ("new", None));
         assert_eq!(phone.items(), [user("fix the tests")]);
         assert_eq!(core.text(), "and the docs");
         let unsent = |i: &ListItem| matches!(i, ListItem::Unsent { .. });
@@ -1469,12 +1505,65 @@ mod tests {
     fn new_opens_the_main_thread_where_there_is_only_one() {
         let phone = Phone::new(vec![]);
         phone.core.new_thread(None);
-        assert_eq!(phone.chat().title, "New thread");
+        assert!(phone.chat().setup.is_some());
         let mut one = project("p", "Shop");
         (one.single_thread, one.default_thread_id) = (true, tid("a"));
         phone.hear(NetMsg::Event(Event::ProjectUpdated(one)));
         phone.core.new_thread(Some("p".into()));
         assert_eq!(phone.chat().thread_id, "a");
+    }
+
+    #[test]
+    fn the_computer_says_what_there_is_to_choose() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let answer = |id, r| phone.hear(NetMsg::Response(id, r));
+        let agent = || phone.chat().setup.unwrap().agent;
+        core.new_thread(None);
+        let provider = Provider::ClaudeCode;
+        let default = Request::HarnessDefault { provider };
+        let (asked, id) = phone.asked();
+        assert_eq!(asked, std::slice::from_ref(&default));
+        let model = |id: &str, name: &str| bunshn_protocol::ModelInfo {
+            id: id.into(),
+            name: name.into(),
+        };
+        let runs = Response::DefaultModel {
+            model: Some(model("opus", "Opus 5.5")),
+            effort: Some("high".into()),
+        };
+        answer(id, Ok(runs));
+        assert_eq!(agent(), "Claude Code · Opus 5.5 · High");
+
+        core.ask_picks(Part::Harness);
+        core.ask_picks(Part::Harness);
+        let (asked, id) = phone.asked();
+        let models = Request::ListModels {
+            thread_id: tid("a"),
+        };
+        assert_eq!(asked, [Request::ListHarnesses, models]);
+        let has = bunshn_protocol::HarnessInfo {
+            provider,
+            path: "claude".into(),
+            version: Some("2".into()),
+        };
+        answer(id - 1, Ok(Response::Harnesses(vec![has])));
+        let missing = |p: Pick| p.missing;
+        let harnesses = core.picks(Part::Harness).into_iter().map(missing);
+        assert!(harnesses.eq([false, true, true, true]));
+        // A list that does not come is no error to show: there is the built-in one.
+        let (code, message) = (ErrorCode::Internal, "broken".to_owned());
+        answer(id, Err(ProtoError { code, message }));
+        assert_eq!(phone.chat().error, "");
+        let models = core.picks(Part::Model);
+        assert_eq!(models[0].name, "Default (Opus 5.5 · High)");
+        assert!(models.len() > 1 && models[0].on);
+
+        // After a break it may have changed.
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(phone.asked().0, [default]);
+        assert_eq!(agent(), "Claude Code · Default");
     }
 
     /// The phone with the chat of "a" open, and its sub-thread "kid", which waits for the user.

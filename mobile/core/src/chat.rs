@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
+use crate::setup::Setup;
 use crate::{Inner, Status, key, now_ms};
 
 /// One item of the open thread.
@@ -112,10 +113,11 @@ pub struct Chat {
     pub key: String,
     /// "" until the first message has made the thread.
     pub thread_id: String,
+    /// "" for a new thread that is not under another one.
     pub title: String,
-    /// Where a new thread goes and what it starts with; "" for one that exists.
-    pub about: String,
-    /// The project it is in, and the branch it works on; "" for one that is still to be made.
+    /// What it will start with, while that can be changed.
+    pub setup: Option<Setup>,
+    /// The project it is in, and the branch it works on; no branch while it is still to be made.
     pub project: String,
     pub branch: String,
     pub status: Status,
@@ -212,7 +214,9 @@ impl Inner {
             let ask = Ask::new(a, &self.state.place(&a.thread_id));
             add(Some(Item::Asks { ask }));
         }
-        let project = t.and_then(|t| self.state.projects.iter().find(|p| p.id == t.project_id));
+        let project = self.state.project_of(to);
+        let mut projects = self.state.projects.iter();
+        let project = projects.find(|p| Some(&p.id) == project);
         let branch = t.and_then(|t| match &t.workspace {
             Workspace::Worktree { branch, .. } => t.branch.as_ref().or(Some(branch)),
             Workspace::Main => t.branch.as_ref(),
@@ -234,7 +238,10 @@ impl Inner {
             key: key(to),
             thread_id: t.map_or(String::new(), |t| t.id.0.clone()),
             title: self.state.title(to),
-            about: self.state.about(to),
+            setup: match starting {
+                Some(_) => None,
+                None => self.state.shown_setup(),
+            },
             project: project.map_or(String::new(), |p| p.name.clone()),
             branch: branch.cloned().unwrap_or_default(),
             status,

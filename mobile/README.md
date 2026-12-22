@@ -18,7 +18,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - Sub-threads are cards in the chat of their parent, with their last line, or with what they ask. Tap a card to open its thread; Back returns to the same place.
 - Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.
 - Allow, always allow or deny what an agent asks to do, and answer its questions.
-- New thread: the server makes the thread with its first message. In a project with one main thread, New opens that thread.
+- New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
 - Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in, and wait for a connection if there is none.

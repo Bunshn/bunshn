@@ -2,7 +2,7 @@
 //! computer can be finished here and the other way round (`bunshn_client::unsent` has the rules).
 
 use bunshn_client::unsent::both;
-use bunshn_protocol::{MessageTo, Provider, Request, Thread, ThreadSetup, Unsent};
+use bunshn_protocol::{MessageTo, Request, Thread, Unsent};
 
 use crate::log::Log;
 use crate::model::State;
@@ -20,37 +20,6 @@ impl State {
     pub fn type_text(&mut self, to: MessageTo, text: String) {
         let setup = self.setup(&to);
         self.unsent.insert(to.clone(), Unsent { to, text, setup });
-    }
-
-    /// What a thread will start with: as chosen on the computer, else like the newest thread of
-    /// its project, or like its parent. `None` for a thread that needs nothing more.
-    pub fn setup(&self, to: &MessageTo) -> Option<ThreadSetup> {
-        if let Some(chosen) = self.unsent.get(to).and_then(|u| u.setup.clone()) {
-            return Some(chosen);
-        }
-        let like = match to {
-            MessageTo::Thread(_) => return None,
-            MessageTo::Child(_) => self.thread(to.thread()?)?,
-            MessageTo::New(id) => {
-                let its = self.threads.iter().filter(|t| t.project_id == *id);
-                its.max_by_key(|t| (!t.archived, t.updated_at))?
-            }
-        };
-        Some(ThreadSetup {
-            provider: like.provider,
-            model: like.model.clone(),
-            permission_mode: like.permission_mode,
-            effort: like.effort,
-            worktree: false,
-            base: None,
-        })
-    }
-
-    /// The harness of a thread, also of one that is still to be made.
-    pub fn provider(&self, to: &MessageTo) -> Option<Provider> {
-        let made = to.thread().and_then(|id| self.thread(id));
-        let new = self.setup(to).map(|s| s.provider);
-        new.or(made.map(|t| t.provider))
     }
 
     /// Put a text that was not typed here into its message box.

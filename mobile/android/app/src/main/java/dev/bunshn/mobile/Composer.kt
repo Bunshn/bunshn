@@ -246,6 +246,7 @@ fun Composer(
                 Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
             }
         }
+        chat.setup?.let { Choices(app, it, chat.project, online) }
         // While the mic is on, a text that the words will follow stays in sight.
         val box = typing && (!recording || draft.isNotBlank())
         Column {

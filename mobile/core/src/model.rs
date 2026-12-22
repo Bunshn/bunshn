@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ChildOf, Effort, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, PermissionMode, Project,
-    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, QueuedPrompt,
+    Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::log::{self, Log, Place, Row};
+use crate::setup::Offers;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DiagramKind {
@@ -55,6 +56,7 @@ pub struct State {
     pub saved: Saved,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    pub offers: Offers,
 }
 
 impl State {
@@ -106,50 +108,15 @@ impl State {
         self.close();
     }
 
+    /// "" for a new thread that is not under another one.
     pub fn title(&self, to: &MessageTo) -> String {
+        let title = to.thread().and_then(|id| self.thread(id));
+        let title = title.map_or("", |t| &t.title);
         match to {
-            MessageTo::Thread(id) => return self.thread(id).map_or("", |t| &t.title).to_owned(),
-            MessageTo::New(_) => "New thread",
-            MessageTo::Child(ChildOf::Spawn(_)) => "New sub-thread",
-            MessageTo::Child(ChildOf::Fork(..)) => "New fork",
+            MessageTo::Child(ChildOf::Spawn(_)) => format!("New sub-thread of {title}"),
+            MessageTo::Child(ChildOf::Fork(..)) => format!("Fork of {title}"),
+            _ => title.to_owned(),
         }
-        .to_owned()
-    }
-
-    /// Where a new thread goes and what it starts with, in the desktop's words; "" for one that
-    /// exists.
-    pub fn about(&self, to: &MessageTo) -> String {
-        let place = match to {
-            MessageTo::Thread(_) => return String::new(),
-            MessageTo::New(id) => self.projects.iter().find(|p| p.id == *id).map(|p| &p.name),
-            MessageTo::Child(_) => to.thread().and_then(|t| self.thread(t)).map(|t| &t.title),
-        };
-        let mut words: Vec<&str> = place.map(String::as_str).into_iter().collect();
-        let setup = self.setup(to);
-        if let Some(s) = &setup {
-            let harness = match s.provider {
-                Provider::ClaudeCode => "Claude Code",
-                Provider::OpenCode => "OpenCode",
-                Provider::Codex => "Codex",
-                Provider::Grok => "Grok",
-            };
-            words.push(s.model.as_deref().unwrap_or(harness));
-            words.extend(s.effort.map(|e| match e {
-                Effort::Low => "Low",
-                Effort::Medium => "Medium",
-                Effort::High => "High",
-                Effort::XHigh => "Extra high",
-                Effort::Max => "Max",
-            }));
-            words.extend(match s.permission_mode {
-                PermissionMode::Default => None,
-                PermissionMode::AcceptEdits => Some("Accept edits"),
-                PermissionMode::Plan => Some("Plan"),
-                PermissionMode::BypassPermissions => Some("Bypass"),
-            });
-            words.extend(s.worktree.then_some("New worktree"));
-        }
-        words.join(" · ")
     }
 
     pub fn apply_snapshot(&mut self, s: Snapshot) {
@@ -599,7 +566,7 @@ pub mod tests {
         assert_eq!(work(&rows), [false, false, false, true, true, false, false]);
         assert_eq!(speakable(&rows), ["Found it.", "It is fine."]);
     }
-    use bunshn_protocol::{Message, Role, ThreadStatus, Workspace};
+    use bunshn_protocol::{Message, PermissionMode, Provider, Role, ThreadStatus, Workspace};
 
     fn a_step() -> Row {
         let mut log = Log::default();
