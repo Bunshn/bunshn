@@ -68,12 +68,12 @@ class App : Application(), Listener {
     }
 
     override fun attention(threadId: String, title: String, needsYou: Boolean) {
-        if (visible && core.chat(true)?.threadId == threadId) return
+        if (visible && core.onScreen(threadId)) return
         if (!needsYou && !prefs.notifyFinished) return
         val note = Notification.Builder(this, ATTENTION)
             .setSmallIcon(R.drawable.mark)
             .setContentTitle(title)
-            .setContentText(if (needsYou) "Needs your approval" else "Finished")
+            .setContentText(if (needsYou) "Needs you" else "Finished")
             .setContentIntent(openApp(threadId))
             .setAutoCancel(true)
             .build()

@@ -2,14 +2,18 @@ package dev.bunshn.mobile
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -18,11 +22,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Link
 
 /** An agent is working. */
@@ -57,4 +64,24 @@ fun Note(icon: Int, text: String) = Surface(
 @Composable
 fun LinkNote(link: Link) {
     if (link is Link.Offline) Note(R.drawable.cloud_off, "Offline: ${link.why}")
+}
+
+/** A small text field. */
+@Composable
+fun Field(text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier) {
+    val colours = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodyLarge.copy(fontSize = 14.5.sp, color = colours.onSurface)
+    BasicTextField(
+        text, onText, modifier, textStyle = style, cursorBrush = SolidColor(colours.primary),
+        keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
+    ) { field ->
+        Box(
+            Modifier.border(1.dp, colours.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (text.isEmpty()) Text(hint, color = colours.onSurfaceVariant, style = style)
+            field()
+        }
+    }
 }

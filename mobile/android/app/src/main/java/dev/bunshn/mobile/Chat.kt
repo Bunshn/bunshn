@@ -1,0 +1,449 @@
+package dev.bunshn.mobile
+
+import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mikepenz.markdown.m3.Markdown
+import com.mikepenz.markdown.m3.markdownColor
+import com.mikepenz.markdown.m3.markdownTypography
+import kotlinx.coroutines.delay
+import uniffi.bunshn_mobile_core.Answer
+import uniffi.bunshn_mobile_core.Ask
+import uniffi.bunshn_mobile_core.Card
+import uniffi.bunshn_mobile_core.Chat
+import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.Picture
+import uniffi.bunshn_mobile_core.Status
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
+    Peek.thread = chat.threadId
+    Peeks(app)
+    val core = app.core
+    val online = link == Link.Online
+    // The core keeps what is typed, as it may change elsewhere too.
+    var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
+    var error by remember(chat.key) { mutableStateOf("") }
+    var sent by remember { mutableIntStateOf(0) }
+    val prefs = app.prefs
+    val speakOn = prefs.readAloud
+    // The mic is live: speech would be heard as dictation.
+    val listening = app.dictation.listening
+    val leave = {
+        if (!app.held()) {
+            core.leave()
+            app.changed()
+        }
+    }
+    BackHandler(onBack = leave)
+
+    // Read each finished reply aloud. A new turn (or leaving) cancels the reading.
+    var before by remember(chat.key) { mutableStateOf(chat.status) }
+    LaunchedEffect(chat.status, speakOn, listening) {
+        val finished = before != Status.IDLE && chat.status == Status.IDLE
+        before = chat.status
+        if (finished && speakOn && !listening) {
+            try {
+                for (text in core.speakable()) play(core.speak(text))
+            } catch (e: CoreException.Failed) {
+                error = e.why
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(leave) { Icon(painterResource(R.drawable.arrow_left), "Back") }
+                },
+                title = { Title(chat) },
+                actions = {
+                    IconButton({ prefs.readAloud = !speakOn }) {
+                        Icon(
+                            painterResource(if (speakOn) R.drawable.volume_2 else R.drawable.volume_x), "Read replies aloud",
+                            tint = if (speakOn) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            Composer(
+                app, chat, draft, link,
+                app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
+                onDraft = {
+                    draft = it
+                    core.typed(it)
+                },
+                onSend = {
+                    core.send()
+                    sent += 1
+                },
+            )
+        },
+    ) { inner ->
+        // Back from a sub-thread, its parent's chat is where it was.
+        rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
+            Messages(app, chat, online, version, sent, Modifier.padding(inner))
+        }
+    }
+}
+
+@Composable
+private fun Title(chat: Chat) = Column {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
+    Text(
+        chat.title, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold,
+        maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
+    val part = @Composable { row: RowScope, icon: Int, text: String ->
+        if (text.isNotEmpty()) with(row) {
+            Icon(painterResource(icon), null, Modifier.padding(end = 5.dp).size(13.dp), tint = muted)
+            Text(
+                text, Modifier.padding(end = 10.dp).weight(1f, fill = false), color = muted, style = small,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (chat.about.isNotEmpty()) Text(chat.about, color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        part(this, R.drawable.folder, chat.project)
+        part(this, R.drawable.git_branch, chat.branch)
+    }
+}
+
+/** Drawn from the bottom up, newest first: it opens at the latest message and stays on it while a
+ * reply streams in, unless the user has scrolled up. `sent` goes up when a message is sent. */
+@Composable
+private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: Int, modifier: Modifier) {
+    val list = rememberLazyListState()
+    var seen by remember { mutableIntStateOf(sent) }
+    LaunchedEffect(sent) {
+        if (sent != seen) list.scrollToItem(0)
+        seen = sent
+    }
+    LazyColumn(
+        modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
+        contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
+        reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
+    ) {
+        // The list stays where its lowest item is: at the end, that is this one.
+        item("end") { if (chat.status == Status.WORKING) Working(app) }
+        items(chat.items.asReversed(), { it.key }) { ItemRow(app, it.item, online, version) }
+        chat.first?.let { first ->
+            item {
+                LaunchedEffect(first) { app.core.earlier() }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Spinner(20.dp) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Working(app: App) {
+    val text by produceState(app.core.working()) {
+        while (true) {
+            delay(1000)
+            value = app.core.working()
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.clearAndSetSemantics {}) { Spinner() }
+        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** A reply as markdown: text in the text font, code in the code font. */
+@Composable
+private fun Reply(text: String) {
+    val type = MaterialTheme.typography
+    val code = type.bodyMedium.copy(fontFamily = LocalCodeFont.current)
+    val back = MaterialTheme.colorScheme.surfaceContainerLowest
+    Links { Markdown(
+        text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+        typography = markdownTypography(
+            h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
+            h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
+            code = code, inlineCode = code,
+            textLink = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary)),
+        ),
+    ) }
+}
+
+@Composable
+private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    when (item) {
+        is Item.User -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            Surface(
+                Modifier.padding(start = 48.dp), shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurface,
+            ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) }
+        }
+
+        is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (item.text.isNotBlank()) Reply(item.text)
+            Attached(app, item.images, item.files)
+        }
+
+        is Item.Html -> Frame(Modifier.fillMaxWidth(), onClick = { Peek.html = item.src }) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("HTML page")
+                Text("Open", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        is Item.Diagram -> Frame(Modifier.fillMaxWidth()) {
+            when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
+                is Picture.Ready -> {
+                    val bitmap = remember(item.src) {
+                        BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
+                    }
+                    Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                }
+
+                is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
+                Picture.Pending -> FrameNote("Drawing the diagram…")
+            }
+        }
+
+        is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
+
+        is Item.Step -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val colour = if (item.failed) MaterialTheme.colorScheme.error else muted
+            Text(item.verb, color = colour, style = small)
+            Text(
+                item.target, color = colour, style = small, fontFamily = LocalCodeFont.current,
+                maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            )
+        }
+
+        is Item.SubThread -> SubThread(app, item.card, online)
+        is Item.Asks -> AskBox(app, item.ask, online)
+        is Item.Failed -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(
+                painterResource(R.drawable.circle_x), null, Modifier.padding(top = 2.dp).size(16.dp),
+                tint = MaterialTheme.colorScheme.error,
+            )
+            Text(item.why, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+/** A sub-thread in its parent's chat: what it does, last said or asks. A tap opens its chat. */
+@Composable
+private fun SubThread(app: App, card: Card, online: Boolean) {
+    val colours = MaterialTheme.colorScheme
+    Surface(
+        { if (!app.held()) app.core.open(card.threadId) }, Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        Column {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val mark = @Composable { icon: Int, what: String?, tint: Color ->
+                    Icon(painterResource(icon), what, Modifier.size(16.dp), tint = tint)
+                }
+                when {
+                    card.status == Status.WORKING -> Spinner()
+                    card.status == Status.NEEDS_YOU -> Dot()
+                    card.failed -> mark(R.drawable.circle_x, "Failed", colours.error)
+                    card.line.isEmpty() -> mark(R.drawable.circle, null, colours.onSurfaceVariant)
+                    else -> mark(R.drawable.circle_check, "Done", colours.secondary)
+                }
+                Text(
+                    card.title, Modifier.weight(1f), fontWeight = FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                mark(R.drawable.maximize_2, null, colours.onSurfaceVariant)
+            }
+            if (card.line.isNotEmpty()) {
+                Text(
+                    card.line, Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                    color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            card.ask?.let { AskBox(app, it, online, Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) }
+        }
+    }
+}
+
+private val ASK = 15.5.sp
+
+/** What an agent asks before it goes on. */
+@Composable
+private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Modifier) {
+    val colours = MaterialTheme.colorScheme
+    Surface(
+        modifier.fillMaxWidth(), RoundedCornerShape(12.dp), colours.surfaceContainer,
+        border = BorderStroke(1.dp, colours.tertiary),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
+            if (ask.detail.isNotEmpty()) {
+                Surface(
+                    Modifier.fillMaxWidth(), RoundedCornerShape(8.dp), colours.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, colours.outlineVariant),
+                ) {
+                    Text(
+                        // All of it can be read: it is what the user allows.
+                        ask.detail, Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        fontFamily = if (ask.code) LocalCodeFont.current else null,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            if (ask.questions.isNotEmpty()) Questions(app, ask, online) else Actions {
+                Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
+                FilledTonalButton(
+                    { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
+                    border = BorderStroke(1.dp, colours.outlineVariant), contentPadding = PADDING,
+                ) { Text("Always allow") }
+                Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
+            }
+        }
+    }
+}
+
+private val BUTTON = 38.dp
+private val BOX = RoundedCornerShape(10.dp)
+private val PADDING = PaddingValues(horizontal = 13.dp)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Actions(content: @Composable RowScope.() -> Unit) =
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+
+@Composable
+private fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
+    Button(onClick, Modifier.height(BUTTON), enabled, BOX, contentPadding = PADDING) { Text(text) }
+
+/** The way out, at the other end of the line. */
+@Composable
+private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) = TextButton(
+    onClick, Modifier.weight(1f).wrapContentWidth(Alignment.End).height(BUTTON), enabled, BOX, contentPadding = PADDING,
+) { Text(text, color = MaterialTheme.colorScheme.onSurface) }
+
+/** Each question with its options and a field for an answer of one's own. */
+@Composable
+private fun Questions(app: App, ask: Ask, online: Boolean) {
+    // Also kept while they are scrolled away.
+    var picked by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { listOf<String>() }) }
+    var typed by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { "" }) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    fun <T> List<T>.with(at: Int, value: T) = mapIndexed { i, old -> if (i == at) value else old }
+    ask.questions.forEachIndexed { at, question ->
+        val its = picked[at]
+        Text(
+            question.text, Modifier.padding(top = if (at == 0) 0.dp else 8.dp),
+            fontSize = ASK, fontWeight = FontWeight.Medium,
+        )
+        for (option in question.options) {
+            val on = option.label in its
+            val pick = { _: Boolean ->
+                val others = if (question.multi) its - option.label else emptyList()
+                picked = picked.with(at, if (on) others else others + option.label)
+            }
+            Row(
+                Modifier.fillMaxWidth().toggleable(on, role = if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
+                    .heightIn(min = 38.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (question.multi) Checkbox(on, null) else RadioButton(on, null)
+                Text(buildAnnotatedString {
+                    append(option.label)
+                    if (option.about.isNotEmpty()) withStyle(SpanStyle(muted, 13.sp)) { append("   ${option.about}") }
+                })
+            }
+        }
+        if (question.other) {
+            Field(
+                typed[at], { typed = typed.with(at, it) }, if (question.options.isEmpty()) "Answer" else "Other",
+                Modifier.fillMaxWidth(),
+            )
+        }
+    }
+    Actions {
+        Primary("Submit", online && (picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })) {
+            app.core.reply(ask.id, picked, typed)
+        }
+        Quiet("Decline", online) { app.core.answer(ask.id, Answer.NO) }
+    }
+}

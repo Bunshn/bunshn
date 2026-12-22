@@ -4,8 +4,10 @@
 
 uniffi::setup_scaffolding!();
 
+mod chat;
 mod diagram;
 mod list;
+mod log;
 mod model;
 mod net;
 mod scan;
@@ -19,25 +21,29 @@ use std::{
 };
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, MAX_TRANSCRIBE_SAMPLES, MessageTo,
-    PAIR_CODE_PREFIX, Pairing, PlanStatus, ProtoError, Provider, Request, Response, ThreadId,
-    ThreadStatus, Unsent, Workspace,
+    Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, MAX_TRANSCRIBE_SAMPLES,
+    MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider, Request, Response, ThreadId,
+    ThreadStatus, Unsent,
 };
+use chat::Chat;
 use list::ListRow;
-use model::{Conn, Diagram, DiagramKind, Row, State};
+use log::{Log, Row};
+use model::{Conn, Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
 const PAGE: u32 = 100;
+/// The same for a sub-thread that shows as a card.
+const CARD_PAGE: u32 = 20;
 
 /// Implemented by the app. Called from background threads.
 #[uniffi::export(with_foreign)]
 pub trait Listener: Send + Sync {
     /// Something `Core` shows has changed: read it again.
     fn changed(&self);
-    /// A thread stopped and waits for the user (`needs_you`: for an approval; otherwise its
-    /// turn ended). Worth a notification when the thread is not on screen.
+    /// A thread stopped and waits for the user (`needs_you`: it asks something; otherwise its turn
+    /// ended). Worth a notification unless it is `Core::on_screen`.
     fn attention(&self, thread_id: String, title: String, needs_you: bool);
 }
 
@@ -88,88 +94,13 @@ pub enum ListItem {
     },
 }
 
-/// One item of the open thread.
-#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
-pub enum Item {
-    User {
-        text: String,
-    },
-    /// Markdown, and what it points to: `Core::image` loads an image that is not a web
-    /// address, `Core::file` a file.
-    Assistant {
-        text: String,
-        images: Vec<String>,
-        files: Vec<String>,
-    },
-    /// An HTML page the agent wrote.
-    Html {
-        src: String,
-    },
-    /// A Mermaid or SVG drawing; `Core::picture(src)` has its image.
-    Diagram {
-        src: String,
-    },
-    Note {
-        text: String,
-    },
-    Tool {
-        line: String,
-        running: bool,
-        failed: bool,
-    },
-    Approval {
-        id: String,
-        tool: String,
-        summary: String,
-    },
-}
-
-/// `key` stays with its item while others come in before and after it, so that they do not move
-/// what is being read.
-/// shortcut: a new connection numbers the items afresh, so what came in meanwhile moves the page;
-/// use message ids once `MessageAppended` has them.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Shown {
-    pub key: i64,
-    pub item: Item,
-}
-
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Chat {
-    /// Tells chats apart, also those of threads that are still to be made.
-    pub key: String,
-    /// "" until the first message has made the thread.
-    pub thread_id: String,
-    pub title: String,
-    /// Where a new thread goes and what it starts with; "" for one that exists.
-    pub about: String,
-    pub status: Status,
-    /// Goes up when the message box gets a text that was not typed in it: read `Core::text`.
-    pub refilled: u32,
-    /// The first message here, when the server has earlier ones: `Core::earlier` gets them.
-    pub first: Option<i64>,
-    /// Oldest first, the reply still streaming included.
-    pub items: Vec<Shown>,
-    /// The last request that failed, "" if none.
-    pub error: String,
-    /// Subagents still running, each by what it was asked to do.
-    pub agents: Vec<String>,
-    /// The agent's plan while some of it is left.
-    pub tasks: Vec<Task>,
-}
-
-/// One task of the agent's plan.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Task {
-    pub text: String,
-    pub state: TaskState,
-}
-
+/// An answer to a permission an agent asks for.
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
-pub enum TaskState {
-    Pending,
-    Active,
-    Done,
+pub enum Answer {
+    Once,
+    /// Until the thread's harness session ends or the server restarts.
+    Always,
+    No,
 }
 
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
@@ -255,6 +186,7 @@ enum Pending {
     Timeline(ThreadId),
     /// The page before this message.
     Earlier(ThreadId, i64),
+    Turns(ThreadId),
     Sent(Unsent),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
@@ -283,18 +215,49 @@ impl Inner {
     fn open(&mut self, to: MessageTo) {
         self.state.show(to);
         self.chat_error.clear();
-        self.load();
+        self.load(false);
     }
 
-    /// Get the newest messages of the open thread.
-    fn load(&mut self) {
-        if let Some(MessageTo::Thread(thread_id)) = self.state.open.clone() {
-            let req = Request::GetTimelinePage {
+    /// Get the chats of the open thread and its sub-threads: those that are not here yet, or all
+    /// of them `again`.
+    fn load(&mut self, again: bool) {
+        let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
+            return;
+        };
+        let kids = self.state.place(&open).kids().into_iter();
+        let kids: Vec<_> = kids.map(|k| (k.id.clone(), CARD_PAGE)).collect();
+        for (thread_id, limit) in std::iter::once((open, PAGE)).chain(kids) {
+            if !again && self.state.logs.contains_key(&thread_id) {
+                continue;
+            }
+            // From now on it hears what happens.
+            self.state.logs.entry(thread_id.clone()).or_default();
+            let page = Request::GetTimelinePage {
                 thread_id: thread_id.clone(),
                 before: None,
-                limit: PAGE,
+                limit,
             };
-            self.request(req, Pending::Timeline(thread_id));
+            self.request(page, Pending::Timeline(thread_id.clone()));
+            let turns = Request::GetTurns {
+                thread_id: thread_id.clone(),
+            };
+            self.request(turns, Pending::Turns(thread_id));
+        }
+    }
+
+    /// Answer what an agent asks. It is gone from the screen at once; if the connection goes too,
+    /// it comes back with the next one.
+    fn answer(&mut self, id: String, req: impl FnOnce(ApprovalId, Approval) -> Request) {
+        let id = ApprovalId(id);
+        if self.state.conn != Conn::Online {
+            return;
+        }
+        let asks = |log: &mut Log| {
+            let at = log.asks.iter().position(|a| a.approval_id == id)?;
+            Some(log.asks.remove(at))
+        };
+        if let Some(a) = self.state.logs.values_mut().find_map(asks) {
+            self.request(req(id, a), Pending::Other);
         }
     }
 
@@ -346,7 +309,7 @@ impl Inner {
         match reply {
             Some(Ok(Response::Thread(t))) => {
                 if self.state.started(u, t) {
-                    self.load();
+                    self.load(true);
                 }
             }
             Some(Ok(_)) => {}
@@ -564,8 +527,8 @@ fn on_net(
                 }
                 me.state.unsent_listed(unsent);
                 me.save();
-                // Streaming text is not replayed, so read the open thread again.
-                me.load();
+                // Streaming text is not replayed, so read the chats again.
+                me.load(true);
             }
             NetMsg::Offline(why) => {
                 me.state.conn = Conn::Offline(why);
@@ -591,14 +554,23 @@ fn on_net(
                     && t.status != ThreadStatus::Working
                 {
                     let needs_you = t.status == ThreadStatus::NeedsYou;
-                    attention = Some((t.id.0.clone(), t.title.clone(), needs_you));
+                    // A sub-thread reports to its parent: only what it asks is for the user.
+                    if needs_you || t.parent_id.is_none() {
+                        attention = Some((t.id.0.clone(), t.title.clone(), needs_you));
+                    }
                 }
                 me.state.apply_event(e);
+                // Of a sub-thread that has just been started.
+                me.load(false);
             }
             NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 me.state.unsent_changed(u, false);
             }
-            NetMsg::Ephemeral(e) => me.state.apply_ephemeral(e),
+            NetMsg::Ephemeral(e) => {
+                if !me.state.apply_ephemeral(e) {
+                    return;
+                }
+            }
             NetMsg::Response(id, result) => {
                 match (me.pending.remove(&id).unwrap_or(Pending::Other), result) {
                     (Pending::Reply(tx), result) => {
@@ -608,14 +580,20 @@ fn on_net(
                     (
                         Pending::Timeline(thread),
                         Ok(Response::TimelinePage { timeline, more, .. }),
-                    ) if me.state.is_open(&thread) => {
-                        me.state.set_timeline(timeline, more);
+                    ) => {
+                        me.state
+                            .on_log(&thread, |log, at| log.load(timeline, more, at));
                     }
                     (
                         Pending::Earlier(thread, before),
                         Ok(Response::TimelinePage { timeline, more, .. }),
-                    ) if me.state.is_open(&thread) && me.state.earlier == Some(before) => {
-                        me.state.prepend(timeline, more);
+                    ) => me.state.on_log(&thread, |log, at| {
+                        if log.earlier == Some(before) {
+                            log.prepend(&timeline, more, at);
+                        }
+                    }),
+                    (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
+                        me.state.on_log(&thread, |log, _| log.ended(&turns));
                     }
                     (_, Err(e)) => me.chat_error = e.message,
                     _ => {}
@@ -632,21 +610,22 @@ fn on_net(
 
 /// Start a render thread for each diagram in the timeline that has no image yet.
 fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>) {
-    for row in &me.state.rows {
-        let Row::Diagram { kind, src } = row else {
-            continue;
-        };
-        if me.state.diagrams.contains_key(src) {
-            continue;
+    let rows = me.state.log().map_or(&[][..], |log| &log.rows);
+    let new = rows.iter().filter_map(|row| match row {
+        Row::Diagram { kind, src } if !me.state.diagrams.contains_key(src) => {
+            Some((*kind, src.clone()))
         }
+        _ => None,
+    });
+    for (kind, src) in new.collect::<Vec<_>>() {
         me.state.diagrams.insert(src.clone(), Diagram::Pending);
-        let (kind, src, inner, listener) = (*kind, src.clone(), inner.clone(), listener.clone());
+        let (inner, listener) = (inner.clone(), listener.clone());
         std::thread::spawn(move || {
             let image = match diagram::render(kind, &src) {
                 Ok(png) => Diagram::Ready(png),
                 Err(e) => Diagram::Failed(e),
             };
-            // Only if the thread it belongs to is still open.
+            // Only if its chat is still open.
             if let Some(slot) = lock(&inner).state.diagrams.get_mut(&src) {
                 *slot = image;
             }
@@ -779,9 +758,12 @@ impl Core {
         }
     }
 
+    /// Back to the chat this one was opened from, else to the thread list.
     pub fn leave(&self) {
         let mut me = lock(&self.inner);
-        me.state.open = None;
+        me.state.back();
+        me.chat_error.clear();
+        me.load(false);
         me.save();
     }
 
@@ -817,9 +799,10 @@ impl Core {
     pub fn earlier(&self) {
         let mut me = lock(&self.inner);
         let asked = |p: &Pending| matches!(p, Pending::Earlier(..));
-        if let (Some(MessageTo::Thread(id)), Some(before)) =
-            (me.state.open.clone(), me.state.earlier)
-            && !me.pending.values().any(asked)
+        if let (Some(MessageTo::Thread(id)), Some(before)) = (
+            me.state.open.clone(),
+            me.state.log().and_then(|log| log.earlier),
+        ) && !me.pending.values().any(asked)
         {
             let req = Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -830,107 +813,23 @@ impl Core {
         }
     }
 
-    /// The open thread. Without `show_work`, tool calls and what the agent wrote before the
-    /// last one of a turn are left out: each turn is the prompt and its answer.
+    /// The open thread. Without `show_work`, what the agent does and writes on the way to its
+    /// answer is left out.
     pub fn chat(&self, show_work: bool) -> Option<Chat> {
+        lock(&self.inner).chat(show_work)
+    }
+
+    /// The open chat is that of this thread, or has its card.
+    pub fn on_screen(&self, thread_id: String) -> bool {
         let me = lock(&self.inner);
-        let to = me.state.open.as_ref()?;
-        let t = me.state.open_thread();
-        if t.is_none() && matches!(to, MessageTo::Thread(_)) {
-            return None;
-        }
-        let starting = me.starting(to);
-        let status = match (t, starting) {
-            (Some(t), _) => t.status.into(),
-            (None, Some(_)) => Status::Working,
-            (None, None) => Status::Idle,
-        };
-        let work = model::work(&me.state.rows);
-        let items = me
-            .state
-            .rows
-            .iter()
-            .zip(&work)
-            .map(|(row, work)| {
-                if *work && !show_work {
-                    return None;
-                }
-                Some(match row.clone() {
-                    Row::User(text) => Item::User { text },
-                    Row::Assistant(text) => match model::html(&text) {
-                        Some(src) => Item::Html {
-                            src: src.to_owned(),
-                        },
-                        None => {
-                            let r = model::refs(&text);
-                            Item::Assistant {
-                                text: r.text,
-                                images: r.images,
-                                files: r.files,
-                            }
-                        }
-                    },
-                    Row::Diagram { src, .. } => Item::Diagram { src },
-                    Row::Note(text) => Item::Note { text },
-                    Row::Tool {
-                        name, summary, ok, ..
-                    } => Item::Tool {
-                        line: model::tool_line(&name, &summary, Some(true)),
-                        running: ok.is_none(),
-                        failed: ok == Some(false),
-                    },
-                    Row::Approval { id, tool, summary } => Item::Approval {
-                        id: id.0,
-                        tool,
-                        summary,
-                    },
-                })
-            })
-            .chain(starting.map(|u| {
-                Some(Item::User {
-                    text: u.text.clone(),
-                })
-            }))
-            .chain(me.state.live_rows().into_iter().map(|text| {
-                Some(Item::Assistant {
-                    text,
-                    images: Vec::new(),
-                    files: Vec::new(),
-                })
-            }))
-            .zip(-me.state.prepended..)
-            .filter_map(|(item, key)| Some(Shown { key, item: item? }))
-            .collect();
-        Some(Chat {
-            key: key(to),
-            thread_id: t.map_or(String::new(), |t| t.id.0.clone()),
-            title: me.state.title(to),
-            about: me.state.about(to),
-            status,
-            refilled: me.state.refilled,
-            first: me.state.earlier,
-            items,
-            error: me.chat_error.clone(),
-            // A turn cut short leaves its calls unfinished: no subagent outlives the turn.
-            agents: if status == Status::Idle {
-                Vec::new()
-            } else {
-                me.state.subagents()
-            },
-            tasks: me
-                .state
-                .open_plan()
-                .iter()
-                .map(|e| Task {
-                    text: e.content.clone(),
-                    state: match e.status {
-                        PlanStatus::Pending => TaskState::Pending,
-                        PlanStatus::InProgress => TaskState::Active,
-                        PlanStatus::Completed => TaskState::Done,
-                    },
-                })
-                .collect(),
-        })
+        let id = ThreadId(thread_id);
+        let parent = me.state.thread(&id).and_then(|t| t.parent_id.as_ref());
+        me.state.is_open(&id) || parent.is_some_and(|p| me.state.is_open(p))
+    }
+
+    /// "Working for 2m 5s", "" when the open thread does not work.
+    pub fn working(&self) -> String {
+        lock(&self.inner).working()
     }
 
     /// The image of a diagram in the open thread.
@@ -960,22 +859,34 @@ impl Core {
         }
     }
 
-    pub fn answer(&self, approval_id: String, allow: bool) {
-        let req = Request::AnswerApproval {
-            approval_id: ApprovalId(approval_id),
-            decision: if allow {
-                ApprovalDecision::AllowOnce
-            } else {
-                ApprovalDecision::Deny
+    /// Answer a permission that an agent asks for (`chat::Ask`).
+    pub fn answer(&self, id: String, answer: Answer) {
+        lock(&self.inner).answer(id, |approval_id, _| Request::AnswerApproval {
+            approval_id,
+            decision: match answer {
+                Answer::Once => ApprovalDecision::AllowOnce,
+                Answer::Always => ApprovalDecision::AllowAlways,
+                Answer::No => ApprovalDecision::Deny,
             },
             message: None,
-        };
-        lock(&self.inner).request(req, Pending::Other);
+        });
+        self.listener.changed();
+    }
+
+    /// Answer an agent's questions: for each, the options picked and what was typed under them.
+    pub fn reply(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
+        lock(&self.inner).answer(id, |approval_id, a| Request::AnswerQuestion {
+            approval_id,
+            answers: chat::answers(&a, picked, &typed),
+        });
+        self.listener.changed();
     }
 
     /// The open thread's last reply as plain text to read aloud, one `speak` call each.
     pub fn speakable(&self) -> Vec<String> {
-        model::speakable(&lock(&self.inner).state.rows)
+        let me = lock(&self.inner);
+        let log = me.state.log();
+        log.map_or(Vec::new(), |log| model::speakable(&log.rows))
     }
 
     /// Write what was said into the open chat's message box, also if another chat is open by
@@ -1025,15 +936,7 @@ impl Core {
                 .state
                 .open_thread()
                 .ok_or_else(|| failed("No thread is open"))?;
-            let root = match &t.workspace {
-                Workspace::Worktree { path, .. } => path.clone(),
-                Workspace::Main => me
-                    .state
-                    .projects
-                    .iter()
-                    .find(|p| p.id == t.project_id)
-                    .map_or(String::new(), |p| p.path.clone()),
-            };
+            let root = me.state.place(&t.id).root().to_owned();
             (t.id.clone(), root)
         };
         let path = model::relative(&path, &root);
@@ -1089,6 +992,7 @@ pub fn brand_palette(palette: String, dark: bool) -> HashMap<String, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{Ask, Card, Item};
     use crate::model::tests::{msg, project, thread, tid};
     use bunshn_protocol::{
         ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
@@ -1141,10 +1045,16 @@ mod tests {
             on_net(&core.inner, &core.listener, "".as_ref(), msg);
         }
 
-        /// What it asked since the last look, and the id of the last one.
+        /// What it asked since the last look, and the id of the last one. How the turns of its
+        /// chats ended is not worth a mention: well.
         fn asked(&self) -> (Vec<Request>, u64) {
             let all = std::iter::from_fn(|| self.requests.try_recv().ok());
-            let (ids, requests): (Vec<u64>, _) = all.unzip();
+            let turns = |(_, r): &(u64, Request)| matches!(r, Request::GetTurns { .. });
+            let (turns, all): (Vec<_>, Vec<_>) = all.partition(turns);
+            for (id, _) in turns {
+                self.hear(NetMsg::Response(id, Ok(Response::Turns(vec![]))));
+            }
+            let (ids, requests): (Vec<u64>, _) = all.into_iter().unzip();
             (requests, ids.last().copied().unwrap_or_default())
         }
 
@@ -1444,5 +1354,132 @@ mod tests {
         phone.hear(NetMsg::Event(Event::ProjectUpdated(one)));
         phone.core.new_thread(Some("p".into()));
         assert_eq!(phone.chat().thread_id, "a");
+    }
+
+    /// The phone with the chat of "a" open, and its sub-thread "kid", which waits for the user.
+    fn waiting(events: Vec<Event>) -> Phone {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let mut kid = thread("kid", "p", 3);
+        kid.parent_id = Some(tid("a"));
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid.clone())));
+        kid.status = ThreadStatus::NeedsYou;
+        for e in events.into_iter().chain([Event::ThreadUpdated(kid)]) {
+            phone.hear(NetMsg::Event(e));
+        }
+        phone.asked();
+        phone
+    }
+
+    fn wants(tool: &str, input: &str) -> Event {
+        Event::ApprovalRequested {
+            thread_id: tid("kid"),
+            approval_id: ApprovalId("ap".into()),
+            tool_name: tool.into(),
+            input_summary: "".into(),
+            input_json: input.into(),
+            call_id: None,
+        }
+    }
+
+    impl Phone {
+        fn card(&self) -> Card {
+            let card = |i| match i {
+                Item::SubThread { card } => Some(card),
+                _ => None,
+            };
+            self.items().into_iter().find_map(card).unwrap()
+        }
+
+        fn ask(&self) -> Ask {
+            self.card().ask.unwrap()
+        }
+    }
+
+    #[test]
+    fn a_sub_thread_asks_in_its_parents_chat() {
+        let phone = waiting(vec![wants(
+            "Bash",
+            r#"{"command":"cd /Shop && cargo bench"}"#,
+        )]);
+        assert_eq!(phone.card().status, Status::NeedsYou);
+        let here = ["a", "kid", "b"].map(|id| phone.core.on_screen(id.into()));
+        assert_eq!(here, [true, true, false]);
+        let ask = phone.ask();
+        assert_eq!((&*ask.title, &*ask.detail), ("", "$ cargo bench"));
+        // Without a connection an answer would be lost: nothing happens.
+        phone.hear(gone());
+        phone.core.answer("ap".into(), Answer::Always);
+        assert_eq!(phone.ask(), ask);
+        phone.hear(NetMsg::Online(None, vec![]));
+        phone.asked();
+        phone.core.answer("ap".into(), Answer::Always);
+        let always = Request::AnswerApproval {
+            approval_id: ApprovalId("ap".into()),
+            decision: ApprovalDecision::AllowAlways,
+            message: None,
+        };
+        assert_eq!(phone.asked().0, [always]);
+        // It goes at once, so a second tap finds nothing to answer.
+        assert_eq!(phone.card().ask, None);
+        phone.core.answer("ap".into(), Answer::Always);
+        assert!(phone.asked().0.is_empty());
+    }
+
+    #[test]
+    fn a_typed_answer_takes_the_place_of_a_pick() {
+        let question = |multi_select| bunshn_protocol::Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: vec![],
+            multi_select,
+            allow_other: true,
+        };
+        let phone = waiting(vec![
+            wants("AskUserQuestion", "{}"),
+            Event::QuestionAsked {
+                thread_id: tid("kid"),
+                approval_id: ApprovalId("ap".into()),
+                questions: vec![question(false), question(true), question(false)],
+            },
+        ]);
+        let ask = phone.ask();
+        assert_eq!((&*ask.title, ask.questions.len()), ("", 3));
+        let picked = vec![vec!["1".into()], vec!["1".into()], vec!["1".into()]];
+        let typed = [" 2 ", "2", " "].map(str::to_owned).to_vec();
+        phone.core.reply("ap".into(), picked, typed);
+        let answers = [&["2"][..], &["1", "2"], &["1"]];
+        let answers = answers.map(|a| a.iter().map(|s| s.to_string()).collect());
+        let answer = Request::AnswerQuestion {
+            approval_id: ApprovalId("ap".into()),
+            answers: answers.to_vec(),
+        };
+        assert_eq!(phone.asked().0, [answer]);
+    }
+
+    #[test]
+    fn back_from_a_sub_thread_is_its_parents_chat() {
+        let phone = waiting(vec![wants("Bash", "{}")]);
+        let core = &phone.core;
+        core.open("kid".into());
+        assert!(matches!(&phone.items()[..], [Item::Asks { .. }]));
+        // Meanwhile the parent's chat goes on, and both are there without asking again.
+        let thread_id = tid("a");
+        phone.hear(NetMsg::Event(Event::MessageAppended {
+            thread_id,
+            role: Role::User,
+            text: "go on".into(),
+            message_id: None,
+        }));
+        core.leave();
+        assert_eq!(phone.chat().thread_id, "a");
+        assert_eq!(phone.items().last(), Some(&user("go on")));
+        assert!(phone.asked().0.is_empty());
+        core.leave();
+        assert_eq!(core.chat(true), None);
+        // From the list, Back is the list.
+        core.open("kid".into());
+        core.leave();
+        assert_eq!(core.chat(true), None);
     }
 }

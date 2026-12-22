@@ -1,6 +1,6 @@
 # Bunshn mobile
 
-Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer approvals.
+Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer what the agents ask.
 
 ```
 android/  Kotlin + Jetpack Compose screens ──┐
@@ -14,11 +14,12 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 - Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
 - Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Reconnects by itself and replays missed events.
-- Timeline: messages, streaming text, markdown, tool rows, Mermaid diagrams. A long chat loads its earlier messages as you scroll up.
-- Send, Stop, Allow or Deny approvals.
+- Chat: messages, streaming text, markdown and Mermaid diagrams. The agent's steps are off until you turn them on in the settings. A long chat loads its earlier messages as you scroll up.
+- Sub-threads are cards in the chat of their parent, with their last line, or with what they ask. Tap a card to open its thread; Back returns to the same place.
+- Send and Stop. Allow, always allow or deny what an agent asks to do, and answer its questions.
 - New thread: the server makes the thread with its first message. In a project with one main thread, New opens that thread.
 - Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
-- Notifications when a thread needs approval or finishes, also while the app is closed (a foreground service keeps the connection).
+- Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records up to 10 minutes, the server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in, and wait for a connection if there is none.
 - Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
 

@@ -4,7 +4,8 @@
 use bunshn_client::unsent::both;
 use bunshn_protocol::{MessageTo, Provider, Request, Thread, ThreadSetup, Unsent};
 
-use crate::model::{Row, State};
+use crate::log::Log;
+use crate::model::State;
 
 impl State {
     /// What is typed for a thread, on screen or not.
@@ -96,7 +97,8 @@ impl State {
     /// The message `u` made the thread `t`. If the new thread is still on screen, its chat goes
     /// on as that thread's, with what was typed since: true, and it is to be loaded.
     pub fn started(&mut self, u: Unsent, t: Thread) -> bool {
-        let to = MessageTo::Thread(t.id.clone());
+        let id = t.id.clone();
+        let to = MessageTo::Thread(id.clone());
         // Events may have said more about it already.
         if self.thread(&t.id).is_none() {
             self.threads.push(t);
@@ -106,9 +108,9 @@ impl State {
         }
         let since = self.typed(&u.to).text;
         self.put(Unsent::nothing(u.to));
-        self.open = Some(to.clone());
+        self.show(to.clone());
         // Until the thread's own chat is there.
-        self.rows = vec![Row::User(u.text)];
+        self.logs.insert(id, Log::starting(u.text));
         self.put(Unsent {
             text: since,
             ..Unsent::nothing(to)
