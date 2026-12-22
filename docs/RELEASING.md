@@ -52,7 +52,8 @@ extra tools).
 | `gpui-pre-windows-LICENSE-APACHE.txt` | patched GPUI Windows backend (Apache-2.0) | `vendor/gpui-pre-windows/` |
 | `icons-Lucide-LICENSE.txt` | the Lucide icons gpui-kit embeds (ISC) | `gpui-kit-assets` crate |
 | `dictation-model-NOTICE.txt` | credit for the Parakeet model (CC BY 4.0), downloaded on first use | written by the script |
-| `THIRD-PARTY-LICENCES.txt` | every Rust crate linked into the Windows binaries | `cargo tree -e normal,no-proc-macro --target x86_64-pc-windows-msvc` |
+| `rust-std-COPYRIGHT.html` | the Rust standard library | the Rust toolchain |
+| `THIRD-PARTY-LICENCES.txt` | every Rust crate linked into the Windows binaries, with the licence texts in its package; for a crate packaged without one, its authors and the standard text | `cargo tree -e normal,no-proc-macro --target x86_64-pc-windows-msvc` |
 
 The script fails if a linked crate has no permissive licence choice (the licence rule in
 `CLAUDE.md`). Build-time crates (proc-macros, build scripts) are not shipped and not checked:
@@ -61,9 +62,3 @@ embeds is not checked (the 2026-12 audit found a GPL-3+ theme inside plantuml-co
 removed), so read a new dependency's bundled assets by hand. Before a
 Linux or macOS release, run it with `-Target <triple>`: there `zed-font-kit` (GPUI fonts) and
 `wry` link `dirs`, which pulls `option-ext` (MPL-2.0).
-
-The summary is a review aid only: it names each crate's licence, not its copyright
-lines or licence text. MIT, Apache-2.0 and BSD require those texts to ship with a binary, so a
-compliant archive also needs a full-text file from
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo about generate`, with an
-`about.toml` and a template). The script does not make it yet: add it by hand before publishing.

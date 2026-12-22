@@ -1,10 +1,11 @@
 # Gathers the licence notices a release archive must ship into <Out>/licences (docs/RELEASING.md):
 #   pwsh -File scripts/release-notices.ps1 -Out <release folder>
 # Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate), the harness marks' NOTICE
-# (Lobe Icons, MIT), the vendored gpui-pre-windows licence (Apache-2.0), and a summary of every
-# linked Rust crate's licence (cargo tree). Fails if any linked crate is not permissive.
+# (Lobe Icons, MIT), the vendored gpui-pre-windows licence (Apache-2.0), the Rust standard library's
+# licences, and every linked crate's licence with its text. Fails if a linked crate is not permissive.
 param([Parameter(Mandatory)][string]$Out, [string]$Target = 'x86_64-pc-windows-msvc')
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8  # cargo writes authors' names as UTF-8
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $cargo = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
 if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
@@ -28,23 +29,21 @@ $files = [ordered]@{
     'gpui-pre-windows-LICENSE-APACHE.txt' = Join-Path $repo 'vendor/gpui-pre-windows/LICENSE-APACHE'
     # The icon set gpui-kit embeds is Lucide (ISC), not covered by the crate's own licence.
     'icons-Lucide-LICENSE.txt'            = Join-Path (Get-CrateDir 'gpui-kit-assets') 'LICENSE-LUCIDE'
+    'rust-std-COPYRIGHT.html'             = Join-Path (& ($cargo -replace 'cargo(\.exe)?$', 'rustc$1') --print sysroot) 'share/doc/rust/COPYRIGHT-library.html'
 }
 foreach ($name in $files.Keys) { Copy-Item $files[$name] (Join-Path $dir $name) }
 # Downloaded at first use of dictation, not shipped, but CC BY 4.0 asks for credit.
 'Dictation model: NVIDIA Parakeet TDT 0.6B v3 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Downloaded on first use, not bundled.' |
     Set-Content (Join-Path $dir 'dictation-model-NOTICE.txt')
 
-# shortcut: a licence-per-crate summary, not every crate's full licence text; binary releases need
-# full texts, so switch to cargo-about (about.toml + template) instead of adding them by hand.
 # Only crates linked into the shipped binaries: the release target, normal edges, nothing reached
 # only through a proc-macro (those run at build time and are not distributed).
 $crates = & $cargo tree --manifest-path (Join-Path $repo 'Cargo.toml') --workspace -e normal,no-proc-macro `
     --target $Target --prefix none -f '{p}|{l}' | ForEach-Object { $_ -replace ' \(\*\)$' } |
     Sort-Object -Unique |
     Where-Object { $_ -and $_ -notmatch '^bunshn-' } |
-    ForEach-Object { $n, $l = $_ -split '\|', 2; [pscustomobject]@{ name = $n; license = $l } }
+    ForEach-Object { $n, $l = $_ -split '\|', 2; [pscustomobject]@{ name = ($n -split ' ')[0..1] -join ' '; license = $l } }
 if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
-$crates | ForEach-Object { "$($_.name): $($_.license)" } | Set-Content (Join-Path $dir 'THIRD-PARTY-LICENCES.txt')
 
 # CLAUDE.md allows permissive licences only. A crate passes if one side of its OR expression is permissive.
 $permissive = '^(MIT|MIT-0|Apache-2\.0|Apache-2\.0 WITH LLVM-exception|BSD-[23]-Clause|ISC|Zlib|Unicode-3\.0|Unicode-DFS-2016|CC0-1\.0|0BSD|BSL-1\.0|Unlicense|OFL-1\.1|CDLA-Permissive-2\.0)$'
@@ -59,5 +58,30 @@ function Test-Permissive([string]$expr) {
 }
 $bad = $crates | Where-Object { -not (Test-Permissive $_.license) }
 if ($bad) { throw "Non-permissive or unknown licences (check CLAUDE.md): $(($bad | ForEach-Object { "$($_.name) [$($_.license)]" }) -join ', ')" }
+
+# MIT, BSD and Apache-2.0 want their text to ship with a binary: each distinct text once, under the
+# crates it came with. A crate packaged without one gets its authors and the standard text.
+$packages = @{}
+foreach ($p in $meta.packages) { $packages["$($p.name) v$($p.version)"] = $p }
+$bare = @()
+$texts = foreach ($c in $crates) {
+    $p = $packages[$c.name]
+    $found = Get-ChildItem (Split-Path $p.manifest_path) -Recurse -File |
+        Where-Object Name -match '^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)(?!.*\.(rs|svg)$)'
+    foreach ($f in $found) {
+        [pscustomobject]@{ crate = $c.name; text = ((Get-Content -Raw $f.FullName) -replace "`r").Trim() }
+    }
+    if ($found) { continue }
+    if ($c.license -notmatch 'MIT|Apache-2\.0') { throw "$($c.name) [$($c.license)] comes without its licence text" }
+    $by = if ($p.authors) { $p.authors -replace ' <.+?>' -join ', ' } else { 'its authors' }
+    $bare += "$($c.name) ($($c.license)), copyright $by, $($p.repository)"
+}
+$rule = '=' * 80
+& {
+    $crates | ForEach-Object { "$($_.name): $($_.license)" }
+    $texts | Group-Object text | ForEach-Object { '', $rule, (($_.Group.crate | Sort-Object -Unique) -join ', '), $rule, $_.Name }
+    '', $rule, 'Packaged without a licence text. Apache-2.0 is in LICENSE-APACHE, MIT is below:', '', $bare, $rule
+    (Get-Content $files['LICENSE-MIT']) -notmatch '^Copyright'
+} | Set-Content (Join-Path $dir 'THIRD-PARTY-LICENCES.txt')
 
 Get-ChildItem $dir | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
