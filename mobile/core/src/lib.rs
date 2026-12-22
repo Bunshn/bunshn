@@ -205,6 +205,8 @@ enum Pending {
 struct Inner {
     state: State,
     net: Option<Net>,
+    /// Of the computer, without the port.
+    address: String,
     pending: HashMap<u64, Pending>,
     /// `save` will run within a second.
     saving: bool,
@@ -430,6 +432,8 @@ impl Core {
         let mut me = lock(&self.inner);
         me.state = State::default();
         me.pending.clear();
+        let host = pairing.addr.rsplit_once(':').map(|(host, _)| host);
+        me.address = host.unwrap_or(&pairing.addr).to_owned();
         me.net = Some(Net::start(pairing, move |msg| {
             on_net(&inner, &listener, &file, msg)
         }));
@@ -732,6 +736,11 @@ impl Core {
         lock(&self.inner).pair_error = error;
         self.listener.changed();
         true
+    }
+
+    /// Where the computer is, "" if the phone is not paired.
+    pub fn address(&self) -> String {
+        lock(&self.inner).address.clone()
     }
 
     /// Forget the server.

@@ -107,14 +107,22 @@ fun Prefs.isDark() = when (theme) {
     else -> isSystemInDarkTheme()
 }
 
+/** The colours of a brand palette, by role. */
+private fun brand(palette: String, dark: Boolean): (String) -> Color {
+    val roles = brandPalette(palette, dark)
+    return { Color(0xFF000000 or roles.getValue(it).toLong()) }
+}
+
+@Composable
+fun paint(palette: String, dark: Boolean) = remember(palette, dark) { brand(palette, dark) }
+
 /** The brand palette picked in the settings, on Material's roles. */
 @Composable
 fun Prefs.colours(): ColorScheme {
     val dark = isDark()
     val name = palette
     return remember(dark, name) {
-        val roles = brandPalette(name, dark)
-        fun c(role: String) = Color(0xFF000000 or roles.getValue(role).toLong())
+        val c = brand(name, dark)
         (if (dark) darkColorScheme() else lightColorScheme()).copy(
             primary = c("primary"),
             onPrimary = c("primary-fg"),

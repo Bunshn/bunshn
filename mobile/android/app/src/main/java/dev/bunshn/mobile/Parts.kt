@@ -5,38 +5,50 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
 
 /** An agent is working. */
@@ -71,6 +83,46 @@ fun Note(icon: Int, text: String) = Surface(
 @Composable
 fun LinkNote(link: Link) {
     if (link is Link.Offline) Note(R.drawable.cloud_off, "Offline: ${link.why}")
+}
+
+/** A sheet from the bottom of the screen; its content can close it. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.(close: () -> Unit) -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    // A sheet has a window of its own, with the phone's text size and not the app's.
+    val density = LocalDensity.current
+    ModalBottomSheet(
+        onClose, sheetState = state, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        containerColor = colours.surfaceContainer, contentColor = colours.onSurface,
+        dragHandle = {
+            Box(Modifier.padding(top = 10.dp, bottom = 14.dp).size(36.dp, 4.dp).background(colours.outline, CircleShape))
+        },
+    ) {
+        CompositionLocalProvider(LocalDensity provides density) {
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                content { scope.launch { state.hide() }.invokeOnCompletion { onClose() } }
+            }
+        }
+    }
+}
+
+/** A line to choose from in a sheet. */
+@Composable
+fun Pickable(name: String, on: Boolean, hint: String = "", onPick: () -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().selectable(on, role = Role.RadioButton, onClick = onPick).heightIn(min = 46.dp),
+        Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(vertical = if (hint.isEmpty()) 0.dp else 6.dp)) {
+            Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (hint.isNotEmpty()) Text(hint, color = colours.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp)
+        }
+        if (on) Icon(painterResource(R.drawable.check), null, Modifier.size(20.dp), tint = colours.primary)
+    }
 }
 
 /** A small text field. */

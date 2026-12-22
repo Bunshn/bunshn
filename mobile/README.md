@@ -23,6 +23,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in, and wait for a connection if there is none.
 - Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
+- Settings: the desktop's themes and palettes, fonts, text size, grouping, notifications and voice.
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 

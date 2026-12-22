@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -22,35 +21,30 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Part
 import uniffi.bunshn_mobile_core.Pick
 import uniffi.bunshn_mobile_core.Setup
@@ -91,7 +85,17 @@ fun Choices(app: App, setup: Setup, project: String, online: Boolean) {
         val place = if (setup.worktree) R.drawable.folder_git_2 else R.drawable.laptop
         Chip(place, "Checkout", setup.checkout) { open = Part.CHECKOUT }
     }
-    open?.let { Sheet(app, it, online) { open = null } }
+    open?.let { part ->
+        LaunchedEffect(online) { app.core.askPicks(part) }
+        Sheet({ open = null }) { close ->
+            if (part == Part.HARNESS) Agent(app) else {
+                Picks(picks(app, part), if (part == Part.CHECKOUT) "New worktree from" else null) {
+                    app.core.pick(part, it.id)
+                    close()
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -112,36 +116,6 @@ private fun Chip(icon: Int, what: String, text: String, onClick: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun Sheet(app: App, part: Part, online: Boolean, onClose: () -> Unit) {
-    val colours = MaterialTheme.colorScheme
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(online) { app.core.askPicks(part) }
-    // A sheet has a window of its own, with the phone's text size and not the app's.
-    val density = LocalDensity.current
-    ModalBottomSheet(
-        onClose, sheetState = state, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-        containerColor = colours.surfaceContainer, contentColor = colours.onSurface,
-        dragHandle = {
-            Box(Modifier.padding(top = 10.dp, bottom = 14.dp).size(36.dp, 4.dp).background(colours.outline, CircleShape))
-        },
-    ) {
-        CompositionLocalProvider(LocalDensity provides density) {
-            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
-                if (part == Part.HARNESS) Agent(app) else {
-                    val picks = picks(app, part)
-                    Picks(picks, if (part == Part.CHECKOUT) "New worktree from" else null) {
-                        app.core.pick(part, it.id)
-                        scope.launch { state.hide() }.invokeOnCompletion { onClose() }
-                    }
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun picks(app: App, part: Part): List<Pick> {
     val version by app.version.collectAsState()
@@ -151,19 +125,13 @@ private fun picks(app: App, part: Part): List<Pick> {
 /** A list to choose from. `rest` says what those after the first have in common. */
 @Composable
 private fun ColumnScope.Picks(picks: List<Pick>, rest: String?, onPick: (Pick) -> Unit) {
-    val colours = MaterialTheme.colorScheme
     LazyColumn(Modifier.weight(1f, fill = false)) {
         itemsIndexed(picks) { i, its ->
             if (i == 1 && rest != null) Text(
-                rest, Modifier.padding(top = 10.dp, bottom = 4.dp), color = colours.onSurfaceVariant, fontSize = 13.sp,
+                rest, Modifier.padding(top = 10.dp, bottom = 4.dp), fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(
-                Modifier.fillMaxWidth().selectable(its.on, role = Role.RadioButton) { onPick(its) }.heightIn(min = 46.dp),
-                Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
-            ) {
-                Text(its.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (its.on) Icon(painterResource(R.drawable.check), null, Modifier.size(20.dp), tint = colours.primary)
-            }
+            Pickable(its.name, its.on) { onPick(its) }
         }
     }
 }
@@ -189,12 +157,15 @@ private fun ColumnScope.Agent(app: App) {
     }
     Picks(picks(app, Part.MODEL), null) { app.core.pick(Part.MODEL, it.id) }
     val shape = RoundedCornerShape(10.dp)
+    val ruler = rememberTextMeasurer()
+    val style = LocalTextStyle.current.copy(fontSize = 13.5.sp)
     Row(Modifier.padding(top = 8.dp).clip(shape).border(1.dp, colours.outlineVariant, shape)) {
+        // Six words fit only if each has the room it needs.
         for (its in picks(app, Part.EFFORT)) Box(
-            // As wide as its word needs.
-            Modifier.weight(its.name.length + 2f).background(if (its.on) colours.surfaceContainerHigh else colours.surfaceContainer)
+            Modifier.weight(ruler.measure(its.name, style).size.width + 24f)
+                .background(if (its.on) colours.surfaceContainerHigh else colours.surfaceContainer)
                 .selectable(its.on, role = Role.RadioButton) { app.core.pick(Part.EFFORT, its.id) }.heightIn(min = 38.dp),
             Alignment.Center,
-        ) { Text(its.name, fontSize = 13.5.sp, maxLines = 1) }
+        ) { Text(its.name, style = style, maxLines = 1) }
     }
 }
