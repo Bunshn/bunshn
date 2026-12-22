@@ -58,6 +58,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] **Thinking row**: with a reasoning model, a collapsed "Thinking… Ns" row appears and becomes "Thought for Ns"; a click opens the text. It does not animate, and it is gone after a reload.
 - [ ] Claude: a prompt that makes it use `TodoWrite` shows a **plan card**.
 - [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes.
+- [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its side panel and its own page.
 
 ### 1a. Queue, retry and questions
 

@@ -5,10 +5,10 @@
 use bunshn_protocol::{PermissionMode, Provider, Request, Thread, ThreadId};
 use gpui_kit::{Context, Window};
 
-use crate::{BunshnApp, Draft};
+use crate::{BunshnApp, Draft, composer::To};
 
 /// What a draft becomes on first send when it is not a top-level thread.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ChildOf {
     Spawn(ThreadId),
     /// A fork with the parent's conversation before its n-th user message (all when `None`).
@@ -70,6 +70,7 @@ impl BunshnApp {
         let Some(parent) = self.selected_thread().cloned() else {
             return;
         };
+        self.write_to(To::New(Some(child.clone())), window, cx);
         self.selected = None;
         self.tl = Default::default();
         self.diagrams.clear(cx);

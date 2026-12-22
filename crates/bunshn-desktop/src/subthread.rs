@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cards::{describe, glyph, mono, shorten};
+use crate::composer::To;
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
@@ -212,11 +213,13 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if !self.kids.inputs.contains_key(&id) {
+            let typed = self.unsent.texts.remove(&To::Thread(id.clone()));
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
                     .placeholder("Message this sub-thread")
                     .submit_on_enter(true)
+                    .default_value(typed.unwrap_or_default())
             });
             let to = id.clone();
             cx.subscribe_in(

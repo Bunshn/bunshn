@@ -169,6 +169,8 @@ sub-threads in any project. It cannot be archived or deleted.
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again.
 - **Stop:** the Stop button or Ctrl+. stops the running turn.
+- **Unsent text** stays with its thread until you close the app: open another thread and come back,
+  and it is still there. A new thread you have not sent yet keeps its text too.
 - **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
   harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
 - **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again

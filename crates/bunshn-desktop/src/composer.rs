@@ -2,7 +2,7 @@
 //! permission mode, plus the harness agent when the harness offers agents. A draft (a new thread that does not exist yet) can change all of them;
 //! an existing thread locks host and project, and keeps the rest editable.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use bunshn_protocol::{
     AgentInfo, ModelInfo, PermissionMode, ProjectId, Provider, Request, Response, ThreadId,
@@ -18,9 +18,33 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
+use crate::{
+    BunshnApp, Draft, children::ChildOf, settings::NewOpens, sidebar::icon, timeline::Item,
+};
 
 pub const DEFAULT_MODEL: &str = "Default";
+
+/// Who the message box writes to: a thread, or a new one and what it will be a child of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum To {
+    Thread(ThreadId),
+    New(Option<ChildOf>),
+}
+
+/// What was typed but not sent, for every thread but the one the message box shows (`to`).
+pub(crate) struct Unsent {
+    pub to: To,
+    pub texts: HashMap<To, String>,
+}
+
+impl Unsent {
+    /// Turn the box, with `typed` in it, to `to`; returns what was typed for `to`.
+    fn turn(&mut self, to: To, typed: String) -> String {
+        self.texts
+            .insert(std::mem::replace(&mut self.to, to), typed);
+        self.texts.remove(&self.to).unwrap_or_default()
+    }
+}
 
 /// A thread's agents as the server listed them, and the harness they belong to.
 pub struct Agents {
@@ -890,6 +914,34 @@ impl BunshnApp {
         self.start_draft(project_id, window, cx);
     }
 
+    /// Turn the message box to another thread: each keeps what was typed for it. A sub-thread
+    /// has the same text here and in its side panel box.
+    pub(crate) fn write_to(&mut self, to: To, window: &mut Window, cx: &mut Context<Self>) {
+        if to == self.unsent.to {
+            return;
+        }
+        let panel = |to: &To| match to {
+            To::Thread(id) => self.kids.inputs.get(id).cloned(),
+            To::New(_) => None,
+        };
+        let (old, new) = (panel(&self.unsent.to), panel(&to));
+        let typed = self.input.read(cx).value().to_string();
+        let mut text = self.unsent.turn(to, typed.clone());
+        if let Some(b) = old {
+            b.update(cx, |i, cx| i.set_value(typed, window, cx));
+        }
+        if let Some(b) = new {
+            text = b.read(cx).value().to_string();
+        }
+        // An open completion popup points into the old text.
+        self.complete = None;
+        self.input.update(cx, |i, cx| {
+            let end = text.len();
+            i.set_value(text, window, cx);
+            i.set_selected_range(end..end, cx);
+        });
+    }
+
     /// Open an empty draft composer; the thread is created when the first message is sent.
     pub(crate) fn start_draft(
         &mut self,
@@ -897,6 +949,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let child = self.main_parent(&project_id);
+        self.write_to(To::New(child.clone()), window, cx);
         self.selected = None;
         self.tl = Default::default();
         self.diagrams.clear(cx);
@@ -913,7 +967,6 @@ impl BunshnApp {
             None
         }
         .or_else(|| self.default_model(provider));
-        let child = self.main_parent(&project_id);
         self.draft = Some(Draft {
             project_id,
             provider,
@@ -940,5 +993,31 @@ impl BunshnApp {
         if let Some(p) = project {
             self.new_thread(p, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it brings in a `test` attribute of gpui.
+    use super::{ChildOf, HashMap, ThreadId, To, Unsent};
+
+    #[test]
+    fn each_thread_keeps_its_unsent_text() {
+        let thread = |id: &str| To::Thread(ThreadId(id.into()));
+        let mut u = Unsent {
+            to: To::New(None),
+            texts: HashMap::new(),
+        };
+        assert_eq!(u.turn(thread("a"), "a new thread".into()), "");
+        assert_eq!(u.turn(thread("b"), "for a".into()), "");
+        // A fork opens with a prompt of its own; the new thread's text stays.
+        let fork = To::New(Some(ChildOf::Fork(ThreadId("b".into()), Some(1))));
+        assert_eq!(u.turn(fork, "".into()), "");
+        assert_eq!(u.turn(thread("a"), "for the fork".into()), "for a");
+        assert_eq!(u.turn(To::New(None), "more for a".into()), "a new thread");
+        assert_eq!(u.turn(thread("a"), "".into()), "more for a");
+        // Sent, so the box was empty: nothing comes back.
+        assert_eq!(u.turn(thread("b"), "".into()), "");
+        assert_eq!(u.turn(thread("a"), "".into()), "");
     }
 }

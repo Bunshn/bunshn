@@ -56,6 +56,7 @@ use bunshn_protocol::{
     ApprovalDecision, EphemeralEvent, Event, GitStatus, PermissionMode, Project, ProjectId,
     Provider, Request, Response, Snapshot, Thread, ThreadId, ThreadStatus, TurnInfo, Usage,
 };
+use composer::{To, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, ThemeMode,
@@ -125,6 +126,7 @@ struct BunshnApp {
     loading: bool,
     error: Option<String>,
     input: Entity<TextareaState>,
+    unsent: Unsent,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
@@ -506,6 +508,10 @@ impl BunshnApp {
             loading: false,
             error: None,
             input,
+            unsent: Unsent {
+                to: To::New(None),
+                texts: HashMap::new(),
+            },
             host_sel,
             project_sel,
             pick: modelpick::PickState::new(window, cx),
@@ -761,6 +767,7 @@ impl BunshnApp {
     }
 
     pub(crate) fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_to(To::Thread(id.clone()), window, cx);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -971,6 +978,10 @@ impl BunshnApp {
                     let id = t.id.clone();
                     let changes = draft_changes(&t, wanted, effort);
                     upsert(&mut app.threads, t, |t| &t.id);
+                    // What was typed while it was being made is for this thread too.
+                    if app.draft.is_some() {
+                        app.unsent.to = To::Thread(id.clone());
+                    }
                     app.select(id.clone(), window, cx);
                     app.run_steps(send_steps(changes, wt), id, text, window, cx);
                 }
@@ -1089,7 +1100,7 @@ impl BunshnApp {
 
     /// Put an unsent prompt for thread `to` (`None`: a draft) back into the box it came from: the
     /// composer, or a sub-thread's in the side panel. Anything typed since is kept. If the user has
-    /// moved to another thread or draft, it goes into a notification instead.
+    /// moved to another thread or draft, it waits for them there and a notification says so.
     fn restore_prompt(
         &mut self,
         to: Option<&ThreadId>,
@@ -1103,6 +1114,9 @@ impl BunshnApp {
             _ => Some(&self.input),
         };
         let Some(input) = input.cloned() else {
+            let to = to.map_or(To::New(None), |id| To::Thread(id.clone()));
+            let text = self.unsent.texts.entry(to).or_default();
+            *text = restored_prompt(lost, text);
             window.push_notification(
                 gpui_kit::component::notification::Notification::error(format!(
                     "Prompt not sent: {lost}"
@@ -1240,7 +1254,9 @@ impl BunshnApp {
                     && self.draft.is_none()
                     && let Some(p) = self.projects.first()
                 {
-                    self.selected = Some(p.default_thread_id.clone());
+                    let id = p.default_thread_id.clone();
+                    self.write_to(To::Thread(id.clone()), window, cx);
+                    self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
                 self.sync_prefs_projects(window, cx);
