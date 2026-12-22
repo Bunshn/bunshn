@@ -138,6 +138,19 @@ impl Repo {
         self.ok(&["update-ref", "refs/bunshn/head", &commit])?;
         Ok(commit)
     }
+
+    /// Keep the work tree as it is, about to be changed, under
+    /// `refs/bunshn/<thread>/rewound-<ms>`. Returns its tree.
+    fn keep(&self, thread_id: &ThreadId) -> Result<String> {
+        let tree = self.write_tree()?;
+        let saved = self.commit(&tree, &format!("bunshn {} before rewind", thread_id.0))?;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let reference = format!("refs/bunshn/{}/rewound-{ms}", thread_id.0);
+        self.ok(&["update-ref", &reference, &saved])?;
+        Ok(tree)
+    }
 }
 
 fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
@@ -420,19 +433,26 @@ impl Checkpoints {
         ))
     }
 
-    /// Restore `path` to its state in `commit`; delete it if it did not exist there.
-    pub fn revert_file(&self, target: &Target, commit: &str, path: &str) -> Result<()> {
+    /// Restore `path` to its state in `commit`; delete it if it did not exist there. What is
+    /// discarded is kept, see `Repo::keep`.
+    pub fn revert_file(
+        &self,
+        target: &Target,
+        thread_id: &ThreadId,
+        commit: &str,
+        path: &str,
+    ) -> Result<()> {
         let path = clean_path(path)?;
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
-        let existed = repo
-            .git(&["cat-file", "-e", &format!("{commit}:{path}")], None)?
-            .ok;
-        if existed {
-            repo.ok(&["checkout", commit, "--", &path])?;
-        } else {
+        // Not `cat-file -e`: that also fails when the commit cannot be read.
+        let then = repo.ok(&["ls-tree", "--full-tree", "--name-only", commit, "--", &path])?;
+        repo.keep(thread_id)?;
+        if then.is_empty() {
             remove_file(&target.path, &path)?;
+        } else {
+            repo.ok(&["checkout", commit, "--", &path])?;
         }
         Ok(())
     }
@@ -440,7 +460,7 @@ impl Checkpoints {
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
     /// changed: they are restored or deleted. Other files, changed by the user or by other
     /// threads in the same checkout, and ignored files are not touched. The state being
-    /// discarded is kept under `refs/bunshn/<thread>/rewound-<ms>`.
+    /// discarded is kept, see `Repo::keep`.
     pub fn rewind(
         &self,
         target: &Target,
@@ -451,16 +471,7 @@ impl Checkpoints {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
-        let now_tree = repo.write_tree()?;
-        let saved = repo.commit(&now_tree, &format!("bunshn {} before rewind", thread_id.0))?;
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        repo.ok(&[
-            "update-ref",
-            &format!("refs/bunshn/{}/rewound-{ms}", thread_id.0),
-            &saved,
-        ])?;
+        let now_tree = repo.keep(thread_id)?;
         let name_status = |from: &str, to: &str| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             let diff = repo.git(
                 &[
@@ -744,7 +755,9 @@ pub fn revert_file(
     let clean = clean_path(path).map_err(|e| bad(e.to_string()))?;
     // Not under a running agent, which could be editing the same file.
     lock(store).hold(thread_id)?;
-    let reverted = cp.revert_file(&r.target, &r.from, &clean).map_err(internal);
+    let reverted = cp
+        .revert_file(&r.target, thread_id, &r.from, &clean)
+        .map_err(internal);
     lock(store).release(thread_id);
     reverted?;
     lock(store).emit(
@@ -1178,21 +1191,34 @@ mod tests {
         );
         let c = snap(&cp, &t, "c");
 
-        cp.revert_file(&t, &a, "keep.txt").unwrap();
+        cp.revert_file(&t, &th, &a, "keep.txt").unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
             "v1
 "
         );
-        cp.revert_file(&t, &a, "deep/er/new.txt").unwrap();
+        cp.revert_file(&t, &th, &a, "deep/er/new.txt").unwrap();
         assert!(!proj.join("deep").exists());
-        cp.revert_file(&t, &a, "gone.txt").unwrap();
+        cp.revert_file(&t, &th, &a, "gone.txt").unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("gone.txt")).unwrap(),
             "bye
 "
         );
-        assert!(cp.revert_file(&t, &a, "../evil").is_err());
+        assert!(cp.revert_file(&t, &th, &a, "../evil").is_err());
+
+        // What a revert overwrites or deletes is kept.
+        write(&proj, "keep.txt", "my own edit\n");
+        cp.revert_file(&t, &th, &a, "keep.txt").unwrap();
+        let shadow = data.join("checkpoints/p.git");
+        let kept = git(&shadow, &["for-each-ref", "--format=%(refname)"]);
+        let kept = kept.lines().filter(|r| r.contains("/rewound-")).max();
+        let old = git(&shadow, &["show", &format!("{}:keep.txt", kept.unwrap())]);
+        assert_eq!(old, "my own edit");
+        // A snapshot that cannot be read says nothing about the file: it stays.
+        let lost = "0123456789012345678901234567890123456789";
+        assert!(cp.revert_file(&t, &th, lost, "keep.txt").is_err());
+        assert!(proj.join("keep.txt").exists());
 
         write(
             &proj, "keep.txt", "v9
@@ -1240,10 +1266,11 @@ mod tests {
         };
         write(&proj, "[id].tsx", "old\n");
         write(&proj, "i.tsx", "old\n");
+        let th = ThreadId("th".into());
         let a = snap(&cp, &t, "a");
         write(&proj, "[id].tsx", "new\n");
         write(&proj, "i.tsx", "mine\n");
-        cp.revert_file(&t, &a, "[id].tsx").unwrap();
+        cp.revert_file(&t, &th, &a, "[id].tsx").unwrap();
         let read = |p: &str| std::fs::read_to_string(proj.join(p)).unwrap();
         assert_eq!(read("[id].tsx"), "old\n");
         assert_eq!(read("i.tsx"), "mine\n");

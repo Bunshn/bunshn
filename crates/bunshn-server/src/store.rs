@@ -1842,20 +1842,6 @@ impl Store {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<(Target, String, Vec<(String, Option<String>)>), ProtoError> {
-        let ctx = self.ctx(thread_id)?;
-        if ctx.thread.status != ThreadStatus::Idle {
-            return Err(bad("a turn is in progress"));
-        }
-        let me = &ctx.thread;
-        let busy_beside = self.threads()?.iter().any(|t| {
-            t.id != me.id
-                && t.project_id == me.project_id
-                && t.workspace == me.workspace
-                && t.status != ThreadStatus::Idle
-        });
-        if busy_beside {
-            return Err(bad("another thread is working in this checkout"));
-        }
         let turns = self.turn_commits(thread_id)?;
         let at = turns
             .iter()
@@ -1876,10 +1862,20 @@ impl Store {
         Ok((self.target(thread_id)?, commit, live))
     }
 
-    /// Keep turns out of an idle thread's checkout until [`Self::release`].
+    /// Keep turns out of a thread's checkout until [`Self::release`]. Refused while this thread
+    /// or another one works there: changing the files would undo its work.
     pub fn hold(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        if self.ctx(thread_id)?.thread.status != ThreadStatus::Idle {
+        let me = self.ctx(thread_id)?.thread;
+        if me.status != ThreadStatus::Idle {
             return Err(bad("a turn is in progress"));
+        }
+        let busy_beside = self.threads()?.iter().any(|t| {
+            t.project_id == me.project_id
+                && t.workspace == me.workspace
+                && t.status != ThreadStatus::Idle
+        });
+        if busy_beside {
+            return Err(bad("another thread is working in this checkout"));
         }
         if !self.held.insert(thread_id.clone()) {
             return Err(bad("the checkout is already being changed"));
@@ -3412,8 +3408,9 @@ mod tests {
         assert!(s.begin_turn(&other.id, "x").is_err());
         s.release(&t);
         assert!(s.begin_turn(&other.id, "x").is_ok());
-        // A busy thread cannot be held.
+        // A busy thread cannot be held, nor one that shares its checkout.
         assert!(s.hold(&other.id).is_err());
+        assert!(s.hold(&t).is_err());
     }
 
     #[test]

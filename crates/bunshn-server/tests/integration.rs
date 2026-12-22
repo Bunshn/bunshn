@@ -3073,6 +3073,32 @@ async fn checkpoints_diff_revert_and_rewind() {
         rig.fake_log().matches("rewound to before turn 1").count(),
         1
     );
+
+    // Not while another thread works in the same folder: the file could hold its work.
+    let mine = rig.thread.clone();
+    let revert = Request::RevertFile {
+        thread_id: mine.clone(),
+        scope: DiffScope::Turn(t4.turn_id.clone()),
+        path: "again.txt".into(),
+    };
+    rig.thread = rig.new_thread("beside").await;
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    std::fs::write(dir.join("again.txt"), "work of the other thread\n").unwrap();
+    let refused = rig.try_call(revert.clone()).await.unwrap_err();
+    assert!(refused.message.contains("another thread"), "{refused:?}");
+    assert_eq!(read(&dir, "again.txt"), "work of the other thread\n");
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    rig.thread = mine;
+    rig.call(revert).await;
+    assert!(!dir.join("again.txt").exists());
     server.shutdown().await;
 }
 
