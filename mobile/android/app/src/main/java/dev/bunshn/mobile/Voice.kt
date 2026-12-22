@@ -12,6 +12,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +24,7 @@ import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.Polish
+import uniffi.bunshn_mobile_core.loudness
 import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
 
@@ -39,6 +41,13 @@ class Dictation(private val app: App) {
     /** The mic is on. */
     var listening by mutableStateOf(false)
         private set
+
+    /** How loud the last moments were, from 0 to 1, the newest last. */
+    val levels = mutableStateListOf<Float>()
+
+    /** The length of the recording. */
+    var seconds by mutableIntStateOf(0)
+        private set
     var error by mutableStateOf("")
         private set
 
@@ -46,7 +55,15 @@ class Dictation(private val app: App) {
     val writing get() = clips > 0
 
     fun start() {
-        recorder.start(app, app.prefs.mic)
+        levels.clear()
+        seconds = 0
+        recorder.start(app, app.prefs.mic) { level, length ->
+            scope.launch {
+                levels += level
+                if (levels.size > 100) levels.removeAt(0)
+                seconds = length
+            }
+        }
         error = ""
         listening = true
         limit = scope.launch {
@@ -93,9 +110,10 @@ class Recorder {
 
     private var audio: AudioManager? = null
 
-    /** `prefer`: "phone", "wired" or "bluetooth" records from that mic when it is connected. */
+    /** `prefer`: "phone", "wired" or "bluetooth" records from that mic when it is connected.
+     * `heard`: called ten times a second, with how loud it was and the seconds so far. */
     @SuppressLint("MissingPermission") // The caller asks for RECORD_AUDIO first.
-    fun start(context: Context, prefer: String) {
+    fun start(context: Context, prefer: String, heard: (Float, Int) -> Unit) {
         val format = AudioFormat.ENCODING_PCM_16BIT
         val size = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, format) * 2
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, format, size)
@@ -121,11 +139,12 @@ class Recorder {
         rec.startRecording()
         record = rec
         reader = thread {
-            val buffer = ByteArray(size)
+            val buffer = ByteArray(2 * RATE / 10)
             while (true) {
-                val n = rec.read(buffer, 0, size)
+                val n = rec.read(buffer, 0, buffer.size)
                 if (n <= 0) break
                 clip.write(buffer, 0, n)
+                heard(loudness(buffer.copyOf(n)), clip.size() / (2 * RATE))
             }
         }
     }

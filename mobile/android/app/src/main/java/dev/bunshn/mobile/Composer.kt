@@ -4,8 +4,10 @@ import android.Manifest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,6 +32,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,8 +45,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -144,6 +152,43 @@ private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolea
     ) { Icon(painterResource(icon), what, Modifier.size(if (quiet) 16.dp else 20.dp)) }
 }
 
+/** The mic is on: what it hears, and the two ways to end. */
+@Composable
+private fun Recording(dictation: Dictation, onDone: () -> Unit) {
+    val colours = MaterialTheme.colorScheme
+    Canvas(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp).height(34.dp)) {
+        val (step, bar) = 8.dp.toPx() to 4.dp.toPx()
+        val count = (size.width / step).toInt()
+        val levels = dictation.levels
+        repeat(count) { i ->
+            val high = bar + (size.height - bar) * (levels.getOrNull(levels.size - count + i) ?: 0f)
+            drawRoundRect(
+                colours.primary, Offset(i * step + (step - bar) / 2, (size.height - high) / 2), Size(bar, high),
+                CornerRadius(bar / 2),
+            )
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(BIG), contentAlignment = Alignment.Center) {
+            IconButton({ dictation.stop() }) {
+                Icon(painterResource(R.drawable.x), "Throw the recording away", tint = colours.onSurfaceVariant)
+            }
+        }
+        FilledIconButton(
+            onDone, Modifier.size(BIG).drawBehind { drawCircle(colours.primary.copy(alpha = .25f), size.minDimension / 2 + 8.dp.toPx()) },
+        ) { Icon(painterResource(R.drawable.check), "Finish", Modifier.size(36.dp)) }
+        Text(
+            "%d:%02d".format(dictation.seconds / 60, dictation.seconds % 60), Modifier.width(BIG),
+            color = colours.onSurfaceVariant, textAlign = TextAlign.Center, style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+        )
+    }
+}
+
+private val BIG = 72.dp
+
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 fun Composer(
@@ -157,7 +202,6 @@ fun Composer(
 ) {
     val dictation = app.dictation
     val recording = dictation.listening
-    val busy = dictation.writing
     // A dark screen would mute the mic.
     LocalView.current.keepScreenOn = recording
     var typing by rememberSaveable { mutableStateOf(!app.prefs.voiceFirst) }
@@ -168,8 +212,9 @@ fun Composer(
     // Dictated text shows up for a check before it is sent.
     LaunchedEffect(draft) { if (draft.isNotBlank()) typing = true }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start() }
-    val toggleMic = {
-        if (recording) dictation.finish(app.prefs.sendDictation) else mic.launch(Manifest.permission.RECORD_AUDIO)
+    val listen = {
+        keyboard?.hide()
+        mic.launch(Manifest.permission.RECORD_AUDIO)
     }
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
@@ -192,27 +237,35 @@ fun Composer(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        if (typing) Column {
-            Queue(app, chat.queued, online, alone = false)
-            Surface(
+        if (dictation.writing) {
+            Row(
+                Modifier.align(Alignment.CenterHorizontally).height(34.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Spinner()
+                Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        // While the mic is on, a text that the words will follow stays in sight.
+        val box = typing && (!recording || draft.isNotBlank())
+        Column {
+            Queue(app, chat.queued, online, alone = !box)
+            if (box) Surface(
                 Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), colours.surfaceContainer,
                 border = BorderStroke(1.dp, colours.outline),
             ) {
                 Column(Modifier.padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
                     Typing(
-                        draft, onDraft,
-                        if (recording) "Listening… tap the mic to finish" else if (busy) "Writing it down…" else "Message",
-                        Modifier.fillMaxWidth().focusRequester(focus), Modifier.heightIn(min = 44.dp), maxLines = 10,
+                        draft, onDraft, "Message", Modifier.fillMaxWidth().focusRequester(focus),
+                        Modifier.heightIn(min = 44.dp), maxLines = 10,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!recording) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton({
                             typing = false
                             keyboard?.hide()
                         }, Modifier.offset(x = (-12).dp)) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
                         Spacer(Modifier.weight(1f))
-                        IconButton(toggleMic) {
-                            Icon(painterResource(R.drawable.mic), "Dictate", tint = if (recording) colours.primary else muted)
-                        }
+                        IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
                         val ready = draft.isNotBlank() && online
                         if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
@@ -224,28 +277,23 @@ fun Composer(
                 if (wanted) focus.requestFocus()
                 wanted = false
             }
-        } else {
-            Queue(app, chat.queued, online, alone = true)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        }
+        if (recording) {
+            Recording(dictation) { dictation.finish(app.prefs.sendDictation) }
+        } else if (!typing) {
+            Row(
+                Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 IconButton({
                     typing = true
                     wanted = true
-                }) {
-                    Icon(painterResource(R.drawable.keyboard), "Type a message", tint = muted)
+                }, Modifier.size(44.dp)) { Icon(painterResource(R.drawable.keyboard), "Type a message", tint = muted) }
+                FilledIconButton(listen, Modifier.size(BIG)) {
+                    Icon(painterResource(R.drawable.mic), "Dictate", Modifier.size(32.dp))
                 }
-                Spacer(Modifier.weight(1f))
-                FilledIconButton(
-                    toggleMic, Modifier.size(72.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(if (recording) colours.error else colours.primary),
-                ) { Icon(painterResource(R.drawable.mic), "Dictate", Modifier.size(34.dp)) }
-                Spacer(Modifier.weight(1f))
-                if (working) stop() else Spacer(Modifier.size(48.dp))
+                if (working) stop() else Spacer(Modifier.size(44.dp))
             }
-            Text(
-                if (recording) "Listening… tap to finish" else if (busy) "Writing it down…" else "Tap to speak",
-                Modifier.fillMaxWidth(), color = muted, textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodySmall,
-            )
         }
     }
 }

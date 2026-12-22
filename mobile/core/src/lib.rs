@@ -1010,6 +1010,17 @@ impl Core {
     }
 }
 
+/// How loud a moment of a recording is, for the screen: 0 for silence, 1 for the loudest.
+/// `pcm`: 16-bit little-endian samples.
+#[uniffi::export]
+pub fn loudness(pcm: Vec<u8>) -> f32 {
+    let samples = pcm.as_chunks::<2>().0.iter();
+    let peak = samples.map(|b| i16::from_le_bytes(*b).unsigned_abs()).max();
+    let db = 20. * (f32::from(peak.unwrap_or(0).max(1)) / 32768.).log10();
+    // A quiet room is at about -50 dB.
+    (1. + db / 50.).clamp(0., 1.)
+}
+
 /// The text of a QR code in a greyscale camera frame (one byte per pixel).
 #[uniffi::export]
 pub fn decode_qr(luma: Vec<u8>, width: u32, height: u32) -> Option<String> {
@@ -1367,6 +1378,14 @@ mod tests {
         let ends = [cut[0].len(), cut[0].len() + cut[1].len()];
         assert_eq!(ends.map(|e| e / SECOND), [55, 108]);
         assert_eq!(cut.len(), 3);
+    }
+
+    #[test]
+    fn speech_stands_out_from_a_quiet_room() {
+        let of = |peak: i16| loudness([0, peak, -peak].map(i16::to_le_bytes).concat());
+        assert_eq!([of(0), loudness(vec![])], [0., 0.]);
+        assert!(of(100) < 0.05 && of(i16::MAX) > 0.99);
+        assert!((0.5..0.8).contains(&of(3000)), "{}", of(3000));
     }
 
     #[test]
