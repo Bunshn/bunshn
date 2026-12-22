@@ -117,6 +117,8 @@ pub enum ListItem {
         /// Sub-threads that are not listed, as none of them is busy.
         folded: u32,
     },
+    /// Heads the archived threads, which end the list.
+    Archived,
 }
 
 /// An answer to a permission an agent asks for.
@@ -837,14 +839,17 @@ impl Core {
         self.listener.changed();
     }
 
-    pub fn threads(&self, by_project: bool) -> Vec<ListItem> {
+    /// The thread list; the archived ones only if `archived`.
+    pub fn threads(&self, by_project: bool, archived: bool) -> Vec<ListItem> {
         let now = now_ms();
         let me = lock(&self.inner);
-        let rows = me.state.list(by_project).into_iter().map(|row| match row {
+        let rows = me.state.list(by_project, archived);
+        let rows = rows.into_iter().map(|row| match row {
             ListRow::Project(p) => ListItem::Project {
                 id: p.id.0.clone(),
                 name: p.name.clone(),
             },
+            ListRow::Archived => ListItem::Archived,
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
                 text: u.text.trim().lines().next().unwrap_or("").to_owned(),
@@ -858,8 +863,9 @@ impl Core {
                 title: t.title.clone(),
                 status: t.status.into(),
                 age: list::age(t.updated_at, now),
-                pinned: t.pinned_at.is_some(),
-                settled: t.settled_at.is_some(),
+                pinned: list::pin(t).is_some(),
+                // The archived ones are all done.
+                settled: t.settled_at.is_some() && !t.archived,
                 depth: depth.min(2),
                 folded,
             },
@@ -880,6 +886,15 @@ impl Core {
     pub fn settle(&self, thread_id: String, settled: bool) {
         let thread_id = ThreadId(thread_id);
         self.change(Request::SettleThread { thread_id, settled });
+    }
+
+    /// Take a thread, and all under it, out of the list or back into it.
+    pub fn archive(&self, thread_id: String, archived: bool) {
+        let thread_id = ThreadId(thread_id);
+        self.change(Request::ArchiveThread {
+            thread_id,
+            archived,
+        });
     }
 
     pub fn rename(&self, thread_id: String, title: String) {
@@ -1340,7 +1355,7 @@ mod tests {
         };
         let phone = Phone::new(vec![begun("fix the")]);
         let core = &phone.core;
-        let key = match &core.threads(false)[0] {
+        let key = match &core.threads(false, false)[0] {
             ListItem::Unsent { key, text } if text == "fix the" => key.clone(),
             other => panic!("{other:?}"),
         };
@@ -1396,7 +1411,7 @@ mod tests {
         assert_eq!(phone.items(), [user("fix the tests")]);
         assert_eq!(core.text(), "and the docs");
         let unsent = |i: &ListItem| matches!(i, ListItem::Unsent { .. });
-        assert!(!core.threads(false).iter().any(unsent));
+        assert!(!core.threads(false, false).iter().any(unsent));
         let (asked, _) = phone.asked();
         let emptied = Unsent::nothing(begun("").to);
         for u in [text(to("new"), "and the docs"), emptied] {

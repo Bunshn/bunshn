@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -45,6 +46,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.ListItem
 import uniffi.bunshn_mobile_core.Status
@@ -79,7 +83,10 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
             value += 1
         }
     }
-    val rows = remember(version, minute, grouped) { app.core.threads(grouped) }
+    var archived by rememberSaveable { mutableStateOf(false) }
+    val rows = remember(version, minute, grouped, archived) { app.core.threads(grouped, archived) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val canStart = remember(version) { app.core.canStart() }
     val error = remember(version) { app.core.error() }
     var held by remember { mutableStateOf<ListItem.Thread?>(null) }
@@ -115,7 +122,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
             }
         },
     ) { inner ->
-        LazyColumn(Modifier.padding(inner).fillMaxSize()) {
+        LazyColumn(Modifier.padding(inner).fillMaxSize(), list) {
             items(rows) { row ->
                 when (row) {
                     is ListItem.Project -> ProjectRow(row) { app.core.newThread(row.id) }
@@ -124,6 +131,17 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                         Icon(
                             painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp), tint = muted,
                         )
+                    }
+
+                    ListItem.Archived -> Line(0, {
+                        archived = !archived
+                        // They come below, where there may be no room left on the screen.
+                        if (archived) scope.launch { list.animateScrollToItem(rows.lastIndex) }
+                    }) {
+                        Icon(painterResource(R.drawable.archive), null, Modifier.size(18.dp), tint = muted)
+                        Text("Archived", Modifier.weight(1f), muted)
+                        val chevron = if (archived) R.drawable.chevron_up else R.drawable.chevron_down
+                        Icon(painterResource(chevron), null, Modifier.size(16.dp), tint = muted)
                     }
 
                     is ListItem.Thread -> Box {
@@ -195,6 +213,10 @@ private fun BoxScope.Menu(
                     item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
                 }
                 item(R.drawable.pencil, "Rename", onRename)
+                menu.archived?.let { on ->
+                    val icon = if (on) R.drawable.archive_restore else R.drawable.archive
+                    item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
+                }
                 menu.delete?.let { what -> item(R.drawable.trash, "Delete") { onDelete(what) } }
             }
         }

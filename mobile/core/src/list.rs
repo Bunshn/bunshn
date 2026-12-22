@@ -24,6 +24,8 @@ pub enum ListRow<'a> {
         /// Threads under it that are left out, as none of them is busy.
         folded: u32,
     },
+    /// Heads the archived threads, which end the list.
+    Archived,
 }
 
 /// What can be done to a thread of the list, besides opening and renaming it.
@@ -31,10 +33,18 @@ pub enum ListRow<'a> {
 pub struct Menu {
     /// Whether it is pinned. Only a thread that sits under none can be, else `None`.
     pub pinned: Option<bool>,
-    /// Whether it is settled. The main thread of a project never is: `None`.
+    /// Whether it is settled. The main thread of a project never is, and for an archived one that
+    /// is past: `None`.
     pub settled: Option<bool>,
+    /// Whether it is archived. `None`: it stays, or is busy.
+    pub archived: Option<bool>,
     /// What goes with it when it is deleted. `None`: it stays, or is busy.
     pub delete: Option<String>,
+}
+
+/// When it was pinned. An archived thread has no place to keep.
+pub fn pin(t: &Thread) -> Option<i64> {
+    t.pinned_at.filter(|_| !t.archived)
 }
 
 /// Some threads, by what sits under what.
@@ -55,7 +65,7 @@ impl<'a> Forest<'a> {
         let mut roots = self.0.clone();
         roots.retain(|t| !listed(t.parent_id.as_ref()));
         roots.sort_by_key(|t| {
-            let pin = (t.pinned_at.is_none(), t.pinned_at);
+            let pin = (pin(t).is_none(), pin(t));
             (!t.projectless(), pin, Reverse(t.updated_at))
         });
         roots
@@ -93,7 +103,9 @@ impl State {
     /// The threads that keep their place at the top, the new ones that are not sent yet, then the
     /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
     /// otherwise only counted. With `by_project`, all of that for each project that has threads.
-    pub fn list(&self, by_project: bool) -> Vec<ListRow<'_>> {
+    /// The archived ones come last, only with `archived`: without it, their heading says that
+    /// there are any.
+    pub fn list(&self, by_project: bool, archived: bool) -> Vec<ListRow<'_>> {
         let forest = self.listed();
         let roots = forest.roots();
         let new = |u: &&Unsent| !matches!(u.to, MessageTo::Thread(_)) && !u.text.trim().is_empty();
@@ -116,18 +128,27 @@ impl State {
             rest.iter().for_each(|t| forest.tree(t, 0, &mut rows));
             rows
         };
-        if !by_project {
-            return part(None);
-        }
         let mut rows = Vec::new();
-        let global = roots.iter().filter(|t| t.projectless());
-        global.for_each(|t| forest.tree(t, 0, &mut rows));
-        for p in &self.projects {
-            let its = part(Some(p));
-            if !its.is_empty() {
-                rows.push(ListRow::Project(p));
-                rows.extend(its);
+        if by_project {
+            let global = roots.iter().filter(|t| t.projectless());
+            global.for_each(|t| forest.tree(t, 0, &mut rows));
+            for p in &self.projects {
+                let its = part(Some(p));
+                if !its.is_empty() {
+                    rows.push(ListRow::Project(p));
+                    rows.extend(its);
+                }
             }
+        } else {
+            rows = part(None);
+        }
+        let old = Forest(self.threads.iter().filter(|t| t.archived).collect());
+        if !old.0.is_empty() {
+            rows.push(ListRow::Archived);
+        }
+        if archived {
+            let roots = old.roots().into_iter();
+            roots.for_each(|t| old.tree(t, 0, &mut rows));
         }
         rows
     }
@@ -147,7 +168,8 @@ impl State {
         let goes = !main && !all.busy(t);
         Some(Menu {
             pinned: root.then_some(t.pinned_at.is_some()),
-            settled: (!main).then_some(t.settled_at.is_some()),
+            settled: (!main && !t.archived).then_some(t.settled_at.is_some()),
+            archived: (t.archived || goes).then_some(t.archived),
             delete: goes.then(|| deleted_with(all.below(t) as usize, all.has_worktree(t))),
         })
     }
@@ -188,9 +210,14 @@ mod tests {
 
     /// "[project]", "(unsent)", and threads as "  title +folded".
     fn lines(s: &State, by_project: bool) -> Vec<String> {
+        words(s.list(by_project, false))
+    }
+
+    fn words(rows: Vec<ListRow>) -> Vec<String> {
         let line = |row| match row {
             ListRow::Project(p) => format!("[{}]", p.name),
             ListRow::Unsent(u) => format!("({})", u.text),
+            ListRow::Archived => "[archived]".to_owned(),
             ListRow::Thread {
                 thread,
                 depth,
@@ -203,7 +230,7 @@ mod tests {
                 format!("{}{}{more}", "  ".repeat(depth as usize), thread.title)
             }
         };
-        s.list(by_project).into_iter().map(line).collect()
+        rows.into_iter().map(line).collect()
     }
 
     fn state(projects: Vec<Project>, threads: Vec<Thread>) -> State {
@@ -267,11 +294,12 @@ mod tests {
         assert_eq!([new(None), new(Some("p3"))], [Some("zeta"), Some("empty")]);
         // The first thread of all can be started here too.
         let fresh = state(vec![project("p1", "Alpha")], vec![]);
-        assert!(fresh.list(false).is_empty() && fresh.project_for_new(None).is_some());
+        assert!(lines(&fresh, false).is_empty() && fresh.project_for_new(None).is_some());
         let top = ["orchestrator", "early", "late"];
         let flat = lines(&s, false);
         assert_eq!(flat[..3], top);
-        assert_eq!(flat[3..], ["(sub)", "(first)", "z", "new", "old"]);
+        let rest = ["(sub)", "(first)", "z", "new", "old", "[archived]"];
+        assert_eq!(flat[3..], rest);
         assert_eq!(
             lines(&s, true),
             [
@@ -284,7 +312,8 @@ mod tests {
                 "[zeta]",
                 "late",
                 "(sub)",
-                "z"
+                "z",
+                "[archived]"
             ]
         );
         s.apply_event(Event::ThreadDeleted {
@@ -308,12 +337,37 @@ mod tests {
             under("old", thread("left", "p", 7)),
         ];
         let mut s = state(vec![project("p", "P")], threads);
-        assert_eq!(lines(&s, false), ["a +3", "left"]);
+        assert_eq!(lines(&s, false), ["a +3", "left", "[archived]"]);
         // One of them needs the user: all of them show, down to it.
         let mut asks = under("a1", thread("deep", "p", 1));
         asks.status = ThreadStatus::NeedsYou;
         s.apply_event(Event::ThreadUpdated(asks));
-        assert_eq!(lines(&s, false), ["a", "  a2", "  a1", "    deep", "left"]);
+        let open = ["a", "  a2", "  a1", "    deep", "left", "[archived]"];
+        assert_eq!(lines(&s, false), open);
+    }
+
+    #[test]
+    fn archived_threads_end_the_list() {
+        let archived = |t| Thread {
+            archived: true,
+            ..t
+        };
+        let mut s = state(
+            vec![project("p", "P")],
+            vec![
+                // Its pin counts again when it is restored.
+                archived(pinned("old", "p", 5, 1)),
+                archived(under("old", thread("kid", "p", 4))),
+                archived(under("here", thread("done", "p", 6))),
+                thread("here", "p", 1),
+            ],
+        );
+        let all = |s: &State| words(s.list(false, true));
+        assert_eq!(lines(&s, false), ["here", "[archived]"]);
+        assert_eq!(all(&s), ["here", "[archived]", "done", "old +1"]);
+        let gone = ["old", "kid", "done"].map(|id| Event::ThreadDeleted { thread_id: tid(id) });
+        gone.into_iter().for_each(|e| s.apply_event(e));
+        assert_eq!(all(&s), ["here"]);
     }
 
     #[test]
@@ -341,14 +395,16 @@ mod tests {
         let s = state(vec![p], threads);
         let menu = |id| {
             let m = s.menu(&tid(id)).unwrap();
-            (m.pinned, m.settled, m.delete.is_some())
+            (m.pinned, m.settled, m.archived, m.delete.is_some())
         };
-        assert_eq!(menu("main"), (Some(false), None, false));
-        assert_eq!(menu("orchestrator"), (Some(false), None, false));
-        assert_eq!(menu("done"), (Some(true), Some(true), true));
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(menu("main"), (no, None, None, false));
+        assert_eq!(menu("orchestrator"), (no, None, None, false));
+        assert_eq!(menu("done"), (yes, yes, no, true));
+        assert_eq!(menu("tree"), (None, None, yes, true));
         // One under it works.
-        assert_eq!(menu("top"), (Some(false), Some(false), false));
-        assert_eq!(menu("busy"), (None, Some(false), false));
+        assert_eq!(menu("top"), (no, no, None, false));
+        assert_eq!(menu("busy"), (None, no, None, false));
         let lost = s.menu(&tid("done")).unwrap().delete.unwrap();
         assert!(lost.contains("its 1 sub-thread are") && lost.contains("worktree and branch"));
         assert_eq!(s.menu(&tid("gone")), None);

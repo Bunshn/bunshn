@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,13 +97,17 @@ private fun Root(app: App) {
     val showWork = app.prefs.showWork
     val chat = remember(version, showWork) { app.core.chat(showWork) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    // Back from a chat, the list is where it was.
+    val screens = rememberSaveableStateHolder()
     // The thread was deleted elsewhere: there is nowhere for the words to go.
     LaunchedEffect(chat == null) { if (chat == null) app.dictation.stop() }
     when {
         settings -> SettingsScreen(app, link) { settings = false }
         link == Link.Unpaired -> PairScreen(app, version)
         chat != null -> ChatScreen(app, chat, link, version)
-        else -> ThreadsScreen(app, link, version) { settings = true }
+        else -> screens.SaveableStateProvider("threads") {
+            ThreadsScreen(app, link, version) { settings = true }
+        }
     }
     // Any web page can open such a link, and the server hears what is dictated: ask first.
     app.offered?.let { offered ->
