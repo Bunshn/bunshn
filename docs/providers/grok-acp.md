@@ -32,7 +32,7 @@ Grok seeds its permission mode from config, **including a Claude-compatible `def
 
 sent after the session opens (applies to every session in the process). Bunshn sends `ask` for Default, Accept edits and Plan, and `yolo_mode:true, permission_mode:"always-approve"` for Bypass. Grok has no accept-edits mode over ACP, so **Accept edits asks for everything**. Built-in read-only commands (`echo`, `git status`, file reads) still run without asking.
 
-`session/request_permission` options: `allow-once` (`allow_once`), `always-allow` (`allow_always`), `reject-once` (`reject_once`), `reject-always` (`reject_always`). As with OpenCode, **rejecting ends the turn** with `stopReason:"cancelled"`; Bunshn reports it as completed (ok), not interrupted. ACP's permission outcome has no message field, so **a typed deny reply does not reach Grok**. "Always allow" is remembered by Grok for the session (the process) and can cover far more than the call it was asked for ("Yes, allow edits in … for this session"), so the card shows the name of that option (`always_allow` in `input_json`). Grok asks for every MCP call; Bunshn answers its own read-only tools `allow_once` without showing an approval.
+`session/request_permission` options: `allow-once` (`allow_once`), `always-allow` (`allow_always`), `reject-once` (`reject_once`), `reject-always` (`reject_always`). As with OpenCode, **rejecting ends the turn** with `stopReason:"cancelled"`; Bunshn reports it as completed (ok), not interrupted. ACP's permission outcome has no message field, so **a typed deny reply goes out as the thread's next message**. "Always allow" is remembered by Grok for the session (the process) and can cover far more than the call it was asked for ("Yes, allow edits in … for this session"), so the card shows the name of that option (`always_allow` in `input_json`). Grok asks for every MCP call; Bunshn answers its own read-only tools `allow_once` without showing an approval.
 
 Questions: Grok has no question request over ACP; Bunshn shows none.
 
@@ -73,5 +73,5 @@ Same ACP updates as OpenCode, with these differences:
 
 ## Known open issues
 
-- A typed deny reply is dropped (ACP has no field for it); the turn ends.
+- A deny ends the turn; a typed reply starts the next one (ACP has no field for it).
 - The agent list depends on Grok sending ACP modes, which the recorded handshake does not show.

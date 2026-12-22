@@ -251,22 +251,27 @@ impl Core {
                 decision,
                 message,
             } => {
-                if self.opencode.has_approval(&approval_id) {
+                let deny = decision == bunshn_protocol::ApprovalDecision::Deny;
+                let message = message.filter(|m| deny && !m.trim().is_empty());
+                let left = if self.opencode.has_approval(&approval_id) {
                     self.opencode
                         .answer_approval(&approval_id, decision, message)
-                        .await?;
+                        .await?
                 } else if self.codex.has_approval(&approval_id) {
                     self.codex
                         .answer_approval(&approval_id, decision, message)
-                        .await?;
+                        .await?
                 } else if self.grok.has_approval(&approval_id) {
                     self.grok
                         .answer_approval(&approval_id, decision, message)
-                        .await?;
+                        .await?
                 } else {
                     self.claude
                         .answer_approval(&approval_id, decision, message)
-                        .await?;
+                        .await?
+                };
+                if let Some((thread_id, text)) = left {
+                    self.queue_user_prompt(&thread_id, text).await?;
                 }
                 Ok(Response::Ok)
             }

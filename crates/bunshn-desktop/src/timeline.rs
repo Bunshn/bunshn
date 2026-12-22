@@ -912,6 +912,7 @@ impl BunshnApp {
                 .pb_2(),
             )
             .child(visible_images.finish(self.linked_images.clone()))
+            .child(self.note_ask())
             .into_any_element()
     }
 

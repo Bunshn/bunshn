@@ -585,6 +585,19 @@ impl Rig {
         assert_eq!(r, Response::Ok);
     }
 
+    /// What was typed with a deny goes out as the next message, and its turn runs too.
+    async fn wait_reply_turn(&mut self, reply: &str) {
+        self.wait_event(
+            |e| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == reply),
+        )
+        .await;
+        let done = |(_, e): &&(u64, Event)| matches!(e, Event::TurnCompleted { .. });
+        while self.events.iter().filter(done).count() < 2 {
+            let msg = self.next_msg().await;
+            self.absorb(msg);
+        }
+    }
+
     async fn timeline(&mut self) -> bunshn_protocol::Timeline {
         let Response::Timeline(t) = self
             .call(Request::GetTimeline {
@@ -2068,12 +2081,13 @@ async fn codex_turns_and_approvals() {
     let req = rig
         .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
         .await;
-    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("use rg"))
         .await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
     assert_eq!(tools_finished(&rig), vec![false]);
     assert!(rig.codex_log().contains(r#"{"decision":"decline"}"#));
+    rig.wait_reply_turn("use rg").await;
 
     // A file change is a `patch` tool with its path.
     rig.prompt("[edit_deny]").await;
@@ -2404,11 +2418,12 @@ async fn grok_turns_approvals_and_plan() {
         .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
         .await;
     assert!(matches!(&req, Event::ApprovalRequested { tool_name, .. } if tool_name == "execute"));
-    rig.answer(&approval_id(&req), ApprovalDecision::Deny, None)
+    rig.answer(&approval_id(&req), ApprovalDecision::Deny, Some("use rg"))
         .await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
     assert!(rig.acp_log().contains(r#""optionId":"reject-once""#));
+    rig.wait_reply_turn("use rg").await;
 
     // Plan mode: the plan comes as an ExitPlanMode approval, then the work asks as usual.
     let r = rig

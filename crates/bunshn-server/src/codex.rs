@@ -1197,10 +1197,12 @@ impl ProviderAdapter for CodexAdapter {
         &self,
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
-        // The approval reply has only `decision`; Codex has no field for a deny message.
-        _message: Option<String>,
-    ) -> Result<(), ProtoError> {
-        self.resolve(approval_id, decision, None).await.map(|_| ())
+        message: Option<String>,
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
+        let thread_id = lock(&self.0.approvals).get(approval_id).cloned();
+        self.resolve(approval_id, decision, None).await?;
+        // Codex's reply has only `decision`.
+        Ok(thread_id.zip(message))
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {

@@ -1,0 +1,179 @@
+//! Answering an approval with the keyboard. A card can come up just as a key goes down, so Enter
+//! and Esc answer it only once it has been in view for a moment.
+
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
+use gpui_kit::*;
+
+use crate::{
+    BunshnApp,
+    timeline::{Item, Row, hash},
+};
+
+/// Time for a card to be seen.
+const SEEN: Duration = Duration::from_millis(700);
+/// Presses closer together than this are one key held down.
+const HELD: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// The card in view that waits for an answer, and since when it is.
+    card: Rc<Cell<Option<(u64, Instant)>>>,
+    /// The last time Enter went down.
+    enter: Option<Instant>,
+}
+
+/// The card is in view now, or none is: what to remember, after `before`.
+fn note(before: Option<(u64, Instant)>, card: Option<u64>, now: Instant) -> Option<(u64, Instant)> {
+    let since = before.filter(|(key, _)| Some(*key) == card);
+    card.map(|key| (key, since.map_or(now, |(_, since)| since)))
+}
+
+/// Whether the card `key` has been in view for long enough.
+fn seen(noted: Option<(u64, Instant)>, key: u64, now: Instant) -> bool {
+    noted.is_some_and(|(k, since)| k == key && now.duration_since(since) >= SEEN)
+}
+
+/// Whether the chat shows this row to its end, where the buttons are, and its start if it fits.
+fn shows(list: &ListState, row: usize) -> bool {
+    let whole = |card: Bounds<Pixels>, view: Bounds<Pixels>| {
+        // The place of a row leaves out the list's padding.
+        let slack = px(24.);
+        card.bottom() <= view.bottom() + slack
+            && (card.top() + slack >= view.top() || card.size.height > view.size.height)
+    };
+    list.bounds_for_item(row)
+        .is_some_and(|card| whole(card, list.viewport_bounds()))
+}
+
+impl BunshnApp {
+    /// The row of the approval that Enter and Esc answer, and its key.
+    fn ask_row(&self) -> Option<(usize, u64)> {
+        let id = &self.tl.pending_approval()?.id;
+        let row = self.tl_rows.iter().rposition(|r| match r.row {
+            Row::Item(at) => {
+                matches!(self.tl.items.get(at.ix), Some(Item::Approval(a)) if a.id == *id)
+            }
+            _ => false,
+        })?;
+        Some((row, hash(&id.0)))
+    }
+
+    /// Goes after the chat list: notes on every frame which card is in view.
+    pub(crate) fn note_ask(&self) -> impl IntoElement + use<> {
+        let (card, list, ask) = (
+            self.asked.card.clone(),
+            self.tl_list.clone(),
+            self.ask_row(),
+        );
+        canvas(
+            move |_, _, _| {
+                let key = ask.filter(|(row, _)| shows(&list, *row)).map(|(_, k)| k);
+                card.set(note(card.get(), key, Instant::now()));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Whether a key may answer the approval that waits.
+    pub(crate) fn ask_seen(&self) -> bool {
+        self.ask_row().is_some_and(|(row, key)| {
+            shows(&self.tl_list, row) && seen(self.asked.card.get(), key, Instant::now())
+        })
+    }
+
+    /// Enter in the message box. It allows the approval that waits (or submits the answers to a
+    /// question), denies it with what is typed, or sends that as a message.
+    pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let last = self.asked.enter.replace(now);
+        let Some((id, question)) = self
+            .tl
+            .pending_approval()
+            .map(|a| (a.id.clone(), !a.questions.is_empty()))
+        else {
+            return self.send(window, cx);
+        };
+        if let Some((row, _)) = self.ask_row()
+            && !shows(&self.tl_list, row)
+        {
+            self.asked.card.set(None);
+            self.tl_list.scroll_to_reveal_item(row);
+            return cx.notify();
+        }
+        // The key was not meant for the card, so what is typed is a message.
+        if !self.ask_seen() || last.is_some_and(|t| now.duration_since(t) < HELD) {
+            return self.send(window, cx);
+        }
+        let Some(typed) = self.unsent.to.clone().map(|to| self.typed(&to, cx)) else {
+            return;
+        };
+        match (typed.text.trim().is_empty(), question) {
+            (true, true) => self.submit_question(id, cx),
+            (true, false) => self.answer(id, ApprovalDecision::AllowOnce, None, cx),
+            (false, _) => self.deny_with(id, typed, window, cx),
+        }
+    }
+
+    /// Deny with what is typed. It goes back into its box if the server does not get it.
+    fn deny_with(
+        &mut self,
+        id: ApprovalId,
+        u: Unsent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply = self.dispatch(Request::AnswerApproval {
+            approval_id: id,
+            decision: ApprovalDecision::Deny,
+            message: Some(u.text.trim().to_owned()),
+        });
+        self.put_typed(Unsent::nothing(u.to.clone()), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = match reply {
+                Some(rx) => rx.recv().await.ok(),
+                None => None,
+            };
+            if !matches!(reply, Some(Ok(_))) {
+                this.update_in(cx, |app, window, cx| {
+                    app.on_reply(reply, cx);
+                    app.restore(u, window, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn a_key_answers_only_a_card_that_was_seen() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // It comes up at 0: a key pressed right then is not for it.
+        let first = note(None, Some(1), at(0));
+        assert!(!seen(first, 1, at(300)));
+        // Drawn again and again, it stays the same card.
+        let first = note(first, Some(1), at(500));
+        assert!(seen(first, 1, at(700)));
+        // The next one takes its place: it must be seen first too, drawn already or not.
+        assert!(!seen(first, 2, at(5000)));
+        let second = note(first, Some(2), at(5000));
+        assert!(!seen(second, 2, at(5100)) && !seen(second, 1, at(9000)));
+        assert!(seen(second, 2, at(5700)));
+        // Out of view and back counts from the start.
+        let back = note(note(second, None, at(6000)), Some(2), at(6100));
+        assert!(!seen(back, 2, at(6200)) && seen(back, 2, at(6800)));
+    }
+}

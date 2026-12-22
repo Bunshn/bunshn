@@ -64,7 +64,7 @@ Bunshn's MCP tools (`bunshn_*`) are `ask` too, `allow` in Bypass; the adapter an
 
 Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `kind`, not id). `always` is a rule OpenCode keeps for the whole project, for good; over ACP it does not say what the rule covers. Several requests can be pending at once.
 
-- **Rejecting ends the turn:** the tool update is `failed` ("The user declined...") and the prompt returns `stopReason: "cancelled"`. Bunshn reports that turn as completed (`ok`), not interrupted. The ACP outcome has no message field, so **a typed deny reply does not reach OpenCode**.
+- **Rejecting ends the turn:** the tool update is `failed` ("The user declined...") and the prompt returns `stopReason: "cancelled"`. Bunshn reports that turn as completed (`ok`), not interrupted. The ACP outcome has no message field, so **a typed deny reply goes out as the thread's next message**.
 - Questions: none over ACP.
 - Requests arrive after `tool_call` and an `in_progress` `tool_call_update` for the same `toolCallId`.
 
@@ -101,7 +101,7 @@ Switching a thread's harness clears the stored session id and records a "Switche
 
 ## Known open issues
 
-- A typed deny reply is dropped (the ACP outcome has no message field), and the turn ends (see Permissions).
+- A deny ends the turn; a typed reply starts the next one (see Permissions).
 - ACP `plan` updates were never observed from OpenCode, so `PlanUpdated` is untested against the real agent.
 - Plugin agents and subagents are not listed over ACP, so they cannot be picked (see Custom agent setups).
 

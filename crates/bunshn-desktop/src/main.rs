@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod activity;
+mod ask;
 mod automations;
 mod cards;
 mod children;
@@ -178,6 +179,7 @@ struct BunshnApp {
     /// The chat list and the rows it was last given (`timeline.rs`).
     tl_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
+    asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
     page: prefs::Page,
@@ -290,30 +292,7 @@ impl BunshnApp {
                 this.complete_typed(cx);
             }
             if let InputEvent::PressEnter { shift: false, .. } = ev {
-                // With an approval pending, Enter allows it (submits a question's answers), or
-                // denies it with the typed reply.
-                let pending = this
-                    .tl
-                    .pending_approval()
-                    .map(|a| (a.id.clone(), !a.questions.is_empty()));
-                let typed = this.input.read(cx).value().trim().to_owned();
-                let pending = match pending {
-                    Some((id, true)) if typed.is_empty() => {
-                        this.submit_question(id, cx);
-                        return;
-                    }
-                    p => p.map(|(id, _)| id),
-                };
-                match pending {
-                    Some(id) if typed.is_empty() => {
-                        this.answer(id, ApprovalDecision::AllowOnce, None, cx);
-                    }
-                    Some(id) => {
-                        this.answer(id, ApprovalDecision::Deny, Some(typed), cx);
-                        this.input.update(cx, |i, cx| i.set_value("", window, cx));
-                    }
-                    None => this.send(window, cx),
-                }
+                this.enter(window, cx);
             }
         })
         .detach();
@@ -560,6 +539,7 @@ impl BunshnApp {
                 list
             },
             tl_rows: Vec::new(),
+            asked: Default::default(),
         }
     }
 
@@ -1652,6 +1632,8 @@ impl Render for BunshnApp {
                     // Only from the chat: Esc elsewhere (editor, diff, terminal, root) is not a deny.
                     && (app.chat_focus.contains_focused(window, cx)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
+                    && !ev.is_held
+                    && app.ask_seen()
                 {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
                 }

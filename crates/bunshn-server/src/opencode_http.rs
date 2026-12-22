@@ -1183,7 +1183,7 @@ impl ProviderAdapter for OpenCodeHttp {
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
         message: Option<String>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
@@ -1240,7 +1240,7 @@ impl ProviderAdapter for OpenCodeHttp {
                 thread_id: thread_id.clone(),
             }],
         );
-        Ok(())
+        Ok(None)
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {

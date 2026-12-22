@@ -107,7 +107,7 @@ impl ProviderAdapter for OpenCode {
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
         message: Option<String>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         match self {
             Self::Http(a) => a.answer_approval(approval_id, decision, message).await,
             Self::Acp(a) => a.answer_approval(approval_id, decision, message).await,

@@ -14,12 +14,14 @@ pub trait ProviderAdapter {
     /// Abort the turn in progress, if any.
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError>;
 
+    /// `message` is what the user typed with a deny. A harness that has no way to take it gets
+    /// it back here, with its thread, and it goes out as the next message.
     async fn answer_approval(
         &self,
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
         message: Option<String>,
-    ) -> Result<(), ProtoError>;
+    ) -> Result<Option<(ThreadId, String)>, ProtoError>;
 
     /// Whether this adapter holds the pending approval.
     fn has_approval(&self, approval_id: &ApprovalId) -> bool;

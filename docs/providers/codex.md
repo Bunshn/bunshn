@@ -71,7 +71,7 @@ Server requests (numeric `id` from 0):
 
 The card shows `command` as it runs (`commandActions` is only Codex's reading of it), `cwd`, `reason`, `grantRoot`, `networkApprovalContext {host, protocol}` and any `kind` other than `command` (`writeStdin`: input for a running command).
 
-Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). The reply has only `decision`, so **a typed deny message does not reach Codex**.
+Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). The reply has only `decision`, so **a typed deny message goes out as the thread's next message**.
 
 **Questions:** `item/tool/requestUserInput` (params `{threadId, turnId, itemId, isBlocking, questions: [{id, header, question, isOther, isSecret, options: [{label, description}] | null}]}`, from `codex app-server generate-json-schema`) becomes `ApprovalRequested` (tool `request_user_input`) plus `QuestionAsked` (no multi-select; free text when `isOther` or there are no options); `AnswerQuestion` replies `{answers: {<question id>: {answers: [...]}}}`, a deny replies `{answers: {}}` (fixture `question`). **A real Codex (0.177.1, checked with gpt-6-luna) never sends it**, not even in Plan mode with `capabilities.experimentalApi` (the request is in the stable schema, so the flag does not gate it; the `default_mode_request_user_input` feature did not change anything either). It asks asynchronously instead: a final `agentMessage` with `delivery: "async"` and `questions: [{title, options: [string] | null}]` (`AsyncUserInputQuestion`), then the turn completes. Bunshn opens a question approval after `TurnCompleted` (thread Needs you; free text always allowed); `AnswerQuestion` sends "question: answer" lines as the next prompt, `Deny` or a typed prompt closes it (fixture `async_question`). Other server requests (`mcpServer/elicitation/request`, `item/permissions/requestApproval`, auth refresh) are answered `-32601`.
 
@@ -83,7 +83,7 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 
 ## Open issues
 
-- A typed deny reply is dropped (see Approvals). Denying an async question with typed text also drops the text: only `AnswerQuestion` or a new prompt carries words back.
+- A typed deny reply reaches the model only after the turn it was typed in (see Approvals).
 - `requestUserInput`, `turn/plan/updated` and the reasoning deltas are handled but were not seen from a real Codex.
 - Real run before deferral: in `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
 

@@ -230,8 +230,12 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
-        lock(&self.store).queue_prompt(thread, &text, true)?;
-        // A turn that ended before the insert left the queue to us.
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_prompt(thread, &text, true)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
         if idle && !held {
             self.send_queued(thread).await;
         }

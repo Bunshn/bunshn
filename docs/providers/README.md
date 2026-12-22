@@ -33,7 +33,7 @@ OpenCode is shown over HTTP. Over ACP (`opencode acp`) it shares Grok's cells fo
 | Agent | `--agent` (from `initialize`) | none | primary agent, or `@subagent` mention | session ACP modes, if any |
 | Permission mode | `--permission-mode` | approval policy + sandbox | config `permission` | `_x.ai/yolo_mode_changed` (+ `plan` mode) |
 | Bunshn MCP tools | `--mcp-config` file | `thread/start.config` | config `mcp` | `mcpServers` |
-| Deny message reaches agent | yes | no | sent (`message`); unverified whether the model sees it | no (plan review: yes) |
+| Deny message reaches agent | yes | as the next message | sent (`message`); unverified whether the model sees it | as the next message (plan review: at once) |
 | Turn after deny | continues | continues | ends (shown as completed) | ends (shown as completed) |
 | Questions | `AskUserQuestion` | `requestUserInput`; async questions after the turn | none | none |
 | Plans | `TodoWrite`; plan approval via `ExitPlanMode` | `turn/plan/updated` | none | ACP `plan`; `_x.ai/exit_plan_mode` approval |
@@ -64,18 +64,16 @@ flowchart LR
 ### What Bunshn promises
 
 1. **The deny always reaches the harness.** The tool does not run. Bunshn records `ApprovalResolved` once the harness has the answer; if sending it fails (OpenCode HTTP), the approval stays open to answer again.
-2. **The reply goes with it where the harness has a field for it.** Claude (`message`, default `"User denied"`), OpenCode HTTP (`message`; whether the model sees it before the run ends is unverified), Grok's plan review (`feedback`). Codex and ACP permission replies have no such field, so the reply is dropped there.
+2. **The reply goes with it where the harness has a field for it.** Claude (`message`, default `"User denied"`), OpenCode HTTP (`message`; whether the model sees it before the run ends is unverified), Grok's plan review (`feedback`). Codex and ACP permission replies have no such field, so Bunshn queues the reply as the thread's next message.
 3. **Whether the turn continues is up to the harness.** Bunshn neither ends nor extends the turn because of a deny. A turn the harness ends after a deny is reported as completed (`ok: true`), never as interrupted or failed.
 4. **Closing a turn denies what is still open.** When a turn ends, is interrupted or its process exits, every approval still pending is resolved as denied.
 5. **A question deny is a decline.** It sends no answers (Claude: deny; Codex: `{answers: {}}`; an async Codex question just closes).
+6. **A key answers only a card that was seen.** Enter and Esc work once the card has been in view for 0.7 s (`ask.rs`). Before that Enter sends what is typed as a message; while the card is out of view it scrolls to it.
 
 ### How the UI should word it
 
 | Moment | Wording |
 |---|---|
-| Hint under the card, harness takes a reply | "Type a reply and press Enter to deny with feedback" (today's text) |
-| Hint under the card, harness takes no reply (Codex, ACP; except Grok plan review, which takes a reply) | "Press Esc to deny. {Harness} does not pass a reply on; send it as your next message." |
+| Hint under the card | "Type a reply and press Enter to deny with feedback" |
 | Resolved approval | "Denied" (questions: "Declined"), as today |
 | Turn ended by the harness after a deny | the normal end of turn, no error; optionally "{Harness} stopped after the deny" |
-
-Today the desktop shows the feedback hint for every harness (`cards.rs`), so on Codex and ACP threads a typed reply is silently lost. Fixing that needs the desktop to know the thread's harness when it draws the card; the table above is the target.

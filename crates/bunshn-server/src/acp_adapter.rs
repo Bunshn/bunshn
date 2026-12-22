@@ -1141,8 +1141,8 @@ impl ProviderAdapter for AcpAdapter {
         &self,
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
-        message: Option<String>,
-    ) -> Result<(), ProtoError> {
+        mut message: Option<String>,
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         let thread_id = lock(&self.0.approvals)
             .remove(approval_id)
             .ok_or_else(|| bad("no such pending approval"))?;
@@ -1173,13 +1173,13 @@ impl ProviderAdapter for AcpAdapter {
                 .map(|(_, id)| id.clone())
         });
         let answer = if pending.exit_plan {
-            match (decision, message) {
+            match (decision, message.take()) {
                 (ApprovalDecision::Deny, Some(m)) => json!({"outcome": "cancelled", "feedback": m}),
                 (ApprovalDecision::Deny, None) => json!({"outcome": "cancelled"}),
                 _ => json!({"outcome": "approved"}),
             }
         } else {
-            // ACP's permission outcome has no field for a deny message.
+            // ACP's permission outcome has no field for a deny message, so it stays in `message`.
             match option {
                 Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
                 None => json!({"outcome": {"outcome": "cancelled"}}),
@@ -1199,7 +1199,7 @@ impl ProviderAdapter for AcpAdapter {
                 thread_id: thread_id.clone(),
             }],
         );
-        Ok(())
+        Ok(message.map(|m| (thread_id, m)))
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {

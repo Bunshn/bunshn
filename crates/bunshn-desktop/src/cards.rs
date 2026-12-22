@@ -635,6 +635,8 @@ impl BunshnApp {
                 app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
             }));
         div()
+            // Its buttons are its own: a press on one card must not end as a click on another.
+            .id(SharedString::from(format!("ask-{}", a.id.0)))
             .flex()
             .flex_col()
             .rounded(px(12.))
@@ -870,6 +872,7 @@ impl BunshnApp {
         }
         let (id, id2) = (a.id.clone(), a.id.clone());
         div()
+            .id(SharedString::from(format!("ask-{}", a.id.0)))
             .flex()
             .flex_col()
             .rounded(px(12.))

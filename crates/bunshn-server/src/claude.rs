@@ -809,8 +809,9 @@ impl ProviderAdapter for ClaudeAdapter {
         approval_id: &ApprovalId,
         decision: ApprovalDecision,
         message: Option<String>,
-    ) -> Result<(), ProtoError> {
-        self.resolve(approval_id, decision, message, None)
+    ) -> Result<Option<(ThreadId, String)>, ProtoError> {
+        self.resolve(approval_id, decision, message, None)?;
+        Ok(None)
     }
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
