@@ -70,8 +70,8 @@ class Prefs(context: Context) {
     /** Multiplies the phone's own text size. */
     var textScale by Saved("textScale", 1f)
 
-    /** Read each finished reply aloud. */
-    var readAloud by Saved("readAloud", true)
+    /** Read each finished reply aloud. Off at first: it makes the server download a 312 MB voice. */
+    var readAloud by Saved("readAloud", false)
 
     /** A chat opens with the mic, not the text box. */
     var voiceFirst by Saved("voiceFirst", true)
