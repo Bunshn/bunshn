@@ -1,6 +1,8 @@
 //! Delete a thread (with its children) or remove a project, each after a confirm dialog that
 //! says what goes. The server does the work and broadcasts `ThreadDeleted` / `ProjectRemoved`.
 
+use std::collections::HashSet;
+
 use bunshn_client::words::deleted_with;
 use bunshn_protocol::{ProjectId, Request, ThreadId, Workspace};
 use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
@@ -118,6 +120,7 @@ impl BunshnApp {
             .find(|t| &t.id == id)
             .map(|t| t.project_id.clone());
         self.threads.retain(|t| &t.id != id);
+        self.forget_gone_threads();
         if self.unsent.to.as_ref().and_then(|to| to.thread()) == Some(id) {
             self.select_fallback(project, window, cx);
         }
@@ -132,6 +135,7 @@ impl BunshnApp {
     ) {
         self.projects.retain(|p| &p.id != id);
         self.threads.retain(|t| &t.project_id != id);
+        self.forget_gone_threads();
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
         self.collapsed_projects.remove(id);
@@ -141,6 +145,21 @@ impl BunshnApp {
         }
         self.sync_selects(window, cx);
         self.sync_prefs_projects(window, cx);
+    }
+
+    /// Drop what is kept per thread for threads that no longer exist.
+    fn forget_gone_threads(&mut self) {
+        let live: HashSet<&ThreadId> = self.threads.iter().map(|t| &t.id).collect();
+        let live = |id: &ThreadId| live.contains(id);
+        self.terms.retain(|id, _| live(id));
+        self.git.retain(|id, _| live(id));
+        self.usage.retain(|id, _| live(id));
+        self.usage_sum.retain(|id, _| live(id));
+        self.agents.retain(|id, _| live(id));
+        self.models.retain(|id, _| live(id));
+        self.queued.retain(|id, _| live(id));
+        self.activity_subs.retain(|id, _| live(id));
+        self.collapsed.retain(live);
     }
 
     /// Select `project`'s default thread, else the first project's, else nothing.

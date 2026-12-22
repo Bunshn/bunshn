@@ -349,12 +349,16 @@ impl Core {
                 force,
             } => {
                 let id = thread_id.clone();
-                self.blocking_ok(move |store| {
-                    check_removable(store, &id, force)?;
-                    lock(store).hold(&id)
-                })
-                .await?;
-                // The agent may hold the directory open (and Windows will not delete it).
+                let path = self
+                    .blocking_ok(move |store| {
+                        let path = check_removable(store, &id, force)?;
+                        lock(store).hold(&id)?;
+                        Ok(path)
+                    })
+                    .await?;
+                // Whatever runs in the directory holds it open, and Windows will not delete it.
+                self.terminals.close(&thread_id);
+                self.lsp.close_root(Path::new(&path)).await;
                 self.claude.end_session(&thread_id).await;
                 self.opencode.end_session(&thread_id).await;
                 self.codex.end_session(&thread_id).await;
@@ -623,11 +627,12 @@ pub(crate) fn child_worktree(
     res
 }
 
+/// The worktree of a thread, if it may be removed.
 fn check_removable(
     store: &Arc<Mutex<Store>>,
     thread_id: &ThreadId,
     force: bool,
-) -> Result<(), ProtoError> {
+) -> Result<String, ProtoError> {
     let ctx = ctx(store, thread_id)?;
     if !is_worktree(&ctx) {
         return Err(bad("thread has no worktree"));
@@ -652,7 +657,7 @@ fn check_removable(
             )));
         }
     }
-    Ok(())
+    Ok(ctx.cwd)
 }
 
 fn remove_worktree(

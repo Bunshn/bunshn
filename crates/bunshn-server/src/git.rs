@@ -415,7 +415,8 @@ pub fn remove_worktree(
         last = out.stderr.trim().to_owned();
         // On Windows an earlier attempt can delete the worktree's `.git` file and then stop at a
         // file still held open, leaving a folder git no longer calls a worktree: delete it here.
-        if force && last.contains("is not a working tree") {
+        // Without `force` only after such an attempt: git began it because nothing would be lost.
+        if (force || attempt > 0) && last.contains("is not a working tree") {
             let _ = std::fs::remove_dir_all(worktree);
         }
         // Already gone (e.g. deleted by hand): just forget it.
@@ -828,6 +829,37 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         );
         let detached = parse_status(b"# branch.oid abc\0# branch.head (detached)\0");
         assert_eq!(detached.branch, None);
+    }
+
+    /// Git takes the worktree off its list, then stops at the open file. A later attempt has to
+    /// finish the job, also without `force`.
+    #[cfg(windows)]
+    #[test]
+    fn a_worktree_with_an_open_file_is_removed_once_it_closes() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("bunshn-test-git-{}", uuid::Uuid::new_v4()));
+        let (repo, tree) = (dir.join("repo"), dir.join("tree"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        let git = |args: &[&str]| assert!(run_git(&repo, args, LOCAL).unwrap().ok, "{args:?}");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
+        git(&[&me[..], &commit].concat());
+        git(&["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()]);
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).share_mode(0);
+        let held = open.open(tree.join("run.log")).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1000));
+                drop(held);
+            });
+            let kept = remove_worktree(&repo, &tree, "b", true, false).unwrap();
+            assert_eq!(kept, None);
+        });
+        assert!(!tree.exists());
     }
 
     #[test]

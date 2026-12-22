@@ -50,11 +50,13 @@ struct Scroll {
     end: u64,
 }
 
+/// On Windows the programs in a terminal, and the threads that read it, end only when `master`
+/// is dropped: once the shell has gone, nothing may keep a `Term`.
 struct Term {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    out: Mutex<Scroll>,
+    out: Arc<Mutex<Scroll>>,
 }
 
 #[derive(Clone)]
@@ -129,10 +131,10 @@ impl Terminals {
             writer: Mutex::new(pair.master.take_writer()?),
             master: Mutex::new(pair.master),
             killer: Mutex::new(child.clone_killer()),
-            out: Mutex::new(Scroll {
+            out: Arc::new(Mutex::new(Scroll {
                 buf: VecDeque::new(),
                 end: 0,
-            }),
+            })),
         });
         map.insert(thread_id.clone(), term.clone());
         drop(map);
@@ -153,12 +155,12 @@ impl Terminals {
                 }
             }
         });
-        let (store, t, id) = (self.store.clone(), term.clone(), thread_id.clone());
+        let (store, out, id) = (self.store.clone(), term.out.clone(), thread_id.clone());
         std::thread::spawn(move || {
             while let Some(data) = gather(&rx) {
                 let n = data.len();
                 // Offsets and broadcast order stay in step under the lock.
-                let mut out = lock(&t.out);
+                let mut out = lock(&out);
                 let offset = out.end;
                 out.end += n as u64;
                 out.buf.extend(&data);
@@ -183,11 +185,12 @@ impl Terminals {
                     map.remove(&id);
                 }
             }
-            drop(term);
             lock(&store).ephemeral(EphemeralEvent::TerminalExited {
                 thread_id: id,
                 code,
             });
+            // After the event: older Windows waits here for the terminal's other programs.
+            drop(term);
         });
         Ok((Vec::new(), 0, true))
     }

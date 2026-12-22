@@ -453,12 +453,12 @@ const DRAWER_MIN: f32 = 120.;
 
 impl BunshnApp {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_none() || self.draft.is_some() {
+        let Some(id) = self.selected.clone().filter(|_| self.draft.is_none()) else {
             return;
-        }
+        };
         self.term_open = !self.term_open;
         if self.term_open {
-            self.ensure_terminal(cx);
+            self.open_terminal(id, cx);
             window.focus(&self.term_focus, cx);
         } else {
             window.focus(&self.focus, cx);
@@ -482,11 +482,10 @@ impl BunshnApp {
         }
     }
 
-    /// Attach to the selected thread's terminal unless this view already has a live one.
-    pub(crate) fn ensure_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+    /// Attach to a thread's terminal, or start one, unless there is a live view of it already.
+    /// Only when the user asks for one: every shell takes some 100 MB, so looking at a thread
+    /// starts none.
+    pub(crate) fn open_terminal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         if self.terms.get(&id).is_some_and(|v| v.exited.is_none()) {
             return;
         }
@@ -495,6 +494,12 @@ impl BunshnApp {
             .get(&id)
             .map(|v| (v.cols, v.rows))
             .unwrap_or((self.term_cols_guess(), 15));
+        // Empty until the answer, which covers all output up to then.
+        let waiting = TermView {
+            end: u64::MAX,
+            ..TermView::new(cols, rows)
+        };
+        self.terms.insert(id.clone(), waiting);
         self.request(
             Request::OpenTerminal {
                 thread_id: id.clone(),
@@ -503,6 +508,7 @@ impl BunshnApp {
             },
             cx,
             move |app, reply, cx| {
+                app.terms.remove(&id);
                 match reply {
                     Some(Ok(Response::Terminal {
                         scrollback, end, ..
@@ -570,10 +576,7 @@ impl BunshnApp {
                 // again, which replays the scrollback, rather than draw a corrupt screen.
                 if offset > v.end {
                     self.terms.remove(&thread_id);
-                    if self.selected.as_ref() == Some(&thread_id) {
-                        self.ensure_terminal(cx);
-                    }
-                    return;
+                    return self.open_terminal(thread_id, cx);
                 }
                 let answer = v.feed(offset, &data);
                 self.term_send(thread_id.clone(), answer, cx);
@@ -714,16 +717,13 @@ impl BunshnApp {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(v) = self.terms.get(&id) else {
-            return;
-        };
-        if v.exited.is_some() {
+        let Some(v) = self.terms.get(&id).filter(|v| v.exited.is_none()) else {
             if ev.keystroke.key == "enter" {
-                self.ensure_terminal(cx);
+                self.open_terminal(id, cx);
             }
             cx.stop_propagation();
             return;
-        }
+        };
         let ks = &ev.keystroke;
         let mode = v.mode();
         let copy_keys = ks.modifiers.control && ks.key == "c";
@@ -765,9 +765,8 @@ impl BunshnApp {
             return;
         };
         let alive = self.terms.get(&id).is_some_and(|v| v.exited.is_none());
-        self.terms.remove(&id);
         if !alive {
-            return self.ensure_terminal(cx);
+            return self.open_terminal(id, cx);
         }
         self.request(
             Request::CloseTerminal {
@@ -780,7 +779,11 @@ impl BunshnApp {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(300))
                         .await;
-                    this.update(cx, |app, cx| app.ensure_terminal(cx)).ok();
+                    this.update(cx, |app, cx| {
+                        app.terms.remove(&id);
+                        app.open_terminal(id, cx);
+                    })
+                    .ok();
                 })
                 .detach();
             },
@@ -820,6 +823,7 @@ impl BunshnApp {
             })
             .collect();
         let exited = view.and_then(|v| v.exited);
+        let none = view.is_none();
         let bounds = self.term_bounds.clone();
         let header = div()
             .flex()
@@ -877,8 +881,12 @@ impl BunshnApp {
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| app.term_key(ev, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                     window.focus(&app.term_focus, cx);
+                    if none && let Some(id) = app.selected.clone() {
+                        app.open_terminal(id, cx);
+                        return cx.notify();
+                    }
                     app.term_mouse(MouseAct::Down, ev.position, ev.modifiers.shift, window, cx);
                 }),
             )
@@ -907,6 +915,10 @@ impl BunshnApp {
                     .size_full(),
             )
             .children(lines)
+            .when(none, |d| {
+                let hint = "[Click or press Enter to start a shell]";
+                d.child(div().text_color(pal.muted_fg).child(hint))
+            })
             .when_some(exited, |d, code| {
                 d.child(div().text_color(pal.muted_fg).child(match code {
                     Some(c) => format!("[shell exited with code {c} · Enter starts a new one]"),

@@ -779,9 +779,6 @@ impl BunshnApp {
         self.ws = git::WsDraft::default();
         self.put_setup(&typed, window, cx);
         self.load(cx);
-        if self.term_open {
-            self.ensure_terminal(cx);
-        }
         self.fetch_turns(window, cx);
         self.activity_sync(cx);
         self.fetch_git(cx);
@@ -1159,9 +1156,9 @@ impl BunshnApp {
                     // Output may have been missed while away: attach again for the scrollback.
                     if self.term_open
                         && let Some(id) = self.selected.clone()
+                        && self.terms.remove(&id).is_some()
                     {
-                        self.terms.remove(&id);
-                        self.ensure_terminal(cx);
+                        self.open_terminal(id, cx);
                     }
                 }
             }

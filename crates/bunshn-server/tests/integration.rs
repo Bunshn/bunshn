@@ -4299,6 +4299,67 @@ async fn archiving_a_thread_ends_its_shell() {
     server.shutdown().await;
 }
 
+/// Windows keeps a folder that a program runs in, so this fails while anything is left of the
+/// terminal: the shell, or a program it started.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_terminal_ends_its_programs() {
+    let (data, dir) = (temp_dir("termkill"), temp_dir("termkill-work"));
+    init_repo(&dir);
+    std::fs::write(dir.join(".gitignore"), "out.txt\n").unwrap();
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-q", "-m", "ignore"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let run = async |rig: &mut Rig, thread_id: &ThreadId, cwd: &Path| {
+        let (thread_id, cols, rows) = (thread_id.clone(), 80, 24);
+        let open = Request::OpenTerminal {
+            thread_id: thread_id.clone(),
+            cols,
+            rows,
+        };
+        rig.call(open).await;
+        // The answer ConPTY waits for (see below), then a program that holds `out.txt` open.
+        let data = b"\x1b[1;1Rcmd /c 'pause > out.txt'\r".to_vec();
+        rig.call(Request::TerminalInput { thread_id, data }).await;
+        let out = cwd.join("out.txt");
+        let started = async {
+            while !std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, started).await.expect("started");
+        assert!(std::fs::remove_file(&out).is_err(), "it runs");
+        out
+    };
+
+    let main = rig.thread.clone();
+    let out = run(&mut rig, &main, &dir).await;
+    let thread_id = main.clone();
+    rig.call(Request::CloseTerminal { thread_id }).await;
+    let ended = async {
+        while std::fs::remove_file(&out).is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let limit = Duration::from_secs(15);
+    tokio::time::timeout(limit, ended).await.expect("it ended");
+
+    // A worktree can be removed while its terminal is open.
+    let thread_id = rig.new_thread("Worktree").await;
+    let (path, _) = rig.worktree(&thread_id, None).await;
+    run(&mut rig, &thread_id, &path).await;
+    let remove = Request::RemoveWorktree {
+        thread_id,
+        delete_branch: true,
+        force: false,
+    };
+    assert_eq!(rig.call(remove).await, Response::Ok);
+    assert!(!path.exists());
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn terminal_runs_reattaches_and_closes() {
     let data = temp_dir("term");
