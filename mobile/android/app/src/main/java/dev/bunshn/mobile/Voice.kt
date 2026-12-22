@@ -57,15 +57,15 @@ class Dictation(private val app: App) {
     fun start() {
         levels.clear()
         seconds = 0
-        recorder.start(app, app.prefs.mic) { level, length ->
+        listening = recorder.start(app, app.prefs.mic) { level, length ->
             scope.launch {
                 levels += level
                 if (levels.size > 100) levels.removeAt(0)
                 seconds = length
             }
         }
-        error = ""
-        listening = true
+        error = if (listening) "" else "The microphone did not start. Another app may be using it"
+        if (!listening) return
         limit = scope.launch {
             delay(Recorder.SECONDS * 1000L)
             finish(send = false)
@@ -98,6 +98,7 @@ class Dictation(private val app: App) {
 
     /** Turn the mic off and return what was recorded, if it was on. */
     fun stop(): ByteArray? {
+        error = ""
         if (!listening) return null
         listening = false
         limit?.cancel()
@@ -114,9 +115,10 @@ class Recorder {
     private var audio: AudioManager? = null
 
     /** `prefer`: "phone", "wired" or "bluetooth" records from that mic when it is connected.
-     * `heard`: called ten times a second, with how loud it was and the seconds so far. */
+     * `heard`: called ten times a second, with how loud it was and the seconds so far.
+     * False when the mic does not start, as when another app holds it. */
     @SuppressLint("MissingPermission") // The caller asks for RECORD_AUDIO first.
-    fun start(context: Context, prefer: String, heard: (Float, Int) -> Unit) {
+    fun start(context: Context, prefer: String, heard: (Float, Int) -> Unit): Boolean {
         val format = AudioFormat.ENCODING_PCM_16BIT
         val size = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, format) * 2
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, format, size)
@@ -139,8 +141,13 @@ class Recorder {
             }
         }
         clip.reset()
-        rec.startRecording()
         record = rec
+        // It either throws or only stays off.
+        runCatching { rec.startRecording() }
+        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            close()
+            return false
+        }
         reader = thread {
             val buffer = ByteArray(2 * RATE / 10)
             while (true) {
@@ -150,12 +157,19 @@ class Recorder {
                 heard(loudness(buffer.copyOf(n)), clip.size() / (2 * RATE))
             }
         }
+        return true
     }
 
     /** Stop and return what was recorded. */
     fun stop(): ByteArray {
         record?.stop()
         reader?.join()
+        close()
+        return clip.toByteArray()
+    }
+
+    /** Let go of the mic. */
+    private fun close() {
         record?.release()
         record = null
         if (Build.VERSION.SDK_INT >= 31) {
@@ -163,7 +177,6 @@ class Recorder {
             audio?.mode = AudioManager.MODE_NORMAL
         }
         audio = null
-        return clip.toByteArray()
     }
 
     companion object {
