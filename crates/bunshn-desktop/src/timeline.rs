@@ -1,6 +1,6 @@
 //! Timeline model (messages, tool calls, approvals, streaming text) and its rendering.
 
-use std::{ops::Range, path::Path, rc::Rc};
+use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -56,10 +57,12 @@ pub struct ApprovalItem {
     pub picks: Vec<Vec<String>>,
     /// "Other" text field per question that allows one; made on first render.
     pub other: Vec<Option<Entity<InputState>>>,
+    /// What it allows, laid out on first render.
+    pub(crate) shown: OnceCell<Box<Ask>>,
 }
 
 impl ApprovalItem {
-    fn new(
+    pub(crate) fn new(
         id: ApprovalId,
         call_id: Option<String>,
         tool_name: String,
@@ -76,6 +79,7 @@ impl ApprovalItem {
             questions: Vec::new(),
             picks: Vec::new(),
             other: Vec::new(),
+            shown: OnceCell::new(),
         }
     }
 

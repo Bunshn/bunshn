@@ -44,34 +44,6 @@ pub const READ_TOOLS: [&str; 14] = [
     "code_references",
 ];
 
-/// The Bunshn tool behind a harness's tool name: `mcp__bunshn__x` (Claude), `bunshn_x` (OpenCode),
-/// or Grok's generic `use_tool` whose summary is `bunshn__x`.
-pub fn bunshn_tool<'a>(name: &'a str, summary: &'a str) -> Option<&'a str> {
-    let bare = |s: &'a str| {
-        s.strip_prefix("mcp__bunshn__")
-            .or_else(|| s.strip_prefix("bunshn__"))
-            .or_else(|| s.strip_prefix("bunshn_"))
-    };
-    bare(name).or_else(|| (name == "use_tool").then(|| bare(summary)).flatten())
-}
-
-/// The Bunshn tools a code-mode call runs (OpenCode's `execute`: `tools.bunshn.spawn_thread(..)`).
-pub fn bunshn_calls(input: &Value) -> Vec<&str> {
-    let Some(code) = input["code"].as_str() else {
-        return Vec::new();
-    };
-    code.split("tools.bunshn.")
-        .skip(1)
-        .map(|rest| {
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            &rest[..end]
-        })
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
 pub fn is_read_tool(tool: &str) -> bool {
     READ_TOOLS.contains(&tool)
 }

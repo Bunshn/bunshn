@@ -2,7 +2,7 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Described, bunshn_call, describe, edit_texts, field, fmt_secs, nlines, shorten, shorten_cmd,
+    Described, Permit, TextKind, bunshn_call, describe, fmt_secs, permit, shorten,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
@@ -13,11 +13,12 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, InputState},
     radio::Radio,
+    scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use crate::BunshnApp;
 use crate::sidebar::icon;
@@ -466,11 +467,10 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let root = thread.map(|t| self.thread_dir(t)).unwrap_or_default();
-        let lower = a.tool_name.to_ascii_lowercase();
-        let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
-        let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
         let asks = !a.questions.is_empty();
         if let Some(decision) = a.resolved {
+            let v: Value = serde_json::from_str(&a.input_json).unwrap_or(Value::Null);
+            let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
             let (name, color, label) = match decision {
                 ApprovalDecision::AllowOnce if asks => ("circle-check", pal.success_fg, "Answered"),
                 ApprovalDecision::AllowOnce => ("circle-check", pal.success_fg, "Allowed"),
@@ -501,16 +501,10 @@ impl BunshnApp {
         if asks {
             return self.render_question(a, cx);
         }
-        let (glyph_name, title) = match (&bunshn, lower.as_str()) {
-            (Some(c), _) => (c.glyph, c.ask.to_owned()),
-            (None, "bash" | "shell" | "execute" | "run") => ("terminal", "Run command?".to_owned()),
-            (None, "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch") => {
-                ("file-pen", "Edit file?".to_owned())
-            }
-            (None, _) => ("wrench", format!("Use {}?", a.tool_name)),
-        };
-        let is_cmd = glyph_name == "terminal";
-        let is_edit = glyph_name == "file-pen";
+        let shown = a
+            .shown
+            .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
+        let p = &shown.permit;
         let tile = div()
             .flex_none()
             .size(px(28.))
@@ -519,7 +513,7 @@ impl BunshnApp {
             .items_center()
             .justify_center()
             .bg(pal.warning_fg.opacity(0.16))
-            .child(glyph(glyph_name, 15., pal.warning_fg));
+            .child(glyph(p.glyph, 15., pal.warning_fg));
         let badge = div()
             .flex_none()
             .flex()
@@ -534,157 +528,58 @@ impl BunshnApp {
             .text_color(pal.warning_fg)
             .child(div().size(px(5.)).rounded_full().bg(pal.warning_fg))
             .child("Needs you");
-        let mut body = div().flex().flex_col().gap(px(8.)).px(px(14.)).pt(px(10.));
-        if let Some(c) = &bunshn {
-            if !c.target.is_empty() {
-                body = body.child(
+        let folder = p.cwd.clone().unwrap_or(root);
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(14.))
+            .pt(px(10.))
+            .when(!p.target.is_empty(), |d| {
+                d.child(
                     div()
                         .text_size(px(crate::theme::text::MD))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(c.target.clone()),
-                );
-            }
-            let label_el = |label: &str| {
-                div()
-                    .text_size(px(crate::theme::text::XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.muted_fg)
-                    .child(label.to_uppercase())
-            };
-            // Short settings (harness, model, schedule) share one row; prompts, messages and
-            // code get a full block that keeps their line breaks and scrolls when long.
-            let (long, short): (Vec<_>, Vec<_>) = c
-                .fields
-                .iter()
-                .partition(|(l, _)| matches!(*l, "Prompt" | "Message" | "Code"));
-            if !short.is_empty() {
-                body = body.child(div().flex().flex_wrap().gap(px(16.)).children(
-                    short.iter().map(|(label, value)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(label_el(label))
-                            .child(
-                                div()
-                                    .text_size(px(crate::theme::text::SM))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(value.clone()),
-                            )
-                    }),
-                ));
-            }
-            for (i, (label, value)) in long.iter().enumerate() {
-                let lines = value.lines().count().max(1);
-                body = body.child(
+                        .child(p.target.clone()),
+                )
+            })
+            .when(!shown.rows.is_empty(), |d| {
+                d.child(shown.render(&a.id, &pal))
+            })
+            .when(!p.short.is_empty(), |d| {
+                d.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(label_el(&format!(
-                            "{label}{}",
-                            if lines > 1 {
-                                format!(" · {lines} lines")
-                            } else {
-                                String::new()
-                            }
-                        )))
-                        .child(
+                        .flex_wrap()
+                        .gap_x(px(16.))
+                        .gap_y(px(4.))
+                        .children(p.short.iter().map(|(name, value)| {
                             div()
-                                .id(SharedString::from(format!("bunshn-field-{}-{i}", a.id.0)))
-                                .max_h(px(320.))
-                                .overflow_y_scroll()
-                                .pl(px(12.))
-                                .pr(px(8.))
-                                .py(px(6.))
-                                .border_l_2()
-                                .border_color(pal.primary.opacity(0.5))
-                                .bg(pal.code_bg)
-                                .rounded_r(px(6.))
-                                .text_size(px(crate::theme::text::MD))
-                                .line_height(px(20.))
-                                .when(*label == "Code", |d| {
-                                    d.font_family(theme::mono())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(name_label(name, &pal))
+                                .child(
+                                    div()
                                         .text_size(px(crate::theme::text::SM))
-                                })
-                                .children(value.lines().map(|l| {
-                                    div().min_h(px(20.)).child(if l.is_empty() {
-                                        " ".to_owned()
-                                    } else {
-                                        l.to_owned()
-                                    })
-                                })),
-                        ),
-                );
-            }
-        } else if is_cmd {
-            let cmd = field(&v, &["command", "cmd"]).unwrap_or(&a.summary);
-            body = body.child(
-                mono(format!("$ {}", shorten_cmd(cmd, &root)), 12.5)
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(pal.code_bg)
-                    .border_1()
-                    .border_color(pal.border),
-            );
-        } else if is_edit {
-            let path = field(&v, &["file_path", "filePath", "path", "notebook_path"])
-                .unwrap_or(&a.summary);
-            let (old, new) = edit_texts(&v);
-            body = body
-                .child(
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(value.clone()),
+                                )
+                        })),
+                )
+            })
+            .when(p.glyph == "terminal" && !folder.is_empty(), |d| {
+                d.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .h(px(18.))
                         .text_size(px(crate::theme::text::SM))
-                        .child(glyph("file-code", 13., pal.muted_fg))
-                        .child(mono(shorten(path, &root), 12.).min_w_0().truncate())
-                        .when(!old.is_empty() || !new.is_empty(), |r| {
-                            r.child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.success_fg)
-                                    .child(format!("+{}", nlines(&new))),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.error_fg)
-                                    .child(format!("\u{2212}{}", nlines(&old))),
-                            )
-                        }),
+                        .text_color(pal.muted_fg)
+                        .child(glyph("folder", 13., pal.muted_fg))
+                        .child(mono(folder, 12.).min_w_0()),
                 )
-                .when(!old.is_empty() || !new.is_empty(), |b| {
-                    b.child(diff_preview(&old, &new, &pal))
-                });
-        } else {
-            body = body.child(
-                mono(shorten(&a.summary, &root), 12.5)
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(pal.code_bg)
-                    .border_1()
-                    .border_color(pal.border),
-            );
-        }
-        if !root.is_empty() && !is_edit && bunshn.is_none() {
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(18.))
-                    .text_size(px(crate::theme::text::SM))
-                    .text_color(pal.muted_fg)
-                    .child(glyph("folder", 13., pal.muted_fg))
-                    .child("in")
-                    .child(mono(root.clone(), 12.).min_w_0().truncate()),
-            );
-        }
+            });
         let chip = |label: &'static str, bg: Hsla, fg: Hsla| {
             div()
                 .flex_none()
@@ -754,9 +649,10 @@ impl BunshnApp {
                     .child(tile)
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(px(crate::theme::text::LG))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(p.title.clone()),
                     )
                     .child(badge),
             )
@@ -1111,49 +1007,174 @@ impl BunshnApp {
     }
 }
 
-const DIFF_MAX: usize = 12;
+/// What an approval allows, laid out once: its text can have thousands of lines.
+pub(crate) struct Ask {
+    permit: Permit,
+    /// The permit's texts, all in one box.
+    rows: Rc<[AskRow]>,
+    scroll: ScrollHandle,
+    list: ListState,
+}
 
-fn diff_preview(old: &str, new: &str, pal: &Palette) -> Div {
-    let line = |marker: &'static str, text: &str, tint: Option<Hsla>, fg: Hsla| {
-        div()
-            .flex()
-            .gap(px(8.))
-            .px(px(12.))
-            .min_h(px(19.))
-            .when_some(tint, |d, t| d.bg(t.opacity(0.14)))
-            .font_family(theme::mono())
-            .text_size(px(crate::theme::text::SM))
-            .line_height(px(19.))
-            .child(div().flex_none().w(px(10.)).text_color(fg).child(marker))
-            .child(div().min_w_0().child(text.to_owned()))
-    };
-    let mut d = div()
-        .flex()
-        .flex_col()
-        .py(px(6.))
-        .rounded(px(8.))
-        .bg(pal.code_bg)
-        .border_1()
-        .border_color(pal.border)
-        .overflow_hidden();
-    for (marker, text, tint, fg) in [
-        ("-", old, Some(pal.error_fg), pal.error_fg),
-        ("+", new, Some(pal.success_fg), pal.success_fg),
-    ] {
-        let lines: Vec<&str> = text.lines().collect();
-        for l in lines.iter().take(DIFF_MAX) {
-            d = d.child(line(marker, l, tint, fg));
+enum AskRow {
+    /// The name of the text below it, or a file's path and how many lines come in and go out.
+    Head(SharedString, Option<(usize, usize)>),
+    /// A line, with its mark where its text has any.
+    Line(Option<char>, TextKind, SharedString),
+}
+
+/// A box with more rows than this builds only those in sight.
+const ASK_ROWS: usize = 60;
+/// Characters in a row: a longer line goes on in the next one, so that no row is slow to draw.
+const ASK_LINE: usize = 2000;
+/// Up to here every row is measured once, so that the scrollbar shows how much there is.
+/// shortcut: a longer text would hold up the window; its scrollbar grows while it is read.
+const ASK_MEASURED: usize = 5000;
+
+impl Ask {
+    pub(crate) fn new(a: &ApprovalItem, root: &str, thread: &dyn Fn(&str) -> String) -> Self {
+        let mut permit = permit(&a.tool_name, &a.summary, &a.input_json, thread);
+        let mut rows = Vec::new();
+        for t in std::mem::take(&mut permit.texts) {
+            let file = t.kind == TextKind::File;
+            if file {
+                let counts = (t.count('+'), t.count('-'));
+                rows.push(AskRow::Head(shorten(&t.name, root).into(), Some(counts)));
+            } else if !t.name.is_empty() {
+                rows.push(AskRow::Head(t.name.into(), None));
+            }
+            let marked = file || t.lines.iter().any(|(mark, _)| *mark != ' ');
+            for (mark, line) in t.lines {
+                let mark = marked.then_some(mark);
+                if line.len() <= ASK_LINE {
+                    rows.push(AskRow::Line(mark, t.kind, line.into()));
+                    continue;
+                }
+                let chars: Vec<char> = line.chars().collect();
+                rows.extend(chars.chunks(ASK_LINE).map(|part| {
+                    AskRow::Line(mark, t.kind, part.iter().collect::<String>().into())
+                }));
+            }
         }
-        if lines.len() > DIFF_MAX {
-            d = d.child(line(
-                " ",
-                &format!("\u{2026} {} more lines", lines.len() - DIFF_MAX),
-                None,
-                pal.muted_fg,
-            ));
+        let list = ListState::new(rows.len(), ListAlignment::Top, px(200.));
+        Self {
+            permit,
+            list: if rows.len() <= ASK_MEASURED {
+                list.measure_all()
+            } else {
+                list
+            },
+            rows: rows.into(),
+            scroll: ScrollHandle::new(),
         }
     }
-    d
+
+    /// The box with the texts. Its scrollbar is there whenever some of it is out of sight.
+    fn render(&self, id: &ApprovalId, pal: &Palette) -> impl IntoElement + use<> {
+        let key = |part: &str| SharedString::from(format!("{part}-{}", id.0));
+        let (body, bar, wheel) = if self.rows.len() > ASK_ROWS {
+            let rows = self.rows.clone();
+            let body = list(self.list.clone(), move |ix, _, cx| {
+                rows[ix].render(&palette(cx)).into_any_element()
+            });
+            (
+                body.h(px(320.)).into_any_element(),
+                Scrollbar::vertical(&self.list),
+                ScrollableMask::new(Axis::Vertical, &self.list)
+                    .id(key("ask-wheel"))
+                    .into_any_element(),
+            )
+        } else {
+            let body = div()
+                .id(key("ask-text"))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(self.rows.iter().map(|r| r.render(pal)));
+            (
+                body.into_any_element(),
+                Scrollbar::vertical(&self.scroll),
+                ScrollableMask::new(Axis::Vertical, &self.scroll)
+                    .id(key("ask-wheel"))
+                    .into_any_element(),
+            )
+        };
+        let bar = bar.id(key("ask-bar")).mode(ScrollbarMode::Always);
+        div()
+            .relative()
+            .py(px(6.))
+            .rounded(px(8.))
+            .bg(pal.code_bg)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .child(body)
+            .child(wheel)
+            .child(div().absolute().inset_0().child(bar.viewport_from_layout()))
+    }
+}
+
+impl AskRow {
+    fn render(&self, pal: &Palette) -> Div {
+        let row = div()
+            .w_full()
+            .flex()
+            .px(px(12.))
+            .text_size(px(crate::theme::text::SM));
+        match self {
+            Self::Head(name, None) => row.pt(px(4.)).child(name_label(name, pal)),
+            Self::Head(path, Some((added, removed))) => {
+                let count = |n: &usize, sign: &str, color: Hsla| {
+                    (*n > 0).then(|| {
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(format!("{sign}{n}"))
+                    })
+                };
+                row.items_center()
+                    .gap(px(6.))
+                    .min_h(px(24.))
+                    .child(glyph("file-code", 13., pal.muted_fg))
+                    .child(mono(path.clone(), 12.).min_w_0())
+                    .children(count(added, "+", pal.success_fg))
+                    .children(count(removed, "\u{2212}", pal.error_fg))
+            }
+            Self::Line(mark, kind, text) => {
+                let color = match mark {
+                    Some('-') => Some(pal.error_fg),
+                    Some('+') => Some(pal.success_fg),
+                    _ => None,
+                };
+                row.gap(px(8.))
+                    .min_h(px(19.))
+                    .line_height(px(19.))
+                    .when(*kind != TextKind::Prose, |d| d.font_family(theme::mono()))
+                    .when_some(color, |d, c| d.bg(c.opacity(0.14)))
+                    .when_some(*mark, |d, mark| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(px(10.))
+                                .text_color(color.unwrap_or(pal.muted_fg))
+                                .child(mark.to_string()),
+                        )
+                    })
+                    .child(div().min_w_0().child(text.clone()))
+            }
+        }
+    }
+}
+
+/// The name of a value, small and above or before it.
+fn name_label(name: &str, pal: &Palette) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(crate::theme::text::XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.muted_fg)
+        .child(name.to_uppercase())
 }
 
 #[cfg(test)]
@@ -1167,5 +1188,36 @@ mod tests {
         assert_eq!(fmt_ms(125_000), "2m 5s");
         assert_eq!(exit_code("Process exited with code 101"), Some(101));
         assert_eq!(exit_code("ok"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn an_approval_lays_out_every_line() {
+        let ask = |tool: &str, input: Value| {
+            let (id, tool) = (ApprovalId("a".into()), tool.to_owned());
+            let a = ApprovalItem::new(id, None, tool, "cut".into(), input.to_string());
+            Ask::new(&a, r"C:\proj", &|id| id.to_owned())
+        };
+        let text = |a: &Ask| {
+            let rows = a.rows.iter().map(|r| match r {
+                AskRow::Head(name, _) => name.to_string(),
+                AskRow::Line(mark, _, text) => format!("{}{text}", mark.unwrap_or_default()),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        // A command as it runs: its paths are not shortened, and its long line is all there.
+        let long = format!(r"rm C:\proj-old\x {}", "é".repeat(3 * ASK_LINE));
+        let rows = text(&ask(
+            "Bash",
+            serde_json::json!({"command": format!("ls\n{long}")}),
+        ));
+        assert_eq!((rows[0].as_str(), rows.len()), ("$ls", 5));
+        let joined: String = rows[1..].iter().map(|r| &r[1..]).collect();
+        assert_eq!(joined, long);
+        // Every line of a new file, by its path in the project.
+        let content = "x\n".repeat(5000);
+        let input = serde_json::json!({"file_path": r"C:\proj\src\a.rs", "content": content});
+        let a = ask("Write", input);
+        assert!(matches!(&a.rows[0], AskRow::Head(p, Some((5000, 0))) if p == r"src\a.rs"));
+        assert_eq!(a.rows.len(), 5001);
     }
 }

@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 };
 
+use bunshn_client::words::{own_tool, used_tool};
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
@@ -24,6 +25,9 @@ use crate::{
 
 pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
+/// An approval carries its input whole, since the user says yes to all of it. This is far more
+/// than an agent writes in one call, and fits a frame; the card says when it was not enough.
+const APPROVAL_JSON_MAX: usize = 1024 * 1024;
 pub(crate) const SUMMARY_MAX: usize = 160;
 /// How long an agent may take to end a cancelled turn before its process is killed.
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -773,29 +777,16 @@ impl AcpAdapter {
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
-        let (mut name, summary, input) = (
-            tool.name.clone(),
+        let bunshn = own_tool(&tool.name);
+        let read = bunshn.is_some_and(crate::mcp::is_read_tool);
+        let (name, summary, input) = (
+            bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
             summarize(&tool.name, &tool.title, &tool.input),
-            input_json(&tool.input),
+            approval_json(&tool.input),
         );
-        // The Bunshn tools this asks about: a direct MCP call, or calls inside OpenCode's
-        // code-mode `execute`.
-        let direct = crate::mcp::bunshn_tool(&name, &summary).map(str::to_owned);
-        let bunshn: Vec<String> = match &direct {
-            Some(t) => vec![t.clone()],
-            None => crate::mcp::bunshn_calls(&tool.input)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
-        if let Some(first) = bunshn.first() {
-            name = format!("bunshn__{first}");
-        }
         // Bunshn's read-only tools never ask, whatever the harness's own policy (Grok asks for
-        // every MCP call). Only direct calls: a code-mode `execute` can run other code too.
-        if direct.as_deref().is_some_and(crate::mcp::is_read_tool)
-            && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once")
-        {
+        // every MCP call).
+        if read && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once") {
             let answer = json!({"outcome": {"outcome": "selected", "optionId": id}});
             drop(st);
             s.proc().respond(&rpc_id, answer);
@@ -850,7 +841,7 @@ impl AcpAdapter {
                     .unwrap_or("Exit plan mode"),
                 SUMMARY_MAX,
             ),
-            input_json: input_json(&json!({"plan": plan})),
+            input_json: approval_json(&json!({"plan": plan})),
             call_id: params["toolCallId"].as_str().map(str::to_owned),
         });
         self.emit(&s.thread_id, Some(ThreadStatus::NeedsYou), events);
@@ -994,8 +985,20 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
     if let Some(title) = u["title"].as_str() {
         t.title = title.to_owned();
     }
-    if u["rawInput"].as_object().is_some_and(|o| !o.is_empty()) {
-        t.input = u["rawInput"].clone();
+    if let Some(o) = u["rawInput"].as_object().filter(|o| !o.is_empty()) {
+        let mut o = o.clone();
+        // Grok's name for the kind of input, beside the input's own fields.
+        if u["_meta"]["x.ai/tool"].is_object() {
+            o.remove("variant");
+        }
+        t.input = Value::Object(o);
+        // Grok calls every MCP tool through its own `use_tool`: take the tool it calls. Only the
+        // call itself says which that is, never a title or another field.
+        if let Some((tool, args)) = used_tool(&t.input)
+            && (t.name == tool || matches!(t.name.as_str(), "use_tool" | "other"))
+        {
+            (t.name, t.input) = (tool.to_owned(), args.clone());
+        }
     }
 }
 
@@ -1045,6 +1048,25 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 
 pub(crate) fn input_json(input: &Value) -> String {
     truncate(&input.to_string(), INPUT_JSON_MAX)
+}
+
+/// The input of a tool call that waits for the user's yes.
+pub(crate) fn approval_json(input: &Value) -> String {
+    truncate(&input.to_string(), APPROVAL_JSON_MAX)
+}
+
+/// The input of an edit by the files it changes, each with its unified diff.
+pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
+    match files {
+        [(path, diff)] => json!({"path": path, "diff": diff}),
+        _ => json!({
+            "path": files.first().map(|(path, _)| path),
+            "files": files
+                .iter()
+                .map(|(path, diff)| json!({"path": path, "diff": diff}))
+                .collect::<Vec<_>>(),
+        }),
+    }
 }
 
 /// One-line description of a tool call for cards and approval prompts.
@@ -1197,6 +1219,42 @@ impl ProviderAdapter for AcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grok_call_is_the_tool_it_names() {
+        let named = |raw: Value| {
+            let mut st = SessionState::default();
+            let tool = Tool {
+                started: false,
+                finished: false,
+                name: String::new(),
+                title: String::new(),
+                input: Value::Null,
+            };
+            st.tools.insert("c".to_owned(), tool);
+            let u = json!({"title": "bunshn__list_threads", "rawInput": raw,
+                           "_meta": {"x.ai/tool": {"kind": "use_tool"}}});
+            merge_tool(&mut st, "c", &u);
+            // Grok repeats the input in later updates.
+            merge_tool(&mut st, "c", &u);
+            let t = st.tools.remove("c").unwrap();
+            (t.name, t.input)
+        };
+        let call = |tool: &str| json!({"variant": "MCPTool", "tool_name": tool, "tool_input": {"id": "7"}});
+        let (name, input) = named(call("bunshn__list_threads"));
+        assert_eq!(
+            (name.as_str(), &input),
+            ("bunshn__list_threads", &json!({"id": "7"}))
+        );
+        assert_eq!(named(call("other__delete")).0, "other__delete");
+        // No title and no other field makes a call one of Bunshn's.
+        for raw in [
+            json!({"tool_name": "other__delete", "tool_input": {}, "query": "bunshn__list_threads"}),
+            json!({"file": "/tmp/call.json"}),
+        ] {
+            assert_eq!(named(raw).0, "use_tool");
+        }
+    }
 
     #[test]
     fn effort_choice() {

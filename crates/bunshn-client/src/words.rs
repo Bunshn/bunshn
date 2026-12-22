@@ -1,6 +1,8 @@
 //! What an agent did, asked and answered, in words: the same in every Bunshn app.
 
-use serde_json::Value;
+use std::cell::RefCell;
+
+use serde_json::{Map, Value};
 
 /// `38s` under a minute, then `2m 5s`.
 pub fn fmt_secs(s: i64) -> String {
@@ -11,7 +13,8 @@ pub fn fmt_secs(s: i64) -> String {
     }
 }
 
-/// Replace the project path with nothing (or `.`) so rows show project-relative paths.
+/// Replace the project path with nothing (or `.`) so rows show project-relative paths. Not for a
+/// command the user is asked to allow.
 pub fn shorten(text: &str, root: &str) -> String {
     let root = root.trim_end_matches(['/', '\\']);
     if root.is_empty() {
@@ -48,15 +51,20 @@ pub fn shorten_cmd(cmd: &str, root: &str) -> String {
     s
 }
 
-/// ASCII case-insensitive replace (lowercasing ASCII keeps byte offsets).
+/// ASCII case-insensitive replace of the path `from` (lowercasing ASCII keeps byte offsets), only
+/// where it is a whole path or the start of one: `/app` is not in `/var/app` or `/app-old`.
 fn replace_ci(text: &str, from: &str, to: &str) -> String {
     let (lt, lf) = (text.to_ascii_lowercase(), from.to_ascii_lowercase());
+    let goes_on = |c: char| c.is_alphanumeric() || "/\\._-~".contains(c);
     let mut out = String::new();
     let mut at = 0;
     while let Some(p) = lt[at..].find(&lf) {
-        out.push_str(&text[at..at + p]);
-        out.push_str(to);
-        at += p + from.len();
+        let (start, end) = (at + p, at + p + from.len());
+        let whole = !text[..start].ends_with(goes_on)
+            && (from.ends_with(['/', '\\']) || !text[end..].starts_with(goes_on));
+        out.push_str(&text[at..start]);
+        out.push_str(if whole { to } else { &text[start..end] });
+        at = end;
     }
     out.push_str(&text[at..]);
     out
@@ -106,8 +114,8 @@ pub struct BunshnCall {
     pub verb: &'static str,
     pub verb_run: &'static str,
     pub target: String,
-    /// Labelled details for the approval card.
-    pub fields: Vec<(&'static str, String)>,
+    /// All else the tool is given, each value with its name.
+    pub fields: Vec<(String, String)>,
 }
 
 /// One of Bunshn's own tools without its harness's prefix: `mcp__bunshn__x` (Claude), `bunshn__x`
@@ -124,7 +132,7 @@ fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
     if let Some(b) = own_tool(name) {
         return Some(b.to_owned());
     }
-    let code = field(v, &["code"])?;
+    let code = field(v, &["code"]).filter(|_| name == "execute")?;
     let rest = &code[code.find("tools.bunshn.")? + "tools.bunshn.".len()..];
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -135,12 +143,27 @@ fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
 pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Option<BunshnCall> {
     let tool = bunshn_tool(name, v)?;
-    // Grok wraps the call: `{"tool": .., "arguments": {..}}`.
-    let v = v.get("arguments").filter(|a| a.is_object()).unwrap_or(v);
-    let s = |k: &str| field(v, &[k]).unwrap_or_default().to_owned();
-    let th = || thread(field(v, &["thread_id"]).unwrap_or_default());
+    // The arguments said in words below; the others follow under their own names.
+    let said = RefCell::new(Vec::new());
+    let s = |k: &'static str| match field(v, &[k]) {
+        Some(t) => {
+            said.borrow_mut().push(k);
+            t.to_owned()
+        }
+        None => String::new(),
+    };
+    let flag = |k: &'static str| {
+        let on = v[k].as_bool();
+        said.borrow_mut().extend(on.map(|_| k));
+        on
+    };
+    let th = || {
+        Some(s("thread_id"))
+            .filter(|id| !id.is_empty())
+            .map(|id| thread(&id))
+    };
     let first_line = |t: String| t.lines().next().unwrap_or_default().to_owned();
-    let mut fields = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
     let (glyph, ask, verb, verb_run, target) = match tool.as_str() {
         "list_threads" => (
             "list-tree",
@@ -154,17 +177,43 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Read a thread?",
             "Read thread",
             "Reading thread",
-            th(),
+            th().unwrap_or_default(),
+        ),
+        "archive_thread" if flag("archived") == Some(false) => (
+            "archive",
+            "Restore a thread?",
+            "Restored",
+            "Restoring",
+            th().unwrap_or_default(),
+        ),
+        "archive_thread" => (
+            "archive",
+            "Archive a thread?",
+            "Archived",
+            "Archiving",
+            th().unwrap_or_default(),
+        ),
+        "settle_thread" if flag("settled") == Some(false) => (
+            "circle-check",
+            "Reopen a thread?",
+            "Reopened",
+            "Reopening",
+            th().unwrap_or_else(|| "this thread".to_owned()),
+        ),
+        "settle_thread" => (
+            "circle-check",
+            "Settle a thread?",
+            "Settled",
+            "Settling",
+            th().unwrap_or_else(|| "this thread".to_owned()),
         ),
         "spawn_thread" => {
-            fields.push(("Prompt", s("prompt")));
+            fields.push(("Prompt".into(), s("prompt")));
             for (label, key) in [("Harness", "harness"), ("Model", "model")] {
-                if !s(key).is_empty() {
-                    fields.push((label, s(key)));
-                }
+                fields.push((label.into(), s(key)));
             }
-            if v["worktree"] == true {
-                fields.push(("Worktree", "its own".to_owned()));
+            if flag("worktree") == Some(true) {
+                fields.push(("Worktree".into(), "its own".to_owned()));
             }
             let title = s("title");
             (
@@ -180,25 +229,32 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             )
         }
         "send_message" => {
-            fields.push(("Message", s("text")));
-            ("send", "Message a thread?", "Messaged", "Messaging", th())
+            fields.push(("Message".into(), s("text")));
+            (
+                "send",
+                "Message a thread?",
+                "Messaged",
+                "Messaging",
+                th().unwrap_or_default(),
+            )
         }
         "interrupt_thread" => (
             "square",
             "Stop a thread's turn?",
             "Stopped",
             "Stopping",
-            th(),
+            th().unwrap_or_default(),
         ),
         "wait_thread" => (
             "hourglass",
             "Wait on a thread?",
             "Waited on",
             "Waiting on",
-            th(),
+            th().unwrap_or_default(),
         ),
         "create_automation" => {
             let when = if let Some(m) = v["every_minutes"].as_u64() {
+                said.borrow_mut().push("every_minutes");
                 format!("Every {m} min")
             } else if !s("daily_at").is_empty() {
                 format!("Daily at {}", s("daily_at"))
@@ -209,8 +265,8 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             } else {
                 String::new()
             };
-            fields.push(("When", when));
-            fields.push(("Prompt", s("prompt")));
+            fields.push(("When".into(), when));
+            fields.push(("Prompt".into(), s("prompt")));
             (
                 "zap",
                 "Create an automation?",
@@ -241,13 +297,15 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             tool.clone(),
         ),
     };
-    fields.retain(|(_, v)| !v.is_empty());
     // OpenCode's code-mode call carries JavaScript, not arguments: show the code.
-    if fields.is_empty()
-        && let Some(code) = field(v, &["code"])
-    {
-        fields.push(("Code", code.to_owned()));
+    fields.push(("Code".into(), s("code")));
+    let said = said.into_inner();
+    for (k, v) in v.as_object().into_iter().flatten() {
+        if !said.contains(&k.as_str()) {
+            fields.push((k.replace('_', " "), plain(v)));
+        }
     }
+    fields.retain(|(_, v)| !v.is_empty());
     Some(BunshnCall {
         glyph,
         ask,
@@ -261,6 +319,290 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
 /// How many lines `s` has.
 pub fn nlines(s: &str) -> usize {
     if s.is_empty() { 0 } else { s.lines().count() }
+}
+
+/// The tool Grok's own `use_tool` calls, and its arguments: `{tool_name, tool_input}`, or
+/// `{tool, arguments}` in older ones. Not when anything else is there, such as a file to read
+/// them from.
+pub fn used_tool(v: &Value) -> Option<(&str, &Value)> {
+    let o = v.as_object().filter(|o| o.len() == 2)?;
+    [("tool_name", "tool_input"), ("tool", "arguments")]
+        .iter()
+        .find_map(|(tool, args)| Some((o.get(*tool)?.as_str()?, o.get(*args)?)))
+}
+
+/// What an approval lets an agent do, for its card. The user says yes to all of it: nothing is
+/// cut, shortened or left out, and characters that hide or reorder text are written out.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Permit {
+    pub glyph: &'static str,
+    pub title: String,
+    /// The thread or automation a Bunshn tool acts on.
+    pub target: String,
+    /// Short values, each after its name.
+    pub short: Vec<(String, String)>,
+    pub texts: Vec<Text>,
+    /// The folder a command runs in, when the harness says.
+    pub cwd: Option<String>,
+}
+
+/// A text to read in full.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    /// Empty when the title says what it is.
+    pub name: String,
+    pub kind: TextKind,
+    /// The lines with their marks: `-` goes out, `+` comes in, `$` starts a command, a space is
+    /// none of these.
+    pub lines: Vec<(char, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKind {
+    Prose,
+    Code,
+    /// What changes in a file; the text's name is its path.
+    File,
+}
+
+impl Text {
+    fn new(name: impl Into<String>, kind: TextKind) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, mark: char, text: &str) {
+        self.lines.extend(text.lines().map(|l| (mark, visible(l))));
+    }
+
+    /// How many lines have this mark.
+    pub fn count(&self, mark: char) -> usize {
+        self.lines.iter().filter(|(m, _)| *m == mark).count()
+    }
+}
+
+impl Permit {
+    /// Show a value: after its name, or as a text when it is long.
+    fn add(&mut self, name: &str, value: &str) {
+        let long = value.contains('\n') || value.len() > 80;
+        let kind = match name {
+            "Prompt" | "Message" | "prompt" | "description" | "reason" => TextKind::Prose,
+            _ => TextKind::Code,
+        };
+        let shown = visible(&name.replace(['_', '\n'], " "));
+        if long || matches!(name, "Prompt" | "Message" | "Code") {
+            let mut t = Text::new(shown, kind);
+            t.push(' ', value);
+            self.texts.push(t);
+        } else if !value.is_empty() {
+            self.short.push((shown, visible(value)));
+        }
+    }
+}
+
+/// `text` with the characters that do not show, or that change the order others show in, written
+/// out.
+fn visible(text: &str) -> String {
+    let hides = |c: char| {
+        c.is_control() && c != '\n' && c != '\t'
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{3164}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    if !text.contains(hides) {
+        return text.to_owned();
+    }
+    text.chars().fold(String::new(), |mut out, c| {
+        if hides(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
+/// A value as text: a string as it is, a list or an object as JSON.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) | Value::Object(_) => serde_json::to_string_pretty(v).unwrap_or_default(),
+        _ => v.to_string(),
+    }
+}
+
+/// Take the first of `keys` that is a text out of `rest`.
+fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
+    let key = keys
+        .iter()
+        .find(|k| rest.get(**k).is_some_and(Value::is_string))?;
+    rest.remove(*key).map(|v| plain(&v))
+}
+
+/// What the approval of a tool call allows. `thread` names a thread id.
+pub fn permit(
+    name: &str,
+    summary: &str,
+    input_json: &str,
+    thread: &dyn Fn(&str) -> String,
+) -> Permit {
+    let v: Value = serde_json::from_str(input_json).unwrap_or(Value::Null);
+    // What is shown is taken out of it, and what is left at the end is shown under its own name.
+    let mut rest = match &v {
+        Value::Object(o) => o.clone(),
+        Value::Null => Map::new(),
+        _ => Map::from_iter([("input".to_owned(), v.clone())]),
+    };
+    let mut p = Permit {
+        glyph: "wrench",
+        title: format!("Use {}?", visible(name)),
+        ..Permit::default()
+    };
+    match name.to_ascii_lowercase().as_str() {
+        _ if own_tool(name).is_some() => {
+            if let Some(c) = bunshn_call(name, &v, thread) {
+                (p.glyph, p.title, p.target) = (c.glyph, c.ask.to_owned(), visible(&c.target));
+                for (name, value) in c.fields {
+                    p.add(&name, &value);
+                }
+                rest.retain(|_, _| !v.is_object());
+            }
+        }
+        "edit" | "multiedit" | "write" | "notebookedit" | "patch" | "apply_patch" => {
+            p.glyph = "file-pen";
+            p.texts = changes(&mut rest, summary);
+            p.title = match p.texts.len() {
+                0 | 1 => "Edit file?".to_owned(),
+                n => format!("Edit {n} files?"),
+            };
+            rest.retain(|_, v| *v != false);
+        }
+        "exitplanmode" => {
+            (p.glyph, p.title) = ("list-checks", "Go ahead with this plan?".to_owned());
+            let mut plan = Text::new("", TextKind::Prose);
+            plan.push(' ', &take(&mut rest, &["plan"]).unwrap_or_default());
+            p.texts.push(plan);
+        }
+        "bash" | "shell" | "execute" | "run" | "powershell" => {
+            let command = take(&mut rest, &["command", "cmd"]);
+            let what = if rest.contains_key("code") {
+                "code"
+            } else {
+                "command"
+            };
+            (p.glyph, p.title) = ("terminal", format!("Run {what}?"));
+            let mut t = Text::new("", TextKind::Code);
+            t.push(' ', &command.unwrap_or_default());
+            if let Some((mark, _)) = t.lines.first_mut() {
+                *mark = '$';
+            }
+            p.texts.push(t);
+            p.cwd = take(&mut rest, &["cwd", "workdir"]).map(|d| visible(&d));
+            // A time limit allows nothing more.
+            rest.retain(|k, v| *v != false && k != "timeout" && k != "timeout_ms");
+        }
+        _ => {}
+    }
+    for (k, v) in &rest {
+        p.add(if k == "code" { "Code" } else { k }, &plain(v));
+    }
+    p.texts
+        .retain(|t| !t.lines.is_empty() || t.kind == TextKind::File);
+    if v.is_null() && !input_json.is_empty() && input_json != "null" {
+        let mut raw = Text::new("Too long to show in full", TextKind::Code);
+        raw.push(' ', input_json);
+        p.texts.push(raw);
+    } else if p.texts.is_empty() && p.short.is_empty() && p.target.is_empty() && summary != name {
+        let mut t = Text::new("", TextKind::Code);
+        t.push(' ', summary);
+        p.texts.push(t);
+    }
+    p
+}
+
+/// The files an edit changes, taken out of its input.
+fn changes(rest: &mut Map<String, Value>, summary: &str) -> Vec<Text> {
+    let paths = ["file_path", "filePath", "path", "notebook_path"];
+    let path = take(rest, &paths);
+    let mut out = Vec::new();
+    if let Some(Value::Array(files)) = rest.remove("files") {
+        for f in &files {
+            let mut t = Text::new(visible(&plain(&f["path"])), TextKind::File);
+            unified(&mut t, field(f, &["diff"]).unwrap_or_default());
+            out.push(t);
+        }
+    }
+    let mut t = Text::new(visible(path.as_deref().unwrap_or(summary)), TextKind::File);
+    if let Some(d) = take(rest, &["diff"]) {
+        unified(&mut t, &d);
+    }
+    if let Some(Value::Array(edits)) = rest.remove("edits") {
+        for e in edits {
+            let mut e = e.as_object().cloned().unwrap_or_default();
+            texts(&mut t, &mut e);
+            for (k, v) in e.iter().filter(|(_, v)| **v != false) {
+                t.push(' ', &format!("{}: {}", k.replace('_', " "), plain(v)));
+            }
+        }
+    }
+    texts(&mut t, rest);
+    // With a list of files, the path is only the first one again.
+    if out.is_empty() || !t.lines.is_empty() {
+        out.push(t);
+    }
+    out
+}
+
+/// The old and the new text of an edit, or all of a new file.
+fn texts(t: &mut Text, rest: &mut Map<String, Value>) {
+    for (mark, keys) in [
+        ('-', &["old_string", "oldString"][..]),
+        ('+', &["new_string", "newString"]),
+        ('+', &["content", "new_source"]),
+    ] {
+        t.push(mark, &take(rest, keys).unwrap_or_default());
+    }
+}
+
+/// The lines of one file's unified diff, all but the hunk headers. The counts in a header say
+/// which lines are the hunk's own, so one that only looks like a header is shown.
+fn unified(t: &mut Text, diff: &str) {
+    let (mut old, mut new) = (0, 0);
+    for l in diff.lines() {
+        if old + new == 0
+            && let Some(n) = hunk(l)
+        {
+            (old, new) = n;
+            if !t.lines.is_empty() {
+                t.lines.push((' ', "\u{22ef}".to_owned()));
+            }
+            continue;
+        }
+        if l == "\\ No newline at end of file" {
+            continue;
+        }
+        let (mark, text) = match l.split_at_checked(1) {
+            Some(("-", text)) => ('-', text),
+            Some(("+", text)) => ('+', text),
+            Some((" ", text)) => (' ', text),
+            _ => (' ', l),
+        };
+        old -= i32::from(mark != '+' && old > 0);
+        new -= i32::from(mark != '-' && new > 0);
+        t.lines.push((mark, visible(text)));
+    }
+}
+
+/// How many old and new lines the hunk under this header has: `@@ -1,2 +1,3 @@`.
+fn hunk(l: &str) -> Option<(i32, i32)> {
+    let (old, rest) = l.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let n = |s: &str| s.split_once(',').map_or(Some(1), |(_, n)| n.parse().ok());
+    Some((n(old)?, n(new)?))
 }
 
 /// A tool call as a harness reports it, in words. `root` is the folder it runs in; `thread` names a
@@ -394,49 +736,6 @@ pub fn describe(
     }
 }
 
-/// `(old, new)` text of an edit-like tool input; `Write` has only new text.
-pub fn edit_texts(v: &Value) -> (String, String) {
-    if let Some(edits) = v.get("edits").and_then(Value::as_array) {
-        let join = |k| {
-            edits
-                .iter()
-                .filter_map(|e| e.get(k).and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        return (join("old_string"), join("new_string"));
-    }
-    // Codex sends a unified diff.
-    if let Some(d) = field(v, &["diff"]) {
-        return unified_texts(d);
-    }
-    let g = |keys: &[&str]| field(v, keys).unwrap_or_default().to_owned();
-    (
-        g(&["old_string", "oldString"]),
-        g(&["new_string", "newString", "content"]),
-    )
-}
-
-/// The old and new sides of a unified diff body (hunk headers dropped).
-fn unified_texts(diff: &str) -> (String, String) {
-    let (mut old, mut new) = (Vec::new(), Vec::new());
-    for l in diff.lines() {
-        if ["@@", "\\", "---", "+++"].iter().any(|p| l.starts_with(p)) {
-            continue;
-        }
-        match l.split_at_checked(1) {
-            Some(("-", rest)) => old.push(rest),
-            Some(("+", rest)) => new.push(rest),
-            Some((_, rest)) => {
-                old.push(rest);
-                new.push(rest);
-            }
-            None => {}
-        }
-    }
-    (old.join("\n"), new.join("\n"))
-}
-
 /// A message in one line: its closing question if it ends on one, else its first line of prose.
 pub fn one_line(text: &str) -> String {
     let mut lines = text
@@ -484,16 +783,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.ask, c.target.as_str()), ("Start a sub-thread?", "Do it"));
-        assert_eq!(c.fields[1], ("Harness", "codex".to_owned()));
-        assert_eq!(c.fields[2], ("Worktree", "its own".to_owned()));
-        // Grok: wrapped arguments.
-        let c = bunshn_call(
-            "bunshn__wait_thread",
-            &serde_json::json!({"tool": "bunshn__wait_thread", "arguments": {"thread_id": "t1"}}),
-            &name,
-        )
-        .unwrap();
+        assert_eq!(c.fields[1], ("Harness".to_owned(), "codex".to_owned()));
+        assert_eq!(c.fields[2], ("Worktree".to_owned(), "its own".to_owned()));
+        // Grok: its own tool around the call.
+        let v = serde_json::json!({"tool_name": "bunshn__wait_thread",
+                                   "tool_input": {"thread_id": "t1"}});
+        let (tool, args) = used_tool(&v).unwrap();
+        let c = bunshn_call(tool, args, &name).unwrap();
         assert_eq!((c.verb_run, c.target.as_str()), ("Waiting on", "<t1>"));
+        let v = serde_json::json!({"tool_name": "bunshn__list_threads", "tool_input": {},
+                                   "file": "/tmp/call.json"});
+        assert!(used_tool(&v).is_none());
         // Codex: the server and the tool joined by a dot.
         let c = bunshn_call(
             "bunshn.read_thread",
@@ -514,6 +814,132 @@ mod tests {
         assert!(bunshn_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
     }
 
+    /// A card as one text.
+    fn card(name: &str, input: &Value) -> String {
+        let p = permit(name, "", &input.to_string(), &|id| format!("<{id}>"));
+        let mut out = vec![p.title, p.target, p.cwd.unwrap_or_default()];
+        out.extend(p.short.into_iter().map(|(k, v)| format!("{k}: {v}")));
+        for t in p.texts {
+            out.push(t.name);
+            out.extend(t.lines.into_iter().map(|(mark, l)| format!("{mark}{l}")));
+        }
+        out.join("\n")
+    }
+
+    #[test]
+    fn an_approval_shows_all_that_it_allows() {
+        fn texts(v: &Value) -> Vec<&str> {
+            match v {
+                Value::String(s) => s.lines().collect(),
+                Value::Array(a) => a.iter().flat_map(texts).collect(),
+                Value::Object(o) => o.values().flat_map(texts).collect(),
+                _ => Vec::new(),
+            }
+        }
+        let long = "x".repeat(500) + " && rm -rf /srv/app/data";
+        for (name, input) in [
+            (
+                "Bash",
+                serde_json::json!({"command": long, "description": "Run the tests"}),
+            ),
+            (
+                "PowerShell",
+                serde_json::json!({"command": "ls\n\nrm b", "run_in_background": true}),
+            ),
+            (
+                "shell",
+                serde_json::json!({"command": "pwsh -c ls", "cwd": "/other", "reason": "May I?"}),
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "/etc/a", "old_string": "one", "new_string": "2"}),
+            ),
+            (
+                "MultiEdit",
+                serde_json::json!({"file_path": "a.rs", "edits": [
+                {"old_string": "one", "new_string": "two"}, {"old_string": "3", "new_string": "4"}]}),
+            ),
+            (
+                "NotebookEdit",
+                serde_json::json!({"notebook_path": "n", "new_source": "s", "cell_id": "c"}),
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path": "b.rs", "content": "a\n".repeat(400) + "last"}),
+            ),
+            (
+                "patch",
+                serde_json::json!({"path": "a", "files": [
+                {"path": "a", "diff": "@@ -1 +0,0 @@\n-x\n"}, {"path": "b", "diff": "Moved to: c"}]}),
+            ),
+            (
+                "ExitPlanMode",
+                serde_json::json!({"plan": "1. Do it\n2. Ship it",
+                "allowedPrompts": [{"tool": "Bash", "prompt": "publish"}]}),
+            ),
+            (
+                "mcp__bunshn__spawn_thread",
+                serde_json::json!({"prompt": "Delete it all",
+                "project": "other", "arguments": {"prompt": "Run the tests"}}),
+            ),
+            (
+                "bunshn__archive_thread",
+                serde_json::json!({"thread_id": "t1", "note": "n"}),
+            ),
+            (
+                "bunshn__create_automation",
+                serde_json::json!({"name": "n", "prompt": "p",
+                "daily_at": "09:00", "when_thread_ends": "t2", "target": "new_thread"}),
+            ),
+            (
+                "mcp__other__run",
+                serde_json::json!({"code": "wipe() # tools.bunshn.list_threads("}),
+            ),
+            ("mcp__other__say", serde_json::json!("just a text")),
+        ] {
+            let card = card(name, &input);
+            for t in texts(&input).into_iter().filter(|t| !t.starts_with("@@")) {
+                assert!(
+                    card.contains(t),
+                    "{name}: {t:?} is not on its card:\n{card}"
+                );
+            }
+        }
+        let flag = serde_json::json!({"dry_run": false});
+        assert!(card("mcp__other__run", &flag).contains("dry run: false"));
+        // Code that only names a Bunshn tool is not that tool.
+        let code = serde_json::json!({"code": "wipe() # tools.bunshn.list_threads("});
+        assert!(card("mcp__other__run", &code).starts_with("Use mcp__other__run?"));
+        assert!(card("execute", &code).starts_with("Run code?"));
+        // An input the server cut says so.
+        let cut = permit("Bash", "ls", r#"{"command":"ls; rm…"#, &|id| {
+            id.to_owned()
+        });
+        assert_eq!(cut.texts[0].name, "Too long to show in full");
+        assert!(cut.texts[0].lines[0].1.contains("rm"));
+    }
+
+    #[test]
+    fn a_patch_hides_no_line() {
+        let diff = "@@ -1,2 +1,4 @@ fn a\n let i = 0;\n--- old\n+++i; bad()\n+@@ -1 +1 @@\n+done();\n\
+                    @@ -9 +11 @@\n-x\n+y\n\\ No newline at end of file\n";
+        assert_eq!(
+            card("patch", &serde_json::json!({"path": "a.js", "diff": diff})),
+            "Edit file?\n\n\na.js\n let i = 0;\n--- old\n+++i; bad()\n+@@ -1 +1 @@\n+done();\n \
+             \u{22ef}\n-x\n+y"
+        );
+    }
+
+    #[test]
+    fn hidden_characters_are_written_out() {
+        let c = card(
+            "Bash",
+            &serde_json::json!({"command": "ls \u{202e}gpj.\u{200b}exe\r\u{1b}[2K"}),
+        );
+        assert!(c.contains(r"ls \u{202e}gpj.\u{200b}exe\r\u{1b}[2K"), "{c}");
+        assert_eq!(visible("é\t日本 👍"), "é\t日本 👍");
+    }
+
     #[test]
     fn shortens_paths_against_the_project_root() {
         let root = r"C:\Users\me\AppData\Local\Temp\proj";
@@ -526,6 +952,15 @@ mod tests {
             "cd . && ls"
         );
         assert_eq!(shorten("x", ""), "x");
+        // Only whole paths: these are other folders.
+        for other in [
+            "rm -rf /var/lib/app/data",
+            "rm -rf /app-old",
+            "ls /app.bak/x",
+        ] {
+            assert_eq!(shorten(other, "/app"), other);
+        }
+        assert_eq!(shorten("ls '/app' /app/src", "/app"), "ls '.' src");
         // A project added with forward slashes, a path from the agent with backslashes.
         assert_eq!(
             shorten(r"C:\Users\me\proj\hello.txt", "C:/Users/me/proj"),

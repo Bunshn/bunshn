@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use bunshn_client::words::own_tool;
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
     PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
@@ -24,7 +25,10 @@ use tokio::{
 
 use crate::{
     acp_adapter::CANCEL_GRACE,
-    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, pick_mode, summarize, truncate},
+    acp_adapter::{
+        OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
+        summarize, truncate,
+    },
     http::{Endpoint, base64},
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, internal, lock},
@@ -1034,24 +1038,31 @@ impl OpenCodeHttp {
             .map(|c| st.tools[c].input.clone())
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
-        let files = d["metadata"]["files"].as_array();
-        if let Some(f) = files.and_then(|f| f.first()) {
-            input["filePath"] = f["file"].clone();
-            if let Some(p) = f["patch"].as_str() {
-                input["diff"] = json!(p);
-            }
+        // What it asks for can be more than its call says, such as a folder outside the project.
+        let said = |r: &&str| {
+            input
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| v == *r))
+        };
+        if !resources.iter().all(said) {
+            input["resources"] = json!(resources);
         }
-        if input.as_object().is_some_and(|o| o.is_empty()) {
-            input = json!({"resources": resources});
+        if let Some(files) = d["metadata"]["files"].as_array().filter(|f| !f.is_empty()) {
+            // OpenCode's own account of what will change, in place of what the call says.
+            let files = files.iter().map(|f| {
+                let patch = f["patch"].as_str().unwrap_or_default();
+                // Above the first hunk are only the file's names.
+                let hunks = patch.find("@@ -").map_or(patch, |at| &patch[at..]);
+                (f["file"].as_str().unwrap_or_default(), hunks.to_owned())
+            });
+            input = changes_input(&files.collect::<Vec<_>>());
         }
         let title = resources.join(", ");
         let mut events = Vec::new();
         if let Some(c) = &call_id {
             events.extend(start_tool(st, &s.thread_id, c));
         }
-        if let Some(t) = crate::mcp::bunshn_tool(&action, "")
-            && crate::mcp::is_read_tool(t)
-        {
+        if own_tool(&action).is_some_and(crate::mcp::is_read_tool) {
             let (ep, dir, path) = (
                 s.ep.clone(),
                 crate::http::encode(&s.dir),
@@ -1070,7 +1081,7 @@ impl OpenCodeHttp {
         st.pending
             .insert(approval_id.clone(), (sid.to_owned(), req.to_owned()));
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
-        let tool_name = match crate::mcp::bunshn_tool(&action, "") {
+        let tool_name = match own_tool(&action) {
             Some(t) => format!("bunshn__{t}"),
             None => action.clone(),
         };
@@ -1078,7 +1089,7 @@ impl OpenCodeHttp {
             thread_id: s.thread_id.clone(),
             approval_id,
             input_summary: summarize(&tool_name, &title, &input),
-            input_json: input_json(&input),
+            input_json: approval_json(&input),
             tool_name,
             call_id,
         });

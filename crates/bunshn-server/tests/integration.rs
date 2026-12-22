@@ -2024,6 +2024,7 @@ async fn codex_turns_and_approvals() {
     let Event::ApprovalRequested {
         tool_name,
         input_summary,
+        input_json,
         call_id,
         ..
     } = &req
@@ -2034,6 +2035,10 @@ async fn codex_turns_and_approvals() {
         (tool_name.as_str(), input_summary.as_str()),
         ("shell", "echo bunshn")
     );
+    // The card shows the line that runs, not Codex's reading of it, and where it runs.
+    let input: serde_json::Value = serde_json::from_str(input_json).unwrap();
+    assert_eq!(input["command"], "pwsh.exe -Command 'echo bunshn'");
+    assert_eq!(input["cwd"], r"C:\work");
     assert!(call_id.as_deref().is_some_and(|c| c.starts_with("exec-")));
     let kinds = rig.kinds();
     assert!(

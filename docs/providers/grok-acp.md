@@ -54,7 +54,8 @@ Same ACP updates as OpenCode, with these differences:
 |---|---|
 | `agent_message_chunk` | **no `messageId`**: Bunshn makes one id per message, ending it at a tool call, plan or turn end |
 | `tool_call` | `title` is the tool (`run_terminal_command`, `search_replace`, `write`, `read_file`, ...), `kind` only in `_meta["x.ai/tool"].kind` (`execute`, `edit`, `write`, `read`); later updates carry top-level `kind`. Bunshn names the tool by kind |
-| `rawInput` | full on the first `tool_call` (`command`, `file_path`/`old_string`/`new_string`, `content`) |
+| `rawInput` | full on the first `tool_call` (`command`, `file_path`/`old_string`/`new_string`, `content`), plus Grok's own `variant`, which Bunshn drops |
+| MCP tools | called through `use_tool`: `{tool_name: "server__tool", tool_input}` (Grok's user guide, "MCP servers"). Bunshn shows that tool and its input. With `tool_input_file` or `file` the arguments are in a file, so the card shows the call as it is |
 | cancel | `session/cancel` → `stopReason:"cancelled"`; the running tool stays `in_progress` (Bunshn closes it as failed). A turn still running 5 s after the cancel (`CANCEL_GRACE`) is ended by killing the process |
 | usage | not in `result.usage` but `result._meta.usage {inputTokens (includes cache reads), outputTokens, cachedReadTokens, cacheCreationTokens, costUsdTicks}`; 1 USD = 1e10 ticks. Bunshn's input = `inputTokens` + `cacheCreationTokens`. **No context figures:** the Grok branch of the usage code sets none, so Grok threads show no context bar |
 | `agent_thought_chunk` | `ReasoningDelta` |

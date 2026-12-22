@@ -67,7 +67,9 @@ On Windows the model mostly writes files with shell commands (`Set-Content`), no
 Server requests (numeric `id` from 0):
 
 - `item/commandExecution/requestApproval {itemId, command, commandActions, cwd, reason?, availableDecisions}` → `{"decision": "accept" | "acceptForSession" | "decline" | "cancel"}`. `availableDecisions` listed only `accept`, `acceptWithExecpolicyAmendment` and `cancel`, but `decline` and `acceptForSession` are accepted.
-- `item/fileChange/requestApproval {itemId, reason?, grantRoot?}` → same decisions minus the amendment. The paths and diff come from the `fileChange` item already started.
+- `item/fileChange/requestApproval {itemId, reason?, grantRoot?}` → same decisions minus the amendment. The paths and diff come from the `fileChange` item already started. A new or deleted file's `diff` is its bare text, not a diff.
+
+The card shows `command` as it runs (`commandActions` is only Codex's reading of it), `cwd`, `reason`, `grantRoot`, `networkApprovalContext {host, protocol}` and any `kind` other than `command` (`writeStdin`: input for a running command).
 
 Bunshn: Allow once → `accept`, Always → `acceptForSession`, Deny → `decline`. **Declining does not end the turn**: the item completes `declined` and the model carries on (fixtures `approval_deny`, `edit_deny`). The reply has only `decision`, so **a typed deny message does not reach Codex**.
 

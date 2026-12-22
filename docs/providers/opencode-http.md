@@ -60,7 +60,7 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.text.ended {text}` | `MessageAppended` |
 | `session.tool.input.started {id, name}` / `session.tool.called {id, input}` | `ToolCallStarted` (on `called`) |
 | `session.tool.success {id, content[{text}]}` / `session.tool.failed {id, error}` | `ToolCallFinished` |
-| `permission.asked {id: per_…, sessionID, action, resources, metadata.files[{file, patch}], source.id}` | `ApprovalRequested` (tool = action; `diff` = patch); Bunshn's read-only MCP tools are answered `once` at once |
+| `permission.asked {id: per_…, sessionID, action, resources, metadata.files[{file, patch}], source.id}` | `ApprovalRequested` (tool = action; `diff` = patch, or `files` when there are several; `resources` when the call does not name them); Bunshn's read-only MCP tools are answered `once` at once |
 | `session.step.started {agent, model}` | current model |
 | `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage` (input includes cache read and write); context = the last step's input + output, window = the model's `limit.context` |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |

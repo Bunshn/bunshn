@@ -23,7 +23,8 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, resolve_program, truncate,
+        CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
+        changes_input, input_json, resolve_program, truncate,
     },
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, lock},
@@ -55,7 +56,7 @@ struct Tool {
     finished: bool,
     /// Card summary and input, reused by a file change's approval.
     summary: String,
-    input: String,
+    input: Value,
 }
 
 #[derive(Default)]
@@ -628,7 +629,7 @@ impl CodexAdapter {
                         call_id,
                         name: t.name,
                         input_summary: t.summary,
-                        input_json: t.input,
+                        input_json: input_json(&t.input),
                     });
                 }
             }
@@ -732,23 +733,24 @@ impl CodexAdapter {
         };
         // A file change's approval names only the item; its paths and diff came with
         // `item/started`.
-        let (tool_name, summary, input) = if method == "item/fileChange/requestApproval" {
+        let (tool_name, summary, mut input) = if method == "item/fileChange/requestApproval" {
             let (summary, input) = r.tools.get(&call_id).map_or_else(
-                || {
-                    let reason = p["reason"].as_str().unwrap_or("Apply changes");
-                    (
-                        reason.to_owned(),
-                        json!({"reason": p["reason"]}).to_string(),
-                    )
-                },
+                || (String::new(), json!({})),
                 |t| (t.summary.clone(), t.input.clone()),
             );
             ("patch", summary, input)
         } else {
-            let cmd = command_text(p);
-            let input = json!({"command": cmd, "cwd": p["cwd"], "reason": p["reason"]});
-            ("shell", cmd, input.to_string())
+            // The whole line: `commandActions` is only Codex's reading of it.
+            let input = json!({"command": p["command"], "cwd": p["cwd"]});
+            ("shell", command_text(p), input)
         };
+        // Why it asks, and what a yes allows beside the call: a folder to write in for the rest of
+        // the session, a host to reach, input for a running command.
+        for k in ["reason", "grantRoot", "networkApprovalContext", "kind"] {
+            if !p[k].is_null() && p[k] != "command" {
+                input[k] = p[k].clone();
+            }
+        }
         let events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
         drop(runs);
@@ -759,7 +761,7 @@ impl CodexAdapter {
             approval_id,
             tool_name: tool_name.to_owned(),
             input_summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
-            input_json: truncate(&input, INPUT_JSON_MAX),
+            input_json: approval_json(&input),
             call_id: Some(call_id),
         });
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
@@ -1036,7 +1038,20 @@ fn command_text(v: &Value) -> String {
 struct Described {
     name: String,
     summary: String,
-    input: String,
+    input: Value,
+}
+
+/// One file of a change as a unified diff: Codex sends a new or a deleted file as its bare text.
+fn file_diff(change: &Value) -> String {
+    let text = change["diff"].as_str().unwrap_or_default();
+    let n = text.lines().count();
+    let (mark, head) = match change["kind"]["type"].as_str() {
+        Some("add") => ('+', format!("@@ -0,0 +1,{n} @@\n")),
+        Some("delete") => ('-', format!("@@ -1,{n} +0,0 @@\n")),
+        _ => return text.to_owned(),
+    };
+    text.lines()
+        .fold(head, |out, l| out + &format!("{mark}{l}\n"))
 }
 
 /// A tool card for a Codex item, or `None` for items that are not tool calls.
@@ -1048,23 +1063,18 @@ fn describe(item: &Value) -> Option<Described> {
             ("shell".to_owned(), cmd, input)
         }
         "fileChange" => {
-            let changes = item["changes"].as_array().cloned().unwrap_or_default();
-            let first = changes
-                .first()
-                .and_then(|c| c["path"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let summary = match changes.len() {
-                0 | 1 => first.clone(),
+            let files: Vec<_> = item["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| (c["path"].as_str().unwrap_or_default(), file_diff(c)))
+                .collect();
+            let first = files.first().map_or("", |(path, _)| path);
+            let summary = match files.len() {
+                0 | 1 => first.to_owned(),
                 n => format!("{first} (+{} more)", n - 1),
             };
-            let diff = changes
-                .iter()
-                .filter_map(|c| c["diff"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let input = json!({"path": first, "diff": diff, "changes": changes.len()});
-            ("patch".to_owned(), summary, input)
+            ("patch".to_owned(), summary, changes_input(&files))
         }
         "mcpToolCall" => {
             let name = format!(
@@ -1091,7 +1101,7 @@ fn describe(item: &Value) -> Option<Described> {
     Some(Described {
         name,
         summary: truncate(summary.lines().next().unwrap_or_default(), SUMMARY_MAX),
-        input: truncate(&input.to_string(), INPUT_JSON_MAX),
+        input,
     })
 }
 
@@ -1231,13 +1241,27 @@ mod tests {
             ("shell", "echo bunshn")
         );
         let patch = json!({"type":"fileChange","id":"p","changes":[
-            {"path":"a.txt","kind":{"type":"update"},"diff":"-a\n+b\n"},
-            {"path":"b.txt","kind":{"type":"add"},"diff":"+c\n"}]});
+            {"path":"a.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b\n"},
+            {"path":"b.txt","kind":{"type":"add"},"diff":"c\n++d\n"},
+            {"path":"e.txt","kind":{"type":"delete"},"diff":"f\n"}]});
         let d = describe(&patch).unwrap();
         assert_eq!(
             (d.name.as_str(), d.summary.as_str()),
-            ("patch", "a.txt (+1 more)")
+            ("patch", "a.txt (+2 more)")
         );
+        // The approval has every file, a new and a deleted one with all their lines.
+        let p =
+            bunshn_client::words::permit("patch", "", &approval_json(&d.input), &|_| String::new());
+        let files: Vec<_> = p
+            .texts
+            .iter()
+            .map(|t| (t.name.as_str(), &t.lines[..]))
+            .collect();
+        let line = |mark, l: &str| (mark, l.to_owned());
+        assert_eq!(p.title, "Edit 3 files?");
+        assert_eq!(files[0], ("a.txt", &[line('-', "a"), line('+', "b")][..]));
+        assert_eq!(files[1], ("b.txt", &[line('+', "c"), line('+', "++d")][..]));
+        assert_eq!(files[2], ("e.txt", &[line('-', "f")][..]));
         assert!(describe(&json!({"type":"reasoning"})).is_none());
         assert!(describe(&json!({"type":"agentMessage"})).is_none());
     }

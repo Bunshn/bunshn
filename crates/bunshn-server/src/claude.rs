@@ -20,7 +20,9 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, input_json, truncate},
+    acp_adapter::{
+        CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
+    },
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, lock},
 };
@@ -542,7 +544,7 @@ impl ClaudeAdapter {
             thread_id: s.thread_id.clone(),
             approval_id: approval_id.clone(),
             input_summary: summarize(&tool_name, &input),
-            input_json: input_json(&input),
+            input_json: approval_json(&input),
             tool_name,
             call_id: req["tool_use_id"].as_str().map(str::to_owned),
         }];
