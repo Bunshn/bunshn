@@ -203,8 +203,9 @@ private fun ColumnScope.Agent(app: App) {
     // More than a small phone shows at once.
     val many = picks(app, Part.MODEL).size > 9
     if (many) Field(search, { search = it }, "Search", Modifier.fillMaxWidth().padding(bottom = 4.dp))
-    // It keeps its height while the search shortens the list: the field would move otherwise.
-    Picks(picks(app, Part.MODEL, search), null, if (many) Modifier.height(420.dp) else Modifier) {
+    // It keeps its height while the search shortens the list: the field would move otherwise. The
+    // last line is cut in two, so the list is seen to go on.
+    Picks(picks(app, Part.MODEL, search), null, if (many) Modifier.height(440.dp) else Modifier) {
         app.core.pick(Part.MODEL, it.id)
     }
     val shape = RoundedCornerShape(10.dp)

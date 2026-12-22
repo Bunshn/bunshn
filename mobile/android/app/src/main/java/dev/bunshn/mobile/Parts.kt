@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -135,7 +136,7 @@ fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.(close: () -> Un
     // A sheet has a window of its own, with the phone's text size and not the app's.
     val density = LocalDensity.current
     ModalBottomSheet(
-        onClose, sheetState = state, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+        onClose, Modifier.statusBarsPadding(), state, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
         containerColor = colours.surfaceContainer, contentColor = colours.onSurface,
         dragHandle = {
             Box(Modifier.padding(top = 10.dp, bottom = 14.dp).size(36.dp, 4.dp).background(colours.outline, CircleShape))
