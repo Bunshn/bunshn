@@ -14,7 +14,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 - Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
 - Projects and threads with live status; reconnects by itself and replays missed events.
-- Timeline: messages, streaming text, markdown, tool rows, Mermaid and PlantUML diagrams.
+- Timeline: messages, streaming text, markdown, tool rows, Mermaid diagrams.
 - Send, Stop, Allow or Deny approvals, New thread.
 - Notifications when a thread needs approval or finishes, also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records, the server transcribes (`Request::Transcribe`).

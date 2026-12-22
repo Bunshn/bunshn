@@ -1,5 +1,5 @@
-//! Mermaid and PlantUML sources to PNG, in the app's colours: the same pure-Rust renderers as
-//! the desktop make an SVG, `resvg` rasterises it. Slow enough to run off the UI thread.
+//! Mermaid sources to PNG, in the app's colours: the same pure-Rust renderer as the desktop's
+//! makes an SVG, `resvg` rasterises it. Slow enough to run off the UI thread.
 
 use std::sync::{Arc, OnceLock};
 
@@ -13,7 +13,6 @@ const SURFACE: &str = "#313244";
 const SURFACE1: &str = "#45475a";
 const TEXT: &str = "#cdd6f4";
 const SUBTEXT: &str = "#a6adc8";
-const BLUE: &str = "#89b4fa";
 
 /// Bitmap width: a phone screen's worth of pixels, so the image is sharp at full width.
 const WIDTH: f32 = 1080.;
@@ -22,7 +21,7 @@ const MAX_HEIGHT: f32 = 4096.;
 
 pub fn render(kind: DiagramKind, src: &str) -> Result<Vec<u8>, String> {
     let src = src.to_owned();
-    // The renderers are young; a panic on odd input must not take the app down.
+    // The renderer is young; a panic on odd input must not take the app down.
     std::panic::catch_unwind(move || png(&svg(kind, &src)?))
         .unwrap_or_else(|_| Err("the renderer crashed on this diagram".into()))
 }
@@ -49,25 +48,6 @@ fn svg(kind: DiagramKind, src: &str) -> Result<String, String> {
                 ..Default::default()
             };
             mermaid_rs_renderer::render_with_options(src, opts).map_err(|e| e.to_string())
-        }
-        DiagramKind::PlantUml => {
-            let style = format!(
-                "<style>\nroot {{\n BackgroundColor transparent\n FontColor {TEXT}\n LineColor {SUBTEXT}\n}}\n\
-                 element {{\n BackgroundColor {SURFACE}\n LineColor {SURFACE1}\n}}\n\
-                 note {{\n BackgroundColor {SURFACE1}\n LineColor {SURFACE1}\n}}\n\
-                 arrow {{\n LineColor {SUBTEXT}\n}}\n\
-                 title {{\n FontColor {TEXT}\n}}\n\
-                 circle {{\n BackgroundColor {BLUE}\n}}\n</style>\n"
-            );
-            let src = src.trim_start();
-            let full = if src.starts_with("@start") {
-                // Keep the `@startxxx` line, then the theme.
-                let (first, rest) = src.split_once('\n').unwrap_or((src, ""));
-                format!("{first}\n{style}{rest}")
-            } else {
-                format!("@startuml\n{style}{src}\n@enduml\n")
-            };
-            plantuml_core::render(&full).map_err(|e| format!("{e:?}"))
         }
         DiagramKind::Svg => Ok(src.to_owned()),
     }
@@ -122,7 +102,7 @@ mod tests {
         const PNG: &[u8] = b"\x89PNG";
         let m = render(DiagramKind::Mermaid, "graph TD\n A[Phone] --> B[Server]\n").unwrap();
         assert!(m.starts_with(PNG));
-        let p = render(DiagramKind::PlantUml, "Alice -> Bob: hello\n").unwrap();
-        assert!(p.starts_with(PNG));
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
+        assert!(render(DiagramKind::Svg, svg).unwrap().starts_with(PNG));
     }
 }

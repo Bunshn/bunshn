@@ -19,7 +19,7 @@ pub enum ListRow {
 pub enum Row {
     User(String),
     Assistant(String),
-    /// A closed Mermaid or PlantUML fence of a finished reply; `State::diagrams` has the image.
+    /// A closed Mermaid or SVG fence of a finished reply; `State::diagrams` has the image.
     Diagram {
         kind: DiagramKind,
         src: String,
@@ -43,7 +43,6 @@ pub enum Row {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DiagramKind {
     Mermaid,
-    PlantUml,
     /// Already an SVG: an `svg` fence, or an `html` fence that is one `<svg>`.
     Svg,
 }
@@ -389,13 +388,12 @@ fn fence(block: &str) -> Option<(&str, &str)> {
     Some((first.trim(), rest.trim_end().strip_suffix("```")?))
 }
 
-/// The kind and source of a block that is one closed Mermaid, PlantUML or SVG fence.
+/// The kind and source of a block that is one closed Mermaid or SVG fence.
 pub fn diagram(block: &str) -> Option<(DiagramKind, &str)> {
     let (lang, src) = fence(block)?;
     let one_svg = src.trim().starts_with("<svg") && src.trim().ends_with("</svg>");
     let kind = match lang {
         "mermaid" => DiagramKind::Mermaid,
-        "plantuml" | "puml" | "uml" => DiagramKind::PlantUml,
         "svg" => DiagramKind::Svg,
         "html" if one_svg => DiagramKind::Svg,
         _ => return None,
