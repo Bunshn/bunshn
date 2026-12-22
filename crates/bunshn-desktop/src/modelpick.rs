@@ -119,6 +119,11 @@ impl BunshnApp {
         parts.join(" · ")
     }
 
+    /// Something was said in the thread on screen, which another harness would not know.
+    pub(crate) fn begun(&self) -> bool {
+        self.draft.is_none() && !self.turns.is_empty()
+    }
+
     pub(crate) fn set_effort(&mut self, effort: Option<Effort>, cx: &mut Context<Self>) {
         if let Some(d) = &mut self.draft {
             d.effort = effort;
@@ -565,6 +570,15 @@ impl BunshnApp {
             })
             .collect::<Vec<_>>();
         let empty = model_rows.is_empty();
+        let forgets = (in_view && browse != own && self.begun()).then(|| {
+            let name = crate::providers::label(browse);
+            div()
+                .px(px(8.))
+                .pb(px(6.))
+                .text_size(px(theme::text::SM))
+                .text_color(pal.muted_fg)
+                .child(format!("{name} will not know what was said so far"))
+        });
         let default_effort = env.default_effort(own);
         self.pick.rows = rows;
         let efforts = EFFORTS.iter().enumerate().map(|(i, (label, e))| {
@@ -647,26 +661,34 @@ impl BunshnApp {
                     })
                     .child(
                         div()
-                            .id("pick-models")
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.pick.models_scroll)
-                            .child(section(&pal, "Model"))
-                            .children(model_rows)
-                            .when(empty, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .text_size(px(theme::text::SM))
-                                        .text_color(pal.muted_fg)
-                                        .child("No models match"),
-                                )
-                            }),
+                            .children(forgets)
+                            .child(
+                                div()
+                                    .id("pick-models")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.pick.models_scroll)
+                                    .child(section(&pal, "Model"))
+                                    .children(model_rows)
+                                    .when(empty, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(8.))
+                                                .py(px(6.))
+                                                .text_size(px(theme::text::SM))
+                                                .text_color(pal.muted_fg)
+                                                .child("No models match"),
+                                        )
+                                    }),
+                            ),
                     ),
             )
             .when(show_effort, |d| {

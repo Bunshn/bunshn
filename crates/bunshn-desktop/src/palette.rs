@@ -306,6 +306,11 @@ impl BunshnApp {
                 }
             }
             Mode::Harnesses => {
+                let group = if self.begun() {
+                    "Another harness will not know what was said so far"
+                } else {
+                    "Harnesses"
+                };
                 for h in &HARNESSES {
                     let p = h.provider;
                     if !self.settings.harness_enabled(h.key)
@@ -315,7 +320,7 @@ impl BunshnApp {
                     }
                     let cur = view.as_ref().is_some_and(|v| v.provider == p);
                     add(
-                        "Harnesses",
+                        group,
                         self.score(
                             query,
                             h.name,

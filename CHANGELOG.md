@@ -68,6 +68,7 @@ All notable changes to Bunshn are listed here. The format follows
 - **A version mismatch is explained.** It now says "Server speaks protocol X, this app Y:
   update …" instead of failing silently, the version is checked before the token (so you are
   told to update, not to re-pair), and the desktop retries every 60 s.
+- Switching a thread to another harness says first that it will not know what was said so far.
 - Generated commit messages use the thread's own harness, model and effort.
 - One-shot harness calls (commit messages, dictation rewrites) run with every tool disabled.
 - Esc denies an approval only when the chat or composer has focus.
