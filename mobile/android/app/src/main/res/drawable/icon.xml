@@ -1,13 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Bunshn mark (github.com/Bunshn/brand, logo/bunshn.svg). -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="100" android:viewportHeight="100">
-    <path android:pathData="M0,0h100v100h-100z" android:fillColor="#1e1e2e" />
-    <path android:pathData="M26,28 48,50 26,72" android:strokeColor="#ff5f3a" android:strokeAlpha="0.25"
-        android:strokeWidth="10" android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M40,28 62,50 40,72" android:strokeColor="#ff5f3a" android:strokeAlpha="0.5"
-        android:strokeWidth="10" android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M54,28 76,50 54,72" android:strokeColor="#ff5f3a"
-        android:strokeWidth="10" android:strokeLineCap="round" android:strokeLineJoin="round" />
-</vector>
+<!-- The launcher cuts this to its own shape, and tints the mark alone for themed icons. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ink" />
+    <foreground android:drawable="@drawable/icon_mark" />
+    <monochrome android:drawable="@drawable/icon_mark" />
+</adaptive-icon>
