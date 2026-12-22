@@ -4,7 +4,7 @@
 //! level and the harness agent below. Settings use the same picker for the dictation rewrite
 //! (harness, model, effort) and each harness's default model ([`PickTarget`]).
 
-use bunshn_client::choices::{DEFAULT_MODEL, EFFORTS, effort_label, model_list};
+use bunshn_client::choices::{DEFAULT_MODEL, EFFORTS, effort_label, matches, model_list};
 use bunshn_protocol::{Effort, Provider, Request, Response, ThreadStatus};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
@@ -83,15 +83,6 @@ impl PickState {
             models_scroll: ScrollHandle::new(),
         }
     }
-}
-
-/// `items` whose label contains every word of `query` (case-insensitive).
-fn matches(label: &str, query: &str) -> bool {
-    let label = label.to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|w| label.contains(w))
 }
 
 impl BunshnApp {
@@ -760,7 +751,7 @@ fn row_label(pal: &Palette, text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{PickRow, matches, step};
+    use super::{PickRow, step};
     use bunshn_protocol::Provider;
 
     #[test]
@@ -777,12 +768,5 @@ mod tests {
         assert_eq!(step(&rows, Some(0), false), Some(3));
         assert_eq!(step(&rows[..2], None, true), Some(0));
         assert_eq!(step(&[], None, true), None);
-    }
-
-    #[test]
-    fn search_finds_every_word() {
-        assert!(matches("opencode/claude-sonnet-5-5", "sonnet claude"));
-        assert!(!matches("gpt-6-luna", "sonnet"));
-        assert!(matches("anything", "  "));
     }
 }

@@ -132,6 +132,13 @@ pub fn model_list(
     out
 }
 
+/// Whether `name` has every word of the search `query`, in any order and case.
+pub fn matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    let query = query.to_lowercase();
+    query.split_whitespace().all(|w| name.contains(w))
+}
+
 /// Where a new thread works.
 pub const LOCAL: &str = "Local checkout";
 pub const NEW_WORKTREE: &str = "New worktree";
@@ -163,6 +170,13 @@ mod tests {
             ["Default", "Opus 5.5", "a/glm", "b/glm"]
         );
         assert_eq!(labels(None)[..2], ["Default", "gpt-6-luna"]);
+    }
+
+    #[test]
+    fn search_finds_every_word() {
+        assert!(matches("opencode/Claude-Sonnet-5-5", "sonnet claude"));
+        assert!(!matches("gpt-6-luna", "sonnet"));
+        assert!(matches("anything", "  "));
     }
 
     #[test]
