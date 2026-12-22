@@ -51,6 +51,7 @@ The script builds the core for each ABI, writes its Kotlin bindings (`tools/unif
 ## Work on the core
 
 ```sh
+git config core.hooksPath .githooks   # once: refuses a commit that names your user folder
 cargo test
 cargo clippy --workspace --all-targets -- -D warnings
 ```

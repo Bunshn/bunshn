@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Android app: the Rust core for each ABI, its Kotlin bindings, then the APK.
-# Needs ANDROID_HOME, ANDROID_NDK_HOME, JAVA_HOME (17) and the rustup targets; see the README.
+# Needs ANDROID_HOME, ANDROID_NDK_HOME and JAVA_HOME (17); see the README.
 # Output: android/app/build/outputs/apk/debug/app-debug.apk (pass "release" for a release APK).
 set -e
 cd "$(dirname "$0")/.."
@@ -30,8 +30,10 @@ for pair in ${ABIS:-aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64}
     export "CARGO_TARGET_$(echo "$t" | tr a-z A-Z)_LINKER=$BIN/${target}26-clang$EXT"
     CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$home=~" \
         cargo build -p bunshn-mobile-core --release --target "$target"
+    lib=target/$target/release/libbunshn_mobile_core.so
+    ! grep -qF "$home" "$lib" || { echo "$lib names $home" >&2; exit 1; }
     mkdir -p "$SRC/jniLibs/$abi"
-    cp "target/$target/release/libbunshn_mobile_core.so" "$SRC/jniLibs/$abi/"
+    cp "$lib" "$SRC/jniLibs/$abi/"
 done
 
 cd android
