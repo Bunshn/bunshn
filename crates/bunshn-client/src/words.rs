@@ -680,7 +680,7 @@ pub fn describe(
             summary.to_owned(),
             None,
         ),
-        "bash" | "shell" | "execute" | "run" => (
+        "bash" | "shell" | "execute" | "run" | "powershell" => (
             "terminal",
             "Ran",
             "Running",
@@ -812,6 +812,16 @@ mod tests {
         assert_eq!(c.ask, "Message a thread?");
         assert_eq!(c.fields[0].0, "Code");
         assert!(bunshn_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
+    }
+
+    #[test]
+    fn a_powershell_step_reads_as_a_command() {
+        let step = |tool| {
+            let d = describe(tool, "", r#"{"command":"ls -Force"}"#, "", &str::to_owned);
+            (d.verb, d.target)
+        };
+        assert_eq!(step("PowerShell"), ("Ran", "ls -Force".to_owned()));
+        assert_eq!(step("PowerShell"), step("Bash"));
     }
 
     /// A card as one text.
