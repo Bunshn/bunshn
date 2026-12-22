@@ -27,6 +27,8 @@ use crate::{
 /// Automatic prompts a thread takes before the user must write to it again.
 pub const MAX_AUTO_TURNS: u32 = 25;
 const TICK: Duration = Duration::from_secs(20);
+/// How long an agent nobody uses stays.
+const UNUSED: Duration = Duration::from_secs(30 * 60);
 const REPORT_MAX: usize = 8000;
 
 /// Runner state kept on `Core`. Queued prompts and automatic-turn counts live in the store,
@@ -380,6 +382,7 @@ impl Core {
             .into_iter()
             .filter(|a| a.enabled && a.next_run.is_some_and(|n| n <= now))
             .collect();
+        self.end_unused(now - UNUSED.as_millis() as i64).await;
         for a in due {
             self.run_automation(a, None).await;
         }

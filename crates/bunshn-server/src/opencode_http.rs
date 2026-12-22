@@ -30,7 +30,7 @@ use crate::{
         summarize, truncate,
     },
     http::{Endpoint, base64},
-    provider::ProviderAdapter,
+    provider::{ProviderAdapter, unused},
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -83,6 +83,7 @@ struct Session {
     picked: Option<String>,
     ep: Endpoint,
     dir: String,
+    tree: crate::job::Tree,
     kill: Mutex<Option<oneshot::Sender<()>>>,
     stderr: Arc<Mutex<String>>,
     state: Mutex<St>,
@@ -385,6 +386,7 @@ impl OpenCodeHttp {
                 ),
             },
             dir: ctx.cwd.replace('\\', "/"),
+            tree: crate::job::contain(&child),
             kill: Mutex::new(Some(kill_tx)),
             stderr: tail,
             state: Mutex::default(),
@@ -403,12 +405,11 @@ impl OpenCodeHttp {
                 }
             }
         });
-        let tree = crate::job::contain(&child);
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
             tokio::select! {
-                _ = child.wait() => {}
-                _ = kill_rx => { tree.kill(); let _ = child.kill().await; }
+                _ = child.wait() => s.tree.kill(),
+                _ = kill_rx => { s.tree.kill(); let _ = child.kill().await; }
             }
             // Let the last of stderr arrive: it explains a crash.
             let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
@@ -1253,6 +1254,17 @@ impl ProviderAdapter for OpenCodeHttp {
             .and_then(|t| t.session.take());
         if let Some(s) = session {
             s.kill();
+        }
+    }
+
+    async fn end_unused(&self, before: i64) {
+        for (id, t) in lock(&self.0.threads).iter_mut() {
+            if let Some(s) = &t.session
+                && unused(&self.0.store, id, &s.tree, before)
+            {
+                s.kill();
+                t.session = None;
+            }
         }
     }
 

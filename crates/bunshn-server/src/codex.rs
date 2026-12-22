@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -27,7 +27,7 @@ use crate::{
         changes_input, input_json, resolve_program, truncate,
     },
     provider::ProviderAdapter,
-    store::{Store, ThreadCtx, bad, lock},
+    store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
 /// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
@@ -50,6 +50,8 @@ struct Proc {
     generation: u64,
     /// Codex threads opened in this process.
     loaded: Mutex<HashSet<String>>,
+    /// When it was last asked for something (Unix ms).
+    used: AtomicI64,
 }
 
 struct Tool {
@@ -85,6 +87,8 @@ struct Run {
     error: Option<String>,
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
     abandoned: HashSet<String>,
+    /// Commands that went on when their turn ended, such as a development server.
+    left: HashSet<String>,
 }
 
 struct Inner {
@@ -127,10 +131,28 @@ impl CodexAdapter {
         f(lock(&self.0.runs).entry(id.clone()).or_default())
     }
 
+    /// Forget the thread's Codex thread; the next turn resumes it, with the cwd of then. Codex
+    /// unloads a thread nobody listens to, and stops its tool servers. Call with the process's
+    /// slot locked: a turn that starts meanwhile must not find the thread still open.
+    fn forget(&self, proc: Option<&Arc<Proc>>, thread_id: &ThreadId) {
+        let codex = lock(&self.0.runs).get_mut(thread_id).and_then(|r| {
+            r.left.clear();
+            r.codex_thread.take()
+        });
+        if let Some(c) = codex {
+            lock(&self.0.by_codex).remove(&c);
+            if let Some(p) = proc.filter(|p| lock(&p.loaded).remove(&c)) {
+                let listen_no_more = json!({"threadId": c});
+                drop(p.rpc.request("thread/unsubscribe", listen_no_more));
+            }
+        }
+    }
+
     /// The running app-server, started (and initialised) if there is none.
     async fn ensure_proc(&self) -> anyhow::Result<Arc<Proc>> {
         let mut slot = self.0.proc.lock().await;
         if let Some(p) = slot.as_ref().filter(|p| !p.rpc.is_closed()) {
+            p.used.store(now_ms(), Ordering::Relaxed);
             return Ok(p.clone());
         }
         let generation = self.0.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -154,6 +176,7 @@ impl CodexAdapter {
             rpc,
             generation,
             loaded: Mutex::default(),
+            used: now_ms().into(),
         });
         *slot = Some(p.clone());
         Ok(p)
@@ -270,6 +293,9 @@ impl CodexAdapter {
         lock(&self.0.by_codex).insert(codex_thread.clone(), thread_id.clone());
         let interrupted = self.run(&thread_id, |r| {
             r.starting = false;
+            if r.generation != proc.generation {
+                r.left.clear();
+            }
             r.generation = proc.generation;
             r.codex_thread = Some(codex_thread.clone());
             r.turn = Some(turn_id.clone());
@@ -406,6 +432,9 @@ impl CodexAdapter {
         // Tools cut off by an interrupt never complete.
         for (call_id, t) in r.tools.drain() {
             if !t.finished {
+                if status == "completed" {
+                    r.left.insert(call_id.clone());
+                }
                 events.push(Event::ToolCallFinished {
                     thread_id: thread_id.clone(),
                     call_id,
@@ -574,6 +603,11 @@ impl CodexAdapter {
             return;
         }
         let mut runs = lock(&self.0.runs);
+        if method == "item/completed"
+            && let Some(r) = runs.get_mut(thread_id)
+        {
+            r.left.remove(p["item"]["id"].as_str().unwrap_or_default());
+        }
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
             return;
         };
@@ -1210,15 +1244,37 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {
-        // Forget the Codex thread here; the next turn resumes it with the new cwd.
-        let codex = lock(&self.0.runs)
-            .get_mut(thread_id)
-            .and_then(|r| r.codex_thread.take());
-        if let Some(c) = codex {
-            lock(&self.0.by_codex).remove(&c);
-            if let Some(p) = self.0.proc.lock().await.as_ref() {
-                lock(&p.loaded).remove(&c);
+        // A thread of another harness does not wait for a Codex that is starting.
+        let open = lock(&self.0.runs)
+            .get(thread_id)
+            .is_some_and(|r| r.codex_thread.is_some());
+        if open {
+            let slot = self.0.proc.lock().await;
+            self.forget(slot.as_ref(), thread_id);
+        }
+    }
+
+    async fn end_unused(&self, before: i64) {
+        let mut slot = self.0.proc.lock().await;
+        let Some(p) = slot.clone() else { return };
+        let open: Vec<ThreadId> = lock(&self.0.runs)
+            .iter()
+            .filter(|(_, r)| r.codex_thread.is_some() && r.left.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in open {
+            if lock(&self.0.store).quiet(&id, before, 0).is_some() {
+                self.forget(Some(&p), &id);
             }
+        }
+        // The process itself goes with its last thread. Its shells do not count: Codex tells when
+        // a command ends, and keeps a PowerShell for itself.
+        if lock(&p.loaded).is_empty()
+            && p.used.load(Ordering::Relaxed) <= before
+            && !p.rpc.tree().left_running(0, false)
+        {
+            p.rpc.kill();
+            *slot = None;
         }
     }
 

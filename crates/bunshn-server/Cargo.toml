@@ -41,7 +41,7 @@ tree-sitter-java = "0.23.5"
 # Windows: re-read PATH from the registry at start (main.rs `win_path`). Already in the tree via
 # the desktop, so no extra build or memory cost.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_JobObjects", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security"] }
 
 # Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.
 [[bin]]

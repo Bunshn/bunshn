@@ -23,8 +23,8 @@ use crate::{
     acp_adapter::{
         CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
     },
-    provider::ProviderAdapter,
-    store::{Store, ThreadCtx, bad, lock},
+    provider::{ProviderAdapter, unused},
+    store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
 /// Where to find `claude`: `BUNSHN_CLAUDE_BIN`, else the first match on `PATH` (trying the
@@ -56,6 +56,8 @@ struct SessionState {
     prompt: Option<String>,
     /// An error result said the resumed conversation is gone.
     resume_missing: bool,
+    /// When it last wrote a line (Unix ms). Its background agents work on after a turn.
+    heard: i64,
 }
 
 struct Session {
@@ -242,6 +244,7 @@ impl ClaudeAdapter {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                s.state().heard = now_ms();
                 match serde_json::from_str::<Value>(&line) {
                     Ok(v) => this.handle_line(&s, &v),
                     Err(e) => eprintln!("claude: unparseable line ({e}): {line:.120}"),
@@ -745,7 +748,8 @@ impl ClaudeAdapter {
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
-        // Reuse the live process unless its start-up options are stale.
+        // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
+        // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
             .entry(thread_id.clone())
             .or_default()
@@ -824,6 +828,18 @@ impl ProviderAdapter for ClaudeAdapter {
             .and_then(|t| t.session.take());
         if let Some(s) = session {
             s.kill();
+        }
+    }
+
+    async fn end_unused(&self, before: i64) {
+        for (id, t) in lock(&self.0.threads).iter_mut() {
+            if let Some(s) = &t.session
+                && s.state().heard <= before
+                && unused(&self.0.store, id, &s.tree, before)
+            {
+                s.kill();
+                t.session = None;
+            }
         }
     }
 

@@ -15,7 +15,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 
 Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's workspace.
 
-- One process per thread, kept alive across turns. It exits when stdin closes.
+- One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless a command it ran still runs, such as a development server; the next turn resumes.
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
 - **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again. The earlier context is lost.
 - `--thinking-display summarized` makes thinking deltas carry a prose summary (see the stdout table).

@@ -19,7 +19,7 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
-    provider::ProviderAdapter,
+    provider::{ProviderAdapter, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -1212,6 +1212,17 @@ impl ProviderAdapter for AcpAdapter {
             .and_then(|t| t.session.take());
         if let Some(s) = session {
             s.proc().kill();
+        }
+    }
+
+    async fn end_unused(&self, before: i64) {
+        for (id, t) in lock(&self.0.threads).iter_mut() {
+            if let Some(s) = &t.session
+                && unused(&self.0.store, id, s.proc().tree(), before)
+            {
+                s.proc().kill();
+                t.session = None;
+            }
         }
     }
 

@@ -142,6 +142,10 @@ flowchart TD
 
 Delete never touches your project folder or your own branches.
 
+An agent nobody has used for 30 minutes stops, which frees its memory. Your next message starts it
+again where it left off. It stays while a command it started still runs, such as a development
+server.
+
 ### Global orchestrator
 
 Settings > Appearance > Sidebar > "Global orchestrator thread". This adds a thread with no

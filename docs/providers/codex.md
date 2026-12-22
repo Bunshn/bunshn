@@ -10,7 +10,7 @@ Verified against `codex-cli` 0.172.0 on Windows with a ChatGPT (free) login, mod
 codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON object per line
 ```
 
-- **One process for every Codex thread** (unlike Claude/OpenCode/Grok). Model, approval policy and sandbox are per-turn parameters, so option changes need no restart, and one process keeps memory low. A Codex thread is opened in the process on its first turn (`thread/start` or `thread/resume`) and stays loaded until the process exits. If the process dies, its running turns fail ("codex exited: <stderr tail>") and the next turn starts a new one and resumes.
+- **One process for every Codex thread** (unlike Claude/OpenCode/Grok). Model, approval policy and sandbox are per-turn parameters, so option changes need no restart, and one process keeps memory low. A Codex thread is opened in the process on its first turn (`thread/start` or `thread/resume`). A thread unused for 30 minutes is closed (`thread/unsubscribe`, after which Codex unloads it), unless a command of its is still running; the process ends with its last thread. If the process dies, its running turns fail ("codex exited: <stderr tail>") and the next turn starts a new one and resumes.
 - `BUNSHN_CODEX_BIN` overrides the executable; otherwise `codex(.exe|.cmd|.bat)` on `PATH`.
 
 ## Handshake and threads
@@ -19,7 +19,7 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 - `thread/start {cwd, model?, approvalPolicy, approvalsReviewer:"user", sandbox, config?}` → `{thread:{id,...}, model, ...}`. The thread id is stored as the Bunshn session id. `config` carries Bunshn's MCP server (`mcp_servers.bunshn`: command, args, `BUNSHN_MCP_TOKEN`, `tool_timeout_sec` 660); it is left out when the thread's agent access is Off.
 - `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated.
 - **Resume fallback:** a resume that Codex rejects starts a new thread with `thread/start` (the earlier context is lost). A resume cut off by the process exiting fails the turn instead.
-- **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Removing a thread's worktree, archiving or deleting the thread (`end_session`) forgets the loaded thread, so the next turn resumes it (after a worktree removal, with the new `cwd`).
+- **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Removing a thread's worktree, archiving or deleting the thread, or giving it another harness (`end_session`) closes the loaded thread, so the next turn resumes it (after a worktree removal, with the new `cwd`).
 - **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
 - The user's `~/.codex/config.toml` default model applies when `Thread.model` is `None`; here it was a model the account may not use, so the turn failed with `error {codexErrorInfo:"modelNotFound"}` then `turn/completed status:"failed"` (fixture `model_error`).
 

@@ -538,6 +538,19 @@ impl Core {
             }
             other => {
                 let archiving = matches!(other, Request::ArchiveThread { archived: true, .. });
+                // A thread that gets another harness; the agent it had must not stay.
+                let switched = match &other {
+                    Request::SetThreadProvider {
+                        thread_id,
+                        provider,
+                        ..
+                    } => lock(&self.store)
+                        .ctx(thread_id)
+                        .ok()
+                        .filter(|c| c.thread.provider != *provider)
+                        .map(|_| thread_id.clone()),
+                    _ => None,
+                };
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
@@ -551,6 +564,9 @@ impl Core {
                 }
                 if archiving && res.is_ok() {
                     self.end_archived_sessions().await;
+                }
+                if let Some(id) = switched.filter(|_| res.is_ok()) {
+                    self.end_session(&id).await;
                 }
                 res
             }
@@ -603,10 +619,7 @@ impl Core {
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         for id in &doomed.ids {
             self.terminals.close(id);
-            self.claude.end_session(id).await;
-            self.opencode.end_session(id).await;
-            self.codex.end_session(id).await;
-            self.grok.end_session(id).await;
+            self.end_session(id).await;
         }
         for (_, path, _) in &doomed.worktrees {
             self.lsp.close_root(std::path::Path::new(path)).await;
@@ -659,11 +672,24 @@ impl Core {
         let threads = lock(&self.store).threads().unwrap_or_default();
         for t in threads.iter().filter(|t| t.archived) {
             self.terminals.close(&t.id);
-            self.claude.end_session(&t.id).await;
-            self.opencode.end_session(&t.id).await;
-            self.codex.end_session(&t.id).await;
-            self.grok.end_session(&t.id).await;
+            self.end_session(&t.id).await;
         }
+    }
+
+    /// Stop the thread's agent, whichever harness it is of. The next turn starts a new one.
+    async fn end_session(&self, id: &bunshn_protocol::ThreadId) {
+        self.claude.end_session(id).await;
+        self.opencode.end_session(id).await;
+        self.codex.end_session(id).await;
+        self.grok.end_session(id).await;
+    }
+
+    /// See `ProviderAdapter::end_unused`.
+    async fn end_unused(&self, before: i64) {
+        self.claude.end_unused(before).await;
+        self.opencode.end_unused(before).await;
+        self.codex.end_unused(before).await;
+        self.grok.end_unused(before).await;
     }
 }
 
@@ -813,6 +839,13 @@ impl Server {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.endpoint.local_addr().expect("bound endpoint")
+    }
+
+    /// Stop the agents nobody has used for `time`. The server does this by itself after half an
+    /// hour; tests do not wait that long.
+    pub async fn end_unused_agents(&self, time: Duration) {
+        let before = store::now_ms() - time.as_millis() as i64;
+        self.core.end_unused(before).await;
     }
 
     /// Stop accepting and close all connections.

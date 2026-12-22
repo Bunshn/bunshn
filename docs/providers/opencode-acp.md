@@ -10,7 +10,7 @@ Verified against `opencode` 2.4.3 (`opencode acp`, default model overridden to `
 opencode acp          # JSON-RPC 2.0, one JSON object per line, stdin/stdout
 ```
 
-- One process per thread, kept alive across turns (same model as Claude Code). Chosen over one shared process because the permission policy can only be set per process (below), and one thread's kill/restart must not affect others.
+- One process per thread, kept alive across turns and stopped after 30 unused minutes (same model as Claude Code). Chosen over one shared process because the permission policy can only be set per process (below), and one thread's kill/restart must not affect others.
 - `BUNSHN_OPENCODE_BIN` overrides the executable; otherwise `opencode(.exe|.cmd|.bat)` on `PATH`.
 - Unlike Claude, nothing blocks on start-up: Bunshn runs `initialize`, then `session/new` or `session/load`, then the config, then the prompt, inside the turn.
 

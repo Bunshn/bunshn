@@ -128,6 +128,13 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
+    async fn end_unused(&self, before: i64) {
+        match self {
+            Self::Http(a) => a.end_unused(before).await,
+            Self::Acp(a) => a.end_unused(before).await,
+        }
+    }
+
     async fn shutdown(&self) {
         match self {
             Self::Http(a) => a.shutdown().await,

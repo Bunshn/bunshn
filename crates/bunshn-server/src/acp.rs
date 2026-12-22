@@ -180,16 +180,22 @@ impl AcpProcess {
         let _ = self.out.send(v.to_string());
     }
 
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    /// The request is sent by the call itself, in order with the others; await its answer or
+    /// drop it.
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, RpcError>> + use<> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
         if self.closed.load(Ordering::SeqCst) {
             lock(&self.pending).remove(&id);
-            return Err(RpcError::closed());
+        } else {
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         }
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        rx.await.unwrap_or_else(|_| Err(RpcError::closed()))
+        async { rx.await.unwrap_or_else(|_| Err(RpcError::closed())) }
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -212,6 +218,11 @@ impl AcpProcess {
     pub fn kill(&self) {
         self.tree.kill();
         let _ = lock(&self.child).start_kill();
+    }
+
+    /// The process and everything it started.
+    pub fn tree(&self) -> &crate::job::Tree {
+        &self.tree
     }
 
     /// The last couple of KB the process wrote to stderr.

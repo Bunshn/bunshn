@@ -20,7 +20,6 @@ use crate::{
     forge,
     git::{self, ApiOutcome},
     polish,
-    provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -359,10 +358,7 @@ impl Core {
                 // Whatever runs in the directory holds it open, and Windows will not delete it.
                 self.terminals.close(&thread_id);
                 self.lsp.close_root(Path::new(&path)).await;
-                self.claude.end_session(&thread_id).await;
-                self.opencode.end_session(&thread_id).await;
-                self.codex.end_session(&thread_id).await;
-                self.grok.end_session(&thread_id).await;
+                self.end_session(&thread_id).await;
                 let id = thread_id.clone();
                 let res = self
                     .blocking_ok(move |store| remove_worktree(store, &id, delete_branch, force))

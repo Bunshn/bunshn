@@ -4,7 +4,8 @@
 //! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
 //! the thread's next turn first gets late events of it, an approval request among them),
 //! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`; anything else
-//! is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines are
+//! is a plain text turn, in which `[left]` starts a command that goes on after the turn and
+//! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
@@ -64,6 +65,7 @@ impl Fake {
 
     fn open(&mut self, id: &Value, thread: String, p: &Value) {
         let cwd = p["cwd"].as_str().unwrap_or(".").to_owned();
+        log(&cwd, &format!("process {}", std::process::id()));
         self.threads.insert(thread.clone(), cwd);
         self.reply(id, json!({"thread": {"id": thread}, "model": p["model"]}));
     }
@@ -135,6 +137,18 @@ fn main() {
                     &id,
                     json!({"turn": {"id": turn, "items": [], "status": "inProgress", "error": null}}),
                 );
+                for (tag, method, status) in [
+                    ("[left]", "item/started", "inProgress"),
+                    ("[left_ends]", "item/completed", "completed"),
+                ] {
+                    if text.contains(tag) {
+                        send(
+                            &json!({"method": method, "params": {"threadId": thread, "turnId": turn,
+                            "item": {"type": "commandExecution", "id": "exec_left", "cwd": ".",
+                                "command": "npm run dev", "status": status}}}),
+                        );
+                    }
+                }
                 let name = match text.as_str() {
                     t if t.contains("[crash]") => {
                         eprintln!("boom");
@@ -168,6 +182,12 @@ fn main() {
                 let cwd = fake.threads.get(thread).cloned().unwrap_or_default();
                 log(&cwd, "interrupt (idle)");
                 fake.reply(&id, json!({}));
+            }
+            "thread/unsubscribe" => {
+                let thread = p["threadId"].as_str().unwrap_or_default();
+                let cwd = fake.threads.get(thread).cloned().unwrap_or_default();
+                log(&cwd, &format!("unsubscribe {thread}"));
+                fake.reply(&id, json!({"status": "unsubscribed"}));
             }
             "initialized" => {}
             // The client's answer to one of our own requests.

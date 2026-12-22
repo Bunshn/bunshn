@@ -1,9 +1,14 @@
 //! Provider adapter interface. An adapter owns the agent processes for its threads and maps
 //! the provider's native events onto Bunshn events through the store.
 
+use std::sync::Mutex;
+
 use bunshn_protocol::{ApprovalDecision, ApprovalId, ProtoError, ThreadId, TurnId};
 
-use crate::store::ThreadCtx;
+use crate::{
+    job::Tree,
+    store::{Store, ThreadCtx, lock},
+};
 
 pub trait ProviderAdapter {
     /// Run a turn, starting the provider session for the thread or resuming it from
@@ -30,6 +35,20 @@ pub trait ProviderAdapter {
     /// turn starts a new one.
     async fn end_session(&self, thread_id: &ThreadId);
 
+    /// Stop the agents nobody has used since `before` (Unix ms); each holds hundreds of MB.
+    /// The next turn resumes them.
+    async fn end_unused(&self, before: i64);
+
     /// Stop all agent processes.
     async fn shutdown(&self);
+}
+
+/// Whether the agent in `tree` can stop until its thread's next prompt: nobody has used it since
+/// `before`, and no command it ran is still going.
+pub fn unused(store: &Mutex<Store>, thread: &ThreadId, tree: &Tree, before: i64) -> bool {
+    if tree.since > before {
+        return false;
+    }
+    let first_tool = lock(store).quiet(thread, before, tree.since);
+    first_tool.is_some_and(|at| at == i64::MAX || !tree.left_running(at, true))
 }

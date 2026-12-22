@@ -2366,6 +2366,109 @@ async fn codex_interrupt_failures_and_resume() {
     server.shutdown().await;
 }
 
+// ---- Agents nobody uses ----
+
+/// The agent stays while it is in use and stops when it is not; the next turn starts another,
+/// which picks the conversation up again.
+async fn stops_and_resumes(server: Server, mut rig: Rig, log: &str, resumed: &str) {
+    let log = rig.dir.join(log);
+    let runs = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        (text.matches("args:").count(), text.contains(resumed))
+    };
+    rig.turn("[text]").await;
+    server.end_unused_agents(Duration::from_secs(60)).await;
+    rig.turn("[text]").await;
+    assert_eq!(runs(), (1, false), "{log:?}");
+    server.end_unused_agents(Duration::ZERO).await;
+    rig.turn("[text]").await;
+    assert_eq!(runs(), (2, true), "{log:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_agents_stop_and_resume() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let rig = Rig::new(server.pairing(), &dir).await;
+    let claude = stops_and_resumes(server, rig, "fake-claude.log", "--resume");
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let rig = opencode_rig(server.pairing(), &dir).await;
+    let acp = stops_and_resumes(server, rig, "fake-acp.log", "load ses_");
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let rig = opencode_rig(server.pairing(), &dir).await;
+    let http = stops_and_resumes(server, rig, "fake-opencode.log", "resume ses_");
+    tokio::join!(claude, acp, http);
+}
+
+/// Codex runs every thread in one process: it closes the threads nobody uses, and ends with the
+/// last one. A command that goes on after its turn keeps its thread open.
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_codex_threads_close() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.turn("[text]").await;
+    let (first, busy) = (rig.thread.clone(), rig.new_thread("busy").await);
+    rig.thread = busy.clone();
+    rig.call(Request::SetThreadProvider {
+        thread_id: busy.clone(),
+        provider: Provider::Codex,
+        model: None,
+    })
+    .await;
+    rig.turn("[left]").await;
+
+    server.end_unused_agents(Duration::ZERO).await;
+    for _ in 0..100 {
+        if rig.codex_log().contains("unsubscribe") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let log = rig.codex_log();
+    assert_eq!(log.matches("unsubscribe thr_").count(), 1, "{log}");
+    rig.turn("[left_ends]").await;
+    assert!(!rig.codex_log().contains("resume thr_"));
+
+    server.end_unused_agents(Duration::ZERO).await;
+    for t in [first, busy] {
+        rig.thread = t;
+        rig.turn("[text]").await;
+    }
+    let log = rig.codex_log();
+    assert_eq!(log.matches("resume thr_").count(), 2, "{log}");
+    let mut processes: Vec<_> = log.lines().filter(|l| l.starts_with("process ")).collect();
+    processes.dedup();
+    assert_eq!(processes.len(), 2, "{log}");
+    server.shutdown().await;
+}
+
+/// The agent of the harness a thread had before does not stay behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_harness_ends_the_old_agent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    for provider in [Provider::Codex, Provider::ClaudeCode] {
+        rig.call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider,
+            model: None,
+        })
+        .await;
+    }
+    rig.turn("[text]").await;
+    let log = rig.fake_log();
+    assert_eq!(log.matches("args:").count(), 2, "{log}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_ignored_interrupt_ends_only_that_turn() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

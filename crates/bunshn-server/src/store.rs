@@ -1862,6 +1862,26 @@ impl Store {
         Ok((self.target(thread_id)?, commit, live))
     }
 
+    /// For a thread that is idle and has not changed since `before`: when its first tool call
+    /// since `start` began, or `i64::MAX` if it made none. `None` for a thread in use. All in
+    /// Unix milliseconds.
+    pub fn quiet(&self, id: &ThreadId, before: i64, start: i64) -> Option<i64> {
+        let first = self.db.query_row(
+            "SELECT COALESCE((SELECT MIN(c.started_at) FROM tool_calls c
+                              WHERE c.thread_id = t.id AND c.started_at >= ?3), ?4)
+             FROM threads t WHERE t.id = ?1 AND t.updated_at <= ?2 AND t.status = ?5",
+            params![
+                id.0,
+                before,
+                start,
+                i64::MAX,
+                status_to_i(ThreadStatus::Idle)
+            ],
+            |r| r.get(0),
+        );
+        first.ok()
+    }
+
     /// Keep turns out of a thread's checkout until [`Self::release`]. Refused while this thread
     /// or another one works there: changing the files would undo its work.
     pub fn hold(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
