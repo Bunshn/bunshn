@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    ApprovalDecision, ChildOf, ClientMsg, DiffLineKind, DiffScope, Effort, EphemeralEvent, Event,
-    FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing, PermissionMode, PlanEntry,
-    PlanStatus, PrState, Project, ProjectId, Provider, Request, Response, Role, ServerMsg,
-    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
+    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
+    PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
+    Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
 };
 use bunshn_server::{Config, Server};
 
@@ -305,19 +305,97 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     let (mut tx, mut rx, _) = welcome(&good, None).await;
     let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
     assert_eq!(local, Response::Text(good.token.clone()));
-    // All three connections are still open; only the last came in with the local token.
+    // This client and the device, which is connected twice.
     let (Response::Clients(clients), _) = call(&mut tx, &mut rx, 2, Request::ListClients, 0).await
     else {
         panic!("expected clients")
     };
     let local: Vec<bool> = clients.iter().map(|c| c.local).collect();
-    assert_eq!(local, [false, false, true]);
+    assert_eq!(local, [true, false]);
 
     let err = connect(&with_code, None)
         .await
         .err()
         .expect("a used code must fail");
     assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_is_cut_off() {
+    let data = temp_dir("removedevice");
+    let server = start(&data).await;
+    let good = server.pairing().clone();
+    let pair = async || {
+        let code = Pairing {
+            token: bunshn_client::new_pair_code(&data).unwrap(),
+            ..good.clone()
+        };
+        let (mut tx, mut rx, _) = welcome(&code, None).await;
+        let token = bunshn_client::pair_token(&mut tx, &mut rx).await.unwrap();
+        let device = Pairing {
+            token,
+            ..good.clone()
+        };
+        (device, tx, rx)
+    };
+    let (lost, lost_tx, mut lost_rx) = pair().await;
+    let (kept, kept_tx, _kept_rx) = pair().await;
+    let (mut tx, mut rx, _) = welcome(&good, None).await;
+    let mut id = 0;
+    let mut ask = async |req| {
+        id += 1;
+        let (Response::Clients(list), _) = call(&mut tx, &mut rx, id, req, 0).await else {
+            panic!("expected clients")
+        };
+        let devices = list.into_iter().filter(|c| !c.local);
+        devices.collect::<Vec<_>>()
+    };
+    let both = ask(Request::ListClients).await;
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|c| c.connected));
+
+    // Removed while it is connected: cut off at once, and its token is worth nothing.
+    let id_of = |c: &ClientInfo| c.device.expect("a device");
+    let gone = id_of(&both[1]);
+    let left = ask(Request::RemoveDevice { id: gone }).await;
+    assert_eq!(
+        left.iter().map(id_of).collect::<Vec<_>>(),
+        [id_of(&both[0])]
+    );
+    let end = tokio::time::timeout(Duration::from_secs(5), lost_rx.recv()).await;
+    assert!(end.expect("cut off at once").is_err());
+    assert!(lost_tx.close_reason().unwrap().contains("pairing token"));
+    assert!(connect(&lost, None).await.is_err());
+
+    // The other one still works. It is listed while it is away, and can be removed then too.
+    let (kept_tx2, _rx2, _) = welcome(&kept, None).await;
+    drop((kept_tx, kept_tx2));
+    let away = loop {
+        let list = ask(Request::ListClients).await;
+        if !list[0].connected {
+            break list;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(id_of(&away[0]), id_of(&both[0]));
+    assert!(away[0].addr.starts_with("127.0.0.1:") && away[0].since > 0);
+    let none = ask(Request::RemoveDevice {
+        id: id_of(&away[0]),
+    })
+    .await;
+    assert_eq!(none, []);
+    let err = connect(&kept, None).await.err().expect("removed");
+    assert!(format!("{err:#}").contains("pairing token"), "{err:#}");
+
+    // A device may not remove another.
+    let (_, mut tx, mut rx) = pair().await;
+    let req = Request::RemoveDevice { id: gone };
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    let ServerMsg::Response { result, .. } = rx.recv().await.unwrap() else {
+        panic!("expected a response")
+    };
+    assert!(result.is_err(), "{result:?}");
     server.shutdown().await;
 }
 

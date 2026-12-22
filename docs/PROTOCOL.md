@@ -265,7 +265,8 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `Downloading` |
 | `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. Without the model files it starts the download and refuses with `Downloading` |
 | `PairToken` | `Text` | none. The token to present at the next hello: a pairing code is swapped for the device's own token, an old device token for a fresh one; otherwise the one presented. Answered by the connection |
-| `ListClients` | `Clients` (`ClientInfo{addr, local, since}`) | none. Connections past their hello. Local token only; a paired device gets `BadRequest` |
+| `ListClients` | `Clients` (`ClientInfo{addr, local, since, device, connected}`) | none. Connections past their hello, newest first and each paired device once, then the paired devices that are away. `since` is when it connected, or when it was last here. Local token only; a paired device gets `BadRequest` |
+| `RemoveDevice{id}` | `Clients` | none. Unpairs the device with that `ClientInfo.device`: its token stops working and its connections close with `UNAUTHORIZED`. Local token only, as above |
 | `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
 
 ### Events

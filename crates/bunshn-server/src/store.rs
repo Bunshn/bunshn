@@ -231,6 +231,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pinned_at", "INTEGER"),
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
+    // Where a paired device last connected from, and when it was last here (Unix seconds).
+    ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// A message box's key in `unsent`.
@@ -886,6 +889,7 @@ impl Store {
             | Request::Speak { .. }
             | Request::PairToken
             | Request::ListClients
+            | Request::RemoveDevice { .. }
             | Request::ReadImage { .. }
             | Request::GetGitSettings
             | Request::SetGitSettings { .. }

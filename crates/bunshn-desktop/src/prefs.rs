@@ -906,6 +906,7 @@ impl BunshnApp {
         ];
         let mut local = local;
         local.extend(self.pair_phone_rows(pal, cx));
+        let devices = self.device_rows(pal, cx);
         div()
             .child(
                 div()
@@ -927,6 +928,10 @@ impl BunshnApp {
             .child(card(pal, rows))
             .child(heading("This computer", pal))
             .child(card(pal, local))
+            .when(!devices.is_empty(), |d| {
+                d.child(heading("Paired devices", pal))
+                    .child(card(pal, devices))
+            })
             .into_any_element()
     }
 

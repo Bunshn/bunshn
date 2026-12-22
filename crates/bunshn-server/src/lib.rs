@@ -42,8 +42,8 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError,
-    Provider, Request, Response, ServerMsg, close, encode, read_frame, write_frame,
+    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing,
+    ProtoError, Provider, Request, Response, ServerMsg, close, encode, read_frame, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -109,9 +109,9 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
-    /// The connections past their hello, in connect order, for `ListClients`. Open pull
-    /// requests are polled only while there is one.
-    clients: Mutex<std::collections::BTreeMap<u64, bunshn_protocol::ClientInfo>>,
+    /// The connections past their hello, in connect order. Open pull requests are polled only
+    /// while there is one.
+    clients: Mutex<std::collections::BTreeMap<u64, (ClientInfo, quinn::Connection)>>,
 }
 
 impl Core {
@@ -127,6 +127,24 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
             .map_err(internal)?
+    }
+
+    /// `Request::ListClients`: the newest connections first.
+    fn client_list(&self) -> Result<Response, ProtoError> {
+        let known = devices::list(lock(&self.store).db(), devices::now()).map_err(internal_err)?;
+        let open: Vec<ClientInfo> = lock(&self.clients)
+            .values()
+            .rev()
+            .filter(|(_, conn)| conn.close_reason().is_none())
+            .map(|(client, _)| client.clone())
+            .collect();
+        let mut list: Vec<ClientInfo> = Vec::new();
+        for c in open.into_iter().chain(known) {
+            if c.device.is_none() || list.iter().all(|have| have.device != c.device) {
+                list.push(c);
+            }
+        }
+        Ok(Response::Clients(list))
     }
 
     /// Snapshot the work tree before the provider sees the prompt. A failure is logged and the
@@ -400,9 +418,18 @@ impl Core {
             }
             // Answered per connection (`pair_token`): it depends on how the client got in.
             Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
-            Request::ListClients => {
-                let list = lock(&self.clients).values().cloned().collect();
-                Ok(Response::Clients(list))
+            Request::ListClients => self.client_list(),
+            Request::RemoveDevice { id } => {
+                {
+                    let store = lock(&self.store);
+                    devices::remove(store.db(), id).map_err(internal_err)?;
+                    for (client, conn) in lock(&self.clients).values() {
+                        if client.device == Some(id) {
+                            conn.close(close::UNAUTHORIZED.into(), b"removed");
+                        }
+                    }
+                }
+                self.client_list()
             }
             Request::Speak { text, voice } => {
                 let data = lock(&self.store).data_dir().to_path_buf();
@@ -832,48 +859,61 @@ fn same_secret(a: &str, b: &str) -> bool {
 struct Listed(Arc<Core>, u64);
 
 impl Listed {
-    fn new(core: &Arc<Core>, conn: &quinn::Connection, local: bool) -> Self {
-        let info = bunshn_protocol::ClientInfo {
+    /// `store` is the lock its token was checked under: a device removed between the check and
+    /// this would stay connected.
+    fn new(core: &Arc<Core>, store: &Store, conn: &quinn::Connection, who: &Who) -> Self {
+        let info = ClientInfo {
             addr: conn.remote_address().to_string(),
-            local,
+            local: matches!(who, Who::Local),
             since: devices::now(),
+            device: match who {
+                Who::Local => None,
+                Who::Device(d) => Some(d.id),
+            },
+            connected: true,
         };
+        note_seen(store, &info);
         // A counter, not quinn's id or `since` (seconds): the list keeps connect order.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        lock(&core.clients).insert(n, info);
+        lock(&core.clients).insert(n, (info, conn.clone()));
         Listed(core.clone(), n)
     }
 }
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        lock(&self.0.clients).remove(&self.1);
+        let client = lock(&self.0.clients).remove(&self.1);
+        if let Some((info, _)) = client {
+            note_seen(&lock(&self.0.store), &info);
+        }
+    }
+}
+
+/// A paired device is here, or was until now: keep it for the list of devices.
+fn note_seen(store: &Store, client: &ClientInfo) {
+    if let Some(id) = client.device
+        && let Err(e) = devices::seen(store.db(), id, &client.addr, devices::now())
+    {
+        eprintln!("devices: {e:#}");
     }
 }
 
 /// How a connection proved itself at its hello.
 enum Who {
     Local,
-    /// A pairing code: the client becomes a device when it asks for its token.
-    Code,
     Device(devices::Device),
 }
 
-/// `Request::PairToken`: the token this client presents from now on. A pairing code is
-/// swapped for a new device's token, a device's old token for a fresh one; otherwise it is
-/// the one it came with.
-fn pair_token(core: &Core, who: &mut Who, presented: &str) -> Result<Response, ProtoError> {
-    let store = lock(&core.store);
-    let now = devices::now();
-    let token = match *who {
+/// `Request::PairToken`: the token this client presents from now on. A new device gets its
+/// first one, a device's old token is swapped for a fresh one; otherwise it is the one it came
+/// with.
+fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, ProtoError> {
+    let token = match who {
         Who::Local => None,
-        Who::Code => {
-            let (id, token) = devices::issue(store.db(), now).map_err(internal_err)?;
-            *who = Who::Device(devices::Device { id, stale: false });
-            Some(token)
+        Who::Device(device) => {
+            devices::renew(lock(&core.store).db(), *device, devices::now()).map_err(internal_err)?
         }
-        Who::Device(device) => devices::renew(store.db(), device, now).map_err(internal_err)?,
     };
     Ok(Response::Text(
         token.unwrap_or_else(|| presented.to_owned()),
@@ -912,20 +952,25 @@ async fn serve_connection(
     // Three ways in: the local token (this machine only), a pairing code (once), or a paired
     // device's own token.
     let local = conn.remote_address().ip().to_canonical().is_loopback();
-    let who = if local && same_secret(&client_token, &token) {
-        Some(Who::Local)
-    } else if client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) {
+    let code = client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && {
         let data = lock(&core.store).data_dir().to_path_buf();
-        bunshn_client::take_pair_code(&data, &client_token).then_some(Who::Code)
-    } else {
-        devices::check(lock(&core.store).db(), &client_token, devices::now())?.map(Who::Device)
+        bunshn_client::take_pair_code(&data, &client_token)
     };
-    let Some(mut who) = who else {
+    let known = {
+        let store = lock(&core.store);
+        let who = if local && same_secret(&client_token, &token) {
+            Some(Who::Local)
+        } else if code {
+            Some(Who::Device(devices::pair(store.db(), devices::now())?))
+        } else {
+            devices::check(store.db(), &client_token, devices::now())?.map(Who::Device)
+        };
+        who.map(|who| (Listed::new(&core, &store, &conn, &who), who))
+    };
+    let Some((_listed, who)) = known else {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     };
-
-    let _listed = Listed::new(&core, &conn, matches!(who, Who::Local));
     let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",
@@ -1032,10 +1077,12 @@ async fn serve_connection(
                     continue;
                 }
                 let result = match req {
-                    Request::PairToken => pair_token(&core, &mut who, &client_token),
-                    // Every client's address: for this machine's own client only.
-                    Request::ListClients if !matches!(who, Who::Local) => {
-                        Err(store::bad("ListClients is for this machine's client only"))
+                    Request::PairToken => pair_token(&core, &who, &client_token),
+                    // Every client's address, and who may connect.
+                    Request::ListClients | Request::RemoveDevice { .. }
+                        if !matches!(who, Who::Local) =>
+                    {
+                        Err(store::bad("only this machine's own client may manage devices"))
                     }
                     req => core.handle(req).await,
                 };

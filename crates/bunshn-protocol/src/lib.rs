@@ -291,15 +291,18 @@ pub struct FileText {
     pub truncated: bool,
 }
 
-/// A connection to the server (see `Request::ListClients`).
+/// A client of the server (see `Request::ListClients`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientInfo {
     /// Where it connects from, `ip:port`.
     pub addr: String,
     /// It came in with this machine's own token (the desktop here), not as a paired device.
     pub local: bool,
-    /// Unix seconds.
+    /// When it connected, Unix seconds; for a device that is away, when it was last here.
     pub since: i64,
+    /// Its id for `Request::RemoveDevice`; `None` when `local`.
+    pub device: Option<i64>,
+    pub connected: bool,
 }
 
 /// A harness on the server's machine (see `Request::ListHarnesses`).
@@ -913,8 +916,9 @@ pub enum Request {
     /// hello and keep the answer: a pairing code is swapped for the device's own token, and
     /// that token for a fresh one now and then (tokens expire). Responds `Text`.
     PairToken,
-    /// Who is connected to the server right now. Responds `Clients`; only to a client with
-    /// this machine's own token (`BadRequest` otherwise), as it lists every address.
+    /// Who is connected to the server right now, each paired device once, then the paired
+    /// devices that are away. Responds `Clients`; only to a client with this machine's own
+    /// token (`BadRequest` otherwise), as it lists every address.
     ListClients,
     /// An image a reply points to, for clients that cannot open the server's files: `path` is
     /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
@@ -978,6 +982,11 @@ pub enum Request {
     /// `setup` (which it needs), then its worktree. After an error nothing of it is left.
     /// Responds `Thread`.
     StartThread(Unsent),
+    /// Unpair a device: its token stops working and its connections close at once. Only for a
+    /// client with this machine's own token (`BadRequest` otherwise). Responds `Clients`.
+    RemoveDevice {
+        id: i64,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1185,6 +1194,7 @@ impl Request {
             | Request::ForgeSignInPoll { .. }
             | Request::ForgeSetToken { .. }
             | Request::ForgeSignOut { .. }
+            | Request::RemoveDevice { .. }
             | Request::ListClients => None,
         }
     }

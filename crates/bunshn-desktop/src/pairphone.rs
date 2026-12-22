@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use bunshn_client::HostAddr;
+use bunshn_protocol::{Request, Response};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::Button,
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    notification::Notification,
     radio::{Radio, RadioGroup},
 };
 use gpui_kit::*;
@@ -24,12 +26,12 @@ pub struct PairPhone {
     shown: Option<(String, Arc<RenderImage>)>,
     /// "Allow other devices" was turned on in this run; the running server predates it.
     pub(crate) restart: bool,
-    /// Who the local server says is connected, and when it was last asked.
+    /// The local server's clients and paired devices, and when it was last asked.
     clients: Vec<bunshn_protocol::ClientInfo>,
     asked: Option<std::time::Instant>,
 }
 
-/// How often the list of connected devices is read while it is on screen.
+/// How often the list of paired devices is read while it is on screen.
 const CLIENTS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `link` as a QR code picture: black on white with a border, a few pixels per module.
@@ -102,7 +104,7 @@ impl BunshnApp {
         .detach();
     }
 
-    /// Ask the local server who is connected, at most every `CLIENTS_EVERY`. The reply and a
+    /// Ask the local server for its devices, at most every `CLIENTS_EVERY`. The reply and a
     /// later timer redraw the page, which asks again: it stops when the page is closed.
     fn fetch_clients(&mut self, cx: &mut Context<Self>) {
         if self
@@ -114,11 +116,11 @@ impl BunshnApp {
         }
         let rx = self
             .env(crate::env::LOCAL)
-            .and_then(|e| e.dispatch(bunshn_protocol::Request::ListClients));
+            .and_then(|e| e.dispatch(Request::ListClients));
         let Some(rx) = rx else { return };
         self.pair_phone.asked = Some(std::time::Instant::now());
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(bunshn_protocol::Response::Clients(list))) = rx.recv().await {
+            if let Ok(Ok(Response::Clients(list))) = rx.recv().await {
                 this.update(cx, |app, cx| {
                     app.pair_phone.clients = list;
                     cx.notify();
@@ -129,6 +131,80 @@ impl BunshnApp {
             this.update(cx, |_, cx| cx.notify()).ok();
         })
         .detach();
+    }
+
+    fn confirm_remove_device(
+        &mut self,
+        (id, name): (i64, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let app = app.clone();
+            alert
+                .title(format!("Remove {name}?"))
+                .description("It is cut off from this computer until you pair it again.")
+                .confirm()
+                .ok_text("Remove")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, window, cx| {
+                    app.update(cx, |app, cx| app.remove_device(id, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn remove_device(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = self
+            .env(crate::env::LOCAL)
+            .and_then(|e| e.dispatch(Request::RemoveDevice { id }));
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = match rx {
+                Some(rx) => rx.recv().await.ok(),
+                None => None,
+            };
+            this.update_in(cx, |app, window, cx| {
+                if let Some(Ok(Response::Clients(list))) = reply {
+                    app.pair_phone.clients = list;
+                    return cx.notify();
+                }
+                let why = reply.and_then(Result::err);
+                let why = why.unwrap_or_else(|| "the server does not answer".to_owned());
+                let note = Notification::error(format!("Device not removed: {why}"));
+                window.push_notification(note, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The phones and other computers that may use this one.
+    pub(crate) fn device_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let devices = self.pair_phone.clients.iter();
+        devices
+            .filter_map(|c| {
+                let id = c.device?;
+                let ip = c.addr.rsplit_once(':').map_or(&*c.addr, |(ip, _)| ip);
+                let at = crate::timeline::clock_time(c.since * 1000, chrono::Local::now());
+                let when = if c.connected {
+                    format!("Connected since {at}")
+                } else {
+                    format!("Last here {at}")
+                };
+                let device = (id, ip.to_owned());
+                let remove = Button::new(SharedString::from(format!("device-rm-{id}")))
+                    .icon(crate::sidebar::icon("trash"))
+                    .ghost()
+                    .small()
+                    .tooltip("Remove device")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.confirm_remove_device(device.clone(), window, cx)
+                    }));
+                Some(crate::prefs::row(pal, ip, Some(&when), remove))
+            })
+            .collect()
     }
 
     /// The rows under "This computer": the address to hand out, and the code for it.
@@ -146,20 +222,6 @@ impl BunshnApp {
         // Only a server that listens beyond this computer can be reached by a phone.
         // The server takes that setting when it starts.
         self.fetch_clients(cx);
-        let devices: Vec<String> = self
-            .pair_phone
-            .clients
-            .iter()
-            .filter(|c| !c.local)
-            .map(|c| {
-                let ip = c
-                    .addr
-                    .rsplit_once(':')
-                    .map_or(c.addr.as_str(), |(ip, _)| ip);
-                let at = crate::timeline::clock_time(c.since * 1000, chrono::Local::now());
-                format!("{ip}  since {at}")
-            })
-            .collect();
         let (allowed, restart) = (self.settings.listen_public, self.pair_phone.restart);
         let reachable = allowed && !restart;
         let addrs = self
@@ -218,22 +280,6 @@ impl BunshnApp {
                 },
             ),
             crate::prefs::row(pal, "Pair a phone", Some(hint), toggle),
-            crate::prefs::row(
-                pal,
-                "Connected devices",
-                Some("Phones and other computers connected right now"),
-                if devices.is_empty() {
-                    muted("none").into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .text_size(px(crate::theme::text::SM))
-                        .children(devices)
-                        .into_any_element()
-                },
-            ),
         ];
         if let Some((link, image)) = &self.pair_phone.shown {
             let link = link.clone();

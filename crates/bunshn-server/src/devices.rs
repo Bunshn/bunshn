@@ -6,6 +6,7 @@
 //! is sent a fresh token again.
 
 use anyhow::Result;
+use bunshn_protocol::ClientInfo;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 const DAY: i64 = 24 * 60 * 60;
@@ -42,22 +43,57 @@ fn prune(db: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Pair a new device: its id and token.
-pub fn issue(db: &Connection, now: i64) -> Result<(i64, String)> {
+/// Pair a new device. It asks for its token next (`renew`); one that never does is forgotten
+/// after `GRACE`. Ids are random, so none comes back after its device was removed.
+pub fn pair(db: &Connection, now: i64) -> Result<Device> {
     prune(db, now)?;
-    let token = new_token()?;
     db.execute(
-        "INSERT INTO devices(hash, issued, expires) VALUES (?1, ?2, ?3)",
-        params![hash(&token), now, now + TOKEN_TTL],
+        "INSERT INTO devices(id, hash, issued, expires) VALUES (random(), '', ?1, ?2)",
+        params![now, now + GRACE],
     )?;
-    Ok((db.last_insert_rowid(), token))
+    Ok(Device {
+        id: db.last_insert_rowid(),
+        stale: true,
+    })
+}
+
+/// Unpair a device: its tokens stop working.
+pub fn remove(db: &Connection, id: i64) -> Result<()> {
+    db.execute("DELETE FROM devices WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Keep where a device was last connected from, and when.
+pub fn seen(db: &Connection, id: i64, addr: &str, now: i64) -> Result<()> {
+    db.execute(
+        "UPDATE devices SET addr = ?2, seen = ?3 WHERE id = ?1",
+        params![id, addr, now],
+    )?;
+    Ok(())
+}
+
+/// Every paired device as it was last seen, the latest first.
+pub fn list(db: &Connection, now: i64) -> Result<Vec<ClientInfo>> {
+    let mut q =
+        db.prepare("SELECT id, addr, seen FROM devices WHERE expires > ?1 ORDER BY seen DESC")?;
+    let rows = q.query_map([now], |r| {
+        Ok(ClientInfo {
+            addr: r.get(1)?,
+            local: false,
+            since: r.get(2)?,
+            device: Some(r.get(0)?),
+            connected: false,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A device that presented a valid token.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Device {
     pub id: i64,
-    /// It came with the token it was told to replace: it never got the new one.
+    /// It never got its current token: it came with the one it was told to replace, or it has
+    /// only just been paired.
     pub stale: bool,
 }
 
@@ -79,9 +115,9 @@ pub fn check(db: &Connection, token: &str, now: i64) -> Result<Option<Device>> {
 }
 
 /// A fresh token for `device` once its current one is older than `ROTATE_AFTER`, or at once
-/// if it is `stale`; `None` means it keeps the one it has. A stale device lost the answer
-/// that carried its new token, so it gets another in that one's place, and the token it
-/// holds keeps only the grace it was already given.
+/// if it is `stale`; `None` means it keeps the one it has. A stale device that lost the answer
+/// with its new token gets another in that one's place, and the token it holds keeps only the
+/// grace it was already given.
 pub fn renew(db: &Connection, device: Device, now: i64) -> Result<Option<String>> {
     prune(db, now)?;
     let token = new_token()?;
@@ -116,6 +152,24 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         db
+    }
+
+    /// A new device's id and token.
+    fn issue(db: &Connection, now: i64) -> Result<(i64, String)> {
+        let device = pair(db, now)?;
+        Ok((device.id, renew(db, device, now)?.expect("a first token")))
+    }
+
+    #[test]
+    fn a_device_that_never_asks_for_its_token_is_forgotten() {
+        let db = db();
+        pair(&db, 1_000).unwrap();
+        assert_eq!(check(&db, "", 1_001).unwrap(), None);
+        renew(&db, pair(&db, 1_000 + GRACE).unwrap(), 1_000 + GRACE).unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM devices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]
