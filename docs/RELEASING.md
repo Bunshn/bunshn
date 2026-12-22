@@ -29,20 +29,21 @@ Append-only protocol additions are not breaking.
    [cargo-release](https://github.com/crate-ci/cargo-release) (`cargo install cargo-release`,
    config in `release.toml`) bumps the workspace version, commits `Release X.Y.Z`, tags
    `vX.Y.Z` and pushes main and the tag (`--no-push` to keep them local).
-4. `cargo build --release -p bunshn-server -p bunshn-desktop`, copy both binaries into a folder
-   `bunshn-X.Y.Z-<os>-<arch>`, add the licence notices (see below), then archive the folder
-   (`.zip` on Windows, `.tar.gz` elsewhere).
-5. Publish to the `bunshn` project in the release registry with the archive and notes
-   (sections: New, Changed, Fixed, Known limitations; say the commit it was built from).
+4. The tag starts `.github/workflows/release.yml`. It builds `bunshn-X.Y.Z-windows-x86_64.zip` with
+   the licence notices (see below) and leaves it on GitHub as a draft release. The notes are the
+   version's `CHANGELOG.md` section.
+5. When CI is green on the release commit, download the draft's archive, start it, then publish the
+   draft: `gh release edit vX.Y.Z --draft=false`.
 
-Notes cover changes since the last tag: `git log --oneline vPREV..vX.Y.Z`. Start from the version's
-`CHANGELOG.md` section.
+`gh workflow run release.yml` builds the archive without a release; it is then an artifact of the run.
+To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
+`cargo build --release` name your user folder.
+Anyone can check that a download came from this workflow: `gh attestation verify FILE -R Bunshn/bunshn`.
 
 ## Licence notices
 
-Every archive ships a `licences/` folder. Gather it with
-`pwsh -File scripts/release-notices.ps1 -Out bunshn-X.Y.Z-<os>-<arch>` (plain `cargo tree`, no
-extra tools).
+Every archive ships a `licences/` folder. The workflow gathers it with
+`scripts/release-notices.ps1 -Out bunshn-X.Y.Z-<os>-<arch>` (plain `cargo`, no extra tools).
 
 | File in `licences/` | Covers | Source |
 |---|---|---|

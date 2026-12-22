@@ -91,6 +91,7 @@ All notable changes to Bunshn are listed here. The format follows
 - Diagram render errors are no longer logged as crashes; failed settings saves are reported.
 - Restoring a thread that was archived by itself lasts; it was archived again within seconds. New
   work in an archived thread restores it, and is no longer stopped when another one is archived.
+- The Windows release starts on a PC without the Visual C++ runtime.
 
 ## [0.3.0] - 2026-12-09
 

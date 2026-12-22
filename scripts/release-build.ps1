@@ -1,0 +1,22 @@
+# Builds the programs of a release (docs/RELEASING.md), as .github/workflows/release.yml does:
+#   pwsh -File scripts/release-build.ps1
+# A plain `cargo build --release` is for your own use: its programs name your user folder.
+$ErrorActionPreference = 'Stop'
+$flags = @(
+    # Linked in, or Bunshn would not start on a PC without the Visual C++ redistributable.
+    '-C', 'target-feature=+crt-static'
+    # Panics name source files, and those of the crates are in the user folder.
+    "--remap-path-prefix=$HOME=~"
+)
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f  # a folder name may have spaces
+Set-Location (Join-Path $PSScriptRoot '..')
+$programs = 'bunshn-server', 'bunshn-desktop'
+$cargo = Join-Path $HOME '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
+& $cargo build --release --locked ($programs | ForEach-Object { '-p', $_, '--bin', $_ })
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$target = (& $cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+foreach ($p in $programs) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$target/release/$p.exe"))
+    if ($text -match '(?i)[a-z]:[\\/]Users[\\/][^\0]{0,80}') { throw "$p.exe names a user folder: $($Matches[0])" }
+}
