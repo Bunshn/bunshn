@@ -156,9 +156,18 @@ mod win {
 
     use super::{MAX_HEIGHT, PreviewRect, Reply, Snapshot};
 
-    /// Chromium flags that keep the helper processes down (~108 MB private instead of ~136 MB).
-    const BROWSER_ARGS: &str = "--in-process-gpu --renderer-process-limit=1 --no-proxy-server \
+    /// Chromium flags that keep the helper processes down (~108 MB private instead of ~136 MB)
+    /// and cut the network. The CSP blocks fetches, but not a page's hints to connect to a host
+    /// or look up its name, so all traffic goes to a proxy that is not there and no name resolves.
+    const BROWSER_ARGS: &str = "--in-process-gpu --renderer-process-limit=1 \
+        --proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback> \
+        --host-resolver-rules=\"MAP * ~NOTFOUND\" \
         --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI";
+
+    /// WebRTC sends past the CSP and the proxy, so pages with scripts do not get it. Runs in
+    /// every frame before the page's own scripts.
+    const NO_WEBRTC: &str =
+        "for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[k]";
 
     struct Job {
         html: String,
@@ -419,6 +428,8 @@ mod win {
                     .with_bounds(bounds(1., 1.))
                     .with_navigation_handler(|url| url.starts_with("data:") || url == "about:blank")
                     .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                    .with_download_started_handler(|_, _| false)
+                    .with_initialization_script_for_main_only(NO_WEBRTC, false)
                     .with_html(html)
                     .build_as_child(&Parent(parent));
                 match built {
@@ -505,6 +516,7 @@ mod win {
                 .with_bounds(bounds(width, 200.))
                 .with_navigation_handler(|url| url.starts_with("data:") || url == "about:blank")
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_download_started_handler(|_, _| false)
                 .with_on_page_load_handler(move |ev, _| {
                     if matches!(ev, PageLoadEvent::Finished)
                         && let Some(this) = weak.upgrade()
@@ -617,6 +629,75 @@ mod win {
             inner.last_used = Some(Instant::now());
         }
         start_next(this, data_dir);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::{TcpListener, UdpSocket};
+        use std::time::Duration;
+
+        use super::*;
+
+        /// Dispatches this thread's window messages for `time`: the preview's parent is here.
+        fn pump(time: Duration) {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                // SAFETY: standard message pump for this thread's windows.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn pages_cannot_reach_the_network() {
+            let dir = std::env::temp_dir().join("bunshn-html-network");
+            let (tcp, udp) = (
+                TcpListener::bind("127.0.0.1:0").unwrap(),
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+            );
+            tcp.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true).unwrap();
+            let web = format!("http://{}", tcp.local_addr().unwrap());
+            let stun = format!("stun:{}", udp.local_addr().unwrap());
+            let page = format!(
+                "<link rel=preconnect href='{web}'><link rel=prefetch href='{web}/p'>\
+                 <img src='{web}/i'><body><script>
+                 const call = w => {{ try {{
+                     const c = new w.RTCPeerConnection({{ iceServers: [{{ urls: '{stun}' }}] }});
+                     c.createDataChannel('x');
+                     c.createOffer().then(o => c.setLocalDescription(o));
+                 }} catch {{}} }};
+                 call(window);
+                 const empty = document.body.appendChild(document.createElement('iframe'));
+                 call(empty.contentWindow);
+                 const inner = document.createElement('iframe');
+                 inner.srcdoc = '<script>(' + call + ')(window)<' + '/script>';
+                 document.body.append(inner);
+                 fetch('{web}/f').catch(() => {{}});
+                 </script>"
+            );
+            let host = Host::default();
+            let parent = create_window().unwrap();
+            let (tx, rx) = async_channel::bounded(1);
+            host.request(page.clone(), 400., tx, &dir);
+            let preview = Cmd::Preview { html: page, parent };
+            assert!(host.send(preview, &dir).is_ok());
+            pump(Duration::from_secs(6));
+            assert!(matches!(rx.try_recv(), Ok(Ok(_))), "the card was not drawn");
+            assert!(tcp.accept().is_err(), "a page connected to a web server");
+            assert!(
+                udp.recv(&mut [0; 64]).is_err(),
+                "a page sent a WebRTC packet"
+            );
+            host.close_preview();
+            pump(Duration::from_millis(500));
+        }
     }
 }
 
