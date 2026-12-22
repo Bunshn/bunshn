@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 
+use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
 use bunshn_protocol::{
     AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
     ThreadId, ThreadStatus,
@@ -20,8 +21,6 @@ use gpui_kit::*;
 
 use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
 
-pub const DEFAULT_MODEL: &str = "Default";
-
 /// A thread's agents as the server listed them, and the harness they belong to.
 pub struct Agents {
     pub provider: Provider,
@@ -36,47 +35,6 @@ pub struct Models {
     pub list: Vec<ModelInfo>,
 }
 
-/// Select labels for listed models: the name, or the id where names repeat (OpenCode lists
-/// the same model under several providers).
-pub(crate) fn model_labels(list: &[ModelInfo]) -> Vec<String> {
-    list.iter()
-        .map(|m| {
-            if list.iter().filter(|o| o.name == m.name).count() > 1 {
-                m.id.clone()
-            } else {
-                m.name.clone()
-            }
-        })
-        .collect()
-}
-
-/// Model choices as `(label, model id)`: `listed` when the harness gave a list, else the
-/// built-in one. The first entry is the harness default (`None`), labelled `default`.
-pub(crate) fn model_list(
-    p: Provider,
-    listed: Option<&Models>,
-    default: String,
-) -> Vec<(String, Option<String>)> {
-    let first = std::iter::once((default, None));
-    match listed {
-        Some(m) => first
-            .chain(
-                model_labels(&m.list)
-                    .into_iter()
-                    .zip(m.list.iter().map(|x| Some(x.id.clone()))),
-            )
-            .collect(),
-        None => first
-            .chain(
-                models_for(p)
-                    .iter()
-                    .filter(|m| **m != DEFAULT_MODEL)
-                    .map(|m| ((*m).to_owned(), Some((*m).to_owned()))),
-            )
-            .collect(),
-    }
-}
-
 /// Harnesses that report agents (ACP session modes, Claude's `initialize` agents).
 fn has_agents(p: Provider) -> bool {
     matches!(
@@ -84,46 +42,10 @@ fn has_agents(p: Provider) -> bool {
         Provider::OpenCode | Provider::Grok | Provider::ClaudeCode
     )
 }
-pub const MODES: [(&str, PermissionMode); 4] = [
-    ("Default", PermissionMode::Default),
-    ("Accept edits", PermissionMode::AcceptEdits),
-    ("Plan", PermissionMode::Plan),
-    ("Bypass", PermissionMode::BypassPermissions),
-];
 pub const ADD_HOST: &str = "Add environment…";
-
-/// Model choices per harness; the first entry is the harness's own default.
-pub fn models_for(p: Provider) -> &'static [&'static str] {
-    match p {
-        Provider::ClaudeCode => &[DEFAULT_MODEL, "haiku", "sonnet", "opus"],
-        Provider::OpenCode => &[
-            DEFAULT_MODEL,
-            "opencode-go/glm-5.3-flash",
-            "opencode-go/deepseek-v4.1-flash",
-            "opencode/claude-haiku-5-5",
-            "opencode/claude-sonnet-5-5",
-            "opencode/gpt-6-luna",
-        ],
-        Provider::Codex => &[DEFAULT_MODEL, "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
-        Provider::Grok => &[
-            DEFAULT_MODEL,
-            "grok-4.7",
-            "grok-4.7-build-fast",
-            "grok-4.6",
-            "grok-4.5",
-        ],
-    }
-}
 
 pub fn model_label(model: &Option<String>) -> &str {
     model.as_deref().unwrap_or(DEFAULT_MODEL)
-}
-
-pub fn mode_label(mode: PermissionMode) -> &'static str {
-    MODES
-        .iter()
-        .find(|(_, m)| *m == mode)
-        .map_or("Default", |(l, _)| l)
 }
 
 type PickFn = dyn Fn(&mut BunshnApp, &str, &mut Window, &mut Context<BunshnApp>);
@@ -277,7 +199,7 @@ impl BunshnApp {
         let default = self
             .env_of_project(&view.project_id)
             .default_label(view.provider);
-        model_list(view.provider, listed, default)
+        model_list(view.provider, listed.map(|m| &m.list[..]), default)
     }
 
     /// The label of the view's model: its listed label, else the id.

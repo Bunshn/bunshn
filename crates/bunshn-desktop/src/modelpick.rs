@@ -4,6 +4,7 @@
 //! level and the harness agent below. Settings use the same picker for the dictation rewrite
 //! (harness, model, effort) and each harness's default model ([`PickTarget`]).
 
+use bunshn_client::choices::{DEFAULT_MODEL, EFFORTS, effort_label, model_list};
 use bunshn_protocol::{Effort, Provider, Request, Response, ThreadStatus};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
@@ -15,26 +16,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::composer::{CView, DEFAULT_MODEL};
+use crate::composer::CView;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
-
-/// Effort choices; the first is the harness default.
-pub const EFFORTS: [(&str, Option<Effort>); 6] = [
-    ("Default", None),
-    ("Low", Some(Effort::Low)),
-    ("Medium", Some(Effort::Medium)),
-    ("High", Some(Effort::High)),
-    ("Extra high", Some(Effort::XHigh)),
-    ("Max", Some(Effort::Max)),
-];
-
-pub fn effort_label(e: Option<Effort>) -> &'static str {
-    EFFORTS
-        .iter()
-        .find(|(_, x)| *x == e)
-        .map_or("Default", |(l, _)| l)
-}
 
 /// What a picker edits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -426,7 +410,7 @@ impl BunshnApp {
             .models
             .values()
             .find(|m| m.provider == p && !m.list.is_empty());
-        crate::composer::model_list(p, listed, env.default_label(p))
+        model_list(p, listed.map(|m| &m.list[..]), env.default_label(p))
     }
 
     /// Apply a model picked in a settings picker.
@@ -776,8 +760,8 @@ fn row_label(pal: &Palette, text: &'static str) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{PickRow, effort_label, matches, step};
-    use bunshn_protocol::{Effort, Provider};
+    use super::{PickRow, matches, step};
+    use bunshn_protocol::Provider;
 
     #[test]
     fn keys_step_over_rows() {
@@ -796,11 +780,9 @@ mod tests {
     }
 
     #[test]
-    fn search_and_labels() {
+    fn search_finds_every_word() {
         assert!(matches("opencode/claude-sonnet-5-5", "sonnet claude"));
         assert!(!matches("gpt-6-luna", "sonnet"));
         assert!(matches("anything", "  "));
-        assert_eq!(effort_label(None), "Default");
-        assert_eq!(effort_label(Some(Effort::XHigh)), "Extra high");
     }
 }

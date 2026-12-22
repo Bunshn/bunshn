@@ -1,0 +1,181 @@
+//! What a thread can run with, and the names of it: the same in every Bunshn app.
+
+use bunshn_protocol::{Effort, ModelInfo, PermissionMode, Provider};
+
+/// A harness. Which ones are installed comes from each server (`Request::ListHarnesses`).
+pub struct Harness {
+    pub name: &'static str,
+    pub provider: Provider,
+    /// For settings files.
+    pub key: &'static str,
+}
+
+pub static HARNESSES: [Harness; 4] = [
+    Harness {
+        name: "Claude Code",
+        provider: Provider::ClaudeCode,
+        key: "claude",
+    },
+    Harness {
+        name: "OpenCode",
+        provider: Provider::OpenCode,
+        key: "opencode",
+    },
+    Harness {
+        name: "Codex",
+        provider: Provider::Codex,
+        key: "codex",
+    },
+    Harness {
+        name: "Grok Build",
+        provider: Provider::Grok,
+        key: "grok",
+    },
+];
+
+fn harness(p: Provider) -> Option<&'static Harness> {
+    HARNESSES.iter().find(|h| h.provider == p)
+}
+
+pub fn harness_name(p: Provider) -> &'static str {
+    harness(p).map_or("", |h| h.name)
+}
+
+pub fn harness_key(p: Provider) -> &'static str {
+    harness(p).map_or("", |h| h.key)
+}
+
+pub const MODES: [(&str, PermissionMode); 4] = [
+    ("Default", PermissionMode::Default),
+    ("Accept edits", PermissionMode::AcceptEdits),
+    ("Plan", PermissionMode::Plan),
+    ("Bypass", PermissionMode::BypassPermissions),
+];
+
+pub fn mode_label(mode: PermissionMode) -> &'static str {
+    let its = MODES.iter().find(|(_, m)| *m == mode);
+    its.map_or("Default", |(l, _)| l)
+}
+
+/// Effort choices; the first is the harness default.
+pub const EFFORTS: [(&str, Option<Effort>); 6] = [
+    ("Default", None),
+    ("Low", Some(Effort::Low)),
+    ("Medium", Some(Effort::Medium)),
+    ("High", Some(Effort::High)),
+    ("Extra high", Some(Effort::XHigh)),
+    ("Max", Some(Effort::Max)),
+];
+
+pub fn effort_label(e: Option<Effort>) -> &'static str {
+    let its = EFFORTS.iter().find(|(_, x)| *x == e);
+    its.map_or("Default", |(l, _)| l)
+}
+
+/// A harness's own word for an effort (`Response::DefaultModel`) as the choices name it.
+pub fn effort_word(word: &str) -> String {
+    let mut c = word.chars();
+    match c.next() {
+        _ if word == "xhigh" => "Extra high".to_owned(),
+        Some(first) => first.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+pub const DEFAULT_MODEL: &str = "Default";
+
+/// "Default (Opus 5.5 · Medium)": what the harness runs when nothing is picked, as far as it says.
+pub fn default_label(model: Option<&ModelInfo>, effort: Option<&str>) -> String {
+    let model = model.map(|m| m.name.clone());
+    let parts: Vec<String> = model.into_iter().chain(effort.map(effort_word)).collect();
+    match parts.is_empty() {
+        true => DEFAULT_MODEL.to_owned(),
+        false => format!("{DEFAULT_MODEL} ({})", parts.join(" · ")),
+    }
+}
+
+/// The models of a harness that did not list them.
+fn models_for(p: Provider) -> &'static [&'static str] {
+    match p {
+        Provider::ClaudeCode => &["haiku", "sonnet", "opus"],
+        Provider::OpenCode => &[
+            "opencode-go/glm-5.3-flash",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode/claude-haiku-5-5",
+            "opencode/claude-sonnet-5-5",
+            "opencode/gpt-6-luna",
+        ],
+        Provider::Codex => &["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"],
+        Provider::Grok => &["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
+    }
+}
+
+/// Model choices as `(label, model id)`: those the harness `listed`, else the built-in ones. The
+/// first entry is the harness default (`None`), labelled `default`.
+pub fn model_list(
+    p: Provider,
+    listed: Option<&[ModelInfo]>,
+    default: String,
+) -> Vec<(String, Option<String>)> {
+    let list = listed.unwrap_or_default();
+    // OpenCode lists the same model under several providers: there the id tells them apart.
+    let once = |m: &ModelInfo| list.iter().filter(|o| o.name == m.name).count() == 1;
+    let named = |m: &ModelInfo| (if once(m) { &m.name } else { &m.id }).clone();
+    let mut out = vec![(default, None)];
+    match listed {
+        Some(_) => out.extend(list.iter().map(|m| (named(m), Some(m.id.clone())))),
+        None => {
+            let built_in = models_for(p).iter().map(|m| (*m).to_owned());
+            out.extend(built_in.map(|m| (m.clone(), Some(m))));
+        }
+    }
+    out
+}
+
+/// Where a new thread works.
+pub const LOCAL: &str = "Local checkout";
+pub const NEW_WORKTREE: &str = "New worktree";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str, name: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn models_with_the_same_name_go_by_their_id() {
+        let listed = [
+            model("opus", "Opus 5.5"),
+            model("a/glm", "GLM"),
+            model("b/glm", "GLM"),
+        ];
+        let labels = |listed| {
+            let list = model_list(Provider::Codex, listed, "Default".into());
+            list.into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(Some(&listed[..])),
+            ["Default", "Opus 5.5", "a/glm", "b/glm"]
+        );
+        assert_eq!(labels(None)[..2], ["Default", "gpt-6-luna"]);
+    }
+
+    #[test]
+    fn a_default_says_what_it_is() {
+        let opus = model("opus", "Opus 5.5");
+        let label = |m, e| default_label(m, e);
+        assert_eq!(label(None, None), "Default");
+        assert_eq!(
+            label(Some(&opus), Some("xhigh")),
+            "Default (Opus 5.5 · Extra high)"
+        );
+        assert_eq!(label(None, Some("ultra")), "Default (Ultra)");
+        assert_eq!(effort_label(None), "Default");
+        assert_eq!(effort_label(Some(Effort::XHigh)), "Extra high");
+    }
+}

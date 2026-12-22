@@ -1,13 +1,13 @@
 //! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, latest changes, usage (cost per
 //! turn, how full the model's context is) and details (harness, workspace, branch, agent tools).
 
+use bunshn_client::choices::mode_label;
 use bunshn_protocol::{PlanStatus, Thread, ThreadStatus, Usage, Workspace};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::composer::mode_label;
 use crate::panel::tip;
 use crate::shell::ellipsize_middle;
 use crate::sidebar::{icon, rel_time, spinner};

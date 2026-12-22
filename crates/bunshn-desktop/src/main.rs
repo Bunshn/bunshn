@@ -53,6 +53,7 @@ use std::{
 };
 
 use async_channel::Sender;
+use bunshn_client::choices::{MODES, mode_label};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
     Project, ProjectId, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
@@ -328,7 +329,7 @@ impl BunshnApp {
         )
         .detach();
         let project_sel = choice(opts([]), window, cx);
-        let mode_sel = choice(opts(composer::MODES.map(|(l, _)| l)), window, cx);
+        let mode_sel = choice(opts(MODES.map(|(l, _)| l)), window, cx);
         cx.subscribe_in(
             &project_sel,
             window,
@@ -341,7 +342,7 @@ impl BunshnApp {
         .detach();
         cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some((_, m)) = composer::MODES.iter().find(|(l, _)| *l == v.as_ref())
+                && let Some((_, m)) = MODES.iter().find(|(l, _)| *l == v.as_ref())
             {
                 this.set_options(None, Some(*m), cx);
             }
@@ -837,7 +838,7 @@ impl BunshnApp {
         self.sync_agents(window, cx);
         // Warm the composer completions before the first `/`, `@` or `$`.
         self.fetch_commands(false, cx);
-        let mode = SharedString::from(composer::mode_label(v.mode));
+        let mode = SharedString::from(mode_label(v.mode));
         self.mode_sel
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());

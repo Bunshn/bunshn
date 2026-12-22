@@ -3,6 +3,7 @@
 //! Each has its own connection; requests go to the environment that owns their project.
 
 use async_channel::Sender;
+use bunshn_client::choices::{default_label, effort_word};
 use serde::{Deserialize, Serialize};
 
 use crate::net::{Cmd, Reply, Status};
@@ -84,26 +85,15 @@ pub struct Env {
 impl Env {
     /// "Default (Opus 5.5 · Medium)", or plain "Default" while unknown.
     pub fn default_label(&self, p: bunshn_protocol::Provider) -> String {
-        let (model, effort) = match self.defaults.iter().find(|(x, ..)| *x == p) {
-            Some((_, m, _)) => (m.as_ref().map(|m| m.name.clone()), self.default_effort(p)),
-            None => (None, None),
-        };
-        let parts: Vec<String> = model.into_iter().chain(effort).collect();
-        match parts.is_empty() {
-            true => "Default".to_owned(),
-            false => format!("Default ({})", parts.join(" · ")),
-        }
+        let known = self.defaults.iter().find(|(x, ..)| *x == p);
+        let (model, effort) = known.map_or((None, None), |(_, m, e)| (m.as_ref(), e.as_deref()));
+        default_label(model, effort)
     }
 
     /// The harness's default effort as the picker names levels ("Extra high"), else its word.
     pub fn default_effort(&self, p: bunshn_protocol::Provider) -> Option<String> {
         let (_, _, e) = self.defaults.iter().find(|(x, ..)| *x == p)?;
-        let w = e.as_deref()?;
-        let mut c = w.chars();
-        Some(match w {
-            "xhigh" => "Extra high".to_owned(),
-            _ => c.next()?.to_uppercase().chain(c).collect(),
-        })
+        e.as_deref().map(effort_word)
     }
 }
 

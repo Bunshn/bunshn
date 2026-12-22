@@ -23,8 +23,7 @@ use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
 
-pub const LOCAL: &str = "Local checkout";
-pub const NEW_WORKTREE: &str = "New worktree";
+pub use bunshn_client::choices::{LOCAL, NEW_WORKTREE};
 pub const WORKTREE: &str = "Worktree";
 
 /// The composer's workspace choice for the thread about to start.
