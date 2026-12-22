@@ -1840,9 +1840,11 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
-    window.on_window_should_close(cx, move |_, cx| {
+    let app = view.clone();
+    window.on_window_should_close(cx, move |window, cx| {
         if tray::close_to_tray() {
             tray::hide(hwnd);
+            let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
         } else {
             tray::remove();
             cx.quit();

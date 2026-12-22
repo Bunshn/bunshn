@@ -187,7 +187,8 @@ sub-threads in any project. It cannot be archived or deleted.
   a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
   harness (with no tools) to rewrite the text; if that fails you get the raw transcript. Press
   the button during a rewrite to use your words as heard. You cannot open another thread until
-  the words are in.
+  the words are in. A recording ends after 10 minutes, or when you close the window to the tray;
+  the words so far are kept.
 
 ## Approvals and questions
 

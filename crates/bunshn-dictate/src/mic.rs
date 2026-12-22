@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use crate::Error;
 
-/// Longest recording kept; later audio is dropped.
+/// Longest recording; the microphone closes when it is reached.
 pub const MAX_SECONDS: usize = 600;
 
 /// A running recording; `stop` returns its samples.
@@ -146,7 +146,7 @@ fn capture(
             level.store(peak.to_bits(), Ordering::Relaxed);
         };
         let mut next = 0;
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && out.len() < max {
             let hd = addr_of_mut!(hdrs[next]);
             let flags = addr_of!((*hd).dwFlags).read_unaligned();
             if flags & WHDR_DONE != 0 {

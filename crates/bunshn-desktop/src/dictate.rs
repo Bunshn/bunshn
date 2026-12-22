@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bunshn_dictate::{
-    Error as DictateError, MODEL_BYTES, MODEL_FILE, Model, download, mic::Recorder,
+    Error as DictateError, MODEL_BYTES, MODEL_FILE, Model, download,
+    mic::{MAX_SECONDS, Recorder},
 };
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -128,6 +129,18 @@ impl BunshnApp {
         }
     }
 
+    /// The window went to the tray: nothing may listen or play behind it. The words said so far
+    /// still go in the message box.
+    #[cfg(windows)]
+    pub(crate) fn window_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dictation.phase, Phase::Recording { .. }) {
+            self.toggle_dictation(window, cx);
+        }
+        if matches!(self.preview, Some(crate::preview::Preview::Html)) {
+            self.close_preview(window, cx);
+        }
+    }
+
     /// Microphone button press or shortcut.
     pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::mem::take(&mut self.dictation.phase) {
@@ -170,9 +183,17 @@ impl BunshnApp {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let go = this.update(cx, |app, cx| {
+                let go = this.update_in(cx, |app, window, cx| {
                     cx.notify();
-                    matches!(app.dictation.phase, Phase::Recording { .. })
+                    let Phase::Recording { since, .. } = &app.dictation.phase else {
+                        return false;
+                    };
+                    // Forgotten: the words up to here are kept.
+                    let over = since.elapsed().as_secs() >= MAX_SECONDS as u64;
+                    if over {
+                        app.toggle_dictation(window, cx);
+                    }
+                    !over
                 });
                 if !matches!(go, Ok(true)) {
                     break;
