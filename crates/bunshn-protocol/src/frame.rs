@@ -61,6 +61,16 @@ where
     decode_payload(&read_payload(r).await?)
 }
 
+/// [`read_frame`] from a peer that has yet to prove itself: only the first `max` bytes are read,
+/// and a frame that is not complete by then fails.
+pub async fn read_frame_within<T, R>(r: &mut R, max: u64) -> Result<T, FrameError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
+    read_frame(&mut r.take(max)).await
+}
+
 /// Decode a payload from [`read_payload`].
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
     Ok(postcard::from_bytes(payload)?)

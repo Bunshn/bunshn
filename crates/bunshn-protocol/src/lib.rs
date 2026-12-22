@@ -8,8 +8,8 @@
 mod frame;
 
 pub use frame::{
-    FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_payload, response_id,
-    welcome_protocol, write_frame,
+    FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
+    read_payload, response_id, welcome_protocol, write_frame,
 };
 
 use serde::{Deserialize, Serialize};

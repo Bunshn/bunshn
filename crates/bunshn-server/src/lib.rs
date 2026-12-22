@@ -43,7 +43,8 @@ use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
     ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, close, encode, read_frame, write_frame,
+    ProtoError, Provider, Request, Response, ServerMsg, close, encode, read_frame,
+    read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -51,11 +52,17 @@ use provider::ProviderAdapter;
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use store::{Store, bad, internal, lock};
 use tokio::sync::{
+    OwnedSemaphorePermit, Semaphore,
     broadcast::error::{RecvError, TryRecvError},
     mpsc,
 };
+use tokio::time::timeout_at;
 
+/// Whoever connects could fill the memory before their token is checked, so until then they get
+/// this long, may send this much (a hello is far smaller), and there are only so many of them.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HELLO: u32 = 4096;
+const MAX_STRANGERS: usize = 64;
 
 #[derive(Clone)]
 pub struct Config {
@@ -759,7 +766,15 @@ impl Server {
         .with_no_client_auth()
         .with_single_cert(vec![id.cert.clone()], id.key.clone_key())?;
         tls.alpn_protocols = vec![ALPN.to_vec()];
-        let server_config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(1u32.into())
+            .max_concurrent_uni_streams(0u32.into())
+            .datagram_receive_buffer_size(None)
+            .receive_window(MAX_HELLO.into());
+        let mut server_config =
+            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        server_config.transport_config(Arc::new(transport));
         let endpoint = Endpoint::server(server_config, config.addr)?;
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
@@ -825,11 +840,21 @@ impl Server {
         tokio::spawn(core.clone().poll_prs());
         let ep = endpoint.clone();
         let accept_core = core.clone();
+        let strangers = Arc::new(Semaphore::new(MAX_STRANGERS));
         tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
+                // This machine's own clients get in however many others knock.
+                let stranger = match strangers.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) if is_local(incoming.remote_address()) => None,
+                    Err(_) => {
+                        incoming.refuse();
+                        continue;
+                    }
+                };
                 let (core, token) = (accept_core.clone(), token.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve_connection(incoming, core, token).await {
+                    if let Err(e) = serve_connection(incoming, core, token, stranger).await {
                         eprintln!("connection ended: {e:#}");
                     }
                 });
@@ -963,25 +988,36 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
+fn is_local(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
+}
+
+/// `stranger` is held until the client has proved itself.
 async fn serve_connection(
     incoming: quinn::Incoming,
     core: Arc<Core>,
     token: Arc<str>,
+    stranger: Option<OwnedSemaphorePermit>,
 ) -> Result<()> {
-    let conn = incoming.await.context("handshake")?;
-    let (mut send, mut recv) = conn.accept_bi().await.context("accepting stream")?;
-
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame::<ClientMsg, _>(&mut recv)).await;
-    let (protocol_version, client_token, last_seq) = match hello {
-        Ok(Ok(ClientMsg::Hello {
+    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let conn = timeout_at(deadline, incoming).await?.context("handshake")?;
+    let hello = async {
+        let (send, mut recv) = conn.accept_bi().await?;
+        let msg = read_frame_within::<ClientMsg, _>(&mut recv, MAX_HELLO.into()).await?;
+        anyhow::Ok((send, recv, msg))
+    };
+    let Ok(Ok((
+        mut send,
+        mut recv,
+        ClientMsg::Hello {
             protocol_version,
-            token,
+            token: client_token,
             last_seq,
-        })) => (protocol_version, token, last_seq),
-        _ => {
-            conn.close(close::BAD_HELLO.into(), b"expected hello");
-            return Ok(());
-        }
+        },
+    ))) = timeout_at(deadline, hello).await
+    else {
+        conn.close(close::BAD_HELLO.into(), b"expected hello");
+        return Ok(());
     };
     // Version first, as `stdio.rs` does: an old client with a stale token is told to update,
     // not to re-pair.
@@ -994,7 +1030,7 @@ async fn serve_connection(
     }
     // Three ways in: the local token (this machine only), a pairing code (once), or a paired
     // device's own token.
-    let local = conn.remote_address().ip().to_canonical().is_loopback();
+    let local = is_local(conn.remote_address());
     let code = client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && {
         let data = lock(&core.store).data_dir().to_path_buf();
         bunshn_client::take_pair_code(&data, &client_token)
@@ -1014,6 +1050,9 @@ async fn serve_connection(
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     };
+    drop(stranger);
+    // From here on its one stream has the usual window.
+    conn.set_receive_window(quinn::VarInt::MAX);
     let attach = lock(&core.store).attach(last_seq)?;
     eprintln!(
         "client connected (last_seq={last_seq:?}, {})",

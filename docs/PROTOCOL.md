@@ -48,7 +48,7 @@ enum ServerMsg {
 
 ## Handshake
 
-1. The client sends `Hello` as its first frame. The server waits up to 10 s for it.
+1. The client sends `Hello` as its first frame. The server waits up to 10 s for it, counted from the first packet. Until the token is checked a connection may send 4 KiB, and at most 64 connections may be at this point (this machine's own are always let in). There is never more than the one stream, and no datagrams.
 2. The server checks, in this order:
    - not a `Hello`, or no frame in time: close code `BAD_HELLO` (3), reason `expected hello`;
    - `protocol_version != PROTOCOL_VERSION`: close code `VERSION_MISMATCH` (2), reason from `version_mismatch()`, e.g. "Server speaks protocol 3, this app 2: update this app". Version comes first, so an old client with a stale token is told to update, not to re-pair;

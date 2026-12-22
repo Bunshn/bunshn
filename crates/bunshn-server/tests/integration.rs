@@ -428,6 +428,63 @@ async fn rejects_bad_credentials() {
     server.shutdown().await;
 }
 
+/// Whoever has not shown a token gets one stream, room for a hello, and ten seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_gets_little() {
+    let data = temp_dir("stranger");
+    let server = start(&data).await;
+    let addr = server.pairing().addr.parse().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    let cert = std::fs::read(data.join("cert.der")).unwrap();
+    roots.add(cert.into()).unwrap();
+    #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
+    let ring = rustls::crypto::ring::default_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(ring.into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![bunshn_protocol::ALPN.to_vec()];
+    let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut config = quinn::ClientConfig::new(std::sync::Arc::new(tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    config.transport_config(std::sync::Arc::new(transport));
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connect = || async {
+        let connecting = endpoint.connect_with(config.clone(), addr, "bunshn");
+        connecting.unwrap().await.unwrap()
+    };
+    let sent_away = |e: quinn::ConnectionError| match e {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            c.error_code == bunshn_protocol::close::BAD_HELLO.into()
+        }
+        _ => false,
+    };
+    let soon = Duration::from_millis(500);
+
+    // Says nothing, and does not even open a stream.
+    let start = std::time::Instant::now();
+    let silent = connect().await;
+    let silent = tokio::spawn(async move { silent.closed().await });
+
+    let conn = connect().await;
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    assert!(tokio::time::timeout(soon, conn.open_uni()).await.is_err());
+    assert!(tokio::time::timeout(soon, conn.open_bi()).await.is_err());
+    assert_eq!(conn.max_datagram_size(), None);
+    // A frame of megabytes is not read to its end.
+    send.write_all(&10_000_000u32.to_le_bytes()).await.unwrap();
+    let junk = vec![7u8; 1_000_000];
+    let sent = tokio::time::timeout(soon, send.write_all(&junk)).await;
+    assert!(!matches!(sent, Ok(Ok(()))));
+    assert!(sent_away(conn.closed().await));
+
+    assert!(sent_away(silent.await.unwrap()));
+    assert!(start.elapsed() < Duration::from_secs(20));
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn version_mismatch_fails_fast_with_both_versions() {
     let data = temp_dir("version");
