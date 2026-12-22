@@ -46,9 +46,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -69,7 +71,13 @@ import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
+import com.mikepenz.markdown.model.State
+import com.mikepenz.markdown.model.markdownAnimations
+import com.mikepenz.markdown.model.parseMarkdownFlow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Card
@@ -222,6 +230,20 @@ private fun Working(app: App) {
     }
 }
 
+/** `text` as markdown. It is parsed at once when it comes on screen: a chat that is shown again
+ * needs its height to keep its place. While more of it streams in, the last result stays until
+ * the next one is ready: the text would flicker otherwise. */
+@Composable
+private fun parsed(text: String): State {
+    suspend fun parse(text: String) = parseMarkdownFlow(text).first { it !is State.Loading }
+    val first = remember { text to runBlocking { parse(text) } }
+    val now by rememberUpdatedState(text)
+    val state by produceState(first.second) {
+        snapshotFlow { now }.dropWhile { it == first.first }.collect { value = parse(it) }
+    }
+    return state
+}
+
 /** A reply as markdown: text in the text font, code in the code font. */
 @Composable
 private fun Reply(text: String) {
@@ -229,7 +251,8 @@ private fun Reply(text: String) {
     val code = type.bodyMedium.copy(fontFamily = LocalCodeFont.current)
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
     Links { Markdown(
-        text, colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+        parsed(text), colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+        animations = markdownAnimations { this },
         typography = markdownTypography(
             h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
             h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
