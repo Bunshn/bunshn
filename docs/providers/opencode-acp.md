@@ -62,7 +62,7 @@ Bunshn's MCP tools (`bunshn_*`) are `ask` too, `allow` in Bypass; the adapter an
             {"optionId":"reject","kind":"reject_once","name":"Reject"}]}}
 ```
 
-Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `kind`, not id). `always` is remembered by OpenCode for the session. Several requests can be pending at once.
+Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `kind`, not id). `always` is a rule OpenCode keeps for the whole project, for good; over ACP it does not say what the rule covers. Several requests can be pending at once.
 
 - **Rejecting ends the turn:** the tool update is `failed` ("The user declined...") and the prompt returns `stopReason: "cancelled"`. Bunshn reports that turn as completed (`ok`), not interrupted. The ACP outcome has no message field, so **a typed deny reply does not reach OpenCode**.
 - Questions: none over ACP.

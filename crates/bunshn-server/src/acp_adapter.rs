@@ -779,10 +779,20 @@ impl AcpAdapter {
         let tool = &st.tools[&call_id];
         let bunshn = own_tool(&tool.name);
         let read = bunshn.is_some_and(crate::mcp::is_read_tool);
+        let mut input = tool.input.clone();
+        // The agent's own "always" can cover far more than this call (Grok: every edit), and only
+        // its name says so.
+        let always = params["options"].as_array().into_iter().flatten();
+        let always = always
+            .filter(|o| o["kind"] == "allow_always" && o["name"] != "Always allow")
+            .find_map(|o| o["name"].as_str());
+        if let (Some(covers), Some(input)) = (always, input.as_object_mut()) {
+            input.insert("always_allow".to_owned(), json!(covers));
+        }
         let (name, summary, input) = (
             bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
             summarize(&tool.name, &tool.title, &tool.input),
-            approval_json(&tool.input),
+            approval_json(&input),
         );
         // Bunshn's read-only tools never ask, whatever the harness's own policy (Grok asks for
         // every MCP call).

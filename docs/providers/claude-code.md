@@ -86,7 +86,7 @@ After a deny the tool result is `{"is_error":true,"content":"<message>"}` and th
 
 `AskUserQuestion` also arrives as `can_use_tool`, input `{"questions":[{"question","header","options":[{"label","description"}],"multiSelect"}]}` (1-4 questions, 2-4 options; the CLI adds its own "Other"). The answers go back in the allow: `updatedInput` is the input plus `"answers":{"<question text>":"<label or typed text>"}`, several picks joined by `", "` (the Agent SDK's documented path; the CLI's schema describes `answers` the same way). Bunshn sends `ApprovalRequested` then `QuestionAsked` and answers on `AnswerQuestion`; a deny declines. Not checked against a real `claude` run yet.
 
-`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. `AllowAlways` is kept in server memory per thread, keyed by tool name (for `Bash`, by the exact command), and answered without asking until the server restarts. A question is never auto-answered.
+`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. `AllowAlways` is kept in server memory per thread, keyed by tool name (of a tool that runs commands, by the whole call except `description` and `timeout`), and answered without asking until the server restarts. A question is never auto-answered.
 
 **Deny:** the user's typed reply goes in `message` (default `"User denied"`), so the model sees it as the tool's error result. The turn carries on.
 

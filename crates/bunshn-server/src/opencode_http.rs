@@ -1022,12 +1022,11 @@ impl OpenCodeHttp {
             return (Vec::new(), false);
         };
         let action = d["action"].as_str().unwrap_or("tool").to_owned();
-        let resources: Vec<&str> = d["resources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let texts = |v: &'_ Value| -> Vec<String> {
+            let list = v.as_array().into_iter().flatten();
+            list.filter_map(Value::as_str).map(str::to_owned).collect()
+        };
+        let resources = texts(&d["resources"]);
         // The tool call it belongs to, if known.
         let call_id = d["source"]["id"]
             .as_str()
@@ -1039,10 +1038,10 @@ impl OpenCodeHttp {
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
         // What it asks for can be more than its call says, such as a folder outside the project.
-        let said = |r: &&str| {
+        let said = |r: &String| {
             input
                 .as_object()
-                .is_some_and(|o| o.values().any(|v| v == *r))
+                .is_some_and(|o| o.values().any(|v| v == r))
         };
         if !resources.iter().all(said) {
             input["resources"] = json!(resources);
@@ -1056,6 +1055,12 @@ impl OpenCodeHttp {
                 (f["file"].as_str().unwrap_or_default(), hunks.to_owned())
             });
             input = changes_input(&files.collect::<Vec<_>>());
+        }
+        // "Always" is a rule that OpenCode keeps for the whole project, wider than this call.
+        let rule = texts(&d["save"]);
+        if !rule.is_empty() {
+            let covers = format!("{action} {} in this project, for good", rule.join(", "));
+            input["always_allow"] = json!(covers);
         }
         let title = resources.join(", ");
         let mut events = Vec::new();

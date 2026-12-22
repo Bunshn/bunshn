@@ -60,7 +60,7 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.text.ended {text}` | `MessageAppended` |
 | `session.tool.input.started {id, name}` / `session.tool.called {id, input}` | `ToolCallStarted` (on `called`) |
 | `session.tool.success {id, content[{text}]}` / `session.tool.failed {id, error}` | `ToolCallFinished` |
-| `permission.asked {id: per_…, sessionID, action, resources, metadata.files[{file, patch}], source.id}` | `ApprovalRequested` (tool = action; `diff` = patch, or `files` when there are several; `resources` when the call does not name them); Bunshn's read-only MCP tools are answered `once` at once |
+| `permission.asked {id: per_…, sessionID, action, resources, save, metadata.files[{file, patch}], source.id}` | `ApprovalRequested` (tool = action; `diff` = patch, or `files` when there are several; `resources` when the call does not name them); Bunshn's read-only MCP tools are answered `once` at once |
 | `session.step.started {agent, model}` | current model |
 | `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage` (input includes cache read and write); context = the last step's input + output, window = the model's `limit.context` |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
@@ -71,7 +71,7 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 
 ## Approvals
 
-Allow once → `once`, Always → `always` (OpenCode remembers it for the session), Deny → `reject`. **A typed deny reply goes in `message`.** A rejected permission ends the run with `session.execution.interrupted`; Bunshn reports the turn as completed (ok), not interrupted. If the reply POST fails, the approval stays pending so the user can answer again.
+Allow once → `once`, Always → `always`, Deny → `reject`. **`always` lasts:** OpenCode stores a rule for the whole project, for good, made of the patterns in `save` (for `git status --short` it may be `git status *`), so the card shows them (`always_allow` in `input_json`). **A typed deny reply goes in `message`.** A rejected permission ends the run with `session.execution.interrupted`; Bunshn reports the turn as completed (ok), not interrupted. If the reply POST fails, the approval stays pending so the user can answer again.
 
 Questions: none (OpenCode has no question request here).
 

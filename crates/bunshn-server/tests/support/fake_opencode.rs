@@ -61,6 +61,7 @@ impl Fake {
         self.emit(
             "permission.asked",
             json!({"id": "per_1", "sessionID": sid, "action": "edit", "resources": ["a.txt"],
+                   "save": ["*"],
                    "metadata": {"files": [{"file": "a.txt", "patch": "@@ -0,0 +1 @@\n+x\n"}]},
                    "source": {"id": call}}),
         );

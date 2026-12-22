@@ -848,13 +848,16 @@ fn begin(s: &Session, turn_id: TurnId, text: String) {
     s.send(json!({"type": "user", "message": {"role": "user", "content": text}}));
 }
 
-/// What "allow always" remembers: the tool, and for Bash the exact command, so one approved
-/// command does not approve every later one.
+/// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the
+/// whole call, so one approved command does not approve every later one. Another description or
+/// time limit does not make it another command.
 fn always_key(tool_name: &str, input: &Value) -> String {
-    match (tool_name, input["command"].as_str()) {
-        ("Bash", Some(cmd)) => format!("Bash\0{cmd}"),
-        _ => tool_name.to_owned(),
-    }
+    let mut call = input.clone();
+    let Some(args) = call.as_object_mut().filter(|a| a.contains_key("command")) else {
+        return tool_name.to_owned();
+    };
+    args.retain(|name, _| name != "description" && name != "timeout");
+    format!("{tool_name}\0{call}")
 }
 
 fn allow_response(request_id: &str, input: &Value) -> Value {
@@ -994,10 +997,15 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_bash_is_per_command() {
-        let k = |c: &str| always_key("Bash", &json!({"command": c}));
-        assert_ne!(k("git status"), k("rm -rf ."));
-        assert_eq!(k("ls"), k("ls"));
+    fn always_allow_is_per_command() {
+        for tool in ["Bash", "PowerShell"] {
+            let k = |c: &str| always_key(tool, &json!({"command": c}));
+            assert_ne!(k("git status"), k("rm -rf ."));
+            let again = json!({"command": "ls", "description": "List files", "timeout": 5000});
+            assert_eq!(k("ls"), always_key(tool, &again));
+            let unsafe_ls = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+            assert_ne!(k("ls"), always_key(tool, &unsafe_ls));
+        }
         assert_eq!(always_key("Edit", &json!({"file_path": "a"})), "Edit");
     }
 }

@@ -2387,8 +2387,10 @@ async fn grok_turns_approvals_and_plan() {
         .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
         .await;
     assert!(
-        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, .. }
-        if tool_name == "edit" && input_summary.ends_with("c.txt"))
+        matches!(&req, Event::ApprovalRequested { tool_name, input_summary, input_json, .. }
+        if tool_name == "edit" && input_summary.ends_with("c.txt")
+            // Grok's own words for what its "always" covers.
+            && input_json.contains("allow edits in cx-work/"))
     );
     rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
         .await;
@@ -5273,6 +5275,11 @@ async fn opencode_http_turns_and_approvals() {
     };
     assert_eq!(tool_name, "edit");
     assert!(input_json.contains(r#""diff""#), "{input_json}");
+    // What "Always allow" would let through from then on.
+    assert!(
+        input_json.contains("edit * in this project, for good"),
+        "{input_json}"
+    );
     assert_eq!(call_id.as_deref(), Some("call_1"));
     rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
         .await;
