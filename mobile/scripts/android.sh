@@ -19,13 +19,17 @@ cargo build -p bunshn-mobile-core
 cargo run -q -p uniffi-bindgen -- generate --library "target/debug/$LIB" \
     --language kotlin --no-format --out-dir "$SRC/java"
 
+# Panics and logs name source files. The app must not carry the user folder of who built it.
+home=$(cygpath -w "$HOME" 2>/dev/null || echo "$HOME")
+
 # Rust target and the Android ABI folder it goes in. arm64 is phones, x86_64 the emulator.
 for pair in ${ABIS:-aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64}; do
     target=${pair%:*} abi=${pair#*:}
     t=$(echo "$target" | tr - _)
     export "CC_$t=$BIN/${target}26-clang$EXT" "AR_$t=$BIN/llvm-ar"
     export "CARGO_TARGET_$(echo "$t" | tr a-z A-Z)_LINKER=$BIN/${target}26-clang$EXT"
-    cargo build -p bunshn-mobile-core --release --target "$target"
+    CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$home=~" \
+        cargo build -p bunshn-mobile-core --release --target "$target"
     mkdir -p "$SRC/jniLibs/$abi"
     cp "target/$target/release/libbunshn_mobile_core.so" "$SRC/jniLibs/$abi/"
 done
