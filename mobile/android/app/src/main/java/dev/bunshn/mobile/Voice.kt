@@ -10,11 +10,80 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
+import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Polish
 import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
+
+/**
+ * Speech on its way into the open chat's message box. It belongs to the app, not to the screen:
+ * turning the phone must not cut it off, nor leave the mic on.
+ */
+class Dictation(private val app: App) {
+    private val recorder = Recorder()
+    private val scope = MainScope()
+    private var clips by mutableIntStateOf(0)
+    private var limit: Job? = null
+
+    /** The mic is on. */
+    var listening by mutableStateOf(false)
+        private set
+    var error by mutableStateOf("")
+        private set
+
+    /** What was said is on its way to text. */
+    val writing get() = clips > 0
+
+    fun start() {
+        recorder.start(app, app.prefs.mic)
+        error = ""
+        listening = true
+        limit = scope.launch {
+            delay(Recorder.SECONDS * 1000L)
+            finish(send = false)
+        }
+    }
+
+    /** `send`: with nothing else in the message box, the words are sent at once. */
+    fun finish(send: Boolean) {
+        val pcm = stop() ?: return
+        val mode = when (app.prefs.polish) {
+            "verbatim" -> Polish.VERBATIM
+            "prompt" -> Polish.PROMPT
+            "concise" -> Polish.CONCISE
+            "custom" -> Polish.CUSTOM
+            else -> Polish.CLEAN
+        }
+        scope.launch {
+            clips += 1
+            try {
+                app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
+            } catch (e: CoreException.Failed) {
+                error = e.why
+            }
+            clips -= 1
+        }
+    }
+
+    /** Turn the mic off and return what was recorded, if it was on. */
+    fun stop(): ByteArray? {
+        if (!listening) return null
+        listening = false
+        limit?.cancel()
+        return recorder.stop()
+    }
+}
 
 /** The microphone as the server's speech model takes it: mono 16 kHz 16-bit. */
 class Recorder {
@@ -55,8 +124,7 @@ class Recorder {
             val buffer = ByteArray(size)
             while (true) {
                 val n = rec.read(buffer, 0, size)
-                // The server takes five minutes at most.
-                if (n <= 0 || clip.size() > RATE * 2 * 300) break
+                if (n <= 0) break
                 clip.write(buffer, 0, n)
             }
         }
@@ -76,8 +144,11 @@ class Recorder {
         return clip.toByteArray()
     }
 
-    private companion object {
-        const val RATE = 16_000
+    companion object {
+        private const val RATE = 16_000
+
+        /** The longest recording, as on the desktop. */
+        const val SECONDS = 600
     }
 }
 

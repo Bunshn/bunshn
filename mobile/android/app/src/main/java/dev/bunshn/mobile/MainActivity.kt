@@ -42,11 +42,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -64,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,8 +78,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -94,7 +97,6 @@ import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.ListItem
 import uniffi.bunshn_mobile_core.Picture
-import uniffi.bunshn_mobile_core.Polish
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Task
 import uniffi.bunshn_mobile_core.TaskState
@@ -126,7 +128,7 @@ class MainActivity : ComponentActivity() {
     /** A `bunshn://pair` link offers to pair; a notification opens its thread. */
     private fun handle(intent: Intent) {
         intent.data?.takeIf { it.isHierarchical }?.let { app.offered = it.toString() }
-        intent.getStringExtra(App.THREAD)?.let { app.core.open(it) }
+        intent.getStringExtra(App.THREAD)?.let { if (!app.held()) app.core.open(it) }
     }
 
     override fun onStart() {
@@ -136,6 +138,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         app.visible = false
+        if (!isChangingConfigurations) {
+            // Android mutes the mic of an app that is not on screen: keep what was said so far.
+            app.dictation.finish(send = false)
+            app.core.save()
+        }
         super.onStop()
     }
 }
@@ -151,6 +158,8 @@ private fun Root(app: App) {
     val showWork = app.prefs.showWork
     val chat = remember(version, showWork) { app.core.chat(showWork) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    // The thread was deleted elsewhere: there is nowhere for the words to go.
+    LaunchedEffect(chat == null) { if (chat == null) app.dictation.stop() }
     when {
         settings -> SettingsScreen(app) { settings = false }
         link == Link.Unpaired -> PairScreen(app, version)
@@ -279,7 +288,20 @@ private fun ListScreen(app: App, link: Link, version: Int, onSettings: () -> Uni
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        TextButton({ app.core.newThread(row.like) }) { Text("New") }
+                        if (row.id.isNotEmpty()) TextButton({ app.core.newThread(row.id) }) { Text("New") }
+                    }
+
+                    is ListItem.Unsent -> Row(
+                        Modifier.fillMaxWidth().clickable { app.core.openUnsent(row.key) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(row.text, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(
+                            Icons.Default.Edit, "New, not sent yet", Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
 
                     is ListItem.Thread -> Row(
@@ -307,21 +329,23 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     Peeks(app)
     val core = app.core
     val scope = rememberCoroutineScope()
-    var draft by rememberSaveable(chat.threadId) { mutableStateOf("") }
-    var error by remember(chat.threadId) { mutableStateOf("") }
+    // The core keeps what is typed, as it may change elsewhere too.
+    var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
+    var error by remember(chat.key) { mutableStateOf("") }
     val prefs = app.prefs
     val speakOn = prefs.readAloud
     // The mic is live: speech would be heard as dictation.
-    var listening by remember { mutableStateOf(false) }
-    // Dictation is on its way to text.
-    var busy by remember { mutableStateOf(false) }
-    BackHandler {
-        core.leave()
-        app.changed()
+    val listening = app.dictation.listening
+    val leave = {
+        if (!app.held()) {
+            core.leave()
+            app.changed()
+        }
     }
+    BackHandler(onBack = leave)
 
     // Read each finished reply aloud. A new turn (or leaving) cancels the reading.
-    var before by remember(chat.threadId) { mutableStateOf(chat.status) }
+    var before by remember(chat.key) { mutableStateOf(chat.status) }
     LaunchedEffect(chat.status, speakOn, listening) {
         val finished = before != Status.IDLE && chat.status == Status.IDLE
         before = chat.status
@@ -336,21 +360,18 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 
     // Drawn from the bottom up, newest first: the list opens at the latest message and stays
     // on it while a reply streams in, unless the user has scrolled up.
-    val list = rememberLazyListState()
+    val list = key(chat.key) { rememberLazyListState() }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton({
-                        core.leave()
-                        app.changed()
-                    }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    IconButton(leave) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
                 title = {
                     Column {
                         Text(chat.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val word = if (link == Link.Online) statusWord(chat.status) else linkWord(link)
+                        val word = if (link == Link.Online) statusWord(chat.status).ifEmpty { chat.about } else linkWord(link)
                         if (word.isNotEmpty()) {
                             Text(
                                 word, style = MaterialTheme.typography.bodySmall, maxLines = 1,
@@ -372,50 +393,35 @@ private fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         },
         bottomBar = {
             Composer(
-                prefs, draft, { draft = it }, chat.status != Status.IDLE, busy,
-                error.ifEmpty { chat.error }, chat.agents, chat.tasks,
-                onListening = { listening = it },
-                onSend = {
-                    core.send(draft)
-                    draft = ""
-                    scope.launch { list.scrollToItem(0) }
+                app, chat, draft, link == Link.Online,
+                app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
+                onDraft = {
+                    draft = it
+                    core.typed(it)
                 },
-                onStop = { core.stop() },
-                onClip = { pcm ->
-                    scope.launch {
-                        try {
-                            busy = true
-                            val mode = when (prefs.polish) {
-                                "verbatim" -> Polish.VERBATIM
-                                "prompt" -> Polish.PROMPT
-                                "concise" -> Polish.CONCISE
-                                "custom" -> Polish.CUSTOM
-                                else -> Polish.CLEAN
-                            }
-                            val text = core.transcribe(pcm, mode, prefs.polishCustom)
-                            error = ""
-                            if (prefs.sendDictation && draft.isBlank()) {
-                                core.send(text)
-                                list.scrollToItem(0)
-                            } else {
-                                draft = if (draft.isBlank()) text else "${draft.trimEnd()} $text"
-                            }
-                        } catch (e: uniffi.bunshn_mobile_core.CoreException.Failed) {
-                            error = e.why
-                        }
-                        busy = false
-                    }
+                onSend = {
+                    core.send()
+                    scope.launch { list.scrollToItem(0) }
                 },
             )
         },
     ) { inner ->
         LazyColumn(
             Modifier.padding(inner).fillMaxSize().padding(horizontal = 16.dp), state = list,
-            contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 4.dp),
             reverseLayout = true, verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            items(chat.live.asReversed()) { Reply(it) }
-            items(chat.items.asReversed()) { ItemRow(app, it, version) }
+            // The list stays where its lowest item is: at the end, that is this one.
+            item("end") { Spacer(Modifier) }
+            items(chat.items.asReversed(), { it.key }) { ItemRow(app, it.item, version) }
+            chat.first?.let { first ->
+                item {
+                    LaunchedEffect(first) { core.earlier() }
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    }
+                }
+            }
         }
     }
 }
@@ -557,46 +563,33 @@ private fun Tracked(agents: List<String>, tasks: List<Task>) {
 /** The bottom of a chat: a big mic, or the text box when asked for or when there is text to check. */
 @Composable
 private fun Composer(
-    prefs: Prefs,
+    app: App,
+    chat: Chat,
     draft: String,
-    onDraft: (String) -> Unit,
-    working: Boolean,
-    busy: Boolean,
+    online: Boolean,
     error: String,
-    agents: List<String>,
-    tasks: List<Task>,
-    onListening: (Boolean) -> Unit,
+    onDraft: (String) -> Unit,
     onSend: () -> Unit,
-    onStop: () -> Unit,
-    onClip: (ByteArray) -> Unit,
 ) {
-    val recorder = remember { Recorder() }
-    val context = LocalContext.current
-    var recording by remember { mutableStateOf(false) }
-    var typing by rememberSaveable { mutableStateOf(!prefs.voiceFirst) }
+    val dictation = app.dictation
+    val recording = dictation.listening
+    val busy = dictation.writing
+    // A dark screen would mute the mic.
+    LocalView.current.keepScreenOn = recording
+    var typing by rememberSaveable { mutableStateOf(!app.prefs.voiceFirst) }
     val keyboard = LocalSoftwareKeyboardController.current
     // Dictated text shows up for a check before it is sent.
     LaunchedEffect(draft) { if (draft.isNotBlank()) typing = true }
-    val mic = rememberLauncherForActivityResult(RequestPermission()) { allowed ->
-        if (allowed) {
-            recorder.start(context, prefs.mic)
-            recording = true
-            onListening(true)
-        }
-    }
+    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start() }
     val toggleMic = {
-        if (recording) {
-            recording = false
-            onListening(false)
-            onClip(recorder.stop())
-        } else {
-            mic.launch(Manifest.permission.RECORD_AUDIO)
-        }
+        if (recording) dictation.finish(app.prefs.sendDictation) else mic.launch(Manifest.permission.RECORD_AUDIO)
     }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val working = chat.status != Status.IDLE
     val stop = @Composable {
         FilledIconButton(
-            onStop,
+            // A new thread has no turn to stop until its first message has made it.
+            { app.core.stop() }, enabled = chat.threadId.isNotEmpty(),
             colors = IconButtonDefaults.filledIconButtonColors(MaterialTheme.colorScheme.surfaceVariant),
         ) { Icon(painterResource(R.drawable.stop), "Stop", tint = MaterialTheme.colorScheme.onSurface) }
     }
@@ -606,7 +599,7 @@ private fun Composer(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Tracked(agents, tasks)
+        Tracked(chat.agents, chat.tasks)
         if (error.isNotEmpty()) {
             Text(
                 error, Modifier.padding(horizontal = 8.dp), color = MaterialTheme.colorScheme.error,
@@ -631,7 +624,7 @@ private fun Composer(
                         tint = if (recording) MaterialTheme.colorScheme.primary else muted,
                     )
                 }
-                if (working) stop() else FilledIconButton(onSend, enabled = draft.isNotBlank()) {
+                if (working) stop() else FilledIconButton(onSend, enabled = draft.isNotBlank() && online) {
                     Icon(Icons.AutoMirrored.Filled.Send, "Send")
                 }
             }

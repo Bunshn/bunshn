@@ -286,7 +286,7 @@ source = "git+https://github.com/Bunshn/brand?tag=v0.1.1#4fcf920c92d6cbe018deedb
 [[package]]
 name = "bunshn-client"
 version = "0.3.0"
-source = "git+https://github.com/Bunshn/bunshn?rev=c1029b9b82ffe6ae9a9420053bad008a015e2e83#c1029b9b82ffe6ae9a9420053bad008a015e2e83"
+source = "git+https://github.com/Bunshn/bunshn?rev=e01886c4c4a0374e34504838224eefdaeb70b555#e01886c4c4a0374e34504838224eefdaeb70b555"
 dependencies = [
  "anyhow",
  "bunshn-protocol",
@@ -317,7 +317,7 @@ dependencies = [
 [[package]]
 name = "bunshn-protocol"
 version = "0.3.0"
-source = "git+https://github.com/Bunshn/bunshn?rev=c1029b9b82ffe6ae9a9420053bad008a015e2e83#c1029b9b82ffe6ae9a9420053bad008a015e2e83"
+source = "git+https://github.com/Bunshn/bunshn?rev=e01886c4c4a0374e34504838224eefdaeb70b555#e01886c4c4a0374e34504838224eefdaeb70b555"
 dependencies = [
  "futures-lite",
  "postcard",

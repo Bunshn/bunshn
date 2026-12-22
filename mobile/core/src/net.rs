@@ -7,7 +7,7 @@ use std::time::Duration;
 use bunshn_client::connect;
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
-    ServerMsg, Snapshot,
+    ServerMsg, Snapshot, Unsent,
 };
 use smol::channel::{Receiver, Sender, unbounded};
 
@@ -15,8 +15,8 @@ use smol::channel::{Receiver, Sender, unbounded};
 #[derive(Debug)]
 pub enum NetMsg {
     /// Connected. A snapshot replaces what the app holds; `None` means the missed events
-    /// follow.
-    Online(Option<Snapshot>),
+    /// follow. With every message box's unsent text.
+    Online(Option<Snapshot>, Vec<Unsent>),
     Offline(String),
     Event(Event),
     Ephemeral(EphemeralEvent),
@@ -38,9 +38,15 @@ pub struct Net {
 
 impl Net {
     pub fn start(pairing: Pairing, sink: impl Fn(NetMsg) + Send + 'static) -> Self {
-        let (tx, rx) = unbounded();
+        let (net, rx) = Self::queue();
         std::thread::spawn(move || smol::block_on(run(pairing, rx, &sink)));
-        Net { tx, next_id: 1 }
+        net
+    }
+
+    /// The handle, and where its requests come out.
+    pub fn queue() -> (Self, Receiver<(u64, Request)>) {
+        let (tx, rx) = unbounded();
+        (Net { tx, next_id: 1 }, rx)
     }
 
     /// Queue a request; the answer arrives as `NetMsg::Response` with the returned id.
@@ -83,7 +89,7 @@ async fn session(
 ) -> anyhow::Result<()> {
     let (mut tx, mut rx, welcome) = connect(pairing, *last_seq).await?;
     *last_seq = Some(welcome.seq);
-    sink(NetMsg::Online(welcome.snapshot));
+    sink(NetMsg::Online(welcome.snapshot, welcome.unsent));
     // Tokens expire and the server swaps them while they are in use: ask at every connect,
     // before anything else. The first time this turns the pairing code into our token.
     let req = Request::PairToken;

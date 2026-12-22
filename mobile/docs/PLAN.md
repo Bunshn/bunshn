@@ -7,16 +7,16 @@ Android first. No webview. A Rust core with native screens (Kotlin and Compose o
 ```
  phone (Bunshn/mobile)                          your machine (Bunshn/bunshn)
 ┌──────────────────────────┐                   ┌──────────────────────────┐
-│ Makepad UI               │                   │ bunshn-server            │
-│   ▲ actions              │   QUIC, pinned    │   --addr 0.0.0.0:7878    │
-│ net thread (smol)        │◀──cert + token───▶│ agents, SQLite, events   │
+│ Kotlin + Compose screens │                   │ bunshn-server            │
+│   ▲ UniFFI               │   QUIC, pinned    │   --addr 0.0.0.0:7878    │
+│ Rust core (smol)         │◀──cert + token───▶│ agents, SQLite, events   │
 │   bunshn-client          │  LAN / Tailscale  │ bunshn-dictate (speech)  │
 │   bunshn-protocol        │                   │                          │
 └──────────────────────────┘                   └──────────────────────────┘
-        git dependency on a Bunshn/bunshn tag
+        git dependency on a Bunshn/bunshn commit
 ```
 
-The phone is one more thin client. The server holds all state. `bunshn-client` (`probe`, `connect`, the `smol` feature) and `bunshn-protocol` are used as they are, through a git dependency pinned to a release tag of `Bunshn/bunshn`.
+The phone is one more thin client. The server holds all state, unsent text included. `bunshn-client` (`connect`, `Saved`, the `smol` feature) and `bunshn-protocol` are used as they are, through a git dependency pinned to a commit of `Bunshn/bunshn`.
 
 ## Version 1 scope
 
@@ -65,7 +65,7 @@ All protocol changes are append-only.
 
 ## Voice
 
-Hold the mic button to record, release to insert the text into the composer, then edit or send.
+Tap the mic to record and tap again to finish. The words are sent, or put in the text box if "Send dictation at once" is off.
 
 ```
 phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ text ──▶ composer
@@ -73,7 +73,7 @@ phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ 
 ```
 
 - The phone only records. Speech to text and polishing run on the server, which already has the model and the harnesses.
-- Clips are capped at 5 minutes (about 1.9 MB a minute; the frame cap is 16 MiB).
+- A recording stops itself after 10 minutes. The server takes clips of up to a minute, so the core cuts a longer recording at quiet moments.
 - The keyboard's own mic keeps working as a fallback.
 
 ## Decisions

@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,8 +26,16 @@ class App : Application(), Listener {
     /** The activity is on screen. */
     var visible = false
 
+    val dictation = Dictation(this)
+
     /** A pairing link that another app opened: used once the user says so. */
     var offered by mutableStateOf<String?>(null)
+
+    /** While the mic is on, the open thread must stay: the words go there. */
+    fun held(): Boolean {
+        if (dictation.listening) Toast.makeText(this, "Finish dictating to change thread", Toast.LENGTH_SHORT).show()
+        return dictation.listening
+    }
 
     override fun onCreate() {
         super.onCreate()

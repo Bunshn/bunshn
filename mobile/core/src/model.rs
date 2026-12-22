@@ -1,17 +1,23 @@
 //! What the app shows, built from the server's snapshot, timeline and events. No UI or network
 //! code here, so it is tested on its own.
 
+use std::{cmp::Reverse, collections::HashMap};
+
+use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, EphemeralEvent, Event, MAX_SPEAK_CHARS, PlanEntry, PlanStatus, Project, Role,
-    Snapshot, Thread, ThreadId, Timeline,
+    ApprovalId, ChildOf, Effort, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo,
+    ORCHESTRATOR_PROJECT, PermissionMode, PlanEntry, PlanStatus, Project, ProjectId, Provider,
+    Role, Snapshot, Thread, ThreadId, Timeline, Unsent,
 };
 
 /// One line of the thread list.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ListRow {
-    Project(String),
-    /// Index into `State::threads`.
-    Thread(usize),
+#[derive(Debug, PartialEq)]
+pub enum ListRow<'a> {
+    /// `None` for the orchestrator's threads, which are in no project.
+    Project(Option<&'a Project>),
+    /// A new thread, written but not sent.
+    Unsent(&'a Unsent),
+    Thread(&'a Thread),
 }
 
 /// One item of the open thread's timeline.
@@ -64,20 +70,29 @@ pub enum Conn {
     Offline(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct State {
     pub conn: Conn,
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
-    pub list: Vec<ListRow>,
-    pub open: Option<ThreadId>,
+    /// Whose chat is on screen: a thread's, or that of one its first message will make.
+    pub open: Option<MessageTo>,
     pub rows: Vec<Row>,
+    /// The first message of `rows`, when the server has earlier ones.
+    pub earlier: Option<i64>,
+    /// How many `rows` came in front of those the chat opened with.
+    pub prepended: i64,
     /// Assistant text still streaming: provider message id and the text so far.
     pub live: Option<(String, String)>,
     /// Diagram images for the open thread, by source.
-    pub diagrams: std::collections::HashMap<String, Diagram>,
+    pub diagrams: HashMap<String, Diagram>,
     /// The open thread's plan: the tasks the agent tracks.
     pub plan: Vec<PlanEntry>,
+    /// What is typed for each thread but not sent, and what the server has of it.
+    pub unsent: HashMap<MessageTo, Unsent>,
+    pub saved: Saved,
+    /// Goes up when the open message box gets a text that was not typed in it.
+    pub refilled: u32,
 }
 
 impl State {
@@ -86,7 +101,65 @@ impl State {
     }
 
     pub fn open_thread(&self) -> Option<&Thread> {
-        self.thread(self.open.as_ref()?)
+        match self.open.as_ref()? {
+            MessageTo::Thread(id) => self.thread(id),
+            _ => None,
+        }
+    }
+
+    pub fn show(&mut self, to: MessageTo) {
+        self.open = Some(to);
+        self.rows.clear();
+        self.earlier = None;
+        self.diagrams.clear();
+        self.plan.clear();
+        self.live = None;
+    }
+
+    pub fn title(&self, to: &MessageTo) -> String {
+        match to {
+            MessageTo::Thread(id) => return self.thread(id).map_or("", |t| &t.title).to_owned(),
+            MessageTo::New(_) => "New thread",
+            MessageTo::Child(ChildOf::Spawn(_)) => "New sub-thread",
+            MessageTo::Child(ChildOf::Fork(..)) => "New fork",
+        }
+        .to_owned()
+    }
+
+    /// Where a new thread goes and what it starts with, in the desktop's words; "" for one that
+    /// exists.
+    pub fn about(&self, to: &MessageTo) -> String {
+        let place = match to {
+            MessageTo::Thread(_) => return String::new(),
+            MessageTo::New(id) => self.projects.iter().find(|p| p.id == *id).map(|p| &p.name),
+            MessageTo::Child(_) => to.thread().and_then(|t| self.thread(t)).map(|t| &t.title),
+        };
+        let mut words: Vec<&str> = place.map(String::as_str).into_iter().collect();
+        let setup = self.setup(to);
+        if let Some(s) = &setup {
+            let harness = match s.provider {
+                Provider::ClaudeCode => "Claude Code",
+                Provider::OpenCode => "OpenCode",
+                Provider::Codex => "Codex",
+                Provider::Grok => "Grok",
+            };
+            words.push(s.model.as_deref().unwrap_or(harness));
+            words.extend(s.effort.map(|e| match e {
+                Effort::Low => "Low",
+                Effort::Medium => "Medium",
+                Effort::High => "High",
+                Effort::XHigh => "Extra high",
+                Effort::Max => "Max",
+            }));
+            words.extend(match s.permission_mode {
+                PermissionMode::Default => None,
+                PermissionMode::AcceptEdits => Some("Accept edits"),
+                PermissionMode::Plan => Some("Plan"),
+                PermissionMode::BypassPermissions => Some("Bypass"),
+            });
+            words.extend(s.worktree.then_some("New worktree"));
+        }
+        words.join(" · ")
     }
 
     /// The streaming reply as rows, drawn after `rows`.
@@ -126,63 +199,75 @@ impl State {
     pub fn apply_snapshot(&mut self, s: Snapshot) {
         self.projects = s.projects;
         self.threads = s.threads;
-        self.rebuild_list();
+        if let Some(to) = &self.open
+            && self.project_of(to).is_none()
+        {
+            self.open = None;
+        }
     }
 
-    /// Projects, the one with the latest activity first, each followed by its threads, newest
-    /// first. Archived threads and projects without threads are left out.
-    fn rebuild_list(&mut self) {
-        let mut groups: Vec<(&str, Vec<usize>)> = self
+    /// The project of the thread a message box writes to; `None` when that is gone.
+    fn project_of(&self, to: &MessageTo) -> Option<&ProjectId> {
+        match to {
+            MessageTo::New(id) => self.projects.iter().map(|p| &p.id).find(|p| *p == id),
+            _ => Some(&self.thread(to.thread()?)?.project_id),
+        }
+    }
+
+    /// Projects, the one with the latest activity first, each followed by its unfinished new
+    /// threads and its threads, newest first. Archived threads are left out.
+    pub fn list(&self) -> Vec<ListRow<'_>> {
+        let new = |to: &MessageTo| !matches!(to, MessageTo::Thread(_));
+        let written = |u: &&Unsent| new(&u.to) && !u.text.is_empty();
+        let mut unsent: Vec<&Unsent> = self.unsent.values().filter(written).collect();
+        unsent.sort_by_key(|u| format!("{:?}", u.to));
+        let mut groups: Vec<_> = self
             .projects
             .iter()
-            .map(|p| (p.name.as_str(), p.id.0.as_str()))
-            .chain([("Orchestrator", bunshn_protocol::ORCHESTRATOR_PROJECT)])
-            .map(|(name, id)| {
-                let mut ts: Vec<usize> = (0..self.threads.len())
-                    .filter(|&i| self.threads[i].project_id.0 == id && !self.threads[i].archived)
-                    .collect();
-                ts.sort_by_key(|&i| std::cmp::Reverse(self.threads[i].updated_at));
-                (name, ts)
+            .map(Some)
+            .chain([None])
+            .map(|project| {
+                let id = project.map_or(ORCHESTRATOR_PROJECT, |p| &p.id.0);
+                let its = |t: &&Thread| t.project_id.0 == id && !t.archived;
+                let mut threads: Vec<&Thread> = self.threads.iter().filter(its).collect();
+                threads.sort_by_key(|t| Reverse(t.updated_at));
+                (project, id, threads)
             })
-            .filter(|(_, ts)| !ts.is_empty())
+            .filter(|(_, _, threads)| !threads.is_empty())
             .collect();
-        groups.sort_by_key(|(_, ts)| std::cmp::Reverse(self.threads[ts[0]].updated_at));
-        self.list = groups
-            .into_iter()
-            .flat_map(|(name, ts)| {
-                std::iter::once(ListRow::Project(name.to_owned()))
-                    .chain(ts.into_iter().map(ListRow::Thread))
-            })
-            .collect();
+        groups.sort_by_key(|(_, _, threads)| Reverse(threads[0].updated_at));
+        let mut rows = Vec::new();
+        for (project, id, threads) in groups {
+            let its = |u: &&&Unsent| self.project_of(&u.to).is_some_and(|p| p.0 == id);
+            rows.push(ListRow::Project(project));
+            rows.extend(unsent.iter().filter(its).map(|u| ListRow::Unsent(u)));
+            rows.extend(threads.into_iter().map(ListRow::Thread));
+        }
+        rows
     }
 
-    /// Messages in order, each followed by the tool calls made after it, then the approvals
-    /// still waiting.
-    pub fn set_timeline(&mut self, t: Timeline) {
+    /// The newest page of the open thread. `more`: the server has earlier messages.
+    pub fn set_timeline(&mut self, t: Timeline, more: bool) {
         self.live = None;
-        self.rows.clear();
-        self.plan = t.plan.clone().unwrap_or_default();
-        let tools = |rows: &mut Vec<Row>, after: i64| {
-            for c in t.tool_calls.iter().filter(|c| c.after_message_id == after) {
-                rows.push(Row::Tool {
-                    call_id: c.call_id.clone(),
-                    name: c.name.clone(),
-                    summary: c.input_summary.clone(),
-                    ok: c.ok,
-                });
-            }
-        };
-        tools(&mut self.rows, 0);
-        for m in &t.messages {
-            self.rows.extend(message(m.role, m.text.clone()));
-            tools(&mut self.rows, m.id);
-        }
-        for a in &t.approvals {
-            self.rows.push(Row::Approval {
-                id: a.approval_id.clone(),
-                tool: a.tool_name.clone(),
-                summary: a.input_summary.clone(),
-            });
+        self.rows = rows(&t);
+        self.prepended = 0;
+        self.earlier = first(&t, more);
+        self.plan = t.plan.unwrap_or_default();
+    }
+
+    /// The page before the first message.
+    pub fn prepend(&mut self, t: Timeline, more: bool) {
+        let rows = rows(&t);
+        self.prepended += rows.len() as i64;
+        self.rows.splice(0..0, rows);
+        self.earlier = first(&t, more);
+    }
+
+    /// Something is gone for good: drop what is typed for it, and close its chat.
+    fn forget(&mut self, gone: impl Fn(&MessageTo) -> bool) {
+        self.unsent.retain(|to, _| !gone(to));
+        if self.open.as_ref().is_some_and(gone) {
+            self.open = None;
         }
     }
 
@@ -190,16 +275,25 @@ impl State {
     /// for the open thread.
     pub fn apply_event(&mut self, e: Event) {
         match e {
-            Event::ProjectAdded(p) => {
-                self.projects.push(p);
-                self.rebuild_list();
+            Event::ProjectAdded(p) | Event::ProjectUpdated(p) => {
+                match self.projects.iter_mut().find(|x| x.id == p.id) {
+                    Some(x) => *x = p,
+                    None => self.projects.push(p),
+                }
+            }
+            Event::ProjectRemoved { project_id } => {
+                self.projects.retain(|p| p.id != project_id);
+                self.forget(|to| *to == MessageTo::New(project_id.clone()));
             }
             Event::ThreadCreated(t) | Event::ThreadUpdated(t) => {
                 match self.threads.iter_mut().find(|x| x.id == t.id) {
                     Some(x) => *x = t,
                     None => self.threads.push(t),
                 }
-                self.rebuild_list();
+            }
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.retain(|t| t.id != thread_id);
+                self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::MessageAppended {
                 thread_id,
@@ -292,9 +386,42 @@ impl State {
         }
     }
 
-    fn is_open(&self, id: &ThreadId) -> bool {
-        self.open.as_ref() == Some(id)
+    pub fn is_open(&self, id: &ThreadId) -> bool {
+        matches!(&self.open, Some(MessageTo::Thread(open)) if open == id)
     }
+}
+
+/// Messages in order, each followed by the tool calls made after it, then the approvals still
+/// waiting.
+fn rows(t: &Timeline) -> Vec<Row> {
+    let tools = |after: i64| {
+        let its = t
+            .tool_calls
+            .iter()
+            .filter(move |c| c.after_message_id == after);
+        its.map(|c| Row::Tool {
+            call_id: c.call_id.clone(),
+            name: c.name.clone(),
+            summary: c.input_summary.clone(),
+            ok: c.ok,
+        })
+    };
+    let mut rows: Vec<Row> = tools(0).collect();
+    for m in &t.messages {
+        rows.extend(message(m.role, m.text.clone()));
+        rows.extend(tools(m.id));
+    }
+    rows.extend(t.approvals.iter().map(|a| Row::Approval {
+        id: a.approval_id.clone(),
+        tool: a.tool_name.clone(),
+        summary: a.input_summary.clone(),
+    }));
+    rows
+}
+
+/// Where the page before `t` ends, if there is one.
+fn first(t: &Timeline, more: bool) -> Option<i64> {
+    t.messages.first().map(|m| m.id).filter(|_| more)
 }
 
 fn message(role: Role, text: String) -> Vec<Row> {
@@ -632,7 +759,7 @@ pub fn tool_line(name: &str, summary: &str, ok: Option<bool>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -686,19 +813,18 @@ mod tests {
         assert_eq!(work(&rows), [false, false, false, true, true, false, false]);
         assert_eq!(speakable(&rows), ["Found it.", "It is fine."]);
     }
-    use bunshn_protocol::{
-        Approval, Message, PermissionMode, ProjectId, Provider, ThreadStatus, ToolCall, Workspace,
-    };
+    use bunshn_protocol::{Approval, Message, ThreadStatus, ToolCall, Workspace};
 
-    fn tid(s: &str) -> ThreadId {
+    pub fn tid(s: &str) -> ThreadId {
         ThreadId(s.into())
     }
 
-    fn thread(id: &str, project: &str, updated_at: i64) -> Thread {
+    pub fn thread(id: &str, project: &str, updated_at: i64) -> Thread {
         Thread {
             id: tid(id),
             project_id: ProjectId(project.into()),
             title: id.into(),
+            pinned_at: None,
             created_at: 0,
             updated_at,
             status: ThreadStatus::Idle,
@@ -719,16 +845,17 @@ mod tests {
         }
     }
 
-    fn project(id: &str, name: &str) -> Project {
+    pub fn project(id: &str, name: &str) -> Project {
         Project {
             id: ProjectId(id.into()),
             path: format!("/{name}"),
             name: name.into(),
             default_thread_id: tid("d"),
+            single_thread: false,
         }
     }
 
-    fn msg(id: i64, role: Role, text: &str) -> Message {
+    pub fn msg(id: i64, role: Role, text: &str) -> Message {
         Message {
             id,
             thread_id: tid("t"),
@@ -759,21 +886,106 @@ mod tests {
             automations: vec![],
             queued: vec![],
         });
-        let names: Vec<String> = s
-            .list
-            .iter()
-            .map(|r| match r {
-                ListRow::Project(n) => format!("[{n}]"),
-                ListRow::Thread(i) => s.threads[*i].title.clone(),
-            })
-            .collect();
-        assert_eq!(names, ["[zeta]", "z", "[Alpha]", "new", "old"]);
+        assert_eq!(names(&s), ["[zeta]", "z", "[Alpha]", "new", "old"]);
+    }
+
+    fn names(s: &State) -> Vec<String> {
+        let name = |row| match row {
+            ListRow::Project(p) => format!("[{}]", p.map_or("-", |p| &p.name)),
+            ListRow::Unsent(u) => format!("({})", u.text),
+            ListRow::Thread(t) => t.title.clone(),
+        };
+        s.list().into_iter().map(name).collect()
+    }
+
+    #[test]
+    fn unfinished_new_threads_are_listed_in_their_project() {
+        let mut s = State::default();
+        s.apply_snapshot(Snapshot {
+            projects: vec![project("p1", "Alpha"), project("p2", "zeta")],
+            threads: vec![thread("a", "p1", 1), thread("z", "p2", 2)],
+            ..Default::default()
+        });
+        let write = |to: MessageTo, text: &str| Unsent {
+            text: text.into(),
+            ..Unsent::nothing(to)
+        };
+        let spawn = |id| MessageTo::Child(ChildOf::Spawn(tid(id)));
+        for u in [
+            write(MessageTo::New(ProjectId("p1".into())), "new"),
+            write(spawn("z"), "sub"),
+            // Shown in its own thread, not here.
+            write(MessageTo::Thread(tid("a")), "more"),
+            // Sent or cleared, and of a thread that is gone.
+            write(spawn("a"), ""),
+            write(spawn("gone"), "lost"),
+        ] {
+            s.put(u);
+        }
+        assert_eq!(names(&s), ["[zeta]", "(sub)", "z", "[Alpha]", "(new)", "a"]);
+        s.apply_event(Event::ThreadDeleted {
+            thread_id: tid("z"),
+        });
+        assert_eq!(names(&s), ["[Alpha]", "(new)", "a"]);
+    }
+
+    #[test]
+    fn what_is_gone_closes_its_chat() {
+        let fresh = || {
+            let mut s = State::default();
+            s.apply_snapshot(Snapshot {
+                projects: vec![project("p", "P")],
+                threads: vec![thread("t", "p", 1)],
+                ..Default::default()
+            });
+            s
+        };
+        let new = MessageTo::New(ProjectId("p".into()));
+        let fork = MessageTo::Child(ChildOf::Fork(tid("t"), Some(1)));
+        for to in [MessageTo::Thread(tid("t")), fork] {
+            let mut s = fresh();
+            s.show(to.clone());
+            s.type_text(to, "half".into());
+            s.apply_event(Event::ThreadDeleted {
+                thread_id: tid("other"),
+            });
+            assert!(s.open.is_some() && s.unsent.len() == 1);
+            s.apply_event(Event::ThreadDeleted {
+                thread_id: tid("t"),
+            });
+            assert!(s.open.is_none() && s.unsent.is_empty());
+        }
+        let mut s = fresh();
+        s.show(new.clone());
+        s.apply_event(Event::ProjectRemoved {
+            project_id: ProjectId("p".into()),
+        });
+        assert!(s.open.is_none() && s.projects.is_empty());
+        // Also when it went while the phone was away.
+        let mut s = fresh();
+        s.show(new);
+        s.apply_snapshot(Snapshot::default());
+        assert!(s.open.is_none());
+    }
+
+    #[test]
+    fn a_long_chat_comes_in_pages() {
+        let page = |ids: std::ops::Range<i64>| Timeline {
+            messages: ids.map(|id| msg(id, Role::User, &id.to_string())).collect(),
+            ..Default::default()
+        };
+        let mut s = State::default();
+        s.set_timeline(page(3..5), true);
+        assert_eq!(s.earlier, Some(3));
+        s.prepend(page(1..3), false);
+        let all: Vec<Row> = (1..5).map(|id| Row::User(id.to_string())).collect();
+        assert_eq!((s.rows, s.earlier), (all, None));
     }
 
     #[test]
     fn timeline_orders_tools_after_their_message_and_events_extend_it() {
         let mut s = State {
-            open: Some(tid("t")),
+            open: Some(MessageTo::Thread(tid("t"))),
             ..Default::default()
         };
         let call = |id: &str, after| ToolCall {
@@ -788,7 +1000,7 @@ mod tests {
             started_at: 0,
             finished_at: None,
         };
-        s.set_timeline(Timeline {
+        let timeline = Timeline {
             messages: vec![msg(1, Role::User, "hi"), msg(2, Role::Assistant, "done")],
             tool_calls: vec![call("b", 1), call("a", 0)],
             approvals: vec![Approval {
@@ -802,7 +1014,8 @@ mod tests {
             }],
             plan: None,
             plan_after_message_id: None,
-        });
+        };
+        s.set_timeline(timeline, false);
         let kinds: Vec<&str> = s
             .rows
             .iter()
@@ -877,7 +1090,7 @@ mod tests {
     #[test]
     fn subagents_and_the_plan_are_tracked_while_running() {
         let mut s = State {
-            open: Some(tid("t")),
+            open: Some(MessageTo::Thread(tid("t"))),
             ..Default::default()
         };
         let start = |id: &str, name: &str| Event::ToolCallStarted {
