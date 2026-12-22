@@ -22,7 +22,7 @@ The phone is one more thin client. The server holds all state, unsent text inclu
 
 In: what the README lists under "What works".
 
-Out: diffs, files, terminal, git actions, another agent for a thread that has begun.
+Out: diffs, files, terminal, git actions, the permissions of a thread that has begun.
 
 ## Status
 
@@ -35,8 +35,6 @@ Not checked: a real phone, scanning the QR code with a camera, a real voice in t
 - Run it on a real phone.
 - A signing key of its own for the release APK.
 - CI that tests the core and builds the APK.
-- Grey the turns that were rewound on the desktop.
-- Search in a long list of models.
 - iOS: SwiftUI screens over the same core.
 
 ## Voice

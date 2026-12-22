@@ -13,12 +13,13 @@ The Rust core holds everything but the screens, so the wire format has one imple
 ## What works
 
 - Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it.
-- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Hold a thread to pin, settle, rename or delete it. Reconnects by itself and replays missed events.
-- Chat: messages, streaming text, markdown and Mermaid diagrams. The agent's steps are off until you turn them on in the settings. A long chat loads its earlier messages as you scroll up.
+- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Hold a thread to pin, settle, rename, archive or delete it. Archived threads are at the end of the list, where you can restore them. Reconnects by itself and replays missed events.
+- Chat: messages, streaming text, markdown and Mermaid diagrams. The agent's steps are off until you turn them on in the settings. A long chat loads its earlier messages as you scroll up. Turns that were rewound on the desktop are greyed.
 - Sub-threads are cards in the chat of their parent, with their last line, or with what they ask. Tap a card to open its thread; Back returns to the same place.
 - Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.
 - Allow, always allow or deny what an agent asks to do, and answer its questions.
 - New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
+- A thread's text box shows the model and effort it runs on. Tap them to change either, or to hand the thread to another agent, which will not know what was said so far. A long list of models has a search.
 - Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in. If the computer cannot write them down yet (no connection, or it is still downloading the speech model), the phone keeps the recording and tries again.
