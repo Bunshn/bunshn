@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, QueuedPrompt,
-    Snapshot, Thread, ThreadId, Unsent,
+    ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
+    QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::Link;
@@ -50,6 +50,8 @@ pub struct State {
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
     pub offers: Offers,
+    /// The harness whose models are looked at, for the open thread.
+    pub looked_at: Option<Provider>,
 }
 
 impl State {
@@ -79,6 +81,7 @@ impl State {
             Some(parent) => self.trail.push(parent),
             None => self.close(),
         }
+        self.looked_at = None;
         self.open = Some(to);
     }
 
@@ -92,6 +95,7 @@ impl State {
 
     /// To the chat that this one was opened from, else to the thread list.
     pub fn back(&mut self) {
+        self.looked_at = None;
         while let Some(id) = self.trail.pop() {
             if self.thread(&id).is_some() {
                 self.open = Some(MessageTo::Thread(id));
@@ -559,7 +563,7 @@ pub mod tests {
         assert_eq!(work(&rows), [false, false, false, true, true, false, false]);
         assert_eq!(speakable(&rows), ["Found it.", "It is fine."]);
     }
-    use bunshn_protocol::{Message, PermissionMode, Provider, Role, ThreadStatus, Workspace};
+    use bunshn_protocol::{Message, PermissionMode, Role, ThreadStatus, Workspace};
 
     fn a_step() -> Row {
         let mut log = Log::default();

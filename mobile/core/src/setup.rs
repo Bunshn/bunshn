@@ -1,5 +1,6 @@
 //! What a new thread starts with: the choices of the desktop's message box. They are kept with the
-//! text, so they too go on from one device to the other.
+//! text, so they too go on from one device to the other. And the agent that a thread goes on with
+//! once it is made.
 
 use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
@@ -8,7 +9,7 @@ use bunshn_client::choices::{
 use bunshn_client::unsent::both;
 use bunshn_protocol::{
     ChildOf, HarnessInfo, MessageTo, ModelInfo, PermissionMode, ProjectId, Provider, Request,
-    Response, Thread, ThreadId, ThreadSetup, Unsent,
+    Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
 };
 use serde_json::{from_str, to_string};
 
@@ -28,6 +29,15 @@ pub struct Setup {
     pub worktree: bool,
     /// "New worktree from main".
     pub checkout: String,
+}
+
+/// What a thread runs on, in words.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Runs {
+    /// As in `Setup::harness`.
+    pub harness: String,
+    /// "Opus 5.5 · High".
+    pub model: String,
 }
 
 /// A part of the setup that can be changed.
@@ -50,8 +60,12 @@ pub struct Pick {
     pub name: String,
     /// It is chosen now.
     pub on: bool,
+    /// It can be chosen now.
+    pub free: bool,
     /// Not on the computer.
     pub missing: bool,
+    /// The harness whose models are listed.
+    pub listed: bool,
 }
 
 /// What the computer has to choose from, as far as it was asked since it was connected.
@@ -68,6 +82,18 @@ pub struct Offers {
 
 /// Puts an answer into the offers.
 pub type Learn = Box<dyn FnOnce(&mut Offers, Response) + Send>;
+
+/// What a thread runs with.
+fn like(t: &Thread) -> ThreadSetup {
+    ThreadSetup {
+        provider: t.provider,
+        model: t.model.clone(),
+        permission_mode: t.permission_mode,
+        effort: t.effort,
+        worktree: false,
+        base: None,
+    }
+}
 
 impl Offers {
     fn missing(&self, p: Provider) -> bool {
@@ -104,33 +130,43 @@ impl State {
         if let Some(chosen) = self.unsent.get(to).and_then(|u| u.setup.clone()) {
             return Some(chosen);
         }
-        let with = |t: &Thread, mode, effort| ThreadSetup {
-            provider: t.provider,
-            model: t.model.clone(),
-            permission_mode: mode,
-            effort,
-            worktree: false,
-            base: None,
-        };
         match to {
             MessageTo::Thread(_) => None,
-            MessageTo::Child(_) => {
-                let t = self.thread(to.thread()?)?;
-                Some(with(t, t.permission_mode, t.effort))
-            }
+            MessageTo::Child(_) => self.thread(to.thread()?).map(like),
             MessageTo::New(id) => {
                 let its = self.threads.iter().filter(|t| t.project_id == *id);
                 let t = its.max_by_key(|t| (!t.archived, t.updated_at))?;
-                Some(with(t, PermissionMode::Default, None))
+                Some(ThreadSetup {
+                    permission_mode: PermissionMode::Default,
+                    effort: None,
+                    ..like(t)
+                })
             }
         }
     }
 
+    /// What a thread runs with, or will once it is made.
+    fn runs_with(&self, to: &MessageTo) -> Option<ThreadSetup> {
+        let made = || self.thread(to.thread()?).map(like);
+        self.setup(to).or_else(made)
+    }
+
     /// The harness of a thread, also of one that is still to be made.
     pub fn provider(&self, to: &MessageTo) -> Option<Provider> {
-        let made = to.thread().and_then(|id| self.thread(id));
-        let new = self.setup(to).map(|s| s.provider);
-        new.or(made.map(|t| t.provider))
+        self.runs_with(to).map(|s| s.provider)
+    }
+
+    /// The harness whose models there are to choose from: the one looked at, else its own. No
+    /// other one can take over in the middle of a turn.
+    fn browsed(&self) -> Option<Provider> {
+        let own = self.provider(self.open.as_ref()?);
+        self.looked_at.filter(|_| !self.works()).or(own)
+    }
+
+    /// The open thread is in the middle of a turn.
+    fn works(&self) -> bool {
+        let t = self.open_thread();
+        t.is_some_and(|t| t.status != ThreadStatus::Idle)
     }
 
     /// The thread whose repository a new one starts in: its parent, or the main one of its project.
@@ -152,10 +188,8 @@ impl State {
         }
     }
 
-    /// The setup of the open thread in words, if it is still to be made.
-    pub fn shown_setup(&self) -> Option<Setup> {
-        let to = self.open.as_ref()?;
-        let s = self.setup(to)?;
+    /// Model and effort in words, also where the harness chooses them.
+    fn model(&self, s: &ThreadSetup) -> String {
         let (model, effort) = self.offers.default(s.provider);
         let picked = |id: &String| {
             let list = self.offers.models(s.provider).into_iter();
@@ -170,17 +204,31 @@ impl State {
             Some(e) => Some(effort_label(Some(e)).to_owned()),
             None => effort.map(effort_word),
         };
-        let agent = [
-            Some(harness_name(s.provider).to_owned()),
-            Some(model),
-            effort,
-        ];
+        match effort {
+            Some(effort) => format!("{model} · {effort}"),
+            None => model,
+        }
+    }
+
+    /// What the open thread runs on, if it is made.
+    pub fn runs(&self) -> Option<Runs> {
+        let s = like(self.open_thread()?);
+        Some(Runs {
+            harness: harness_key(s.provider).to_owned(),
+            model: self.model(&s),
+        })
+    }
+
+    /// The setup of the open thread in words, if it is still to be made.
+    pub fn shown_setup(&self) -> Option<Setup> {
+        let to = self.open.as_ref()?;
+        let s = self.setup(to)?;
         let base = s.base.as_ref();
         let base = base.or_else(|| self.beside(to)?.branch.as_ref());
         Some(Setup {
             movable: self.movable(to),
             harness: harness_key(s.provider).to_owned(),
-            agent: agent.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+            agent: format!("{} · {}", harness_name(s.provider), self.model(&s)),
             mode: mode_label(s.permission_mode).to_owned(),
             worktree: s.worktree,
             checkout: match base {
@@ -191,8 +239,8 @@ impl State {
         })
     }
 
-    /// What there is to choose for a part of the open thread, which is still to be made. With a
-    /// search, only what has all its words.
+    /// What there is to choose for a part of the open thread. With a search, only what has all
+    /// its words.
     pub fn picks(&self, part: Part, search: &str) -> Vec<Pick> {
         let mut all = self.all_picks(part);
         all.retain(|p| matches(&p.name, search));
@@ -203,14 +251,17 @@ impl State {
         let Some(to) = self.open.as_ref() else {
             return Vec::new();
         };
-        let Some(s) = self.setup(to) else {
+        let Some(s) = self.runs_with(to) else {
             return Vec::new();
         };
+        let listed = self.browsed().unwrap_or(s.provider);
         let pick = |id: serde_json::Result<String>, name: &str, on: bool| Pick {
             id: id.unwrap_or_default(),
             name: name.to_owned(),
             on,
+            free: true,
             missing: false,
+            listed: false,
         };
         match part {
             Part::Project => {
@@ -221,15 +272,22 @@ impl State {
                 self.projects.iter().map(one).collect()
             }
             Part::Harness => {
-                let one = |h: &bunshn_client::choices::Harness| Pick {
-                    missing: self.offers.missing(h.provider),
-                    ..pick(Ok(h.key.to_owned()), h.name, h.provider == s.provider)
+                let one = |h: &bunshn_client::choices::Harness| {
+                    let own = h.provider == s.provider;
+                    let missing = self.offers.missing(h.provider);
+                    Pick {
+                        free: !missing && (own || !self.works()),
+                        missing,
+                        listed: h.provider == listed,
+                        ..pick(Ok(h.key.to_owned()), h.name, own)
+                    }
                 };
                 HARNESSES.iter().map(one).collect()
             }
             Part::Model => {
-                let list = self.offers.models(s.provider).into_iter();
-                list.map(|(name, m)| pick(to_string(&m), &name, m == s.model))
+                let list = self.offers.models(listed).into_iter();
+                let on = |m: &Option<String>| listed == s.provider && *m == s.model;
+                list.map(|(name, m)| pick(to_string(&m), &name, on(&m)))
                     .collect()
             }
             Part::Effort => {
@@ -281,6 +339,41 @@ impl State {
         Some(())
     }
 
+    /// Choose for the open thread, which is made: the request that does it. Another harness starts
+    /// afresh, without what was said so far. So a tap on one only lists its models, and it takes
+    /// over with the model that is picked then.
+    pub fn change(&mut self, part: Part, id: &str) -> Option<Request> {
+        let t = self.open_thread()?;
+        let thread_id = t.id.clone();
+        Some(match part {
+            Part::Harness => {
+                let its = HARNESSES.iter().find(|h| h.key == id);
+                self.looked_at = its.map(|h| h.provider);
+                return None;
+            }
+            Part::Model => {
+                let model = from_str(id).ok()?;
+                match self.browsed()? {
+                    p if p == t.provider => Request::SetThreadOptions {
+                        thread_id,
+                        model,
+                        permission_mode: t.permission_mode,
+                    },
+                    provider => Request::SetThreadProvider {
+                        thread_id,
+                        provider,
+                        model,
+                    },
+                }
+            }
+            Part::Effort => Request::SetThreadEffort {
+                thread_id,
+                effort: from_str(id).ok()?,
+            },
+            _ => return None,
+        })
+    }
+
     /// The open thread, with what is typed for it, is for another project.
     fn move_to(&mut self, project: ProjectId) -> Option<()> {
         let old = self.open.clone().filter(|to| self.movable(to))?;
@@ -312,16 +405,43 @@ impl Inner {
         }
     }
 
-    /// The harness that the open thread will start with, if it is still to be made: ask what it
-    /// runs when nothing is picked.
-    pub fn learn_default(&mut self) -> Option<Provider> {
-        let provider = self.state.setup(self.state.open.as_ref()?)?.provider;
+    /// The harness whose models there are to choose from: ask what it runs when nothing is picked.
+    fn learn_default(&mut self) -> Option<Provider> {
+        let provider = self.state.browsed()?;
         self.learn(Request::HarnessDefault { provider }, move |offers, r| {
             if let Response::DefaultModel { model, effort } = r {
                 offers.defaults.push((provider, model, effort));
             }
         });
         Some(provider)
+    }
+
+    /// Ask what names the model of the open thread.
+    pub fn learn_model(&mut self) {
+        let to = self.state.open.as_ref();
+        let runs = to.and_then(|to| self.state.runs_with(to));
+        let picked = runs.is_some_and(|s| s.model.is_some());
+        // To list theirs, the others need a running agent: too much for a name.
+        if self.learn_default() == Some(Provider::ClaudeCode) && picked {
+            self.learn_models(Provider::ClaudeCode);
+        }
+    }
+
+    /// A harness lists its models for a thread it has.
+    fn learn_models(&mut self, p: Provider) {
+        let to = self.state.open.as_ref();
+        let here = to.and_then(|to| self.state.project_of(to));
+        let its = self.state.threads.iter().filter(|t| t.provider == p);
+        let newest = its.max_by_key(|t| (here == Some(&t.project_id), t.updated_at));
+        if let Some(thread_id) = newest.map(|t| t.id.clone())
+            && !self.state.offers.models.iter().any(|(of, _)| *of == p)
+        {
+            self.learn(Request::ListModels { thread_id }, move |offers, r| {
+                if let Response::Models { models, .. } = r {
+                    offers.models.push((p, models));
+                }
+            });
+        }
     }
 
     /// Ask what there is to choose for a part, before it is shown.
@@ -333,22 +453,8 @@ impl Inner {
                         offers.harnesses = Some(list);
                     }
                 });
-                let Some(p) = self.learn_default() else {
-                    return;
-                };
-                // A harness lists its models for a thread it has.
-                let to = self.state.open.as_ref();
-                let here = to.and_then(|to| self.state.project_of(to));
-                let its = self.state.threads.iter().filter(|t| t.provider == p);
-                let newest = its.max_by_key(|t| (here == Some(&t.project_id), t.updated_at));
-                if let Some(thread_id) = newest.map(|t| t.id.clone())
-                    && !self.state.offers.models.iter().any(|(of, _)| *of == p)
-                {
-                    self.learn(Request::ListModels { thread_id }, move |offers, r| {
-                        if let Response::Models { models, .. } = r {
-                            offers.models.push((p, models));
-                        }
-                    });
+                if let Some(p) = self.learn_default() {
+                    self.learn_models(p);
                 }
             }
             Part::Checkout => {
@@ -451,6 +557,64 @@ mod tests {
         assert_eq!(shown.checkout, "New worktree from dev");
         choose(&mut s, Part::Checkout, LOCAL);
         assert_eq!(s.typed(&to).text, "Fix it");
+    }
+
+    #[test]
+    fn another_agent_takes_over_a_thread() {
+        let mut s = state();
+        s.show(MessageTo::Thread(tid("newest")));
+        assert!(s.shown_setup().is_none());
+        let runs = s.runs().unwrap();
+        assert_eq!((&*runs.harness, &*runs.model), ("codex", "gpt-6-luna"));
+        let thread_id = tid("newest");
+        // The harnesses that are on, listed and free.
+        let harnesses = |s: &State| {
+            let all = s.picks(Part::Harness, "");
+            let of = |its: fn(&Pick) -> bool| {
+                let ids = all.iter().filter(|p| its(p)).map(|p| &*p.id);
+                ids.collect::<Vec<_>>().join(" ")
+            };
+            [of(|p| p.on), of(|p| p.listed), of(|p| p.free)]
+        };
+        let all = "claude opencode codex grok";
+        assert_eq!(harnesses(&s), ["codex", "codex", all]);
+        // A look at another one changes nothing.
+        assert_eq!(s.change(Part::Harness, "claude"), None);
+        assert_eq!(harnesses(&s), ["codex", "claude", all]);
+        let models = s.picks(Part::Model, "");
+        assert!(models.iter().all(|p| !p.on));
+        assert_eq!(models[1].name, "haiku");
+        let takes_over = Request::SetThreadProvider {
+            thread_id: thread_id.clone(),
+            provider: Provider::ClaudeCode,
+            model: Some("haiku".into()),
+        };
+        let haiku = &models[1].id;
+        assert_eq!(s.change(Part::Model, haiku), Some(takes_over));
+
+        // In the middle of a turn none can take over, but its own may get another model.
+        let mut busy = s.open_thread().unwrap().clone();
+        busy.status = ThreadStatus::Working;
+        s.apply_event(bunshn_protocol::Event::ThreadUpdated(busy));
+        assert_eq!(harnesses(&s), ["codex", "codex", "codex"]);
+        let models = s.picks(Part::Model, "");
+        let on: Vec<_> = models.iter().filter(|p| p.on).collect();
+        assert_eq!((on.len(), &*on[0].name), (1, "gpt-6-luna"));
+        let default = Request::SetThreadOptions {
+            thread_id: thread_id.clone(),
+            model: None,
+            permission_mode: PermissionMode::BypassPermissions,
+        };
+        assert_eq!(s.change(Part::Model, &models[0].id), Some(default));
+        let effort = Some(bunshn_protocol::Effort::Low);
+        let low = &s.picks(Part::Effort, "low")[0].id;
+        let less = Request::SetThreadEffort { thread_id, effort };
+        assert_eq!(s.change(Part::Effort, low), Some(less));
+
+        // A look ends with its chat.
+        s.change(Part::Harness, "grok");
+        s.show(MessageTo::Thread(tid("d")));
+        assert_eq!(harnesses(&s), ["claude", "claude", all]);
     }
 
     #[test]

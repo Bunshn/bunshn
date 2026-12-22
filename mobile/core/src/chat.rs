@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
-use crate::setup::Setup;
+use crate::setup::{Runs, Setup};
 use crate::{Hold, Inner, Status, key, now_ms};
 
 /// One item of the open thread.
@@ -117,6 +117,8 @@ pub struct Chat {
     pub title: String,
     /// What it will start with, while that can be changed.
     pub setup: Option<Setup>,
+    /// What it runs on, once it is made.
+    pub runs: Option<Runs>,
     /// The project it is in, and the branch it works on; no branch while it is still to be made.
     pub project: String,
     pub branch: String,
@@ -244,6 +246,7 @@ impl Inner {
                 Some(_) => None,
                 None => self.state.shown_setup(),
             },
+            runs: self.state.runs(),
             project: project.map_or(String::new(), |p| p.name.clone()),
             branch: branch.cloned().unwrap_or_default(),
             status,

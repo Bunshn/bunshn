@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.bunshn_mobile_core.Part
 import uniffi.bunshn_mobile_core.Pick
+import uniffi.bunshn_mobile_core.Runs
 import uniffi.bunshn_mobile_core.Setup
 
 /** The empty chat of a new thread. The keyboard may leave no room for it. */
@@ -96,6 +98,27 @@ fun Choices(app: App, setup: Setup, project: String, online: Boolean) {
                 }
             }
         }
+    }
+}
+
+/** What a thread runs on, in its text box. A tap changes it, on the computer: not while offline. */
+@Composable
+fun AgentButton(app: App, runs: Runs, online: Boolean) {
+    var open by rememberSaveable(online) { mutableStateOf(false) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier.alpha(if (online) 1f else .5f).clip(CircleShape)
+            .clickable(online, "Change", Role.Button) { open = true }
+            .heightIn(min = 44.dp).padding(horizontal = 8.dp),
+        Arrangement.spacedBy(7.dp), Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(mark(runs.harness)), "Agent", Modifier.size(15.dp), tint = muted)
+        // On a small phone, beside Stop, there is only room for the model.
+        Text(runs.model.replace("· ", "·\u00a0"), color = muted, fontSize = 14.sp, maxLines = 1)
+    }
+    if (open) {
+        LaunchedEffect(Unit) { app.core.askPicks(Part.HARNESS) }
+        Sheet({ open = false }) { Agent(app) }
     }
 }
 
@@ -153,9 +176,10 @@ private fun ColumnScope.Agent(app: App) {
     Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
         val shape = RoundedCornerShape(12.dp)
         for (its in harnesses) Column(
-            Modifier.weight(1f).alpha(if (its.missing) .5f else 1f).clip(shape)
+            Modifier.weight(1f).alpha(if (its.free) 1f else .5f).clip(shape)
+                .background(if (its.listed && !its.on) colours.surfaceContainerHighest else Color.Transparent)
                 .border(if (its.on) 1.5.dp else 1.dp, if (its.on) colours.primary else colours.outlineVariant, shape)
-                .selectable(its.on, !its.missing, Role.RadioButton) { app.core.pick(Part.HARNESS, its.id) }
+                .selectable(its.on, its.free, Role.RadioButton) { app.core.pick(Part.HARNESS, its.id) }
                 .height(if (its.missing) 86.dp else 70.dp),
             Arrangement.spacedBy(6.dp, Alignment.CenterVertically), Alignment.CenterHorizontally,
         ) {
@@ -165,8 +189,17 @@ private fun ColumnScope.Agent(app: App) {
             if (its.missing) Text("not installed", fontSize = 11.sp, lineHeight = 13.sp, maxLines = 1)
         }
     }
+    val listed = harnesses.find { it.listed }
+    val note = when {
+        listed?.on == false -> "${listed.name} will not know what was said so far. Pick a model to switch."
+        harnesses.any { !it.free && !it.missing } -> "Another agent can take over when this turn is done"
+        else -> null
+    }
+    if (note != null) Text(
+        note, Modifier.padding(bottom = 8.dp), color = colours.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp,
+    )
     // Another harness has other models.
-    var search by rememberSaveable(harnesses.find { it.on }?.id) { mutableStateOf("") }
+    var search by rememberSaveable(listed?.id) { mutableStateOf("") }
     // More than a small phone shows at once.
     val many = picks(app, Part.MODEL).size > 9
     if (many) Field(search, { search = it }, "Search", Modifier.fillMaxWidth().padding(bottom = 4.dp))

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
@@ -260,17 +259,17 @@ fun Composer(
                 Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), colours.surfaceContainer,
                 border = BorderStroke(1.dp, colours.outline),
             ) {
-                Column(Modifier.padding(start = 16.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
+                Column(Modifier.padding(start = 4.dp, top = 12.dp, end = 8.dp, bottom = 8.dp)) {
                     Typing(
-                        draft, onDraft, "Message", Modifier.fillMaxWidth().focusRequester(focus),
+                        draft, onDraft, "Message", Modifier.padding(start = 12.dp).fillMaxWidth().focusRequester(focus),
                         Modifier.heightIn(min = 44.dp), maxLines = 10,
                     )
                     if (!recording) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton({
                             typing = false
                             keyboard?.hide()
-                        }, Modifier.offset(x = (-12).dp)) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
-                        Spacer(Modifier.weight(1f))
+                        }) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
+                        Box(Modifier.weight(1f)) { chat.runs?.let { AgentButton(app, it, online) } }
                         IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
                         val ready = draft.isNotBlank() && online

@@ -261,8 +261,8 @@ impl Inner {
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or all
     /// of them `again`.
     fn load(&mut self, again: bool) {
+        self.learn_model();
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
-            self.learn_default();
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
@@ -950,27 +950,37 @@ impl Core {
         }
     }
 
-    /// What there is to choose for a part of the open chat's thread, which is still to be made
-    /// (`Chat::setup`). `ask_picks` gets what the computer knows about it. `search`: only what has
-    /// all these words.
+    /// What there is to choose for a part of the open chat's thread: any of `Chat::setup`, or the
+    /// agent of `Chat::runs`. `search`: only what has all these words.
     pub fn picks(&self, part: Part, search: String) -> Vec<Pick> {
         lock(&self.inner).state.picks(part, &search)
     }
 
+    /// The `picks` of a part are about to be shown: get what the computer knows about them.
     pub fn ask_picks(&self, part: Part) {
-        lock(&self.inner).learn_picks(part);
+        let mut me = lock(&self.inner);
+        me.state.looked_at = None;
+        me.learn_picks(part);
+        drop(me);
+        self.listener.changed();
     }
 
-    /// Choose one of the `picks`. It is kept with the text, so the computer has it too.
+    /// Choose one of the `picks`. For a thread that is still to be made it is kept with the text,
+    /// so the computer has it too. For one that is made, a harness only lists its models: it takes
+    /// over with the model that is picked then.
     pub fn pick(&self, part: Part, id: String) {
         let mut me = lock(&self.inner);
+        let req = me.state.change(part, &id);
         me.state.pick(part, &id);
         if part == Part::Harness {
             me.learn_picks(part);
         }
         me.save();
         drop(me);
-        self.listener.changed();
+        match req {
+            Some(req) => self.change(req),
+            None => self.listener.changed(),
+        }
     }
 
     /// Back to the chat this one was opened from, else to the thread list.
@@ -1684,7 +1694,7 @@ mod tests {
         };
         phone.core.open("a".into());
         let (asked, id) = phone.asked();
-        assert_eq!(asked, [get(None)]);
+        assert!(asked.ends_with(&[get(None)]));
         phone.hear(NetMsg::Response(id, page(3..5, true)));
         let before = phone.chat();
         assert_eq!(before.first, Some(3));
@@ -1779,6 +1789,50 @@ mod tests {
         phone.hear(NetMsg::Online(None, vec![]));
         assert_eq!(phone.asked().0, [default]);
         assert_eq!(agent(), "Claude Code · Default");
+    }
+
+    #[test]
+    fn the_agent_of_a_thread_is_changed_on_the_computer() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let mut a = thread("a", "p", 3);
+        a.model = Some("opus".into());
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(a)));
+        core.open("a".into());
+        let thread_id = tid("a");
+        let (asked, id) = phone.asked();
+        let list = Request::ListModels {
+            thread_id: thread_id.clone(),
+        };
+        assert_eq!(asked[1], list);
+        let opus = bunshn_protocol::ModelInfo {
+            id: "opus".into(),
+            name: "Opus 5.5".into(),
+        };
+        let models = Response::Models {
+            models: vec![opus],
+            current: None,
+        };
+        phone.hear(NetMsg::Response(id - 1, Ok(models)));
+        let runs = phone.chat().runs.unwrap();
+        assert_eq!((&*runs.harness, &*runs.model), ("claude", "Opus 5.5"));
+
+        // A look at another harness is not a change yet.
+        core.ask_picks(Part::Harness);
+        core.pick(Part::Harness, "codex".into());
+        let changes = |r: &Request| matches!(r, Request::SetThreadProvider { .. });
+        assert!(!phone.asked().0.iter().any(changes));
+        let first = core.picks(Part::Model, "".into()).remove(0).id;
+        core.pick(Part::Model, first.clone());
+        let codex = Request::SetThreadProvider {
+            thread_id,
+            provider: Provider::Codex,
+            model: None,
+        };
+        assert_eq!(phone.asked().0, [codex]);
+        phone.hear(gone());
+        core.pick(Part::Model, first);
+        assert!(phone.asked().0.is_empty());
     }
 
     /// The phone with the chat of "a" open, and its sub-thread "kid", which waits for the user.
