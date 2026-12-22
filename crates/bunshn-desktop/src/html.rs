@@ -125,7 +125,6 @@ mod win {
     use std::collections::VecDeque;
     use std::num::NonZeroIsize;
     use std::path::{Path, PathBuf};
-    use std::rc::{Rc, Weak};
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -187,15 +186,28 @@ mod win {
         ClosePreview,
     }
 
-    #[derive(Default)]
+    /// What the snapshot webview reports. Opening a webview runs a message loop of its own, and
+    /// callbacks of the other one run in there. So a callback only sends one of these to `run`.
+    enum Step {
+        Loaded,
+        /// The page of snapshot number `.0` is this high.
+        Measured(u64, f32),
+        Captured(u64, Result<Snapshot, String>),
+    }
+
+    type Done = Result<(), Box<dyn std::error::Error>>;
+
+    /// The state of the webview thread.
     struct Inner {
+        steps: mpsc::Sender<Step>,
         hwnd: Option<isize>,
         /// Kept for the thread's life: WebView2 wants one user data folder per set of options.
-        context: Option<WebContext>,
+        context: WebContext,
         webview: Option<WebView>,
         queue: VecDeque<Job>,
-        /// The job being drawn and when it started.
+        /// The job being drawn and when it started. `count` is its number.
         current: Option<(Job, Instant)>,
+        count: u64,
         last_used: Option<Instant>,
         preview: Option<WebView>,
         preview_rect: Option<PreviewRect>,
@@ -281,23 +293,6 @@ mod win {
         }
     }
 
-    impl Inner {
-        fn close(&mut self) {
-            self.webview = None;
-            if let Some(hwnd) = self.hwnd.take() {
-                // SAFETY: our window; the webview on it is already gone.
-                unsafe { DestroyWindow(hwnd as HWND) };
-            }
-        }
-
-        fn fail_current(&mut self, err: String) {
-            if let Some((job, _)) = self.current.take() {
-                let _ = job.reply.try_send(Err(err));
-            }
-            self.last_used = Some(Instant::now());
-        }
-    }
-
     impl Host {
         /// Sends `cmd` to the webview thread, starting it on first use. Gives the command back
         /// when the thread could not start.
@@ -376,23 +371,25 @@ mod win {
     fn run(rx: mpsc::Receiver<Cmd>, data_dir: PathBuf) {
         // SAFETY: once per thread, before any COM use.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let this = Rc::new(RefCell::new(Inner::default()));
+        let (steps, reports) = mpsc::channel();
+        let mut inner = Inner {
+            steps,
+            hwnd: None,
+            context: WebContext::new(Some(data_dir)),
+            webview: None,
+            queue: VecDeque::new(),
+            current: None,
+            count: 0,
+            last_used: None,
+            preview: None,
+            preview_rect: None,
+            preview_visible: false,
+        };
         loop {
-            let busy = {
-                let i = this.borrow();
-                i.webview.is_some()
-                    || i.preview.is_some()
-                    || i.current.is_some()
-                    || !i.queue.is_empty()
-            };
-            if !busy {
+            if inner.webview.is_none() && inner.preview.is_none() && inner.queue.is_empty() {
                 let Ok(cmd) = rx.recv() else { break };
-                handle(&this, cmd, &data_dir);
+                inner.handle(cmd);
             }
-            while let Ok(cmd) = rx.try_recv() {
-                handle(&this, cmd, &data_dir);
-            }
-            start_next(&this, data_dir.clone());
             // SAFETY: standard message pump for this thread's windows.
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -401,114 +398,117 @@ mod win {
                     DispatchMessageW(&msg);
                 }
             }
-            reap(&this);
+            while let Ok(cmd) = rx.try_recv() {
+                inner.handle(cmd);
+            }
+            while let Ok(step) = reports.try_recv() {
+                inner.step(step);
+            }
+            inner.start_next();
+            inner.reap();
             // SAFETY: waits for input or 15 ms; no handles.
             unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 15, QS_ALLINPUT) };
         }
-        let mut inner = this.borrow_mut();
         inner.preview = None;
         inner.close();
     }
 
-    fn handle(this: &Rc<RefCell<Inner>>, cmd: Cmd, data_dir: &Path) {
-        let mut inner = this.borrow_mut();
-        match cmd {
-            Cmd::Snapshot(job) => inner.queue.push_back(job),
-            Cmd::Preview { html, parent } => {
-                inner.preview = None;
-                let html = super::truncate_for_webview(&html);
-                let dir = data_dir.to_path_buf();
-                let context = inner
-                    .context
-                    .get_or_insert_with(|| WebContext::new(Some(dir)));
-                let built = WebViewBuilder::new_with_web_context(context)
-                    .with_additional_browser_args(BROWSER_ARGS)
-                    .with_incognito(true)
-                    .with_visible(false)
-                    .with_bounds(bounds(1., 1.))
-                    .with_navigation_handler(|url| url.starts_with("data:") || url == "about:blank")
-                    .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                    .with_download_started_handler(|_, _| false)
-                    .with_initialization_script_for_main_only(NO_WEBRTC, false)
-                    .with_html(html)
-                    .build_as_child(&Parent(parent));
-                match built {
-                    Ok(webview) => inner.preview = Some(webview),
-                    Err(e) => eprintln!("html preview: {e}"),
+    impl Inner {
+        fn handle(&mut self, cmd: Cmd) {
+            match cmd {
+                Cmd::Snapshot(job) => self.queue.push_back(job),
+                Cmd::Preview { html, parent } => {
+                    self.preview = None;
+                    let html = super::truncate_for_webview(&html);
+                    let built = WebViewBuilder::new_with_web_context(&mut self.context)
+                        .with_additional_browser_args(BROWSER_ARGS)
+                        .with_incognito(true)
+                        .with_visible(false)
+                        .with_bounds(bounds(1., 1.))
+                        .with_navigation_handler(|url| {
+                            url.starts_with("data:") || url == "about:blank"
+                        })
+                        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                        .with_download_started_handler(|_, _| false)
+                        .with_initialization_script_for_main_only(NO_WEBRTC, false)
+                        .with_html(html)
+                        .build_as_child(&Parent(parent));
+                    match built {
+                        Ok(webview) => self.preview = Some(webview),
+                        Err(e) => eprintln!("html preview: {e}"),
+                    }
+                }
+                Cmd::PreviewBounds(rect) => self.preview_rect = Some(rect),
+                Cmd::PreviewVisible(v) => self.preview_visible = v,
+                Cmd::ClosePreview => self.preview = None,
+            }
+            // Place and show (or hide) the preview after any change.
+            if let Some(webview) = &self.preview {
+                if let Some([x, y, w, h]) = self.preview_rect {
+                    let _ = webview.set_bounds(Rect {
+                        position: LogicalPosition::new(x as f64, y as f64).into(),
+                        size: LogicalSize::new(w.max(1.) as f64, h.max(1.) as f64).into(),
+                    });
+                }
+                let _ = webview.set_visible(self.preview_visible && self.preview_rect.is_some());
+            }
+        }
+
+        /// Close the snapshot webview and its window.
+        fn close(&mut self) {
+            self.webview = None;
+            if let Some(hwnd) = self.hwnd.take() {
+                // SAFETY: our window; the webview on it is already gone.
+                unsafe { DestroyWindow(hwnd as HWND) };
+            }
+        }
+
+        /// Restarts the webview when a snapshot hangs past `TIMEOUT`, and closes it after `IDLE`.
+        fn reap(&mut self) {
+            if let Some((_, started)) = &self.current
+                && started.elapsed() > super::TIMEOUT
+            {
+                self.finish(Err("the page did not finish loading".into()));
+                self.close();
+            }
+            let idle = self.current.is_none()
+                && self.queue.is_empty()
+                && self.last_used.is_none_or(|t| t.elapsed() >= super::IDLE);
+            if idle && self.webview.is_some() {
+                self.close();
+            }
+        }
+
+        fn start_next(&mut self) {
+            while self.current.is_none()
+                && let Some(job) = self.queue.pop_front()
+            {
+                let html = super::truncate_for_webview(&job.html);
+                let width = job.width;
+                self.current = Some((job, Instant::now()));
+                self.count += 1;
+                let shown = match &self.webview {
+                    Some(webview) => webview
+                        .set_bounds(bounds(width, 200.))
+                        .and_then(|_| webview.load_html(&html))
+                        .map_err(Into::into),
+                    None => self.open(html, width),
+                };
+                if let Err(e) = shown {
+                    self.finish(Err(e.to_string()));
+                    if self.webview.is_none() {
+                        self.close();
+                    }
                 }
             }
-            Cmd::PreviewBounds(rect) => inner.preview_rect = Some(rect),
-            Cmd::PreviewVisible(v) => inner.preview_visible = v,
-            Cmd::ClosePreview => inner.preview = None,
         }
-        // Place and show (or hide) the preview after any change.
-        if let Some(webview) = &inner.preview {
-            if let Some([x, y, w, h]) = inner.preview_rect {
-                let _ = webview.set_bounds(Rect {
-                    position: LogicalPosition::new(x as f64, y as f64).into(),
-                    size: LogicalSize::new(w.max(1.) as f64, h.max(1.) as f64).into(),
-                });
-            }
-            let _ = webview.set_visible(inner.preview_visible && inner.preview_rect.is_some());
-        }
-    }
 
-    /// Restarts the webview when a snapshot hangs past `TIMEOUT`, and closes it after `IDLE`.
-    fn reap(this: &Rc<RefCell<Inner>>) {
-        let mut inner = this.borrow_mut();
-        if let Some((_, started)) = &inner.current
-            && started.elapsed() > super::TIMEOUT
-        {
-            inner.fail_current("the page did not finish loading".into());
-            inner.close();
-        }
-        let idle = inner.current.is_none()
-            && inner.queue.is_empty()
-            && inner.last_used.is_none_or(|t| t.elapsed() >= super::IDLE);
-        if idle && inner.webview.is_some() {
-            inner.close();
-        }
-    }
-
-    fn start_next(this: &Rc<RefCell<Inner>>, data_dir: PathBuf) {
-        let mut inner = this.borrow_mut();
-        if inner.current.is_some() {
-            return;
-        }
-        let Some(job) = inner.queue.pop_front() else {
-            return;
-        };
-        let html = super::truncate_for_webview(&job.html);
-        let width = job.width;
-        inner.current = Some((job, Instant::now()));
-        if let Some(webview) = &inner.webview {
-            let r = webview
-                .set_bounds(bounds(width, 200.))
-                .and_then(|_| webview.load_html(&html));
-            if let Err(e) = r {
-                inner.fail_current(e.to_string());
-                drop(inner);
-                start_next(this, data_dir);
-            }
-            return;
-        }
-        // First job since the webview closed: open it with this page.
-        let created = (|| {
-            let hwnd = match inner.hwnd {
-                Some(h) => h,
-                None => {
-                    let h = create_window().ok_or("could not create the snapshot window")?;
-                    inner.hwnd = Some(h);
-                    h
-                }
-            };
-            let weak = Rc::downgrade(this);
-            let dir = data_dir.clone();
-            let data_dir = data_dir.clone();
-            let context = inner
-                .context
-                .get_or_insert_with(|| WebContext::new(Some(dir)));
-            WebViewBuilder::new_with_web_context(context)
+        /// First job since the webview closed: open it with this page.
+        fn open(&mut self, html: String, width: f32) -> Done {
+            let hwnd = create_window().ok_or("could not create the snapshot window")?;
+            self.hwnd = Some(hwnd);
+            let steps = self.steps.clone();
+            let webview = WebViewBuilder::new_with_web_context(&mut self.context)
                 .with_additional_browser_args(BROWSER_ARGS)
                 .with_incognito(true)
                 .with_javascript_disabled()
@@ -518,74 +518,61 @@ mod win {
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_download_started_handler(|_, _| false)
                 .with_on_page_load_handler(move |ev, _| {
-                    if matches!(ev, PageLoadEvent::Finished)
-                        && let Some(this) = weak.upgrade()
-                    {
-                        measure(&this, data_dir.clone());
+                    if matches!(ev, PageLoadEvent::Finished) {
+                        let _ = steps.send(Step::Loaded);
                     }
                 })
                 .with_html(html)
-                .build_as_child(&Parent(hwnd))
-                .map_err(|e| e.to_string())
-        })();
-        match created {
-            Ok(webview) => inner.webview = Some(webview),
-            Err(e) => {
-                inner.fail_current(e);
-                inner.close();
-                drop(inner);
-                start_next(this, data_dir);
-            }
-        }
-    }
-
-    /// The page has loaded: read its height, resize to it, then capture.
-    fn measure(this: &Rc<RefCell<Inner>>, data_dir: PathBuf) {
-        let inner = this.borrow();
-        let (Some(webview), Some((job, _))) = (&inner.webview, &inner.current) else {
-            return;
-        };
-        let width = job.width;
-        let core = webview.webview();
-        drop(inner);
-        let weak = Rc::downgrade(this);
-        let script: Vec<u16> =
-            "Math.ceil(document.documentElement.getBoundingClientRect().height)\0"
-                .encode_utf16()
-                .collect();
-        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, out: String| {
-            if let Some(this) = weak.upgrade() {
-                let h: f32 = out.trim_matches('"').parse().unwrap_or(200.);
-                capture(&this, width, h.clamp(16., MAX_HEIGHT), data_dir);
-            }
+                .build_as_child(&Parent(hwnd))?;
+            self.webview = Some(webview);
             Ok(())
-        }));
-        // SAFETY: `script` outlives the call, which copies it.
-        let r = unsafe { core.ExecuteScript(windows::core::PCWSTR(script.as_ptr()), &handler) };
-        if let Err(e) = r {
-            finish(this, Err(e.to_string()), PathBuf::new());
         }
-    }
 
-    fn capture(this: &Rc<RefCell<Inner>>, width: f32, height: f32, data_dir: PathBuf) {
-        let inner = this.borrow();
-        let Some(webview) = &inner.webview else {
-            return;
-        };
-        if let Err(e) = webview.set_bounds(bounds(width, height)) {
-            drop(inner);
-            finish(this, Err(e.to_string()), data_dir);
-            return;
+        /// The page has loaded: read its height, resize to it, then capture.
+        fn step(&mut self, step: Step) {
+            let next = match step {
+                Step::Loaded => self.measure(),
+                Step::Measured(n, height) if n == self.count => self.capture(height),
+                Step::Captured(n, snap) if n == self.count => return self.finish(snap),
+                // About a page that was given up.
+                _ => return,
+            };
+            if let Err(e) = next {
+                self.finish(Err(e.to_string()));
+            }
         }
-        let core = webview.webview();
-        drop(inner);
-        let weak: Weak<RefCell<Inner>> = Rc::downgrade(this);
-        let r = (|| -> windows::core::Result<()> {
-            // SAFETY: COM calls on the main (STA) thread; the stream is owned by the closure.
+
+        fn measure(&self) -> Done {
+            let (Some(webview), Some(_)) = (&self.webview, &self.current) else {
+                return Ok(());
+            };
+            let script: Vec<u16> =
+                "Math.ceil(document.documentElement.getBoundingClientRect().height)\0"
+                    .encode_utf16()
+                    .collect();
+            let (n, steps) = (self.count, self.steps.clone());
+            let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, out: String| {
+                let h: f32 = out.trim_matches('"').parse().unwrap_or(200.);
+                let _ = steps.send(Step::Measured(n, h.clamp(16., MAX_HEIGHT)));
+                Ok(())
+            }));
+            let script = windows::core::PCWSTR(script.as_ptr());
+            // SAFETY: the script outlives the call, which copies it.
+            unsafe { webview.webview().ExecuteScript(script, &handler)? };
+            Ok(())
+        }
+
+        fn capture(&self, h: f32) -> Done {
+            let (Some(webview), Some((job, _))) = (&self.webview, &self.current) else {
+                return Ok(());
+            };
+            let w = job.width;
+            webview.set_bounds(bounds(w, h))?;
+            let (n, steps) = (self.count, self.steps.clone());
+            // SAFETY: COM calls on this (STA) thread; the stream is owned by the closure.
             unsafe {
                 let stream = CreateStreamOnHGlobal(Default::default(), true)?;
                 let read = stream.clone();
-                let dir = data_dir.clone();
                 let handler = CapturePreviewCompletedHandler::create(Box::new(move |r| {
                     let png = r.and_then(|_| {
                         let hg = GetHGlobalFromStream(&read)?;
@@ -595,40 +582,27 @@ mod win {
                         let _ = GlobalUnlock(hg);
                         Ok(bytes)
                     });
-                    if let Some(this) = weak.upgrade() {
-                        let snap = png
-                            .map(|png| Snapshot {
-                                png,
-                                w: width,
-                                h: height,
-                            })
-                            .map_err(|e| e.to_string());
-                        finish(&this, snap, dir.clone());
-                    }
+                    let snap = png
+                        .map(|png| Snapshot { png, w, h })
+                        .map_err(|e| e.to_string());
+                    let _ = steps.send(Step::Captured(n, snap));
                     Ok(())
                 }));
-                core.CapturePreview(
+                webview.webview().CapturePreview(
                     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
                     &stream,
                     &handler,
-                )
+                )?;
             }
-        })();
-        if let Err(e) = r {
-            finish(this, Err(e.to_string()), data_dir);
+            Ok(())
         }
-    }
 
-    fn finish(this: &Rc<RefCell<Inner>>, result: Result<Snapshot, String>, data_dir: PathBuf) {
-        {
-            let mut inner = this.borrow_mut();
-            let Some((job, _)) = inner.current.take() else {
-                return;
-            };
-            let _ = job.reply.try_send(result);
-            inner.last_used = Some(Instant::now());
+        fn finish(&mut self, result: Result<Snapshot, String>) {
+            if let Some((job, _)) = self.current.take() {
+                let _ = job.reply.try_send(result);
+                self.last_used = Some(Instant::now());
+            }
         }
-        start_next(this, data_dir);
     }
 
     #[cfg(test)]
@@ -651,6 +625,31 @@ mod win {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        /// Opening a preview runs the callbacks of a card that is being drawn.
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn a_preview_opens_while_cards_are_drawn() {
+            let dir = std::env::temp_dir().join("bunshn-html-both");
+            let (host, parent) = (Host::default(), create_window().unwrap());
+            let (tx, rx) = async_channel::unbounded();
+            for i in 0..12 {
+                let page = format!("<p style='height:{}px'>card {i}</p>", 100 + i);
+                host.request(page.clone(), 400., tx.clone(), &dir);
+                let preview = Cmd::Preview { html: page, parent };
+                assert!(host.send(preview, &dir).is_ok());
+                pump(Duration::from_millis(150));
+            }
+            pump(Duration::from_secs(3));
+            let mut heights = Vec::new();
+            while let Ok(card) = rx.try_recv() {
+                heights.push(card.unwrap().h);
+            }
+            assert_eq!(heights.len(), 12);
+            assert!(heights.is_sorted(), "{heights:?}");
+            host.close_preview();
+            pump(Duration::from_millis(500));
         }
 
         #[test]

@@ -287,8 +287,9 @@ pub(crate) fn load(
     let bucket = |t: i64| ((t - t0) as f64 / step).floor().clamp(0., n as f64 - 1.) as usize;
     for (p, a) in acts {
         let pi = PROVIDERS.iter().position(|x| x == p).unwrap_or(0);
+        // A server whose clock is ahead starts things after `now`: they end no earlier.
         for t in &a.turns {
-            let end = t.finished_at.unwrap_or(now).min(now);
+            let end = t.finished_at.unwrap_or(now).min(now).max(t.started_at);
             if end < t0 || t.started_at > t1 {
                 continue;
             }
@@ -297,7 +298,7 @@ pub(crate) fn load(
             }
         }
         for w in &a.waits {
-            let end = w.ended_at.unwrap_or(now).min(now);
+            let end = w.ended_at.unwrap_or(now).min(now).max(w.started_at);
             if end < t0 || w.started_at > t1 {
                 continue;
             }
@@ -362,8 +363,9 @@ fn zoom((t0, t1): (i64, i64), at: i64, factor: f64, fit: (i64, i64)) -> Option<(
     Some(clamp_window(at - left, span, fit))
 }
 
-/// A window of `span` starting near `t0`, slid to lie inside `fit`.
+/// A window of `span` (at most all of `fit`) starting near `t0`, slid to lie inside `fit`.
 fn clamp_window(t0: i64, span: i64, fit: (i64, i64)) -> (i64, i64) {
+    let span = span.min(fit.1 - fit.0);
     let t0 = t0.clamp(fit.0, fit.1 - span);
     (t0, t0 + span)
 }
@@ -1192,7 +1194,9 @@ impl BunshnApp {
             .and_then(|(bd, b)| {
                 let l = model.lanes.get(bd.lane)?;
                 let a = l.act.as_ref()?;
-                Some(bead_card(&pal, l, a, &bd, b, now))
+                // The beads are of the last drawing; the turns may be newer.
+                let turns = a.turns.get(bd.first..=bd.last)?;
+                Some(bead_card(&pal, l, a, turns, &bd, b, now))
             });
 
         let axis = div()
@@ -1352,9 +1356,12 @@ impl BunshnApp {
             return;
         };
         let now = now_ms();
-        if bd.last > bd.first {
-            let from = a.turns[bd.first].started_at;
-            let to = a.turns[bd.last].finished_at.unwrap_or(now);
+        let Some(turns) = a.turns.get(bd.first..=bd.last) else {
+            return;
+        };
+        if let [first, .., last] = turns {
+            let from = first.started_at;
+            let to = last.finished_at.unwrap_or(now);
             let pad = ((to - from) / 6).max(MIN);
             let since = self.overview.span.since(now);
             let fit = (since.min(from - pad), now + HOUR);
@@ -1364,7 +1371,7 @@ impl BunshnApp {
             cx.notify();
             return;
         }
-        let turn: &bunshn_protocol::TurnInfo = &a.turns[bd.first];
+        let turn: &bunshn_protocol::TurnInfo = &turns[0];
         let (id, turn_id, checkpoint): (ThreadId, TurnId, bool) =
             (l.id.clone(), turn.turn_id.clone(), turn.has_checkpoint);
         self.overview.hover = None;
@@ -2012,16 +2019,16 @@ fn size_bead((mut b, v): (Bead, f64), max: f64) -> Bead {
     b
 }
 
-/// The card shown over a hovered bead.
+/// The card shown over a hovered bead, which stands for `turns`.
 fn bead_card(
     pal: &Palette,
     l: &Lane,
     a: &ThreadActivity,
+    turns: &[bunshn_protocol::TurnInfo],
     bd: &Bead,
     at: Bounds<Pixels>,
     now: i64,
 ) -> AnyElement {
-    let turns = &a.turns[bd.first..=bd.last];
     let first = &turns[0];
     let end = turns
         .iter()
@@ -2427,6 +2434,17 @@ mod tests {
         let z = load(&acts, 0, 25, 80, 5);
         assert_eq!(z.working[4], [1, 1, 0, 0]);
         assert_eq!(z.working[0], [1, 0, 0, 0]);
+        // The server's clock can be ahead of this one.
+        let ahead = ThreadActivity {
+            thread_id: ThreadId("a".into()),
+            turns: vec![turn(90, None), turn(95, Some(99))],
+            waits: vec![Wait {
+                started_at: 92,
+                ended_at: None,
+            }],
+        };
+        let l = load(&[(Provider::ClaudeCode, &ahead)], 0, 100, 60, 10);
+        assert!(l.working.iter().all(|b| *b == [0; 4]));
     }
 
     #[core::prelude::v1::test]
@@ -2450,5 +2468,7 @@ mod tests {
         // Zooming out past the period fits it again.
         assert_eq!(zoom((10 * MIN, 20 * MIN), 15 * MIN, 50., fit), None);
         assert_eq!(clamp_window(-5 * MIN, 10 * MIN, fit), (0, 10 * MIN));
+        // A window kept from a longer period than the one shown now.
+        assert_eq!(clamp_window(10 * MIN, 180 * MIN, fit), fit);
     }
 }
