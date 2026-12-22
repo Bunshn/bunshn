@@ -19,7 +19,7 @@ android {
     }
     buildTypes {
         release {
-            // shortcut: signed with the debug key, give it a real key before a store release.
+            // Releases are signed again, with the app's own key, by .github/workflows/ci.yml.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

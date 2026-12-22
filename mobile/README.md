@@ -34,7 +34,6 @@ The pairing link holds a code or token: treat it like a password and only use ne
 One-time setup: JDK 17, an Android SDK with platform 36, build-tools 36.1.0 and an NDK, and
 
 ```sh
-rustup target add aarch64-linux-android x86_64-linux-android
 echo "sdk.dir=/path/to/android/sdk" > android/local.properties
 export ANDROID_NDK_HOME=/path/to/android/sdk/ndk/<version> JAVA_HOME=/path/to/jdk17
 ```
@@ -59,7 +58,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Known limits
 
 - Android only so far. The core builds as a `staticlib` for iOS; there is no SwiftUI app yet.
-- Release APKs are signed with the debug key.
+- An APK you build yourself is signed with your debug key, so it cannot update a released one.
 - The connection service always runs while paired; there is no setting to turn it off.
 - The read-aloud voice is fixed.
 

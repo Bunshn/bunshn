@@ -33,8 +33,6 @@ Not checked: a real phone, scanning the QR code with a camera, a real voice in t
 ## Left
 
 - Run it on a real phone.
-- A signing key of its own for the release APK.
-- CI that tests the core and builds the APK.
 - iOS: SwiftUI screens over the same core.
 
 ## Voice
