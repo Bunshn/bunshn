@@ -1,5 +1,5 @@
-//! Small local settings file (`desktop.json` in the data dir). A missing or invalid
-//! file gives the defaults; one that cannot be read is never saved over.
+//! Small local settings file (`desktop.json` in the data dir). What is missing or invalid
+//! gets its default; a file that cannot be read is never saved over.
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -527,6 +527,17 @@ impl Settings {
         dir.join("desktop.json")
     }
 
+    /// What can be understood of a file that cannot be as a whole.
+    fn in_part(file: &[u8]) -> Option<Self> {
+        let mut all: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(file).ok()?;
+        all.retain(|key, value| {
+            let one = serde_json::json!({ key: value });
+            serde_json::from_value::<Self>(one).is_ok()
+        });
+        serde_json::from_value(all.into()).ok()
+    }
+
     pub fn load(dir: &std::path::Path) -> Self {
         let path = Self::path(dir);
         let unread = |e: std::io::Error| Self {
@@ -535,10 +546,10 @@ impl Settings {
         };
         let mut s: Self = match read(&path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                // Keep it (it may hold remote pairing tokens) rather than overwrite it on save.
-                eprintln!("desktop.json unreadable ({e}); kept as desktop.json.bad");
-                match std::fs::rename(&path, dir.join("desktop.json.bad")) {
-                    Ok(()) => Self::default(),
+                // Keep all of it (it may hold remote pairing tokens): the next save overwrites it.
+                eprintln!("desktop.json not understood ({e}); a copy is in desktop.json.bad");
+                match std::fs::copy(&path, dir.join("desktop.json.bad")) {
+                    Ok(_) => Self::in_part(&b).unwrap_or_default(),
                     Err(e) => unread(e),
                 }
             }),
@@ -656,6 +667,28 @@ mod tests {
             std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
             "{\"theme\":"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A newer version may have written names that this one does not know.
+    #[core::prelude::v1::test]
+    fn one_unknown_setting_does_not_reset_the_others() {
+        let dir = std::env::temp_dir().join(format!("bunshn-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = Settings {
+            zoom: 1.5,
+            disabled_harnesses: vec!["grok".into()],
+            ..Settings::default()
+        };
+        let mut newer = serde_json::to_value(&kept).unwrap();
+        newer["panel_tab"] = "tab of tomorrow".into();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.json"), newer.to_string()).unwrap();
+        // Also at a second start, if nothing was saved in between.
+        assert_eq!(Settings::load(&dir), kept);
+        assert_eq!(Settings::load(&dir), kept);
+        let whole = std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap();
+        assert_eq!(whole, newer.to_string());
         std::fs::remove_dir_all(&dir).ok();
     }
 
