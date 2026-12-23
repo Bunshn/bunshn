@@ -120,6 +120,11 @@ All notable changes to Bunshn are listed here. The format follows
 - Pictures in a chat leave the graphics memory with their thread; each visit to a thread with big
   diagrams used to keep 64 MB more.
 - The code map also works for very big workspaces.
+- What an agent had said before it crashed or was ended stays in the chat.
+- A worktree that could not be made leaves no folder and no branch behind.
+- A server that listens on one address of its computer lets the desktop on that computer in.
+- Off Windows, what an agent started ends with it, and the server ends its agents when the system
+  or a closing terminal ends the server.
 
 ### Security
 
@@ -135,6 +140,8 @@ All notable changes to Bunshn are listed here. The format follows
 - A git sign-in goes to the computer named in the dialog, never to the one of the open thread.
 - Hidden control characters in pasted text are left out: they could run a command in the terminal.
 - A client without a token can no longer fill the server's memory.
+- A data folder outside your Windows profile is closed to the computer's other accounts, and the
+  server asks an agent for its default model there, no longer in the shared temp folder.
 
 ## [0.3.0] - 2026-12-09
 

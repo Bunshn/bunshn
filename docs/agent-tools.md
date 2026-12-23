@@ -6,7 +6,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
 - `bunshn-server mcp --data-dir DIR` is a stdio MCP shim. Harnesses start it with `BUNSHN_MCP_TOKEN`. It connects to the local server like a desktop does (it reads `pairing.json`) and forwards each JSON-RPC line as `Request::Mcp{token, message}`.
 - The logic lives server-side in `crates/bunshn-server/src/mcp.rs`. The server answers MCP calls out of band, so a `wait_thread` call doesn't hold up the connection.
-- Tokens are random, one per thread, and live as long as the server (`Store::mcp_server`). Harness processes don't outlive the server, so tokens never need to persist.
+- Tokens are random, one per thread, and are kept in the database until the thread is deleted (`Store::mcp_server`), so a shim that reconnects after a server restart is still recognised.
 - How each harness gets the server:
 
   | Harness | Injection |
