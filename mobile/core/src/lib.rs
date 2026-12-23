@@ -16,6 +16,7 @@ mod unsent;
 
 use std::{
     collections::HashMap,
+    io::Write as _,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -626,11 +627,14 @@ fn clips(mut pcm: &[i16]) -> Vec<&[i16]> {
     out
 }
 
+/// In one go: if the phone goes off half-way, the pairing it had is still there.
 fn save_pairing(file: &std::path::Path, p: &Pairing) -> std::io::Result<()> {
-    std::fs::write(
-        file,
-        serde_json::to_string(p).map_err(std::io::Error::other)?,
-    )
+    let json = serde_json::to_string(p).map_err(std::io::Error::other)?;
+    let new = file.with_extension("new");
+    let mut f = std::fs::File::create(&new)?;
+    f.write_all(json.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(new, file)
 }
 
 /// Apply what the network thread says, then tell the app.
@@ -1303,6 +1307,31 @@ mod tests {
         assert!(e.to_string().contains("64 hex"), "{e}");
         let json = r#"{"addr":"a:1","cert_sha256":"ab","token":"t"}"#;
         assert_eq!(parse_pairing(json).unwrap().token, "t");
+    }
+
+    #[test]
+    fn a_pairing_stays_until_the_next_one_is_saved() {
+        let dir = std::env::temp_dir().join(format!("bunshn-pairing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pairing.json");
+        let pairing = |token: &str| Pairing {
+            addr: "a:1".into(),
+            cert_sha256: "ab".into(),
+            token: token.into(),
+        };
+        let saved = || {
+            parse_pairing(&std::fs::read_to_string(&file).unwrap())
+                .unwrap()
+                .token
+        };
+        save_pairing(&file, &pairing("one")).unwrap();
+        save_pairing(&file, &pairing("two")).unwrap();
+        assert_eq!(saved(), "two");
+        // The next one cannot be written.
+        std::fs::create_dir(dir.join("pairing.new")).unwrap();
+        save_pairing(&file, &pairing("three")).unwrap_err();
+        assert_eq!(saved(), "two");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
