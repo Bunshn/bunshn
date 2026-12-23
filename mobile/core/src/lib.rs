@@ -1251,6 +1251,13 @@ pub fn loudness(pcm: Vec<u8>) -> f32 {
     (1. + db / 50.).clamp(0., 1.)
 }
 
+/// The address that pairing with `text` connects to, as it stands in there; none if `text` is
+/// not a pairing.
+#[uniffi::export]
+pub fn pair_address(text: String) -> Option<String> {
+    parse_pairing(&text).ok().map(|pairing| pairing.addr)
+}
+
 /// The text of a QR code in a greyscale camera frame (one byte per pixel).
 #[uniffi::export]
 pub fn decode_qr(luma: Vec<u8>, width: u32, height: u32) -> Option<String> {
@@ -1289,6 +1296,19 @@ mod tests {
         assert!(e.to_string().contains("64 hex"), "{e}");
         let json = r#"{"addr":"a:1","cert_sha256":"ab","token":"t"}"#;
         assert_eq!(parse_pairing(json).unwrap().token, "t");
+    }
+
+    #[test]
+    fn a_link_names_the_computer_it_connects_to() {
+        let address = |addr: &str| {
+            let fp = "ab".repeat(32);
+            pair_address(format!("bunshn://pair?{addr}&fp={fp}&token=pair-x"))
+        };
+        assert_eq!(address("addr=a:1").as_deref(), Some("a:1"));
+        assert_eq!(address("addr=%3F").as_deref(), Some("%3F"));
+        for broken in ["addr=", "Addr=a:1", "addr=a:1&addr=b:1"] {
+            assert_eq!(address(broken), None, "{broken}");
+        }
     }
 
     struct Quiet;

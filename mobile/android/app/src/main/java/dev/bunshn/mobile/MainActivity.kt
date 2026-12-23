@@ -2,8 +2,8 @@ package dev.bunshn.mobile
 
 import android.Manifest
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
+import uniffi.bunshn_mobile_core.pairAddress
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as App
@@ -57,7 +58,10 @@ class MainActivity : ComponentActivity() {
 
     /** A `bunshn://pair` link offers to pair; a notification opens its thread. */
     private fun handle(intent: Intent) {
-        intent.data?.takeIf { it.isHierarchical }?.let { app.offered = it.toString() }
+        intent.data?.toString()?.let {
+            if (pairAddress(it) != null) app.offered = it
+            else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
+        }
         intent.getStringExtra(App.THREAD)?.let { if (!app.held()) app.core.open(it) }
     }
 
@@ -116,7 +120,7 @@ private fun Root(app: App) {
     app.offered?.let { offered ->
         AlertDialog(
             onDismissRequest = { app.offered = null },
-            title = { Text("Pair with ${Uri.parse(offered).getQueryParameter("addr") ?: "this computer"}?") },
+            title = { Text("Pair with ${pairAddress(offered)}?") },
             text = if (link == Link.Unpaired) null else ({ Text("It takes the place of the computer you are paired with.") }),
             confirmButton = {
                 TextButton({
