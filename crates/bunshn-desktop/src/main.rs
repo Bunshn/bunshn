@@ -225,6 +225,8 @@ struct BunshnApp {
     branches: Vec<String>,
     ws_sel: Entity<Choice>,
     base_sel: Entity<Choice>,
+    /// The sidebar was on screen in the last frame (open, and the window had room for it).
+    sidebar_shown: bool,
     /// Resizable shell panels, kept to read the sidebar width.
     /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
     /// The resizable group does not apply `visible` changes reliably, so a layout only ever
@@ -483,6 +485,7 @@ impl BunshnApp {
             base_sel,
             shells: HashMap::new(),
             shell_key: String::new(),
+            sidebar_shown: true,
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
             page_ext: files::page_extensions(cx.weak_entity(), Self::file_room),
@@ -1530,16 +1533,13 @@ impl Render for BunshnApp {
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
-        // One user-sized dock for every tab; maximised, it takes the chat's place.
         let in_overview = self.view == View::Overview;
         // The Overview has its own inspector instead of the tool panel.
         let open = self.settings.details_open && !in_overview;
         let max = open && self.settings.panel_max;
-        let dock_kind = (open && !max).then_some(layout::Dock {
-            min: PANEL_MIN,
-            max: PANEL_MAX,
-        });
+        let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
+        self.sidebar_shown = plan.sidebar;
         self.remember_panel_width(plan.dock_max, cx);
         let dock_w = match dock_kind {
             Some(d) => self
@@ -1753,6 +1753,16 @@ impl Render for BunshnApp {
 }
 
 impl BunshnApp {
+    /// The tool panel as a dock beside the chat: one user-sized dock for every tab. Maximised it
+    /// takes the chat's place instead, and the Overview has none.
+    fn dock_kind(&self) -> Option<layout::Dock> {
+        let s = &self.settings;
+        (s.details_open && !s.panel_max && self.view != View::Overview).then_some(layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        })
+    }
+
     /// Current sidebar width (the user can drag it); the default until it has been measured.
     fn sidebar_width(&self, cx: &App) -> f32 {
         self.shells
@@ -1814,7 +1824,13 @@ impl BunshnApp {
             }
             Key::ToggleTheme => self.toggle_theme(cx),
             Key::ToggleSidebar => {
-                self.settings.sidebar_open = !self.settings.sidebar_open;
+                // By what is on screen: beside a wide tool panel an open sidebar may be hidden.
+                self.settings.sidebar_open = !self.sidebar_shown;
+                let win_w = window.viewport_size().width.as_f32();
+                let (side_w, dock) = (self.sidebar_width(cx), self.dock_kind());
+                if self.settings.sidebar_open && !layout::plan(win_w, side_w, true, dock).sidebar {
+                    self.hide_panel();
+                }
                 self.save_settings();
                 cx.notify();
             }

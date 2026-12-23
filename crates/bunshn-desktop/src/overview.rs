@@ -725,6 +725,9 @@ impl BunshnApp {
             .pr(px(8. + crate::chrome::reserved_right()))
             .border_b_1()
             .border_color(pal.border)
+            .when(!self.sidebar_shown, |d| {
+                d.pl_2().child(self.render_sidebar_toggle(cx))
+            })
             .child(
                 crate::chrome::drag_region(div())
                     .flex()

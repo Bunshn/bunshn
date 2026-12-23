@@ -643,6 +643,10 @@ impl BunshnApp {
                     .pr(px(chrome::reserved_right() + 8.))
                     .border_b_1()
                     .border_color(pal.border)
+                    // Maximised with the sidebar hidden, this is the leftmost header.
+                    .when(max && !self.sidebar_shown, |d| {
+                        d.child(self.render_sidebar_toggle(cx))
+                    })
                     // Clip the tabs before they reach the buttons.
                     .child(
                         div()
