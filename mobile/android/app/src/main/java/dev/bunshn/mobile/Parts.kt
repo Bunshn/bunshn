@@ -108,10 +108,7 @@ fun LinkNote(app: App, link: Link) {
 
         Link.OldComputer -> Note(R.drawable.laptop, "Update Bunshn on your computer")
         Link.Unknown -> Note(R.drawable.smartphone, "Your computer no longer knows this phone") {
-            Primary("Pair again", true) {
-                app.core.unpair()
-                app.keepLink()
-            }
+            Primary("Pair again", true) { app.core.unpair() }
         }
 
         else -> {}

@@ -134,7 +134,6 @@ fun SettingsScreen(app: App, link: Link, onBack: () -> Unit) {
                 TextButton({
                     unpair = false
                     app.core.unpair()
-                    app.keepLink()
                     onBack()
                 }) { Text("Unpair") }
             },

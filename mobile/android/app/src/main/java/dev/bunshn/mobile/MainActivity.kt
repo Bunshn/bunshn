@@ -94,14 +94,12 @@ fun ComponentActivity.show(prefs: Prefs, content: @Composable () -> Unit) = setC
     BunshnTheme(prefs, content)
 }
 
-private fun pair(app: App, text: String) {
-    if (app.core.pair(text)) app.keepLink()
-}
-
 @Composable
 private fun Root(app: App) {
     val version by app.version.collectAsState()
     val link = remember(version) { app.core.link() }
+    // Also after a first pairing that failed.
+    LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
     val showWork = app.prefs.showWork
     val chat = remember(version, showWork) { app.core.chat(showWork) }
     var settings by rememberSaveable { mutableStateOf(false) }
@@ -126,7 +124,7 @@ private fun Root(app: App) {
             confirmButton = {
                 TextButton({
                     app.offered = null
-                    pair(app, offered)
+                    app.core.pair(offered)
                 }) { Text("Pair") }
             },
             dismissButton = { TextButton({ app.offered = null }) { Text("Cancel") } },
@@ -154,7 +152,7 @@ private fun PairScreen(app: App, version: Int) {
             if (scanning) {
                 Scanner(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.extraLarge)) {
                     scanning = false
-                    pair(app, it)
+                    app.core.pair(it)
                 }
                 OutlinedButton({ scanning = false }, Modifier.fillMaxWidth()) { Text("Cancel") }
             } else {
@@ -165,7 +163,7 @@ private fun PairScreen(app: App, version: Int) {
                     link, { link = it }, Modifier.fillMaxWidth(),
                     label = { Text("or paste the bunshn://pair link") }, maxLines = 3,
                 )
-                OutlinedButton({ pair(app, link); link = "" }, Modifier.fillMaxWidth(), enabled = link.isNotBlank()) {
+                OutlinedButton({ app.core.pair(link); link = "" }, Modifier.fillMaxWidth(), enabled = link.isNotBlank()) {
                     Text("Pair")
                 }
             }
