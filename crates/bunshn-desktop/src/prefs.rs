@@ -1288,7 +1288,7 @@ impl BunshnApp {
         });
         div()
             .when_some(machine, |d, m| {
-                d.child(card(pal, vec![row(pal, "Computer", None, m)]))
+                d.child(card(pal, vec![row(pal, "Computer", None, m)]).mb(px(16.)))
             })
             .child(card(
                 pal,
