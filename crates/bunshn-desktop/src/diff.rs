@@ -830,7 +830,10 @@ impl BunshnApp {
     fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
         list(
             self.diff.list.clone(),
-            cx.processor(|app: &mut Self, ix: usize, _, cx| app.render_diff_row(ix, cx)),
+            // In a block, so a row is as wide as the tab and not as its text.
+            cx.processor(|app: &mut Self, ix: usize, _, cx| {
+                div().child(app.render_diff_row(ix, cx)).into_any_element()
+            }),
         )
         .flex_1()
         .min_h_0()
