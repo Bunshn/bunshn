@@ -1176,13 +1176,9 @@ impl BunshnApp {
                     self.code_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
-                    // Output may have been missed while away: attach again for the scrollback.
-                    if self.term_open
-                        && let Some(id) = self.selected.clone()
-                        && self.terms.remove(&id).is_some()
-                    {
-                        self.open_terminal(id, cx);
-                    }
+                }
+                if self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.terminals_back(&env_id, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot {

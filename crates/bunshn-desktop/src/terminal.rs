@@ -1,6 +1,7 @@
 //! The terminal drawer: the server runs the shell on a pseudo-terminal; here
 //! `alacritty_terminal` parses its output into a grid, drawn as styled text runs.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::{
@@ -11,7 +12,7 @@ use alacritty_terminal::{
     term::{Config, Term, TermMode, cell::Flags, test::TermSize},
     vte::ansi::{Color, NamedColor, Processor, Rgb},
 };
-use bunshn_protocol::{EphemeralEvent, Request, Response, ThreadId};
+use bunshn_protocol::{EphemeralEvent, Request, Response, Thread, ThreadId};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, ThemeMode,
     button::{Button, ButtonVariants as _},
@@ -20,6 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::env::EnvId;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
@@ -92,6 +94,19 @@ impl TermView {
         }
         self.end = self.end.max(offset + data.len() as u64);
         self.replies.take()
+    }
+
+    /// A new view of a shell that already runs, from its output up to `end`, and what to answer
+    /// to the part after `seen`. The rest was answered when it was new: a second answer would be
+    /// typed into the shell.
+    fn replay(cols: u16, rows: u16, output: &[u8], end: u64, seen: u64) -> (Self, Vec<u8>) {
+        let start = end.saturating_sub(output.len() as u64);
+        let seen = seen.clamp(start, end);
+        let (old, new) = output.split_at((seen - start) as usize);
+        let mut v = Self::new(cols, rows);
+        v.feed(start, old);
+        let answer = v.feed(seen, new);
+        (v, answer)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -488,14 +503,33 @@ impl BunshnApp {
     /// Only when the user asks for one: every shell takes some 100 MB, so looking at a thread
     /// starts none.
     pub(crate) fn open_terminal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        if self.terms.get(&id).is_some_and(|v| v.exited.is_none()) {
-            return;
+        if self.terms.get(&id).is_none_or(|v| v.exited.is_some()) {
+            self.attach_terminal(id, cx);
         }
-        let (cols, rows) = self
-            .terms
-            .get(&id)
+    }
+
+    /// The server is back. It may have started again, which ends every shell, and output may have
+    /// been missed: attach again to the shell on screen, and forget the others until asked.
+    pub(crate) fn terminals_back(&mut self, env: &EnvId, cx: &mut Context<Self>) {
+        let its = |t: &&Thread| self.project_env.get(&t.project_id) == Some(env);
+        let its: HashSet<_> = self.threads.iter().filter(its).map(|t| &t.id).collect();
+        let shown = self.selected.clone().filter(|_| self.term_open);
+        self.terms
+            .retain(|id, v| v.exited.is_some() || !its.contains(id) || shown.as_ref() == Some(id));
+        if let Some(id) = shown.filter(|id| its.contains(id))
+            && self.terms.get(&id).is_some_and(|v| v.exited.is_none())
+        {
+            self.attach_terminal(id, cx);
+        }
+    }
+
+    fn attach_terminal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let was = self.terms.get(&id);
+        let (cols, rows) = was
             .map(|v| (v.cols, v.rows))
             .unwrap_or((self.term_cols_guess(), 15));
+        // What no view here has seen is not for this one to answer.
+        let seen = was.map_or(u64::MAX, |v| v.end);
         // Empty until the answer, which covers all output up to then.
         let waiting = TermView {
             end: u64::MAX,
@@ -513,11 +547,12 @@ impl BunshnApp {
                 app.terms.remove(&id);
                 match reply {
                     Some(Ok(Response::Terminal {
-                        scrollback, end, ..
+                        scrollback,
+                        end,
+                        fresh,
                     })) => {
-                        let mut v = TermView::new(cols, rows);
-                        let answer = v.feed(end - scrollback.len() as u64, &scrollback);
-                        v.end = end;
+                        let seen = if fresh { 0 } else { seen };
+                        let (v, answer) = TermView::replay(cols, rows, &scrollback, end, seen);
                         app.terms.insert(id.clone(), v);
                         app.term_send(id, answer, cx);
                     }
@@ -577,8 +612,7 @@ impl BunshnApp {
                 // A gap means live output was dropped (this client fell behind): attach
                 // again, which replays the scrollback, rather than draw a corrupt screen.
                 if offset > v.end {
-                    self.terms.remove(&thread_id);
-                    return self.open_terminal(thread_id, cx);
+                    return self.attach_terminal(thread_id, cx);
                 }
                 let answer = v.feed(offset, &data);
                 self.term_send(thread_id.clone(), answer, cx);
@@ -1036,6 +1070,20 @@ mod tests {
         // A cursor position query gets an answer to send back.
         let reply = v.feed(11, b"\x1b[6n");
         assert_eq!(reply, b"\x1b[1;12R");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_replay_answers_only_what_nobody_has_seen() {
+        // The last 19 of 100 bytes: a cursor position query after each word.
+        let output = b"hello\x1b[6n world\x1b[6n";
+        let replay = |seen| TermView::replay(20, 4, output, 100, seen);
+        assert_eq!(replay(0).1, b"\x1b[1;6R\x1b[1;12R");
+        assert_eq!(replay(90).1, b"\x1b[1;12R");
+        assert!(replay(u64::MAX).1.is_empty());
+        let v = replay(90).0;
+        let pal = TermPalette::catppuccin(true, hex(0xffffff), hex(0));
+        assert_eq!(v.lines(&pal, &font("mono"))[0].0.trim_end(), "hello world");
+        assert_eq!(v.end, 100);
     }
 
     #[core::prelude::v1::test]
