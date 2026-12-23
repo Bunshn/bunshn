@@ -15,6 +15,8 @@ mod delete;
 mod diagram;
 mod dictate;
 mod diff;
+#[cfg(test)]
+mod drawn;
 mod env;
 mod files;
 mod forge;
@@ -179,6 +181,7 @@ struct BunshnApp {
     show_archived: bool,
     /// The chat list and the rows it was last given (`timeline.rs`).
     tl_list: ListState,
+    side_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
     asked: ask::Asked,
     view: View,
@@ -525,6 +528,7 @@ impl BunshnApp {
             draft: None,
             last_provider: Provider::ClaudeCode,
             last_model: None,
+            side_list: ListState::new(0, ListAlignment::Top, px(300.)),
             tl_list: {
                 let list = ListState::new(0, ListAlignment::Top, px(600.));
                 list.set_follow_mode(FollowMode::Tail);

@@ -5,8 +5,8 @@ Native UI on GPUI via `gpui-kit`. A thin view: state lives on the server.
 ## Rules
 
 - Prefer gpui-kit components over hand-built `div()` widgets.
-- Nothing redraws while idle. Never leave an animated element (gpui-kit `Spinner`) on screen when nothing is happening: it redraws the whole window every frame.
-- Long lists are virtualised (GPUI `list`, as `diff.rs` does). Never build every row or diff line as an element.
+- Nothing redraws while idle, and a spinner never rebuilds the window (`drawn.rs` tests it). Use `sidebar::spinner`, which turns in the finished picture. gpui-kit's `Spinner`, also inside `Button::loading`, builds the whole window again for every frame: only for the moment a click takes.
+- Long lists are virtualised (GPUI `list`, as `diff.rs` does). Never build every row or diff line as an element. Put a block around each row (`div().child(row)`), or it is only as wide as its text.
 - Sizes come from `theme.rs`: `text::{XS 11, SM 12, MD 13, LG 14, XL 18}`, `glyph::{SM 12, MD 14, XL 28}`. Never literal sizes. Header-row buttons default size, tab toolbar buttons `.small()`, inline row actions `.xsmall()`.
 - Text only where the UI does not already say it. Before adding a label, heading, legend, status word or helper sentence, check whether position, grouping, an icon, colour, a control's state or a tooltip already makes it clear; if so, leave the text out. Keep text when a value means nothing without it (a bare number, a switch).
   - No heading that names what its place already shows (the top of a tab is the whole thread).

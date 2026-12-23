@@ -1,7 +1,9 @@
 //! Sidebar: header, group select, status chips, and the thread tree in four groupings
 //! (Inbox, Projects, Environment, None). Layout numbers follow `docs/design/main-window.js`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
 
 use bunshn_protocol::{
     ChildOf, MessageTo, PrInfo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent,
@@ -12,7 +14,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::Input,
     select::Select,
-    spinner::Spinner,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -140,35 +141,55 @@ pub fn rel_time(ms: i64) -> String {
     }
 }
 
-/// The thread forest: children by parent.
+/// The thread forest, indexed once per list: the sidebar is built again on every change.
 struct Forest<'a> {
-    threads: &'a [Thread],
+    threads: HashMap<&'a ThreadId, &'a Thread>,
+    /// By parent, newest first.
+    kids: HashMap<&'a ThreadId, Vec<&'a Thread>>,
+    /// Pinned threads keep their place on top, oldest pin first; the rest by recency.
+    roots: Vec<&'a Thread>,
     /// Pinned above the grouping (the orchestrator), so never a root of it.
     pinned: Option<&'a ThreadId>,
 }
 
 impl<'a> Forest<'a> {
-    fn is_root(&self, t: &Thread) -> bool {
-        match &t.parent_id {
-            None => true,
-            Some(p) => !self.threads.iter().any(|x| &x.id == p),
+    fn new(visible: &[&'a Thread], pinned: Option<&'a ThreadId>) -> Self {
+        let threads: HashMap<_, _> = visible.iter().map(|t| (&t.id, *t)).collect();
+        let mut kids: HashMap<_, Vec<&Thread>> = HashMap::new();
+        let mut roots: Vec<&Thread> = Vec::new();
+        for t in visible {
+            match t.parent_id.as_ref().filter(|p| threads.contains_key(p)) {
+                Some(p) => kids.entry(p).or_default().push(t),
+                None if Some(&t.id) != pinned => roots.push(t),
+                None => {}
+            }
+        }
+        for k in kids.values_mut() {
+            k.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        }
+        roots.sort_by_key(|t| {
+            (
+                t.pinned_at.is_none(),
+                t.pinned_at,
+                std::cmp::Reverse(t.updated_at),
+            )
+        });
+        Self {
+            threads,
+            kids,
+            roots,
+            pinned,
         }
     }
 
-    fn kids(&self, t: &Thread) -> Vec<&'a Thread> {
-        let mut k: Vec<_> = self
-            .threads
-            .iter()
-            .filter(|x| x.parent_id.as_ref() == Some(&t.id))
-            .collect();
-        k.sort_by_key(|x| std::cmp::Reverse(x.updated_at));
-        k
+    fn kids(&self, t: &Thread) -> &[&'a Thread] {
+        self.kids.get(&t.id).map_or(&[], Vec::as_slice)
     }
 
     fn desc(&self, t: &Thread) -> Vec<&'a Thread> {
         self.kids(t)
-            .into_iter()
-            .flat_map(|k| std::iter::once(k).chain(self.desc(k)))
+            .iter()
+            .flat_map(|k| std::iter::once(*k).chain(self.desc(k)))
             .collect()
     }
 
@@ -185,30 +206,13 @@ impl<'a> Forest<'a> {
         let pin = self.pinned?;
         let mut cur = t.parent_id.as_ref();
         for _ in 0..16 {
-            let p = self.threads.iter().find(|x| Some(&x.id) == cur)?;
+            let p = *self.threads.get(cur?)?;
             if &p.id == pin {
                 return Some(p);
             }
             cur = p.parent_id.as_ref();
         }
         None
-    }
-
-    fn roots(&self) -> Vec<&'a Thread> {
-        let mut r: Vec<_> = self
-            .threads
-            .iter()
-            .filter(|t| self.is_root(t) && Some(&t.id) != self.pinned)
-            .collect();
-        // Pinned threads keep their place on top, oldest pin first; the rest by recency.
-        r.sort_by_key(|t| {
-            (
-                t.pinned_at.is_none(),
-                t.pinned_at,
-                std::cmp::Reverse(t.updated_at),
-            )
-        });
-        r
     }
 }
 
@@ -231,15 +235,12 @@ struct Emit<'a> {
 
 impl Emit<'_> {
     fn has(&self, t: &Thread) -> bool {
-        (self.pass)(t) || self.forest.kids(t).into_iter().any(|k| self.has(k))
+        (self.pass)(t) || self.forest.kids(t).iter().any(|k| self.has(k))
     }
 
     fn visible_kids(&self, t: &Thread) -> Vec<&Thread> {
-        self.forest
-            .kids(t)
-            .into_iter()
-            .filter(|k| self.has(k))
-            .collect()
+        let kids = self.forest.kids(t).iter().copied();
+        kids.filter(|k| self.has(k)).collect()
     }
 
     fn count(&self, t: &Thread) -> usize {
@@ -387,17 +388,13 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let orch = i.orchestrator.clone();
     // Archived threads only on request; the orchestrator only while it is switched on
     // (otherwise the threads it started stand on their own).
-    let visible: Vec<Thread> = i
+    let visible: Vec<&Thread> = i
         .threads
         .iter()
         .filter(|t| i.show_archived || !t.archived)
         .filter(|t| orch.is_some() || !(t.projectless() && t.parent_id.is_none()))
-        .cloned()
         .collect();
-    let forest = Forest {
-        threads: &visible,
-        pinned: orch.as_ref(),
-    };
+    let forest = Forest::new(&visible, orch.as_ref());
     let defaults: HashSet<ThreadId> = i
         .projects
         .iter()
@@ -458,11 +455,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     };
     // Default thread first, then by recency.
     let project_roots = |p: &Project| -> Vec<&Thread> {
-        let mut r: Vec<&Thread> = forest
-            .roots()
-            .into_iter()
-            .filter(|t| t.project_id == p.id)
-            .collect();
+        let roots = forest.roots.iter().copied();
+        let mut r: Vec<&Thread> = roots.filter(|t| t.project_id == p.id).collect();
         r.sort_by_key(|t| t.id != p.default_thread_id);
         r
     };
@@ -474,10 +468,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             + unsent(Some(p)).len()
     };
     // The orchestrator and the threads it started, above every grouping.
-    if let Some(o) = orch
-        .as_ref()
-        .and_then(|id| visible.iter().find(|t| &t.id == id))
-    {
+    if let Some(o) = orch.as_ref().and_then(|id| forest.threads.get(id).copied()) {
         let pass = |t: &Thread| t.id == o.id || base(t);
         mk(&pass, &|_| false, Chip::None, 8., vec![o], &mut out);
         out.push(Row::Gap);
@@ -493,9 +484,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             // section" it is listed wherever one of its threads has that status.
             let every = i.inbox_mode == InboxMode::Every;
             for (label, dot, status) in sections {
-                let roots: Vec<_> = forest
-                    .roots()
-                    .into_iter()
+                let roots = forest.roots.iter().copied();
+                let roots: Vec<_> = roots
                     .filter(|t| every || forest.tree_status(t) == status)
                     .collect();
                 let mut rows = Vec::new();
@@ -518,9 +508,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                 }
             }
             // Idle trees; an unused default thread is not "recent".
-            let roots: Vec<_> = forest
-                .roots()
-                .into_iter()
+            let roots = forest.roots.iter().copied();
+            let roots: Vec<_> = roots
                 .filter(|t| {
                     forest.tree_status(t) == ThreadStatus::Idle
                         && !(defaults.contains(&t.id) && t.updated_at <= t.created_at)
@@ -575,7 +564,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             }
         }
         Group::None => {
-            with_unsent(None, Chip::Env, 8., forest.roots(), &mut out);
+            with_unsent(None, Chip::Env, 8., forest.roots.clone(), &mut out);
         }
     }
     out
@@ -590,25 +579,32 @@ impl BunshnApp {
         }
     }
 
+    fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        match row {
+            Row::Label { text, dot, count } => label_row(&pal, text, *dot, *count),
+            Row::Env { ix, count } => env_row(&pal, &self.envs[*ix], *count),
+            Row::Project {
+                ix,
+                project,
+                open,
+                count,
+                env_chip,
+            } => self.project_row(&pal, *ix, project, *open, *count, *env_chip, cx),
+            Row::Thread(t) => self.thread_row(&pal, ix, t, cx),
+            Row::Unsent(u, lp) => self.unsent_row(&pal, ix, u.clone(), *lp, cx),
+            Row::Gap => div().h(px(6.)).into_any_element(),
+        }
+    }
+
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let rows = self.sidebar_rows(cx);
-        let mut list = div().flex().flex_col().w_full().px_2().pt_1();
-        for (ix, row) in rows.into_iter().enumerate() {
-            list = list.child(match row {
-                Row::Label { text, dot, count } => label_row(&pal, text, dot, count),
-                Row::Env { ix, count } => env_row(&pal, &self.envs[ix], count),
-                Row::Project {
-                    ix: pix,
-                    project,
-                    open,
-                    count,
-                    env_chip,
-                } => self.project_row(&pal, pix, project, open, count, env_chip, cx),
-                Row::Thread(t) => self.thread_row(&pal, ix, &t, cx),
-                Row::Unsent(u, lp) => self.unsent_row(&pal, ix, u, lp, cx),
-                Row::Gap => div().h(px(6.)).into_any_element(),
-            });
+        // Only the rows on screen are built (`list`); they keep their place when the count changes.
+        let rows = Rc::new(self.sidebar_rows(cx));
+        if self.side_list.item_count() != rows.len() {
+            let top = self.side_list.logical_scroll_top();
+            self.side_list.reset(rows.len());
+            self.side_list.scroll_to(top);
         }
         let counts = |f: Filter| {
             self.threads
@@ -648,8 +644,7 @@ impl BunshnApp {
                     cx.notify();
                 }))
         };
-        // An animated spinner redraws the whole window every frame, so it only spins while a
-        // thread is actually working.
+        // Spins only while a thread is actually working.
         let spin = if counts(Filter::Working) > 0 {
             spinner(&pal, crate::theme::glyph::SM)
         } else {
@@ -826,12 +821,18 @@ impl BunshnApp {
             .child(top)
             .when(self.searching, |d| d.child(controls))
             .child(
-                div()
-                    .id("sidebar-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
+                list(
+                    self.side_list.clone(),
+                    // In a block, so a row is as wide as the list and not as its text.
+                    cx.processor(move |app: &mut Self, ix: usize, _, cx| {
+                        let row = rows.get(ix).map(|row| app.render_row(ix, row, cx));
+                        div().children(row).into_any_element()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .px_2()
+                .pt_1(),
             )
             .child(footer)
             .into_any_element()
@@ -842,7 +843,7 @@ impl BunshnApp {
         &self,
         pal: &Palette,
         pix: usize,
-        project: Project,
+        project: &Project,
         open: bool,
         count: usize,
         env_chip: bool,
@@ -890,7 +891,7 @@ impl BunshnApp {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
-                    .child(project.name),
+                    .child(project.name.clone()),
             )
             .when(env_chip, |d| {
                 d.child(tag(pal, &self.env_of_project(&project.id).cfg.name))
@@ -1330,18 +1331,20 @@ impl BunshnApp {
     }
 }
 
-/// The "working" spinner, or a still glyph with reduced motion.
+/// The "working" spinner, or a still glyph with reduced motion. It turns in the picture the window
+/// already has: gpui-kit's `Spinner` would build the whole window again for every frame.
 pub fn spinner(pal: &Palette, size: f32) -> AnyElement {
-    if crate::theme::reduce_motion() {
-        return icon("loader-circle")
-            .with_size(Size::Size(px(size)))
-            .text_color(pal.primary)
-            .into_any_element();
-    }
-    Spinner::new()
-        .icon(icon("loader-circle"))
-        .color(pal.primary)
-        .with_size(Size::Size(px(size)))
+    let turn = TimedTransformation::rotation(Duration::from_millis(800), Transformation::default())
+        .with_rotation_easing(Easing::EaseInOut)
+        .with_max_fps(30.);
+    svg()
+        .path("icons/loader-circle.svg")
+        .flex_none()
+        .size(px(size))
+        .text_color(pal.primary)
+        .when(!crate::theme::reduce_motion(), |s| {
+            s.with_timed_transformation(turn)
+        })
         .into_any_element()
 }
 
