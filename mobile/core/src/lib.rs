@@ -637,6 +637,15 @@ fn save_pairing(file: &std::path::Path, p: &Pairing) -> std::io::Result<()> {
     std::fs::rename(new, file)
 }
 
+/// What `Listener::attention` is told when a thread turns into `t`, if that is worth it.
+fn news(state: &State, t: &Thread) -> Option<(String, String, bool)> {
+    let was = (state.thread(&t.id)).map_or(ThreadStatus::Idle, |old| old.status);
+    let needs_you = t.status == ThreadStatus::NeedsYou;
+    // A sub-thread reports to its parent: only what it asks is for the user.
+    let ended = t.status == ThreadStatus::Idle && t.parent_id.is_none();
+    (was != t.status && (needs_you || ended)).then(|| (t.id.0.clone(), t.title.clone(), needs_you))
+}
+
 /// Apply what the network thread says, then tell the app.
 fn on_net(
     inner: &Arc<Mutex<Inner>>,
@@ -644,7 +653,7 @@ fn on_net(
     file: &std::path::Path,
     msg: NetMsg,
 ) {
-    let mut attention = None;
+    let mut attention = Vec::new();
     {
         let mut guard = lock(inner);
         let me = &mut *guard;
@@ -652,6 +661,11 @@ fn on_net(
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
                 if let Some(s) = snapshot {
+                    // It takes the place of the events of a long time away. The first one only
+                    // says how things are.
+                    if !me.state.threads.is_empty() {
+                        attention.extend(s.threads.iter().filter_map(|t| news(&me.state, t)));
+                    }
                     me.state.apply_snapshot(s);
                 }
                 me.state.unsent_listed(unsent);
@@ -691,16 +705,8 @@ fn on_net(
                 };
             }
             NetMsg::Event(e) => {
-                if let Event::ThreadUpdated(t) = &e
-                    && let Some(old) = me.state.thread(&t.id)
-                    && old.status != t.status
-                    && t.status != ThreadStatus::Working
-                {
-                    let needs_you = t.status == ThreadStatus::NeedsYou;
-                    // A sub-thread reports to its parent: only what it asks is for the user.
-                    if needs_you || t.parent_id.is_none() {
-                        attention = Some((t.id.0.clone(), t.title.clone(), needs_you));
-                    }
+                if let Event::ThreadUpdated(t) = &e {
+                    attention.extend(news(&me.state, t));
                 }
                 if let Event::ThreadRewound { thread_id, .. } = &e
                     && me.state.logs.contains_key(thread_id)
@@ -764,7 +770,7 @@ fn on_net(
         draw_new_diagrams(me, inner, listener);
     }
     listener.changed();
-    if let Some((id, title, needs_you)) = attention {
+    for (id, title, needs_you) in attention {
         listener.attention(id, title, needs_you);
     }
 }
@@ -1347,31 +1353,41 @@ mod tests {
         }
     }
 
-    struct Quiet;
+    /// Keeps what is worth a notification.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<(String, bool)>>);
 
-    impl Listener for Quiet {
+    impl Listener for Told {
         fn changed(&self) {}
-        fn attention(&self, _: String, _: String, _: bool) {}
+        fn attention(&self, id: String, _: String, needs_you: bool) {
+            self.0.lock().unwrap().push((id, needs_you));
+        }
     }
 
     /// The app, with the test as its server.
     struct Phone {
         core: Core,
         requests: smol::channel::Receiver<(u64, Request)>,
+        told: Arc<Told>,
     }
 
     impl Phone {
         /// Connected to a server with the project "p", its threads "a" and "b", and these unsent
         /// texts.
         fn new(unsent: Vec<Unsent>) -> Self {
+            let told = Arc::new(Told::default());
             let core = Core {
                 inner: Default::default(),
-                listener: Arc::new(Quiet),
+                listener: told.clone(),
                 dir: PathBuf::new(),
             };
             let (net, requests, _) = Net::queue();
             lock(&core.inner).net = Some(net);
-            let phone = Phone { core, requests };
+            let phone = Phone {
+                core,
+                requests,
+                told,
+            };
             let snapshot = Snapshot {
                 projects: vec![project("p", "Shop")],
                 threads: vec![thread("a", "p", 2), thread("b", "p", 1)],
@@ -1604,6 +1620,45 @@ mod tests {
         phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
         assert_eq!(core.text(), "two\nfour");
         assert_eq!(changed(vec![]).count(), 0);
+    }
+
+    #[test]
+    fn what_happened_while_the_phone_was_away_is_told() {
+        let phone = Phone::new(vec![]);
+        let told = || std::mem::take(&mut *phone.told.0.lock().unwrap());
+        let is = |id: &str, status| Thread {
+            status,
+            ..thread(id, "p", 3)
+        };
+        let mut kid = is("kid", ThreadStatus::Working);
+        kid.parent_id = Some(tid("a"));
+        for t in [is("a", ThreadStatus::Working), kid.clone()] {
+            phone.hear(NetMsg::Event(Event::ThreadCreated(t)));
+        }
+        phone.hear(gone());
+        kid.status = ThreadStatus::Idle;
+        let threads = vec![
+            is("a", ThreadStatus::Idle),
+            is("b", ThreadStatus::NeedsYou),
+            is("asks", ThreadStatus::NeedsYou),
+            is("new", ThreadStatus::Idle),
+            is("busy", ThreadStatus::Working),
+            kid,
+        ];
+        let now = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads,
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(now.clone()), vec![]));
+        let news = [("a", false), ("b", true), ("asks", true)];
+        assert_eq!(
+            told(),
+            news.map(|(id, needs_you)| (id.to_owned(), needs_you))
+        );
+        lock(&phone.core.inner).state = State::default();
+        phone.hear(NetMsg::Online(Some(now), vec![]));
+        assert_eq!(told(), [], "the first list is no news");
     }
 
     #[test]

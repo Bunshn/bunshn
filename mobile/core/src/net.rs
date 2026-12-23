@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use bunshn_client::{OtherServer, Refused, Unauthorized, connect};
+use bunshn_client::{ClientRx, ClientTx, OtherServer, Refused, Unauthorized, Welcome, connect};
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
     ServerMsg, Snapshot, Unsent,
@@ -79,7 +79,12 @@ async fn run(
     // In a row, without a connection.
     let mut tries = 0;
     loop {
-        let link = match session(&mut pairing, &requests, &mut last_seq, &mut tries, sink).await {
+        let talk = async {
+            let conn = connect(&pairing, last_seq).await?;
+            tries = 0;
+            session(conn, &mut pairing, &requests, &mut last_seq, sink).await
+        };
+        let link = match talk.await {
             // The UI dropped its handle, maybe for that of another computer: say no more.
             _ if requests.is_closed() => return,
             Ok(()) => return,
@@ -135,18 +140,19 @@ fn lost(e: &anyhow::Error) -> Link {
 
 /// One connection, until it fails (`Err`) or the UI goes away (`Ok`).
 async fn session(
+    (mut tx, mut rx, welcome): (ClientTx, ClientRx, Welcome),
     pairing: &mut Pairing,
     requests: &Receiver<(u64, Request)>,
     last_seq: &mut Option<u64>,
-    tries: &mut u32,
     sink: &dyn Fn(NetMsg),
 ) -> anyhow::Result<()> {
-    let (mut tx, mut rx, welcome) = connect(pairing, *last_seq).await?;
     if requests.is_closed() {
         return Ok(());
     }
-    *tries = 0;
-    *last_seq = Some(welcome.seq);
+    // Without a snapshot the missed events follow, and each counts once it is here.
+    if welcome.snapshot.is_some() {
+        *last_seq = Some(welcome.seq);
+    }
     sink(NetMsg::Online(welcome.snapshot, welcome.unsent));
     // Tokens expire and the server swaps them while they are in use: ask at every connect,
     // before anything else. The first time this turns the pairing code into our token.
@@ -188,6 +194,7 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
+    use bunshn_client::from_stream;
     use bunshn_protocol::version_mismatch;
 
     use super::*;
@@ -209,15 +216,35 @@ mod tests {
         assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
     }
 
-    #[test]
-    fn a_wait_ends_when_the_user_or_the_handle_says_so() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let pairing = Pairing {
+    fn nowhere() -> Pairing {
+        Pairing {
             addr: "no address".into(),
             cert_sha256: "ab".repeat(32),
             token: "t".into(),
+        }
+    }
+
+    #[test]
+    fn events_are_missed_until_they_are_here() {
+        // The connection ends before any of the events 6 to 9 arrives.
+        let (tx, rx) = from_stream(smol::io::empty(), smol::io::sink(), ());
+        let welcome = Welcome {
+            server_version: "".into(),
+            seq: 9,
+            snapshot: None,
+            unsent: vec![],
         };
-        let net = Net::start(pairing, move |msg| tx.send(msg).unwrap());
+        let (_net, requests, _) = Net::queue();
+        let (conn, mut pairing, mut had) = ((tx, rx, welcome), nowhere(), Some(5));
+        let talk = session(conn, &mut pairing, &requests, &mut had, &|_| {});
+        assert!(smol::block_on(talk).is_err());
+        assert_eq!(had, Some(5));
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_user_or_the_handle_says_so() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let net = Net::start(nowhere(), move |msg| tx.send(msg).unwrap());
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // The next attempt is two seconds away.
