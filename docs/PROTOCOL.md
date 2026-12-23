@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 6`.
+Current version: `PROTOCOL_VERSION = 7`.
 
 ## Transports
 
@@ -72,7 +72,7 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
 | 3 | `BAD_HELLO` | First frame missing, late or not a `Hello`; or a second `Hello`. |
-| 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
+| 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text and scratchpad pages, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
 
 ## Connect and a turn with an approval
 
@@ -123,7 +123,7 @@ sequenceDiagram
 | Kind | Logged | `seq` | Replayed | Dropped when slow |
 |---|---|---|---|---|
 | `Event` | Yes, in the `events` table, in the same transaction as the change | Yes | Yes | Never: the connection closes with `LAGGED` instead |
-| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback. Except `UnsentChanged`: the connection closes with `LAGGED`, and the next `Welcome` has every text |
+| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback. Except `UnsentChanged`, `ScratchChanged` and `ScratchDeleted`: the connection closes with `LAGGED`; the next `Welcome` has every unsent text, and the client asks again for the pages it holds (`GetScratch`) |
 
 Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
 
@@ -136,7 +136,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -208,6 +208,18 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when a Codex question follows the turn). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
 
 A turn can begin without a request, when Claude goes on by itself: the `MessageAppended` (User) before its `TurnStarted` is then `[Bunshn] ` and the reason. The `ToolCallFinished` of a call that started a background agent comes when that agent ends, which can be in a later turn.
+
+### Scratchpad
+
+Pages of Markdown that the user and the agents write together. They belong to the thread at the top of a tree, and every thread in the tree can be named to reach them.
+
+| Request | Response | Events |
+|---|---|---|
+| `GetScratch{thread_id}` | `Scratch` with every page, oldest first | none |
+| `SetScratch{thread_id, id, text, base, mark}` | `Scratch` with that page as it is now | `ScratchChanged` (ephemeral), when it was saved. `id: None` adds a page. A page that is no longer at version `base` is left alone, and the answer says how it is now: the client puts both changes together (`bunshn_client::scratch`) and sends that. The page keeps `mark`, a number of the client's choice, so that a client whose answer got lost can tell that its save arrived. At most `MAX_SCRATCH` (256 KiB) a page and `MAX_SCRATCH_PAGES` (50) |
+| `DeleteScratch{thread_id, id}` | `Ok` | `ScratchDeleted` (ephemeral) |
+
+Agents write through the MCP tools (`docs/agent-tools.md`), which end in the same `ScratchChanged`. The pages go when the top thread is deleted.
 
 ### Git and worktrees
 
@@ -309,3 +321,5 @@ A turn can begin without a request, when Claude goes on by itself: the `MessageA
 | `TerminalOutput{thread_id, offset, data}` | Terminal bytes; `offset` is where `data` starts in the terminal's whole output. Reads are gathered into chunks of about 16 KiB. |
 | `TerminalExited{thread_id, code}` | The terminal's shell ended. |
 | `UnsentChanged(Unsent)` | A message box's unsent text changed. The client that changed it gets this too, so all clients see the changes in one order and end with the same text. Not logged: the log would hold text the user has since deleted. |
+| `ScratchChanged{thread_id, page}` | A scratchpad page was added or changed; `page.by` is the thread whose agent did it, or none for the user. `thread_id` is the top thread of the tree. Sent to the client that changed it too, and not logged, as above. |
+| `ScratchDeleted{thread_id, id}` | A scratchpad page was deleted. |

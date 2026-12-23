@@ -4,7 +4,7 @@
 //! the background executor (`mermaid-rs-renderer`; pure Rust, no browser) and is
 //! shown through GPUI's SVG image path. Results are cached by source and theme.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::{
@@ -157,6 +157,8 @@ pub enum State {
 #[derive(Default)]
 pub struct Cache {
     map: std::cell::RefCell<HashMap<u64, State>>,
+    /// The entries shown since the last `sweep`.
+    used: std::cell::RefCell<HashSet<u64>>,
     /// Hash of the colours the entries were drawn with.
     colours: std::cell::Cell<u64>,
 }
@@ -165,6 +167,18 @@ impl Cache {
     /// Drop every diagram, e.g. on leaving a thread.
     pub fn clear(&self, cx: &mut App) {
         for (_, s) in self.map.borrow_mut().drain() {
+            if let State::Ready { image, .. } = s {
+                free(image, cx);
+            }
+        }
+    }
+
+    /// Drop the diagrams that were not shown since the last call. A page someone types on leaves
+    /// one behind at every pause.
+    pub fn sweep(&self, cx: &mut App) {
+        let used = self.used.take();
+        let mut map = self.map.borrow_mut();
+        for (_, s) in map.extract_if(|k, _| !used.contains(k)) {
             if let State::Ready { image, .. } = s {
                 free(image, cx);
             }
@@ -529,6 +543,7 @@ impl BunshnApp {
             Kind::Html => key(kind, &format!("{src}\0{html_w}"), &colours),
             _ => key(kind, src, &colours),
         };
+        self.diagrams.used.borrow_mut().insert(k);
         let state = self.diagrams.map.borrow().get(&k).cloned();
         let state = match state {
             Some(s) => s,

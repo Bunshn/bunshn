@@ -38,6 +38,7 @@ mod prefs;
 mod preview;
 mod providers;
 mod remote;
+mod scratchpad;
 mod settings;
 mod shell;
 mod sidebar;
@@ -204,6 +205,8 @@ struct BunshnApp {
     /// Turns of the selected thread, oldest first.
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
+    offers: panel::Offers,
+    pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
     turn_sel: Entity<Choice>,
@@ -231,8 +234,9 @@ struct BunshnApp {
     chat_w: f32,
     /// Width of the tool panel in the last render.
     panel_w: f32,
-    /// How the Files tab reads Markdown pages (`files::page_extensions`).
+    /// How the Files tab reads Markdown pages (`files::page_extensions`), and the Scratchpad.
     page_ext: gpui_kit::component::text::MarkdownExtensions,
+    scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
     /// A diagram maximised over the window.
@@ -402,15 +406,16 @@ impl BunshnApp {
         .detach();
         // Each second: save what was typed, and re-render so "Working for Ns" and running
         // durations tick.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0u64;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
                 tick += 1;
-                let alive = this.update(cx, |app, cx| {
+                let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
+                    app.save_pads(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app
                         .cview()
@@ -452,6 +457,8 @@ impl BunshnApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            offers: Default::default(),
+            pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
             turn_sel,
@@ -467,7 +474,8 @@ impl BunshnApp {
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
-            page_ext: files::page_extensions(cx.weak_entity()),
+            page_ext: files::page_extensions(cx.weak_entity(), Self::file_room),
+            scratch_ext: files::page_extensions(cx.weak_entity(), Self::scratch_room),
             diagrams: Default::default(),
             viewer: None,
             html: Default::default(),
@@ -796,6 +804,7 @@ impl BunshnApp {
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
         };
+        self.leave_thread(Some(&id), cx);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -813,6 +822,7 @@ impl BunshnApp {
         self.fetch_git(cx);
         self.files_sync(window, cx);
         self.code_sync(cx);
+        self.pad_sync(window, cx);
         cx.notify();
     }
 
@@ -1001,6 +1011,7 @@ impl BunshnApp {
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
+        self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
         self.send_message(u, window, cx);
     }
@@ -1164,6 +1175,7 @@ impl BunshnApp {
                     e.status = s;
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.pads_back(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
@@ -1180,6 +1192,7 @@ impl BunshnApp {
                     self.fetch_git(cx);
                     self.files_sync(window, cx);
                     self.code_sync(cx);
+                    self.pad_sync(window, cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
                 }
@@ -1218,6 +1231,12 @@ impl BunshnApp {
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
+                return self.pad_page(&thread_id, page, false, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchDeleted { thread_id, id }) => {
+                return self.pad_gone(&thread_id, id, window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
@@ -1750,15 +1769,16 @@ impl BunshnApp {
                 self.save_settings();
                 cx.notify();
             }
-            Key::ToggleDetails => {
-                self.settings.details_open = !self.settings.details_open;
-                if self.settings.panel_tabs.is_empty() {
-                    self.settings.panel_tabs.push(settings::PanelTab::Context);
-                    self.settings.panel_tab = settings::PanelTab::Context;
-                }
+            Key::ToggleDetails if self.settings.details_open => {
+                self.hide_panel();
                 self.save_settings();
-                self.refresh_latest(cx);
                 cx.notify();
+            }
+            Key::ToggleDetails => {
+                let (s, new) = (&self.settings, self.offers.dots.first());
+                let last = (!s.panel_tabs.is_empty()).then_some(&s.panel_tab);
+                let tab = new.or(last).copied().unwrap_or_default();
+                self.set_panel_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),

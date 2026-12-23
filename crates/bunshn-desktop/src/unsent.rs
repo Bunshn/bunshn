@@ -210,7 +210,10 @@ impl BunshnApp {
     /// Save at quit; done once the servers have everything.
     pub(crate) fn save_unsent_at_quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
         self.save_unsent(cx);
-        let replies = std::mem::take(&mut self.unsent.replies);
+        let mut replies = std::mem::take(&mut self.unsent.replies);
+        for (env, _, _, req) in self.unsaved_pads() {
+            replies.extend(self.env(&env).and_then(|e| e.dispatch(req)));
+        }
         async move {
             for reply in replies {
                 let _ = reply.recv().await;

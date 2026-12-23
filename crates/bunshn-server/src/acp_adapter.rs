@@ -778,7 +778,7 @@ impl AcpAdapter {
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
         let bunshn = own_tool(&tool.name);
-        let read = bunshn.is_some_and(crate::mcp::is_read_tool);
+        let free = bunshn.is_some_and(crate::mcp::is_free_tool);
         let mut input = tool.input.clone();
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
         // its name says so.
@@ -794,9 +794,9 @@ impl AcpAdapter {
             summarize(&tool.name, &tool.title, &tool.input),
             approval_json(&input),
         );
-        // Bunshn's read-only tools never ask, whatever the harness's own policy (Grok asks for
+        // Some of Bunshn's tools never ask, whatever the harness's own policy (Grok asks for
         // every MCP call).
-        if read && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once") {
+        if free && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once") {
             let answer = json!({"outcome": {"outcome": "selected", "optionId": id}});
             drop(st);
             s.proc().respond(&rpc_id, answer);

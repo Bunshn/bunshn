@@ -11,7 +11,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
   | Harness | Injection |
   |---|---|
-  | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the read-only tools |
+  | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the read-only and scratchpad tools |
   | OpenCode / Grok (ACP) | `mcpServers` in `session/new` and `session/load` |
   | Codex | `config.mcp_servers.bunshn` on `thread/start` and `thread/resume` |
 
@@ -27,6 +27,9 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `interrupt_thread` | Stops the thread's current turn |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
+| `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
+| `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
+| `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
 | `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
 | `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
@@ -39,7 +42,7 @@ Language servers (`lsp.rs`): one per (workspace, language), started on first use
 
 Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScript, TypeScript/TSX, C, C++ and Java, over `git ls-files` (or a walk skipping `target`, `node_modules` and the like). Per workspace, cached by mtime and size, parsed in parallel; no language server needed. The desktop uses the same index: the **Code** tab (map with importance bars and expandable definitions, symbol search; a click opens the Files tab at the line) and the Files viewer's **Outline** toggle. Problem rows in the viewer jump to their line too.
 
-Approvals follow the thread's permission mode. Claude runs the read-only tools without asking.
+Approvals follow the thread's permission mode. The read-only and scratchpad tools never ask.
 
 ## Guardrails
 
@@ -87,7 +90,7 @@ Further limits:
 
 ## Approvals and stalls
 
-- Read-only Bunshn tools never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
+- Read-only and scratchpad tools (`mcp.rs` `FREE_TOOLS`) never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

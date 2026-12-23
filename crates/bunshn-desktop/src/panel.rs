@@ -2,7 +2,9 @@
 //! component with its own toolbar. The user sizes the dock; maximise fills the window up to
 //! the sidebar.
 
-use bunshn_protocol::Thread;
+use std::collections::HashSet;
+
+use bunshn_protocol::{Thread, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -67,29 +69,33 @@ pub(crate) fn page_tabs(id: &'static str, scroll: &ScrollHandle) -> Stateful<Div
 }
 
 /// A tab inside a tool. As in the panel's own strip, only the shown one carries a close button,
-/// and a middle-click closes any.
+/// and a middle-click closes any; one that does not close has neither.
 pub(crate) fn page_tab(
     id: SharedString,
     label: impl IntoElement,
     on: bool,
     pal: &Palette,
-    close: impl Fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) + Clone + 'static,
+    close: Option<impl Fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) + Clone + 'static>,
     cx: &mut Context<BunshnApp>,
 ) -> Stateful<Div> {
     let middle = close.clone();
-    let button = div()
-        .id("close")
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(4.))
-        .hover(|s| s.bg(pal.border))
-        .tooltip(tip("Close".into()))
-        .on_click(cx.listener(move |app, _, window, cx| {
-            cx.stop_propagation();
-            close(app, window, cx)
-        }))
-        .child(icon("x").with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM))));
+    let button = close.filter(|_| on).map(|close| {
+        div()
+            .id("close")
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(px(4.))
+            .hover(|s| s.bg(pal.border))
+            .tooltip(tip("Close".into()))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                cx.stop_propagation();
+                close(app, window, cx)
+            }))
+            .child(
+                icon("x").with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM))),
+            )
+    });
     div()
         .id(id)
         .flex()
@@ -105,16 +111,39 @@ pub(crate) fn page_tab(
         .cursor_pointer()
         .hover(|s| s.text_color(pal.foreground))
         .child(div().min_w_0().max_w(px(200.)).truncate().child(label))
-        .when(on, |d| d.child(button))
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(move |app, _, window, cx| middle(app, window, cx)),
-        )
+        .children(button)
+        .when_some(middle, |d, close| {
+            d.on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |app, _, window, cx| close(app, window, cx)),
+            )
+        })
+}
+
+/// What agents want to show in the panel.
+#[derive(Default)]
+pub(crate) struct Offers {
+    /// Tabs with something that is not on show: a dot stands for it.
+    pub dots: Vec<PanelTab>,
+    /// An agent opened the panel, and the user has not used it since.
+    pub by_agent: bool,
+    /// Threads in which the user closed the panel: there it stays closed.
+    pub quiet: HashSet<ThreadId>,
+}
+
+/// Something new is behind this.
+fn dot(pal: &Palette) -> Div {
+    div()
+        .flex_none()
+        .size(px(6.))
+        .rounded_full()
+        .bg(pal.primary)
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 7] = [
+    pub(crate) const ALL: [PanelTab; 8] = [
         PanelTab::Context,
+        PanelTab::Scratch,
         PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
@@ -133,6 +162,7 @@ impl PanelTab {
             PanelTab::Preview => "Preview",
             PanelTab::Code => "Code",
             PanelTab::Thread => "Sub-thread",
+            PanelTab::Scratch => "Scratchpad",
         }
     }
 
@@ -146,6 +176,7 @@ impl PanelTab {
             PanelTab::Preview => "globe",
             PanelTab::Code => "braces",
             PanelTab::Thread => "list-tree",
+            PanelTab::Scratch => "notebook-pen",
         }
     }
 }
@@ -160,7 +191,8 @@ impl BunshnApp {
     /// while it is shown).
     pub(crate) fn render_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.settings.details_open;
-        Button::new("toggle-details")
+        let news = !open && !self.offers.dots.is_empty();
+        let button = Button::new("toggle-details")
             .icon(icon("panel-right"))
             .ghost()
             .selected(open)
@@ -172,8 +204,70 @@ impl BunshnApp {
             .on_click(cx.listener(|app, _, window, cx| {
                 app.settings.panel_max = false;
                 app.run(Cmd::ToggleDetails, window, cx)
-            }))
+            }));
+        let dot = news.then(|| dot(&palette(cx)).absolute().top(px(3.)).right(px(3.)));
+        div()
+            .relative()
+            .child(button)
+            .children(dot)
             .into_any_element()
+    }
+
+    /// An agent has something for the open thread in `tab`. It comes to the front if the user
+    /// has nothing open there and did not close the panel in this thread; otherwise a dot says
+    /// so. True when it is in front.
+    pub(crate) fn offer_tab(
+        &mut self,
+        tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let s = &mut self.settings;
+        let chat = self.view == crate::View::Chat;
+        if chat && s.details_open && s.panel_tab == tab {
+            return true;
+        }
+        let quiet = self
+            .selected
+            .as_ref()
+            .is_none_or(|id| self.offers.quiet.contains(id));
+        let free = self.offers.by_agent || !s.details_open && !quiet;
+        if chat && free {
+            self.set_panel_tab(tab, window, cx);
+            self.offers.by_agent = true;
+            return true;
+        }
+        if !s.panel_tabs.contains(&tab) {
+            s.panel_tabs.push(tab);
+            self.save_settings();
+        }
+        if !self.offers.dots.contains(&tab) {
+            self.offers.dots.push(tab);
+        }
+        cx.notify();
+        false
+    }
+
+    /// Another thread comes on screen. A panel that an agent opened and nobody used goes with
+    /// the old one.
+    pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
+        let [from, to] = [self.selected.as_ref(), to].map(|id| id.map(|id| self.top_of(id)));
+        if from != to {
+            self.pad_seen(cx);
+            self.offers.dots.clear();
+            if std::mem::take(&mut self.offers.by_agent) {
+                self.settings.details_open = false;
+                self.settings.panel_max = false;
+                self.save_settings();
+            }
+        }
+    }
+
+    /// The user closed the panel.
+    pub(crate) fn hide_panel(&mut self) {
+        self.settings.details_open = false;
+        self.offers.by_agent = false;
+        self.offers.quiet.extend(self.selected.clone());
     }
 
     /// "+": the tool tabs to open (checked when in the strip), the terminal and git.
@@ -249,6 +343,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.offers.by_agent = false;
+        self.offers.dots.retain(|t| *t != tab);
         self.settings.panel_tab = tab;
         self.settings.details_open = true;
         if !self.settings.panel_tabs.contains(&tab) {
@@ -263,6 +359,7 @@ impl BunshnApp {
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity => self.activity_sync(cx),
+            PanelTab::Scratch => self.pad_show(window, cx),
             PanelTab::Automations | PanelTab::Preview | PanelTab::Thread => {}
         }
         self.save_settings();
@@ -292,7 +389,7 @@ impl BunshnApp {
             match tabs.get(i.saturating_sub(1)).or(tabs.first()).copied() {
                 Some(next) => return self.set_panel_tab(next, window, cx),
                 None => {
-                    self.settings.details_open = false;
+                    self.hide_panel();
                     self.settings.panel_max = false;
                 }
             }
@@ -404,6 +501,7 @@ impl BunshnApp {
                     )
                 })
                 .when(!named, |d| d.tooltip(tip(name.to_string())))
+                .when(self.offers.dots.contains(&t), |d| d.child(dot(&pal)))
                 // Only the selected tab carries a close button; middle-click closes any tab.
                 .when(on, |d| d.child(close))
                 .on_mouse_down(
@@ -431,6 +529,7 @@ impl BunshnApp {
                 PanelTab::Files => self.render_files(cx),
                 PanelTab::Code => self.render_code(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
+                PanelTab::Scratch => self.render_scratch(cx),
                 PanelTab::Context | PanelTab::Activity | PanelTab::Preview | PanelTab::Thread => {
                     div()
                         .id("panel-body")
@@ -516,6 +615,7 @@ impl BunshnApp {
                         MouseButton::Left,
                         crate::click_focus(|app| &app.panel_focus, cx),
                     )
+                    .capture_any_mouse_down(cx.listener(|app, _, _, _| app.offers.by_agent = false))
                     .child(body),
             )
             .into_any_element()

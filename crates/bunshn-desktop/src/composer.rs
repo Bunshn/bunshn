@@ -877,6 +877,7 @@ impl BunshnApp {
             return false;
         };
         self.view = crate::View::Chat;
+        self.leave_thread(None, cx);
         self.selected = None;
         self.draft = Some(draft);
         self.tl = Default::default();

@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -415,6 +415,43 @@ impl Unsent {
 
 /// Longest `Request::SetUnsent` text, in bytes.
 pub const MAX_UNSENT: usize = 256 * 1024;
+
+/// A page of a scratchpad: Markdown that the user and a thread's agents write together. A
+/// thread shares its scratchpad with all its sub-threads, and it goes when that top thread is
+/// deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchPage {
+    /// Never used again for another page.
+    pub id: i64,
+    pub text: String,
+    /// Goes up by one with every change.
+    pub version: u64,
+    /// The thread whose agent changed it last; `None`: the user did.
+    pub by: Option<ThreadId>,
+    /// `SetScratch::mark` of the last save by the user that was taken, also when agents changed
+    /// the page since. A client whose answer got lost sees from it that its save arrived.
+    pub mark: u64,
+}
+
+/// Longest text of a `ScratchPage`, in bytes, and how many a scratchpad has at most: all of them
+/// fit in one frame.
+pub const MAX_SCRATCH: usize = 256 * 1024;
+pub const MAX_SCRATCH_PAGES: usize = 50;
+
+/// What a scratchpad page is called: its first line with words, without the Markdown marks.
+pub fn page_title(text: &str) -> String {
+    let mut lines = text.lines().map(|l| {
+        let l = l.trim_start_matches(|c: char| !c.is_alphanumeric());
+        l.replace(['*', '`'], "").trim_end().to_owned()
+    });
+    let Some(line) = lines.find(|l| !l.is_empty()) else {
+        return "Untitled".into();
+    };
+    match line.char_indices().nth(60) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
 
 /// Who a message box writes to: a thread, or one that its first message will make.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -988,6 +1025,29 @@ pub enum Request {
     RemoveDevice {
         id: i64,
     },
+    // Scratchpad.
+    /// The pages of the scratchpad the thread shares with the threads above and below it, oldest
+    /// first. Responds `Scratch`.
+    GetScratch {
+        thread_id: ThreadId,
+    },
+    /// Change a page as the user, or add one (`id: None`). `base` is the version the change was
+    /// made to: when the page has moved on since, nothing is saved. Responds `Scratch` with that
+    /// page as it is now, so the client can tell, put both changes together and send that.
+    /// `mark` is a number of the client's choice, another one for each save. Broadcast as
+    /// `EphemeralEvent::ScratchChanged`.
+    SetScratch {
+        thread_id: ThreadId,
+        id: Option<i64>,
+        text: String,
+        base: u64,
+        mark: u64,
+    },
+    /// Delete a page for good. Broadcast as `EphemeralEvent::ScratchDeleted`; responds `Ok`.
+    DeleteScratch {
+        thread_id: ThreadId,
+        id: i64,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1163,7 +1223,10 @@ impl Request {
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }
             | Request::CancelQueuedPrompt { thread_id, .. }
-            | Request::PinThread { thread_id, .. } => Some(thread_id),
+            | Request::PinThread { thread_id, .. }
+            | Request::GetScratch { thread_id }
+            | Request::SetScratch { thread_id, .. }
+            | Request::DeleteScratch { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::ListProjects
@@ -1280,6 +1343,7 @@ pub enum Response {
     GitSettings(GitSettings),
     Forges(Vec<Forge>),
     DeviceCode(DeviceCode),
+    Scratch(Vec<ScratchPage>),
 }
 
 /// Server-wide git settings, with the git identity the server found.
@@ -1468,6 +1532,17 @@ pub enum EphemeralEvent {
     /// logged, as the log would hold text the user has since deleted; the `Welcome` has every
     /// text.
     UnsentChanged(Unsent),
+    /// A page was added to a scratchpad or changed, by the user or an agent. `thread_id` is the
+    /// top thread, whose scratchpad it is. The client that changed it gets this too. Not logged;
+    /// a client that was away asks again (`GetScratch`).
+    ScratchChanged {
+        thread_id: ThreadId,
+        page: ScratchPage,
+    },
+    ScratchDeleted {
+        thread_id: ThreadId,
+        id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -46,9 +46,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame,
-    read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError,
+    Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame, read_frame_within,
+    write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -1094,7 +1094,7 @@ async fn serve_connection(
     let mut lanes = HashMap::<(Lane, Option<ThreadId>), JoinHandle<()>>::new();
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
-    let mut unsent = attach.unsent_changes;
+    let mut kept = attach.kept_changes;
     let mut last_sent = attach.head;
     loop {
         let (id, result) = tokio::select! {
@@ -1144,12 +1144,9 @@ async fn serve_connection(
                 }
                 continue;
             }
-            change = unsent.recv() => {
+            change = kept.recv() => {
                 match change {
-                    Ok(u) => {
-                        let event = EphemeralEvent::UnsentChanged(u);
-                        write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
-                    }
+                    Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {
                         conn.close(close::LAGGED.into(), b"lagged");

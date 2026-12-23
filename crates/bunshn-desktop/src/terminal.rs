@@ -628,7 +628,9 @@ impl BunshnApp {
             }
             EphemeralEvent::TextDelta { .. }
             | EphemeralEvent::ReasoningDelta { .. }
-            | EphemeralEvent::UnsentChanged(_) => return,
+            | EphemeralEvent::UnsentChanged(_)
+            | EphemeralEvent::ScratchChanged { .. }
+            | EphemeralEvent::ScratchDeleted { .. } => return,
         }
         cx.notify();
     }

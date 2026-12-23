@@ -5,7 +5,8 @@ use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
     EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
     PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
-    Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    Response, Role, ScratchPage, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
+    Unsent,
 };
 use bunshn_server::{Config, Server};
 
@@ -7056,4 +7057,150 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .all(|m| !m.text.contains("one main thread"))
     );
     server.shutdown().await;
+}
+
+/// A thread and its sub-threads have one scratchpad, which the user and their agents write. A
+/// change that was made to an older text of a page is refused. Every client hears of a change;
+/// none is in the event log. The pages outlive a restart and go with the top thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (top, project_id) = (rig.thread.clone(), rig.project.id.clone());
+    let other = rig.new_thread("Other").await;
+    let spawn = Request::SpawnThread {
+        parent_id: top.clone(),
+        title: "Child".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    let (_tx, mut rx, w) = welcome(server.pairing(), None).await;
+    let head = w.seq;
+    let mut changed = async || {
+        let read = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    ServerMsg::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
+                        return (thread_id, page);
+                    }
+                    ServerMsg::Event { event, .. } => panic!("logged: {event:?}"),
+                    _ => {}
+                }
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        read.expect("no change arrived")
+    };
+    let get = |t: &ThreadId| Request::GetScratch {
+        thread_id: t.clone(),
+    };
+
+    // An agent adds a page. The sub-thread has it too, another thread does not.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &top));
+    let text = "# Plan\r\n\r\n- [ ] one\r\n";
+    let new = mcp.tool("scratchpad_write", json!({"text": text})).await;
+    let new = new.unwrap();
+    let id = new["page"].as_i64().unwrap();
+    assert_eq!(new, json!({"page": id, "title": "Plan", "version": 1}));
+    let page = |text: &str, version, by, mark| ScratchPage {
+        id,
+        text: text.into(),
+        version,
+        by,
+        mark,
+    };
+    let first = page("# Plan\n\n- [ ] one\n", 1, Some(top.clone()), 0);
+    assert_eq!(changed().await, (top.clone(), first.clone()));
+    let only = Response::Scratch(vec![first]);
+    assert_eq!(rig.call(get(&child.id)).await, only);
+    assert_eq!(rig.call(get(&other)).await, Response::Scratch(vec![]));
+
+    // The user changes it from the sub-thread, and once more to a text that is old by then.
+    let set = |text: &str, base, mark| Request::SetScratch {
+        thread_id: child.id.clone(),
+        id: Some(id),
+        text: text.into(),
+        base,
+        mark,
+    };
+    let ticked = page("# Plan\n\n- [x] one\n", 2, None, 77);
+    let only = Response::Scratch(vec![ticked.clone()]);
+    assert_eq!(rig.call(set(&ticked.text, 1, 77)).await, only);
+    assert_eq!(rig.call(set("too late", 1, 78)).await, only);
+    assert_eq!(changed().await, (top.clone(), ticked));
+
+    // The agent cannot write over that unread. A small change fits in, also with the page's
+    // number as text, and the page still says which save of the user it has.
+    let mut tool = async |name: &str, args| mcp.tool(name, args).await;
+    let old = json!({"page": id, "version": 1, "text": "mine"});
+    let refused = tool("scratchpad_write", old).await.unwrap_err();
+    assert!(refused.contains("version 2 now, last changed by the user"));
+    let edit =
+        |old: &str, new: &str| json!({"page": id.to_string(), "old_text": old, "new_text": new});
+    for no in [edit("[ ] one", "gone"), edit("n", "in both words")] {
+        assert!(tool("scratchpad_edit", no).await.is_err());
+    }
+    let two = edit("- [x] one", "- [x] one\r\n- [ ] two");
+    assert_eq!(tool("scratchpad_edit", two).await.unwrap()["version"], 3);
+    let end = json!({"page": id, "new_text": "End"});
+    assert_eq!(tool("scratchpad_edit", end).await.unwrap()["version"], 4);
+    let last = page(
+        "# Plan\n\n- [x] one\n- [ ] two\nEnd",
+        4,
+        Some(top.clone()),
+        77,
+    );
+    let only = Response::Scratch(vec![last.clone()]);
+    assert_eq!(rig.call(get(&top)).await, only);
+    let list = tool("scratchpad_read", json!({})).await.unwrap();
+    assert_eq!(list["pages"][0]["last_changed_by"], "you");
+    let read = json!({"name": "scratchpad_read", "arguments": {"page": id}});
+    let read = mcp.rpc("tools/call", read).await;
+    let read = read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(read.starts_with(&format!("Page {id}, version 4,")) && read.ends_with(&last.text));
+
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.seq, head, "a page is in the event log");
+    drop(rig);
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("elsewhere")).await;
+    assert_eq!(rig.call(get(&top)).await, only);
+    // Only its own threads delete a page.
+    let delete = |t: &ThreadId| Request::DeleteScratch {
+        thread_id: t.clone(),
+        id,
+    };
+    rig.call(delete(&other)).await;
+    rig.call(Request::DeleteThread {
+        thread_id: child.id.clone(),
+    })
+    .await;
+    assert_eq!(rig.call(get(&top)).await, only);
+    rig.call(delete(&top)).await;
+    assert_eq!(rig.call(get(&top)).await, Response::Scratch(vec![]));
+    let add = Request::SetScratch {
+        thread_id: top.clone(),
+        id: None,
+        text: "secret".into(),
+        base: 0,
+        mark: 1,
+    };
+    let Response::Scratch(pages) = rig.call(add).await else {
+        panic!("expected pages")
+    };
+    assert!(pages[0].id > id, "a page's number was used again");
+    rig.call(Request::RemoveProject { project_id }).await;
+    server.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let left = db.query_row("SELECT COUNT(*) FROM scratch", [], |r| r.get::<_, i64>(0));
+    assert_eq!(left.unwrap(), 0);
 }

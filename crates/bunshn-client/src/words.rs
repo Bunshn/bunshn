@@ -83,13 +83,15 @@ pub struct Described {
     pub removed: usize,
 }
 
-/// What goes with a thread that is deleted, for the user to read before they say yes.
-pub fn deleted_with(sub_threads: usize, worktree: bool) -> String {
+/// What goes with a thread that is deleted, for the user to read before they say yes. The
+/// scratchpad is the `top` thread's; a sub-thread leaves it to the others.
+pub fn deleted_with(top: bool, sub_threads: usize, worktree: bool) -> String {
+    let pad = if top { "scratchpad, " } else { "" };
     let what = match sub_threads {
-        0 => "Its conversation, checkpoints and history are deleted".to_owned(),
+        0 => format!("Its conversation, {pad}checkpoints and history are deleted"),
         n => format!(
-            "It and its {n} sub-thread{} are deleted with their conversations, checkpoints and \
-             history",
+            "It and its {n} sub-thread{} are deleted with their conversations, {pad}checkpoints \
+             and history",
             if n == 1 { "" } else { "s" }
         ),
     };
@@ -140,6 +142,30 @@ fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
     (end > 0).then(|| rest[..end].to_owned())
 }
 
+/// The number in a tool's `page` argument; some models write it as text.
+fn page_arg(v: &Value) -> Option<i64> {
+    let page = &v["page"];
+    page.as_i64().or_else(|| page.as_str()?.trim().parse().ok())
+}
+
+/// The scratchpad page a step is about, and whether the step writes on it. A new page's number
+/// is only in what the tool returned.
+pub fn scratch_page(name: &str, input_json: &str, output: Option<&str>) -> Option<(i64, bool)> {
+    let tool = own_tool(name)?.strip_prefix("scratchpad_")?;
+    let given = serde_json::from_str(input_json).ok();
+    let made = || {
+        let (_, rest) = output?.split_once("page")?;
+        let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        rest[..end.unwrap_or(rest.len())].parse().ok()
+    };
+    let page = given.as_ref().and_then(page_arg);
+    match tool {
+        "read" => Some((page?, false)),
+        _ => Some((page.or_else(made)?, true)),
+    }
+}
+
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
 pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Option<BunshnCall> {
     let tool = bunshn_tool(name, v)?;
@@ -161,6 +187,11 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
         Some(s("thread_id"))
             .filter(|id| !id.is_empty())
             .map(|id| thread(&id))
+    };
+    let page = || {
+        let page = page_arg(v)?;
+        said.borrow_mut().push("page");
+        Some(format!("page {page}"))
     };
     let first_line = |t: String| t.lines().next().unwrap_or_default().to_owned();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -289,6 +320,39 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Deleting automation",
             s("id"),
         ),
+        "scratchpad_read" => (
+            "notebook-pen",
+            "Read the scratchpad?",
+            "Read scratchpad",
+            "Reading scratchpad",
+            page().unwrap_or_default(),
+        ),
+        "scratchpad_write" => {
+            let text = s("text");
+            let title = match text.as_str() {
+                "" => String::new(),
+                text => bunshn_protocol::page_title(text),
+            };
+            fields.push(("Text".into(), text));
+            (
+                "notebook-pen",
+                "Write on the scratchpad?",
+                "Wrote on scratchpad",
+                "Writing on scratchpad",
+                title,
+            )
+        }
+        "scratchpad_edit" => {
+            fields.push(("Old text".into(), s("old_text")));
+            fields.push(("New text".into(), s("new_text")));
+            (
+                "notebook-pen",
+                "Change the scratchpad?",
+                "Changed scratchpad",
+                "Changing scratchpad",
+                page().unwrap_or_default(),
+            )
+        }
         _ => (
             "bot",
             "Use a Bunshn tool?",
@@ -815,6 +879,44 @@ mod tests {
     }
 
     #[test]
+    fn a_scratchpad_step_names_its_page() {
+        let (write, edit) = ("mcp__bunshn__scratchpad_write", "bunshn_scratchpad_edit");
+        // A new page's number is in the answer, also when that is JSON inside JSON.
+        let new = r##"{"text":"# Page 7"}"##;
+        let out = "{\n  \"page\": 12,\n  \"title\": \"Page 7\",\n  \"version\": 1\n}";
+        assert_eq!(scratch_page(write, new, Some(out)), Some((12, true)));
+        let inside = r#"[{"text":"{\"page\":12,\"title\":\"Page 7\"}"}]"#;
+        assert_eq!(scratch_page(write, new, Some(inside)), Some((12, true)));
+        assert_eq!(scratch_page(write, new, None), None);
+        // One that is there is named by the call.
+        let there = r#"{"page":"4"}"#;
+        assert_eq!(scratch_page(edit, there, None), Some((4, true)));
+        let read = "bunshn.scratchpad_read";
+        assert_eq!(scratch_page(read, there, Some(out)), Some((4, false)));
+        assert_eq!(scratch_page(read, "{}", Some(out)), None);
+        assert_eq!(scratch_page("Write", there, Some(out)), None);
+
+        let words = |tool: &str, v: Value| {
+            let c = bunshn_call(tool, &v, &str::to_owned).unwrap();
+            (c.verb, c.target)
+        };
+        let said = words(write, serde_json::json!({"text": "\n# My *plan*\n\nText"}));
+        assert_eq!(said, ("Wrote on scratchpad", "My plan".to_owned()));
+        let said = words(edit, serde_json::json!({"page": "4", "new_text": "a"}));
+        assert_eq!(said, ("Changed scratchpad", "page 4".to_owned()));
+        let code = "await tools.bunshn.scratchpad_write({text})";
+        let said = words("execute", serde_json::json!({"code": code}));
+        assert_eq!(said, ("Wrote on scratchpad", String::new()));
+    }
+
+    #[test]
+    fn deleting_a_sub_thread_does_not_threaten_the_scratchpad() {
+        assert!(deleted_with(true, 0, false).contains("scratchpad"));
+        assert!(deleted_with(true, 2, true).contains("scratchpad"));
+        assert!(!deleted_with(false, 1, true).contains("scratchpad"));
+    }
+
+    #[test]
     fn a_powershell_step_reads_as_a_command() {
         let step = |tool| {
             let d = describe(tool, "", r#"{"command":"ls -Force"}"#, "", &str::to_owned);
@@ -906,6 +1008,14 @@ mod tests {
                 serde_json::json!({"code": "wipe() # tools.bunshn.list_threads("}),
             ),
             ("mcp__other__say", serde_json::json!("just a text")),
+            (
+                "mcp__bunshn__scratchpad_write",
+                serde_json::json!({"text": "# Plan\n\n- [ ] Wipe it", "page": "3", "version": "8"}),
+            ),
+            (
+                "bunshn__scratchpad_edit",
+                serde_json::json!({"page": "3", "old_text": "Keep it", "new_text": "Wipe it"}),
+            ),
         ] {
             let card = card(name, &input);
             for t in texts(&input).into_iter().filter(|t| !t.starts_with("@@")) {

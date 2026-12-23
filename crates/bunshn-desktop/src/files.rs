@@ -140,8 +140,12 @@ impl Markup {
     }
 }
 
-/// How pages are read: front matter as a list, and diagram fences drawn by `app`.
-pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions {
+/// How pages are read: front matter as a list, and diagram fences drawn by `app` on a page
+/// `room` px wide.
+pub(crate) fn page_extensions(
+    app: WeakEntity<BunshnApp>,
+    room: fn(&BunshnApp) -> f32,
+) -> MarkdownExtensions {
     MarkdownExtensions::default()
         .frontmatter()
         .plugin(FrontmatterPlugin::new())
@@ -161,7 +165,7 @@ pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions 
             let drawn = node.data::<(Kind, String, String)>().and_then(|d| {
                 let id = format!("page-{}", node.source_range()?.start);
                 app.update(cx, |app, cx| {
-                    let width = app.file_room() - 2. * PAGE_PAD;
+                    let width = room(app) - 2. * PAGE_PAD;
                     app.render_diagram(id, d.0, &d.1, &d.2, width, &palette(cx), cx)
                 })
                 .ok()
@@ -171,7 +175,7 @@ pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions 
 }
 
 /// Room at the sides of a page, px.
-const PAGE_PAD: f32 = 16.;
+pub(crate) const PAGE_PAD: f32 = 16.;
 
 /// Where the heading that `#name` links to starts in Markdown `text`. Named as on GitHub: in
 /// small letters, spaces as dashes, other marks left out.
@@ -204,6 +208,30 @@ fn heading(text: &str, name: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Scroll a page of `text` to the heading a `#name` link leads to.
+pub(crate) fn scroll_to_heading(
+    page: &Entity<TextViewState>,
+    text: &str,
+    name: &str,
+    cx: &mut App,
+) {
+    let Some(at) = heading(text, name) else {
+        return;
+    };
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    page.update(cx, |p, cx| {
+        if let Some(r) = p.rendered_text().range_for_source(at..end) {
+            // Scrolled to from the end, a heading comes to the top, as in a browser.
+            let list = p.list_state();
+            list.scroll_to(ListOffset {
+                item_ix: list.item_count(),
+                offset_in_item: px(0.),
+            });
+            let _ = p.reveal_range(r, cx);
+        }
+    });
 }
 
 #[derive(Default)]
@@ -663,19 +691,8 @@ impl BunshnApp {
     /// Scroll the shown page to the heading a `#name` link leads to.
     pub(crate) fn files_heading(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(v) = self.files.view() else { return };
-        if let (Some(page), Some(at)) = (&v.page, heading(&v.text, name)) {
-            let end = v.text[at..].find('\n').map_or(v.text.len(), |i| at + i);
-            page.update(cx, |p, cx| {
-                if let Some(r) = p.rendered_text().range_for_source(at..end) {
-                    // Scrolled to from the end, a heading comes to the top, as in a browser.
-                    let list = p.list_state();
-                    list.scroll_to(ListOffset {
-                        item_ix: list.item_count(),
-                        offset_in_item: px(0.),
-                    });
-                    let _ = p.reveal_range(r, cx);
-                }
-            });
+        if let Some(page) = &v.page {
+            scroll_to_heading(page, &v.text, name, cx);
         }
     }
 
@@ -725,7 +742,7 @@ impl BunshnApp {
     }
 
     /// Width of the file viewer, px.
-    fn file_room(&self) -> f32 {
+    pub(crate) fn file_room(&self) -> f32 {
         self.panel_w - self.tree_width()
     }
 
@@ -999,7 +1016,11 @@ impl BunshnApp {
                 label,
                 ix == self.files.shown,
                 &pal,
-                move |app, window, cx| app.close_file(ix, window, cx),
+                Some(
+                    move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.close_file(ix, window, cx)
+                    },
+                ),
                 cx,
             )
             .tooltip(crate::panel::tip(tip))

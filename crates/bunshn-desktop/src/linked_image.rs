@@ -23,7 +23,7 @@ use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReade
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::{BunshnApp, panel::toolbar, sidebar::icon, theme};
+use crate::{BunshnApp, panel::toolbar, settings::PanelTab, sidebar::icon, theme};
 
 const CACHE_SIZE: usize = 18;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -837,7 +837,10 @@ impl BunshnApp {
                 } else if let Some((path, line)) = workspace_file(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
                 } else if let Some(name) = url.strip_prefix('#').filter(|_| in_file) {
-                    let _ = app.update(cx, |app, cx| app.files_heading(name, cx));
+                    let _ = app.update(cx, |app, cx| match app.settings.panel_tab {
+                        PanelTab::Scratch => app.scratch_heading(name, cx),
+                        _ => app.files_heading(name, cx),
+                    });
                 } else if !open_web(url, cx) {
                     window.push_notification(
                         Notification::warning("Only web pages and this project's files open here"),

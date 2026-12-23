@@ -12,10 +12,11 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
+    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_UNSENT, Message,
+    MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
+    ProtoError, Provider, QueuedPrompt, Request, Response, Role, ScratchPage, Snapshot, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -42,7 +43,9 @@ pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
-    unsent_bus: broadcast::Sender<Unsent>,
+    /// Changes that are not in the log, but that a client must not miss: unsent text and
+    /// scratchpads.
+    kept_bus: broadcast::Sender<EphemeralEvent>,
     checkpoints: Arc<Checkpoints>,
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
@@ -98,8 +101,8 @@ pub struct Attach {
     pub live: broadcast::Receiver<SeqEvent>,
     pub ephemeral: broadcast::Receiver<EphemeralEvent>,
     pub unsent: Vec<Unsent>,
-    /// Later changes to it.
-    pub unsent_changes: broadcast::Receiver<Unsent>,
+    /// Later changes to it, and to scratchpads.
+    pub kept_changes: broadcast::Receiver<EphemeralEvent>,
 }
 
 /// A thread title from a prompt: its first non-empty line, at most 60 characters.
@@ -189,6 +192,10 @@ CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT 
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scratch(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+    version INTEGER NOT NULL, by_thread TEXT, mark INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS scratch_thread ON scratch(thread_id);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -504,14 +511,14 @@ impl Store {
         )?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
-        let (unsent_bus, _) = broadcast::channel(1024);
+        let (kept_bus, _) = broadcast::channel(1024);
         let data_dir = path.parent().unwrap_or(Path::new("."));
         let checkpoints = Arc::new(Checkpoints::new(data_dir));
         let mut store = Self {
             db,
             bus,
             eph,
-            unsent_bus,
+            kept_bus,
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
@@ -649,7 +656,7 @@ impl Store {
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
-        let unsent_changes = self.unsent_bus.subscribe();
+        let kept_changes = self.kept_bus.subscribe();
         let unsent = self.unsent()?;
         let head = self.head()?;
         let first: Option<i64> = self
@@ -671,7 +678,7 @@ impl Store {
                 live,
                 ephemeral,
                 unsent,
-                unsent_changes,
+                kept_changes,
             }),
             None => Ok(Attach {
                 head,
@@ -680,7 +687,7 @@ impl Store {
                 live,
                 ephemeral,
                 unsent,
-                unsent_changes,
+                kept_changes,
             }),
         }
     }
@@ -736,7 +743,7 @@ impl Store {
         }
         .map_err(internal)?;
         // No receivers is fine.
-        let _ = self.unsent_bus.send(u);
+        let _ = self.kept_bus.send(EphemeralEvent::UnsentChanged(u));
         Ok(Response::Ok)
     }
 
@@ -752,6 +759,117 @@ impl Store {
         if let Err(e) = emptied {
             eprintln!("unsent text: {}", e.message);
         }
+    }
+
+    /// The thread at the top of `thread`'s tree, which has the scratchpad for all of it.
+    fn top(&self, thread: &ThreadId) -> Result<ThreadId, ProtoError> {
+        let mut t = self.ctx(thread)?.thread;
+        while let Some(p) = t.parent_id {
+            t = self.ctx(&p)?.thread;
+        }
+        Ok(t.id)
+    }
+
+    /// The scratchpad `thread` shares, oldest page first.
+    pub fn scratch(&self, thread: &ThreadId) -> Result<Vec<ScratchPage>, ProtoError> {
+        let top = self.top(thread)?;
+        self.db
+            .prepare(
+                "SELECT id, text, version, by_thread, mark FROM scratch
+                 WHERE thread_id = ?1 ORDER BY id",
+            )
+            .and_then(|mut s| {
+                s.query_map([top.0], |r| {
+                    Ok(ScratchPage {
+                        id: r.get(0)?,
+                        text: r.get(1)?,
+                        version: r.get::<_, i64>(2)? as u64,
+                        by: r.get::<_, Option<String>>(3)?.map(ThreadId),
+                        mark: r.get::<_, i64>(4)? as u64,
+                    })
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Write a page of the scratchpad `thread` shares, or a new one, and tell every connection.
+    /// Returns it as it is now: untouched when it is not at version `base` any more. `mark` is
+    /// the user's (`SetScratch`); without one it is `thread`'s agent that writes. Not an event,
+    /// for the same reason as unsent text.
+    pub fn set_scratch(
+        &self,
+        thread: &ThreadId,
+        id: Option<i64>,
+        text: &str,
+        base: u64,
+        mark: Option<u64>,
+    ) -> Result<ScratchPage, ProtoError> {
+        let text = text.replace("\r\n", "\n");
+        if text.len() > MAX_SCRATCH {
+            let kb = MAX_SCRATCH / 1024;
+            return Err(bad(format!("a scratchpad page holds at most {kb} KB")));
+        }
+        let pages = self.scratch(thread)?;
+        let mut page = match id {
+            Some(id) => (pages.into_iter().find(|p| p.id == id))
+                .ok_or_else(|| not_found("scratchpad page"))?,
+            None if pages.len() >= MAX_SCRATCH_PAGES => {
+                let full = format!("the scratchpad has {MAX_SCRATCH_PAGES} pages, the most it can");
+                return Err(bad(full));
+            }
+            None => ScratchPage {
+                id: 0,
+                text: String::new(),
+                version: base,
+                by: None,
+                mark: 0,
+            },
+        };
+        if page.version != base {
+            return Ok(page);
+        }
+        page.text = text;
+        page.version += 1;
+        page.by = mark.is_none().then(|| thread.clone());
+        page.mark = mark.unwrap_or(page.mark);
+        let top = self.top(thread)?;
+        self.db
+            .execute(
+                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET text = excluded.text, version = excluded.version,
+                     by_thread = excluded.by_thread, mark = excluded.mark",
+                params![
+                    id,
+                    top.0,
+                    page.text,
+                    page.version as i64,
+                    page.by.as_ref().map(|t| &t.0),
+                    page.mark as i64
+                ],
+            )
+            .map_err(internal)?;
+        page.id = id.unwrap_or_else(|| self.db.last_insert_rowid());
+        let _ = self.kept_bus.send(EphemeralEvent::ScratchChanged {
+            thread_id: top,
+            page: page.clone(),
+        });
+        Ok(page)
+    }
+
+    fn delete_scratch(&self, thread: &ThreadId, id: i64) -> Result<Response, ProtoError> {
+        let thread_id = self.top(thread)?;
+        self.db
+            .execute(
+                "DELETE FROM scratch WHERE id = ?1 AND thread_id = ?2",
+                params![id, thread_id.0],
+            )
+            .map_err(internal)?;
+        let _ = self
+            .kept_bus
+            .send(EphemeralEvent::ScratchDeleted { thread_id, id });
+        Ok(Response::Ok)
     }
 
     /// Live-only events from now on.
@@ -847,6 +965,17 @@ impl Store {
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
             Request::SetUnsent(u) => self.set_unsent(u),
+            Request::GetScratch { thread_id } => self.scratch(&thread_id).map(Response::Scratch),
+            Request::SetScratch {
+                thread_id,
+                id,
+                text,
+                base,
+                mark,
+            } => self
+                .set_scratch(&thread_id, id, &text, base, Some(mark))
+                .map(|page| Response::Scratch(vec![page])),
+            Request::DeleteScratch { thread_id, id } => self.delete_scratch(&thread_id, id),
             Request::SetProjectSingleThread { project_id, on } => {
                 self.set_single_thread(&project_id, on)
             }
@@ -2483,6 +2612,7 @@ impl Store {
                     "auto_turns",
                     "queue_hold",
                     "unsent",
+                    "scratch",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -3411,6 +3541,24 @@ mod tests {
         let kept = s.attach(None).unwrap().unsent;
         assert_eq!(kept.len(), full);
         assert!(kept.iter().map(|u| u.text.len()).sum::<usize>() < MAX_FRAME / 2);
+    }
+
+    #[test]
+    fn a_full_scratchpad_fits_in_one_answer() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let add = |text: &str| s.set_scratch(&t, None, text, 0, Some(1));
+        assert!(add(&"x".repeat(MAX_SCRATCH + 1)).is_err());
+        let long = "x".repeat(MAX_SCRATCH);
+        let pages = (0..100).take_while(|_| add(&long).is_ok()).count();
+        assert_eq!(pages, MAX_SCRATCH_PAGES);
+        let all = Response::Scratch(s.scratch(&t).unwrap());
+        assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
     }
 
     #[test]

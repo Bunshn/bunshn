@@ -154,6 +154,17 @@ pub enum PanelTab {
     Code,
     /// A sub-thread's chat beside its parent; shown only while one is picked.
     Thread,
+    Scratch,
+}
+
+/// How the Scratchpad tab shows a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScratchView {
+    #[default]
+    Page,
+    Source,
+    Both,
 }
 
 /// How the sidebar groups threads.
@@ -373,6 +384,7 @@ pub struct Settings {
     pub wrap_code: bool,
     /// Kinds of markup files that open as source in the Files tab (`files::Markup::key`).
     pub markup_source: Vec<String>,
+    pub scratch_view: ScratchView,
     pub palette: PaletteChoice,
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
@@ -454,6 +466,7 @@ impl Default for Settings {
             diff_split: false,
             wrap_code: true,
             markup_source: Vec::new(),
+            scratch_view: ScratchView::default(),
             palette: PaletteChoice::default(),
             code_font: String::new(),
             syntax_theme: String::new(),

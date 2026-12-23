@@ -206,7 +206,7 @@ impl ClaudeAdapter {
             cmd.args(["--agent", agent]);
         }
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
-        // fragile). Read-only tools run without asking; the rest follow the permission mode.
+        // fragile). Some of them run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
             let file = mcp_file(&spec.data_dir, &ctx.thread.id);
             let written = std::fs::create_dir_all(file.parent().expect("has parent"))
@@ -215,7 +215,7 @@ impl ClaudeAdapter {
                 Ok(()) => {
                     cmd.arg("--mcp-config").arg(&file);
                     cmd.arg("--allowedTools").arg(
-                        crate::mcp::READ_TOOLS
+                        crate::mcp::FREE_TOOLS
                             .map(|t| format!("mcp__{}__{t}", crate::mcp::NAME))
                             .join(","),
                     );

@@ -2,7 +2,7 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, shorten, visible,
+    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, scratch_page, shorten, visible,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
@@ -201,6 +201,34 @@ impl BunshnApp {
                     .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })),
             )
             .children(took.map(fmt_secs));
+        let pages = self.pages_written(&range);
+        let chips = pages.into_iter().map(|(id, title)| {
+            div()
+                .id(SharedString::from(format!("page-{id}-{}", range.start)))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .min_w_0()
+                .px(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(pal.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                .text_size(px(theme::text::MD))
+                .child(glyph("notebook-pen", theme::glyph::MD, pal.muted_fg))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(glyph("arrow-up-right", theme::glyph::SM, pal.muted_fg))
+                .on_click(cx.listener(move |app, _, window, cx| app.open_scratch(id, window, cx)))
+        });
+        let chips: Vec<_> = chips.collect();
         div()
             .flex()
             .flex_col()
@@ -211,6 +239,16 @@ impl BunshnApp {
                     tools
                         .iter()
                         .map(|(ix, t)| self.render_tool(*ix, t, root, working, &pal, cx)),
+                )
+            })
+            .when(!chips.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .pt(px(4.))
+                        .children(chips),
                 )
             })
             .into_any_element()
@@ -225,9 +263,13 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
+        let mut d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
             self.thread_label(id)
         });
+        let page = scratch_page(&t.name, &t.input_json, t.output.as_deref());
+        if let Some(title) = page.and_then(|(id, _)| self.scratch_title(id)) {
+            d.target = title;
+        }
         let failed = t.ok == Some(false);
         let dur = t
             .finished_at

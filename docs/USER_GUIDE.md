@@ -241,11 +241,31 @@ any tab. The maximise button lets the panel take the chat's place.
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
 | Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### Scratchpad
+
+Pages for a plan, notes or a drawing that you and the agents work on together. They are not files
+of the project. A thread shares its scratchpad with all its sub-threads.
+
+- **Ask for it:** "put the plan on the scratchpad", "draw how this works", "read what I changed".
+  The chat shows a button for each page an agent wrote.
+- **Change a page yourself:** the buttons on the right show the page, its text, or both side by
+  side. Tasks can be ticked on the page. What you type is saved as you go and never overwritten:
+  a change an agent makes at the same time is put together with yours.
+- **Drawings** are Mermaid, in a code block that starts with three backticks and `mermaid`.
+- **What is new:** a page an agent changed has its logo on the tab, and the new words are
+  highlighted until you type, turn the page or send a message.
+- **It opens by itself** when an agent writes on it while the panel is closed. If you have another
+  tab open, or closed the panel in this thread, you see a dot instead.
+
+The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
+file.
 
 ## Diff, revert and rewind
 

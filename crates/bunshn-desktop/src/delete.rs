@@ -42,13 +42,13 @@ impl BunshnApp {
         let Some(t) = self.threads.iter().find(|t| t.id == id) else {
             return;
         };
-        let title = t.title.clone();
+        let (title, top) = (t.title.clone(), t.parent_id.is_none());
         let ids = self.subtree(&id);
         let worktree = self
             .threads
             .iter()
             .any(|t| ids.contains(&t.id) && matches!(t.workspace, Workspace::Worktree { .. }));
-        let description = deleted_with(ids.len() - 1, worktree);
+        let description = deleted_with(top, ids.len() - 1, worktree);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, id) = (app.clone(), id.clone());
@@ -81,9 +81,9 @@ impl BunshnApp {
         let (name, path) = (p.name.clone(), p.path.clone());
         let n = self.threads.iter().filter(|t| t.project_id == id).count();
         let description = format!(
-            "Its {} are deleted with their conversations, checkpoints and history, and their \
-             worktrees and their branches are removed. This cannot be undone. The folder {path}, \
-             its files and your own branches are untouched.",
+            "Its {} are deleted with their conversations, scratchpads, checkpoints and history, \
+             and their worktrees and their branches are removed. This cannot be undone. The folder \
+             {path}, its files and your own branches are untouched.",
             count(n, "thread")
         );
         let app = cx.entity();
@@ -161,7 +161,9 @@ impl BunshnApp {
         self.activity_subs.retain(|id, _| live(id));
         self.auto_forms.retain(|id, _| live(id));
         self.files.kept.retain(|id, _| live(id));
+        self.offers.quiet.retain(live);
         self.collapsed.retain(live);
+        self.forget_gone_pads();
     }
 
     /// Select `project`'s default thread, else the first project's, else nothing.

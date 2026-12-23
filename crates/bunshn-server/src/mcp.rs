@@ -1,5 +1,5 @@
 //! Bunshn's MCP tools: let a thread's agent list, read, spawn, message, interrupt and wait on
-//! other threads, and manage automations.
+//! other threads, manage automations, and write on the thread's scratchpad.
 //!
 //! Harnesses start `bunshn-server mcp` as a stdio MCP server with a per-thread token in
 //! `BUNSHN_MCP_TOKEN`. The shim (`shim`) connects to the local server like a desktop and
@@ -17,7 +17,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProjectId, ProtoError, Provider,
-    Request, Response, Role, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
+    Request, Response, Role, ScratchPage, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
+    page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -26,8 +27,8 @@ use crate::{Core, store::lock};
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
-/// Tools that only read; Claude Code runs these without asking.
-pub const READ_TOOLS: [&str; 14] = [
+/// Tools that never ask the user: they only read, or write on the scratchpad.
+pub const FREE_TOOLS: [&str; 17] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -42,10 +43,13 @@ pub const READ_TOOLS: [&str; 14] = [
     "code_outline",
     "code_symbols",
     "code_references",
+    "scratchpad_read",
+    "scratchpad_write",
+    "scratchpad_edit",
 ];
 
-pub fn is_read_tool(tool: &str) -> bool {
-    READ_TOOLS.contains(&tool)
+pub fn is_free_tool(tool: &str) -> bool {
+    FREE_TOOLS.contains(&tool)
 }
 
 const WAIT_DEFAULT: u64 = 50;
@@ -307,6 +311,10 @@ pub(crate) async fn handle(
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let out = call(core, &caller, &name, &args).await;
             Ok(match out {
+                // Only an object may be `structuredContent`.
+                Ok(Value::String(text)) => {
+                    json!({"content": [{"type": "text", "text": text}], "isError": false})
+                }
                 Ok(v) => json!({
                     "content": [{"type": "text", "text": text_of(&v)}],
                     "structuredContent": v,
@@ -340,7 +348,10 @@ level. With All access (the orchestrator) list_projects shows every project, and
 server about your own working directory: after editing code, call lsp_diagnostics on each file \
 you changed and fix what it reports; use lsp_hover, lsp_definition, lsp_references and \
 lsp_symbols to understand code instead of guessing. For an overview of an unfamiliar project \
-start with code_map; code_symbols and code_outline find definitions without a language server.";
+start with code_map; code_symbols and code_outline find definitions without a language server. \
+The scratchpad_* tools write pages that stay open beside the chat: use them for what the user \
+should keep in view or work out with you, such as a plan, notes, a comparison or a diagram. The \
+user writes on the same pages, so read a page again before you rely on it.";
 
 /// Added for the main thread of a project in one-main-thread mode, to the instructions and to
 /// each prompt (`Core::send_prompt`).
@@ -470,6 +481,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     ];
     out.extend(lsp_tools());
     out.extend(code_tools());
+    out.extend(scratch_tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -722,6 +734,116 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
     .map_err(|e| e.to_string())?
 }
 
+/// The scratchpad: the caller's own tree has one, whatever its access level.
+fn scratch_tools() -> Vec<Value> {
+    let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
+    // Codex asks the user about every other kind of tool.
+    let own = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
+    vec![
+        json!({
+            "name": "scratchpad_read",
+            "description": "Read the scratchpad: Markdown pages beside the chat, written by the user and by the agents of this thread and its sub-threads. Without page: the list of pages. With page: its version and text.",
+            "inputSchema": {"type": "object", "properties": {"page": page}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "scratchpad_write",
+            "description": "Add a page to the scratchpad, or replace all of an existing one. For a plan, notes, a comparison or a diagram that the user keeps in view or works on with you; do not repeat it in the chat. It is not a file of the project, and is gone when the thread is deleted. Markdown, with `- [ ]` tasks the user can tick and ```mermaid diagrams. Start with a short `# Title`: that names the page.",
+            "inputSchema": {"type": "object", "properties": {
+                "text": {"type": "string", "description": "The whole page."},
+                "page": {"type": "integer", "description": "The page to replace. Default: a new page."},
+                "version": {"type": "integer", "description": "With page: the version you read. If the page has changed since, nothing is written."},
+            }, "required": ["text"]},
+            "annotations": own,
+        }),
+        json!({
+            "name": "scratchpad_edit",
+            "description": "Change a part of a scratchpad page and leave the rest as the user has it now. Better than scratchpad_write for anything but a new text.",
+            "inputSchema": {"type": "object", "properties": {
+                "page": page,
+                "old_text": {"type": "string", "description": "The exact text to replace; it must be on the page once. Default: new_text goes at the end of the page."},
+                "new_text": {"type": "string"},
+            }, "required": ["page", "new_text"]},
+            "annotations": own,
+        }),
+    ]
+}
+
+fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
+    // One lock for reading and writing: nobody else changes the page in between.
+    let st = lock(&core.store);
+    let pages = st.scratch(caller).map_err(|e| e.message)?;
+    // Some models write numbers as text; without its page a change would become a new page.
+    let number = |key: &str| match &args[key] {
+        Value::Null => Ok(None),
+        v => (v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .map(Some)
+            .ok_or_else(|| format!("{key} is not a number")),
+    };
+    let page = match number("page")? {
+        Some(n) => {
+            let page = pages.iter().find(|p| p.id == n);
+            Some(page.ok_or_else(|| format!("no page {n}; scratchpad_read lists them"))?)
+        }
+        None => None,
+    };
+    let by = |p: &ScratchPage| match &p.by {
+        None => "the user".to_owned(),
+        Some(t) if t == caller => "you".to_owned(),
+        Some(t) => format!("thread {}", t.0),
+    };
+    let (text, base) = match (name, page) {
+        ("scratchpad_read", Some(p)) => {
+            let head = format!(
+                "Page {}, version {}, last changed by {}:",
+                p.id,
+                p.version,
+                by(p)
+            );
+            return Ok(Value::String(format!("{head}\n\n{}", p.text)));
+        }
+        ("scratchpad_read", None) => {
+            let list = pages.iter().map(|p| {
+                json!({"page": p.id, "title": page_title(&p.text), "chars": p.text.chars().count(), "version": p.version, "last_changed_by": by(p)})
+            });
+            return Ok(json!({"pages": list.collect::<Vec<_>>()}));
+        }
+        ("scratchpad_write", None) => (arg_str(args, "text")?.to_owned(), 0),
+        ("scratchpad_write", Some(p)) => {
+            let read = number("version")?.ok_or("missing version: read the page first")?;
+            if read != p.version as i64 {
+                let (n, by) = (p.version, by(p));
+                return Err(format!(
+                    "not written: the page is at version {n} now, last changed by {by}. Read it again"
+                ));
+            }
+            (arg_str(args, "text")?.to_owned(), p.version)
+        }
+        ("scratchpad_edit", Some(p)) => {
+            let new = args["new_text"].as_str().ok_or("missing new_text")?;
+            let text = match args["old_text"].as_str().filter(|t| !t.is_empty()) {
+                None if p.text.is_empty() || p.text.ends_with('\n') => p.text.clone() + new,
+                None => format!("{}\n{new}", p.text),
+                Some(old) => {
+                    let old = old.replace("\r\n", "\n");
+                    match p.text.matches(&old).count() {
+                        1 => p.text.replacen(&old, new, 1),
+                        0 => return Err("old_text is not on the page; read it again".into()),
+                        n => return Err(format!("old_text is there {n} times; give more of it")),
+                    }
+                }
+            };
+            (text, p.version)
+        }
+        ("scratchpad_edit", None) => return Err("missing page".into()),
+        (other, _) => return Err(format!("unknown tool {other}")),
+    };
+    let id = page.map(|p| p.id);
+    let now = st.set_scratch(caller, id, &text, base, None);
+    let now = now.map_err(|e| e.message)?;
+    Ok(json!({"page": now.id, "title": page_title(&now.text), "version": now.version}))
+}
+
 type ToolResult = Result<Value, String>;
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -865,6 +987,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name.starts_with("code_") {
         return call_code(core, caller, name, args).await;
+    }
+    if name.starts_with("scratchpad_") {
+        return call_scratch(core, caller, name, args);
     }
     match name {
         "list_threads" => {
