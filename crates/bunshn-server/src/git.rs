@@ -345,6 +345,7 @@ pub fn add_worktree(
         );
     }
     let slug = slugify(title);
+    std::fs::create_dir_all(root)?;
     let mut n = 1;
     let (path, branch) = loop {
         let name = if n == 1 {
@@ -364,28 +365,33 @@ pub fn add_worktree(
         )
         .is_ok();
         let path = root.join(&name);
-        if !taken && !path.exists() {
-            break (path, branch);
+        if !taken {
+            // The folder also keeps the name from another thread asking at the same time.
+            match std::fs::create_dir(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => {
+                    made?;
+                    break (path, branch);
+                }
+            }
         }
         n += 1;
     };
-    std::fs::create_dir_all(root)?;
-    let out = run_git(
+    let dir = path.to_string_lossy();
+    let added = run_git(
         project,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            &path.to_string_lossy(),
-            base,
-        ],
+        &["worktree", "add", "-b", &branch, &dir, base],
         WORKTREE_ADD,
-    )?;
-    if !out.ok {
-        bail!("git worktree add: {}", out.stderr.trim());
-    }
-    Ok((path, branch))
+    );
+    let err = match added {
+        Ok(out) if out.ok => return Ok((path, branch)),
+        Ok(out) => anyhow!("git worktree add: {}", out.stderr.trim()),
+        Err(e) => e,
+    };
+    // A failed hook leaves the whole worktree behind; one cut off by the time limit is locked too.
+    let _ = run_git(project, &["worktree", "unlock", &dir], LOCAL);
+    let _ = remove_worktree(project, &path, &branch, true, true);
+    Err(err)
 }
 
 /// Remove a worktree (retrying briefly: on Windows an agent that was just stopped may still hold
@@ -831,23 +837,54 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert_eq!(detached.branch, None);
     }
 
+    /// A repository with one commit, in a new folder.
+    fn repo() -> (PathBuf, PathBuf) {
+        let dir = crate::temp::temp_dir("git");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        ok(&repo, &["init", "-q"]).unwrap();
+        ok(&repo, &["add", "."]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
+        ok(&repo, &[&me[..], &commit].concat()).unwrap();
+        (dir, repo)
+    }
+
+    /// A folder and a branch no thread knows of would stay for good. The hook also locks the
+    /// worktree, as a checkout that was cut off does.
+    #[test]
+    fn a_failed_worktree_leaves_nothing_behind() {
+        let (dir, repo) = repo();
+        let root = dir.join("trees");
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let add = || add_worktree(&repo, &root, "bunshn/", "Fix it", None);
+        assert!(add().is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(ok(&repo, &["branch", "--list", "bunshn/*"]).unwrap(), "");
+        std::fs::remove_file(&hook).unwrap();
+        assert_eq!(add().unwrap().1, "bunshn/fix-it");
+        // The next thread of that title has one of its own.
+        assert_eq!(add().unwrap().1, "bunshn/fix-it-2");
+    }
+
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to
     /// finish the job, also without `force`.
     #[cfg(windows)]
     #[test]
     fn a_worktree_with_an_open_file_is_removed_once_it_closes() {
         use std::os::windows::fs::OpenOptionsExt as _;
-        let dir = crate::temp::temp_dir("git");
-        let (repo, tree) = (dir.join("repo"), dir.join("tree"));
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
-        let git = |args: &[&str]| assert!(run_git(&repo, args, LOCAL).unwrap().ok, "{args:?}");
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
-        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
-        git(&[&me[..], &commit].concat());
-        git(&["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()]);
+        let (dir, repo) = repo();
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
         let mut open = std::fs::OpenOptions::new();
         open.write(true).create(true).share_mode(0);
         let held = open.open(tree.join("run.log")).unwrap();
