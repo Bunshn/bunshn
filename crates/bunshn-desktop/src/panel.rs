@@ -54,6 +54,64 @@ pub(crate) fn tip(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + '
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 
+/// The row of tabs inside a tool, one per open file or page (`page_tab`). It scrolls sideways.
+pub(crate) fn page_tabs(id: &'static str, scroll: &ScrollHandle) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .overflow_x_scroll()
+        .track_scroll(scroll)
+}
+
+/// A tab inside a tool. As in the panel's own strip, only the shown one carries a close button,
+/// and a middle-click closes any.
+pub(crate) fn page_tab(
+    id: SharedString,
+    label: impl IntoElement,
+    on: bool,
+    pal: &Palette,
+    close: impl Fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) + Clone + 'static,
+    cx: &mut Context<BunshnApp>,
+) -> Stateful<Div> {
+    let middle = close.clone();
+    let button = div()
+        .id("close")
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(4.))
+        .hover(|s| s.bg(pal.border))
+        .tooltip(tip("Close".into()))
+        .on_click(cx.listener(move |app, _, window, cx| {
+            cx.stop_propagation();
+            close(app, window, cx)
+        }))
+        .child(icon("x").with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM))));
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h(px(26.))
+        .px_2()
+        .rounded(px(6.))
+        .text_size(px(crate::theme::text::SM))
+        .text_color(if on { pal.foreground } else { pal.muted_fg })
+        .when(on, |d| d.bg(pal.accent))
+        .cursor_pointer()
+        .hover(|s| s.text_color(pal.foreground))
+        .child(div().min_w_0().max_w(px(200.)).truncate().child(label))
+        .when(on, |d| d.child(button))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |app, _, window, cx| middle(app, window, cx)),
+        )
+}
+
 impl PanelTab {
     pub(crate) const ALL: [PanelTab; 7] = [
         PanelTab::Context,
@@ -201,7 +259,7 @@ impl BunshnApp {
                 self.sync_turn_sel(window, cx);
                 self.refresh_diff(cx);
             }
-            PanelTab::Files => self.files_sync(cx),
+            PanelTab::Files => self.files_sync(window, cx),
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity => self.activity_sync(cx),

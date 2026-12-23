@@ -811,7 +811,7 @@ impl BunshnApp {
         self.fetch_turns(window, cx);
         self.activity_sync(cx);
         self.fetch_git(cx);
-        self.files_sync(cx);
+        self.files_sync(window, cx);
         self.code_sync(cx);
         cx.notify();
     }
@@ -1178,7 +1178,7 @@ impl BunshnApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
-                    self.files_sync(cx);
+                    self.files_sync(window, cx);
                     self.code_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);

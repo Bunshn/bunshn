@@ -240,7 +240,7 @@ any tab. The maximise button lets the panel take the chat's place.
 | Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Code | the most important files and their definitions, plus symbol search |
 | Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
