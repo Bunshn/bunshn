@@ -76,7 +76,8 @@ All notable changes to Bunshn are listed here. The format follows
 - Esc denies an approval only when the chat or composer has focus, and a key answers an approval
   only once it has been in view for 0.7 seconds.
 - An agent whose thread has been idle for 30 minutes stops, which frees hundreds of MB; the next
-  message resumes it. It stays while a command it started still runs.
+  message resumes it. It stays while a command it started still runs or a timer it set itself has
+  yet to go off.
 - With the terminal drawer open, looking at another thread no longer starts a shell there: a click
   or Enter does.
 - Reverting a file is refused while another thread works in the same folder. What it overwrites or

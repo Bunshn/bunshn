@@ -2,8 +2,9 @@
 //!
 //! Replays the transcripts in `tests/fixtures/claude` over the stream-json protocol, picking
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
-//! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]` or
-//! `[crash-after-approval]` (fails the turn once the approval is answered). `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
+//! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
+//! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
+//! one for in an hour) or `[timer off]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
@@ -99,6 +100,17 @@ impl Fake {
         let id = req["request_id"].as_str().unwrap();
         let rest: Vec<String> = lines[at..].iter().map(|l| l.replace("int-1", id)).collect();
         self.emit(&rest);
+    }
+
+    fn timer(&mut self) {
+        let lines = fixture("timer");
+        let at = lines.iter().position(|l| l.contains("\"result\"")).unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+        let later = (now + 3_600_000).to_string();
+        let lines = lines[..=at]
+            .iter()
+            .map(|l| l.replace("1798016520000", &later));
+        self.emit(&lines.collect::<Vec<_>>());
     }
 
     /// Stream like `[slow]`, then ignore the interrupt until killed.
@@ -232,6 +244,13 @@ fn main() {
             t if t.contains("[slow]") => fake.slow(),
             t if t.contains("[hang]") => fake.hang(),
             t if t.contains("[resume]") => fake.emit(&fixture("resume_turn")),
+            t if t.contains("[timer]") => fake.timer(),
+            t if t.contains("[timer off]") => {
+                let mut lines = fixture("text_turn");
+                let off = r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"id":"5d794c23"}}"#;
+                lines.insert(1, off.into());
+                fake.emit(&lines);
+            }
             _ => fake.emit(&fixture("text_turn")),
         }
     }

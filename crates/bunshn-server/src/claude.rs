@@ -353,6 +353,12 @@ impl ClaudeAdapter {
         let thread_id = &s.thread_id;
         // Output of the model's own subagents is shown through their Task tool call only.
         let nested = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
+        if v["type"] == "user"
+            && let Some((id, last)) = timer(&v["tool_use_result"])
+            && let Err(e) = lock(&self.0.store).set_timer(thread_id, id, last)
+        {
+            eprintln!("claude: failed to store its timer: {e}");
+        }
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => {
                 s.state().started = true;
@@ -932,6 +938,19 @@ fn with_answers(input: &Value, answers: &[Vec<String>]) -> Value {
     out
 }
 
+/// The timer a tool's result says Claude set itself, and when that goes off for the last time (Unix
+/// ms), or `None` if Claude took it back. Its process has to run for a timer to go off.
+fn timer(result: &Value) -> Option<(&str, Option<i64>)> {
+    let ms = |k: &str| result[k].as_f64().map(|t| t as i64);
+    // `ScheduleWakeup`: a session has one at most, and 0 is none.
+    if let Some(at) = ms("scheduledFor") {
+        return Some(("wakeup", Some(at)));
+    }
+    // `CronCreate`, or `CronDelete` with just the id. A repeating one has an age at which it ends.
+    let last = ms("nextFireAt").map(|at| at + ms("maxAgeMs").unwrap_or(0));
+    Some((result["id"].as_str()?, last))
+}
+
 fn tool_result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -1015,6 +1034,16 @@ mod tests {
         let out = with_answers(&input, &[vec!["a".into()], vec!["x".into(), "y".into()]]);
         assert_eq!(out["answers"], json!({"Which?": "a", "Features?": "x, y"}));
         assert_eq!(out["questions"], input["questions"]);
+    }
+
+    #[test]
+    fn reads_the_timers_claude_sets() {
+        let daily = json!({"id": "7d6ac3af", "nextFireAt": 5000.5, "maxAgeMs": 1000});
+        assert_eq!(timer(&daily), Some(("7d6ac3af", Some(6000))));
+        assert_eq!(timer(&json!({"id": "a"})), Some(("a", None)));
+        let wake = json!({"scheduledFor": 7000, "clampedDelaySeconds": 60});
+        assert_eq!(timer(&wake), Some(("wakeup", Some(7000))));
+        assert_eq!(timer(&json!({"stdout": "", "stderr": ""})), None);
     }
 
     #[test]

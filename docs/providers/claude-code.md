@@ -15,7 +15,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 
 Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's workspace.
 
-- One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless a command it ran still runs, such as a development server; the next turn resumes.
+- One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless a command it ran still runs, such as a development server, or a timer it set itself has yet to go off (see Timers); the next turn resumes.
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
 - **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again. The earlier context is lost.
 - `--thinking-display summarized` makes thinking deltas carry a prose summary (see the stdout table).
@@ -109,6 +109,18 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills
 `result` has `subtype` (`success` | `error_during_execution` | ...), `is_error`, `result` (final text), `usage` (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`; per turn), and `total_cost_usd`, which is **cumulative for the process**, so Bunshn reports the difference from the previous result. Bunshn's `Usage.input_tokens` includes the cache read and creation tokens.
 
 Context: `context_used` is the last entry of `usage.iterations` (input + cache read + cache creation + output tokens), `context_window` the largest `modelUsage.*.contextWindow`.
+
+## Timers
+
+Claude can set itself timers with its own tools (checked by hand on 2.1.355). They go off only while the process runs, and a missed one is not made up for. The `user` line with the tool's result says when, in `tool_use_result`:
+
+| Tool | `tool_use_result` |
+|---|---|
+| `CronCreate` | `{"id", "recurring", "durable", "nextFireAt": <Unix ms>}`; a recurring one also has `"maxAgeMs"` (30 days) |
+| `CronDelete` | `{"id"}` |
+| `ScheduleWakeup` | `{"scheduledFor": <Unix ms>, …}`, an hour ahead at most; `0` after `stop: true` |
+
+Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the process running until then. Timers of `CronCreate` come back with `--resume`, without a line that says so; the one of `ScheduleWakeup` does not.
 
 ## Mapping to Bunshn events
 

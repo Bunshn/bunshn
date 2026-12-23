@@ -145,7 +145,7 @@ conversation, such as Claude in `~/.claude`; Bunshn does not delete that one.
 
 An agent nobody has used for 30 minutes stops, which frees its memory. Your next message starts it
 again where it left off. It stays while a command it started still runs, such as a development
-server.
+server, and while it waits for a timer it set itself.
 
 ### Global orchestrator
 

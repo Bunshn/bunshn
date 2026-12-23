@@ -229,6 +229,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("approvals", "questions", "BLOB"),
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
+    // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
+    // the last time (Unix ms).
+    ("threads", "timers", "TEXT"),
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
@@ -1497,7 +1500,8 @@ impl Store {
         }
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, agent = NULL                  WHERE id = ?1",
+                "UPDATE threads SET provider = ?2, model = ?3, session_id = NULL, timers = NULL,
+                                    agent = NULL WHERE id = ?1",
                 params![thread_id.0, provider_to_i(provider), model],
             )
             .map_err(internal)?;
@@ -1864,15 +1868,16 @@ impl Store {
         Ok((self.target(thread_id)?, commit, live))
     }
 
-    /// For a thread that is idle and has not changed since `before`: when its first tool call
-    /// since `start` began, or `i64::MAX` if it made none, or is deleted. `None` for a thread in
-    /// use. All in Unix milliseconds.
+    /// For a thread that is idle, has not changed since `before` and whose agent waits for no
+    /// timer: when its first tool call since `start` began, or `i64::MAX` if it made none, or is
+    /// deleted. `None` for a thread in use. All in Unix milliseconds.
     pub fn quiet(&self, id: &ThreadId, before: i64, start: i64) -> Option<i64> {
         let first = self.db.query_row(
             "SELECT COALESCE((SELECT MIN(c.started_at) FROM tool_calls c
                               WHERE c.thread_id = t.id AND c.started_at >= ?3), ?4)
              FROM (SELECT 1) LEFT JOIN threads t ON t.id = ?1
-             WHERE t.id IS NULL OR (t.updated_at <= ?2 AND t.status = ?5)",
+             WHERE t.id IS NULL OR (t.updated_at <= ?2 AND t.status = ?5 AND NOT EXISTS
+                 (SELECT 1 FROM json_each(t.timers) WHERE value > ?2))",
             params![
                 id.0,
                 before,
@@ -1993,7 +1998,7 @@ impl Store {
             let (path, branch) = worktree.unzip();
             tx.execute(
                 "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
-                                    session_id = NULL WHERE id = ?1",
+                                    session_id = NULL, timers = NULL WHERE id = ?1",
                 params![thread_id.0, path, branch],
             )
             .map_err(internal)?;
@@ -2095,8 +2100,21 @@ impl Store {
 
     pub fn clear_session_id(&mut self, thread_id: &ThreadId) -> Result<()> {
         self.db.execute(
-            "UPDATE threads SET session_id = NULL WHERE id = ?1",
+            "UPDATE threads SET session_id = NULL, timers = NULL WHERE id = ?1",
             params![thread_id.0],
+        )?;
+        Ok(())
+    }
+
+    /// The thread's agent set itself the timer `id`, which goes off for the last time at `last`
+    /// (Unix ms), or took it back (`None`). Kept with the thread: Claude brings its timers back
+    /// with the conversation, without a word.
+    pub fn set_timer(&self, thread_id: &ThreadId, id: &str, last: Option<i64>) -> Result<()> {
+        // In a JSON merge patch, null removes the key.
+        self.db.execute(
+            "UPDATE threads SET timers = json_patch(COALESCE(timers, '{}'), json_object(?2, ?3))
+             WHERE id = ?1",
+            params![thread_id.0, id, last],
         )?;
         Ok(())
     }

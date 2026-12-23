@@ -2462,6 +2462,22 @@ async fn unused_agents_stop_and_resume() {
     tokio::join!(claude, acp, http);
 }
 
+/// A timer goes off only while its agent runs, so an agent that set itself one stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_a_timer_stays() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mut starts = Vec::new();
+    for text in ["[timer]", "[timer off]", "[text]"] {
+        rig.turn(text).await;
+        starts.push(rig.fake_log().matches("args:").count());
+        server.end_unused_agents(Duration::ZERO).await;
+    }
+    assert_eq!(starts, [1, 1, 2]);
+    server.shutdown().await;
+}
+
 /// Stop ends a turn whose agent does not get ready, and that agent (Codex's serves other threads
 /// too, so it stays). The next message starts another.
 async fn stops_while_starting(server: Server, mut rig: Rig, log: &str, ends: bool) {
