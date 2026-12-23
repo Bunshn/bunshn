@@ -1,7 +1,12 @@
 //! `PolishText`: rewrite a dictation with a one-shot, tool-less harness call. The prompt goes
 //! on stdin (or a file for Grok), so nothing user-written lands on a command line.
 
-use std::{ffi::OsString, path::Path, process::Command, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use bunshn_protocol::{Effort, ProtoError, Provider, Response};
 
@@ -184,6 +189,14 @@ pub fn run(
     one_shot(dir, bin, p, model, effort, &full, TIMEOUT).map(Response::Text)
 }
 
+/// A folder with no project for a harness to read. In the data dir, not the shared temp dir,
+/// where another user could plant harness config (hooks, plugins) first.
+pub fn folder(data: &Path) -> std::io::Result<PathBuf> {
+    let dir = data.join("polish");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// One tool-less harness call with `full` as the whole prompt; returns the cleaned reply.
 pub fn one_shot(
     dir: &Path,
@@ -194,10 +207,7 @@ pub fn one_shot(
     full: &str,
     timeout: Duration,
 ) -> Result<String, ProtoError> {
-    // A directory with no project for the harness to read. In the data dir, not the shared
-    // temp dir, where another user could plant harness config (hooks, plugins) first.
-    let dir = dir.join("polish");
-    std::fs::create_dir_all(&dir).map_err(|e| bad(e.to_string()))?;
+    let dir = folder(dir).map_err(|e| bad(e.to_string()))?;
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());

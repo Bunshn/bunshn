@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    path::Path,
     process::Stdio,
     sync::Mutex,
     time::{Duration, Instant},
@@ -41,9 +42,9 @@ impl Defaults {
     }
 }
 
-pub(crate) fn command(bin: &OsString) -> Command {
+pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.current_dir(std::env::temp_dir())
+    cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -53,8 +54,8 @@ pub(crate) fn command(bin: &OsString) -> Command {
 }
 
 /// Claude Code: `get_settings`' `applied` model and effort, named from `initialize`'s models.
-pub async fn claude(bin: &OsString) -> anyhow::Result<Default> {
-    let mut cmd = command(bin);
+pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let mut cmd = command(bin, dir);
     cmd.args([
         "-p",
         "--input-format",
@@ -127,8 +128,8 @@ fn parse_claude(init: &Value, settings: &Value) -> Default {
 }
 
 /// Grok Build: `grok models` prints "Default model: <id>"; its effort is in Grok's model cache.
-pub async fn grok(bin: &OsString) -> anyhow::Result<Default> {
-    let mut cmd = command(bin);
+pub async fn grok(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let mut cmd = command(bin, dir);
     cmd.arg("models");
     let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
     let Some(id) = parse_grok(&String::from_utf8_lossy(&out.stdout)) else {
@@ -156,8 +157,8 @@ fn parse_grok(out: &str) -> Option<String> {
 
 /// OpenCode: a private `opencode serve` answers `/api/model/default`, then exits. No effort:
 /// without a variant the provider decides.
-pub async fn opencode(bin: &OsString) -> anyhow::Result<Default> {
-    with_opencode(bin, async |ep| {
+pub async fn opencode(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    with_opencode(bin, dir, async |ep| {
         // Null until its providers have loaded (a few seconds); OpenCode's own clients poll
         // it the same way.
         let until = Instant::now() + Duration::from_secs(15);
@@ -175,16 +176,17 @@ pub async fn opencode(bin: &OsString) -> anyhow::Result<Default> {
     .await
 }
 
-/// Run `f` against a private `opencode serve` once it listens, then stop it.
+/// Run `f` against a private `opencode serve` in `dir` once it listens, then stop it.
 pub(crate) async fn with_opencode<T>(
     bin: &OsString,
+    dir: &Path,
     f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
     let password = uuid::Uuid::new_v4().simple().to_string();
-    let mut cmd = command(bin);
+    let mut cmd = command(bin, dir);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
         .arg(port.to_string())
         .env("OPENCODE_SERVER_PASSWORD", &password);
@@ -315,8 +317,10 @@ mod real {
     #[tokio::test]
     #[ignore]
     async fn real_defaults() {
-        println!("claude {:?}", super::claude(&"claude".into()).await);
-        println!("grok {:?}", super::grok(&"grok".into()).await);
-        println!("opencode {:?}", super::opencode(&"opencode".into()).await);
+        let dir = crate::temp::temp_dir("defaults");
+        let (claude, grok, opencode) = ("claude".into(), "grok".into(), "opencode".into());
+        println!("claude {:?}", super::claude(&claude, &dir).await);
+        println!("grok {:?}", super::grok(&grok, &dir).await);
+        println!("opencode {:?}", super::opencode(&opencode, &dir).await);
     }
 }

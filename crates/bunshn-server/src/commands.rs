@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -133,17 +134,16 @@ pub fn mentions(text: &str, sigil: char) -> Vec<(usize, usize, String)> {
 
 /// Claude Code: `initialize`'s `commands` (slash commands and skills), `agents` and `models`.
 pub async fn claude(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
-    let mut cmd = crate::defaults::command(bin);
-    cmd.current_dir(dir)
-        .args([
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ])
-        .stdin(Stdio::piped());
+    let mut cmd = crate::defaults::command(bin, Path::new(dir));
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ])
+    .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
@@ -244,7 +244,7 @@ pub fn parse_codex(res: &Value) -> Vec<(CommandInfo, String)> {
 /// `/api/skill` as `$id`, subagents from `/api/agent` as `@name` (plugins load first).
 pub async fn opencode(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
     let dir_h = crate::http::encode(dir);
-    crate::defaults::with_opencode(bin, async |ep| {
+    crate::defaults::with_opencode(bin, Path::new(dir), async |ep| {
         let get = async |path: &str| {
             ep.request("GET", path, None, &[("x-opencode-directory", &dir_h)])
                 .await
@@ -292,9 +292,9 @@ pub fn parse_opencode(commands: &Value, skills: &Value, agents: &Value) -> Vec<C
 
 /// Grok Build: `grok inspect --json` skills, run as `/name`.
 pub async fn grok(bin: &OsString, dir: &str) -> anyhow::Result<Vec<CommandInfo>> {
-    let mut cmd = crate::defaults::command(bin);
-    cmd.current_dir(dir).args(["inspect", "--json"]);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await??;
+    let mut cmd = crate::defaults::command(bin, Path::new(dir));
+    cmd.args(["inspect", "--json"]);
+    let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
     let v: Value = serde_json::from_slice(&out.stdout)?;
     Ok(v["skills"]
         .as_array()

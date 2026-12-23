@@ -367,11 +367,13 @@ impl Core {
                     return Ok(reply(d));
                 }
                 let bin = self.bin(provider)?;
+                let dir = polish::folder(lock(&self.store).data_dir());
+                let dir = dir.map_err(|e| internal_err(e.into()))?;
                 let m = match provider {
-                    Provider::ClaudeCode => defaults::claude(&bin).await,
-                    Provider::OpenCode => defaults::opencode(&bin).await,
+                    Provider::ClaudeCode => defaults::claude(&bin, &dir).await,
+                    Provider::OpenCode => defaults::opencode(&bin, &dir).await,
                     Provider::Codex => self.codex.default_model().await,
-                    Provider::Grok => defaults::grok(&bin).await,
+                    Provider::Grok => defaults::grok(&bin, &dir).await,
                 }
                 .map_err(internal_err)?;
                 self.defaults.store(provider, m.clone());
