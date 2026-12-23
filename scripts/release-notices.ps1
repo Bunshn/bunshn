@@ -3,16 +3,16 @@
 # Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate), the harness marks' NOTICE
 # (Lobe Icons, MIT), the vendored gpui-pre-windows licence (Apache-2.0), the Rust standard library's
 # licences, and every linked crate's licence with its text. Fails if a linked crate is not permissive.
-param([Parameter(Mandatory)][string]$Out, [string]$Target = 'x86_64-pc-windows-msvc')
+param([Parameter(Mandatory)][string]$Out, [string]$Target = ($IsWindows ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-gnu'))
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8  # cargo writes authors' names as UTF-8
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$cargo = Join-Path $env:USERPROFILE '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
+$cargo = Join-Path $HOME ".cargo/bin/cargo$($IsWindows ? '.exe' : '')"  # plain `cargo` may be a broken shim
 if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
 $dir = New-Item -ItemType Directory -Force (Join-Path $Out 'licences')
 
 # The bunshn-brand checkout Cargo actually builds (a git dependency, so its path is not fixed).
-$meta = & $cargo metadata --format-version 1 --manifest-path (Join-Path $repo 'Cargo.toml') | ConvertFrom-Json
+$meta = & $cargo metadata --locked --format-version 1 --manifest-path (Join-Path $repo 'Cargo.toml') | ConvertFrom-Json
 function Get-CrateDir([string]$name) {
     $p = $meta.packages | Where-Object name -eq $name | Select-Object -First 1
     if (-not $p) { throw "$name not found in cargo metadata" }
@@ -38,7 +38,7 @@ foreach ($name in $files.Keys) { Copy-Item $files[$name] (Join-Path $dir $name) 
 
 # Only crates linked into the shipped binaries: the release target, normal edges, nothing reached
 # only through a proc-macro (those run at build time and are not distributed).
-$crates = & $cargo tree --manifest-path (Join-Path $repo 'Cargo.toml') --workspace -e normal,no-proc-macro `
+$crates = & $cargo tree --locked --manifest-path (Join-Path $repo 'Cargo.toml') --workspace -e normal,no-proc-macro `
     --target $Target --prefix none -f '{p}|{l}' | ForEach-Object { $_ -replace ' \(\*\)$' } |
     Sort-Object -Unique |
     Where-Object { $_ -and $_ -notmatch '^bunshn-' } |

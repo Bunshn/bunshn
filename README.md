@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://bunshn.dev"><img src="./crates/bunshn-desktop/assets/icon/bunshn-256.png" alt="wssh" width="140"></a><br />
+  <a href="https://bunshn.dev"><img src="./crates/bunshn-desktop/assets/icon/bunshn-256.png" alt="Bunshn" width="140"></a><br />
   Bunshn - the desktop app for your coding agents.<br />
   <a href="https://bunshn.dev/docs/">View the docs at our website.</a>
 </p>
@@ -32,10 +32,43 @@ Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast an
 
 New to Bunshn? Read the [user guide](docs/USER_GUIDE.md).
 
+## Install
+
+For Windows 11 on a 64-bit Intel or AMD processor. Windows 10 (version 1903 or later) should work
+too, but is not tested.
+
+1. Install [git](https://git-scm.com/install/windows) and at least one agent, and sign in to it:
+   [Claude Code](https://code.claude.com/docs/en/setup),
+   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/) or
+   [Grok Build](https://docs.grok.com/build/overview).
+2. Download the zip of the [latest release](https://github.com/Bunshn/bunshn/releases/latest) and
+   unpack it.
+3. Start `bunshn-desktop.exe` in the unpacked folder. Bunshn is not signed yet, so the first time
+   Windows says "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+Where Smart App Control is on (Settings › Windows Security › App & browser control), Windows
+blocks every unsigned program it does not know, so Bunshn cannot run there yet.
+
+To update, quit Bunshn from its tray icon, then unpack and start the new version. Your threads and
+settings are kept; they are in `%APPDATA%\bunshn`.
+
+### Linux
+
+For 64-bit Intel or AMD, on Ubuntu 22.04 or another system with glibc 2.35 or newer, and a Vulkan
+driver. This build is new: it passes the automatic tests, but has not been tried by hand yet; see
+[Platforms](#platforms) for what is missing. Install git and an agent as above, unpack the
+`.tar.gz` of the latest release and start `bunshn-desktop` in the unpacked folder. Your threads and
+settings are kept outside that folder, so an update only replaces it.
+
+### Check a download
+
+GitHub builds each file from this repository. To check yours, run
+`gh attestation verify FILE -R Bunshn/bunshn`.
+
 ## Platforms
 
-Windows comes first: it is the only platform built and tested in CI. The code also targets
-macOS and Linux, but there these features are missing: dictation (microphone capture), HTML
+Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
+these features are missing: dictation (microphone capture), HTML
 snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
 window zoom.
 
@@ -46,7 +79,7 @@ window zoom.
 2. `cargo build --release`
 3. Run `target/release/bunshn-desktop`. It starts `bunshn-server` from the same folder when none
    is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`)
-   and `git` on `PATH`; `gh` is optional, for pull requests.
+   and `git` on `PATH`.
 
 Or hand it to a coding agent:
 

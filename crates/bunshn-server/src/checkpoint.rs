@@ -1021,9 +1021,11 @@ mod tests {
     #[test]
     fn rejects_unsafe_paths() {
         assert!(clean_path("a/b.txt").is_ok());
-        for p in ["", "../x", "/abs", ".git/config", "a/../../b", "C:/x"] {
+        for p in ["", "../x", "/abs", ".git/config", "a/../../b"] {
             assert!(clean_path(p).is_err(), "{p}");
         }
+        // Elsewhere `C:` is a folder name like any other, inside the project.
+        assert_eq!(clean_path("C:/x").is_err(), cfg!(windows));
     }
 
     #[test]

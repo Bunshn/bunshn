@@ -145,7 +145,7 @@ impl AcpProcess {
         });
 
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        keep_stderr_tail(stderr, stderr_tail.clone());
+        let stderr_done = keep_stderr_tail(stderr, stderr_tail.clone());
 
         let pending: Pending = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
@@ -160,6 +160,9 @@ impl AcpProcess {
                 dispatch(v, &p, &handler);
             }
             c.store(true, Ordering::SeqCst);
+            // Let the last stderr arrive (it names why the process ended); a grandchild may
+            // hold the pipe open, so not for long.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_done).await;
             lock(&p).clear(); // waiting requests see the closed channel
             handler(Incoming::Closed);
         });

@@ -18,3 +18,9 @@ Changes (search for "Bunshn patch"):
 
 Upgrading GPUI: copy the new version from `~/.cargo/registry/src/*/gpui-pre-windows-<ver>`
 (drop `Cargo.lock`, `.cargo_vcs_info.json`, `Cargo.toml.orig`) and re-apply these changes.
+
+## dirs 5.0.1
+
+A stand-in, not a copy: the two functions `zed-font-kit` (GPUI fonts on Linux and macOS) calls, on
+std alone. The real crate links `option-ext` (MPL-2.0), which our licence rule forbids. If a new
+zed-font-kit calls another function, the Linux build fails; add it here.

@@ -1,0 +1,7 @@
+[package]
+name = "dirs"
+version = "5.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Bunshn's stand-in for dirs 5, without option-ext (MPL-2.0). See vendor/README.md."

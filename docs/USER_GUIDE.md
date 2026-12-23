@@ -23,6 +23,8 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 
 ## Install and run
 
+[Download and unpack Bunshn](../README.md#install), then start `bunshn-desktop`.
+
 Bunshn has two programs: `bunshn-desktop` (the window) and `bunshn-server` (runs the agents and
 holds all state). Keep them in the same folder. You only start the desktop.
 
@@ -37,8 +39,7 @@ flowchart LR
 - If no local server is running, the desktop starts `bunshn-server --owned` from its own folder.
   That server stops when the desktop quits, and logs to `server.log` in the data folder.
 - The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
-  `grok`) and `git` on `PATH`. `gh` is optional (pull requests). Language servers are optional
-  (diagnostics and hover).
+  `grok`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
 - Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
   Pass `--data-dir DIR` to use another one.
 - On Windows a second launch shows the window that is already running.
@@ -430,8 +431,8 @@ In context:
 
 ## Platform support
 
-Windows is the primary platform: it is the only one built and tested in CI. The code is
-written to build on macOS and Linux too, but these features are Windows-only today:
+Windows is the primary platform. Linux is built and tested too, and the code is written to
+build on macOS, but these features are Windows-only today:
 
 | Feature | Off Windows |
 |---|---|

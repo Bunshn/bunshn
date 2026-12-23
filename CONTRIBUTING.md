@@ -27,6 +27,8 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 
 ## Pull requests
 
+- Open them against `dev`, with a [Conventional Commits](https://www.conventionalcommits.org) title:
+  it decides the next version and shows up in the release notes ([RELEASING.md](docs/RELEASING.md)).
 - Keep each pull request to one concern, with a short description of what and why.
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo test --workspace` first; CI runs the same.

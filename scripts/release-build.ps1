@@ -4,19 +4,23 @@
 $ErrorActionPreference = 'Stop'
 $flags = @(
     # Linked in, or Bunshn would not start on a PC without the Visual C++ redistributable.
-    '-C', 'target-feature=+crt-static'
+    if ($IsWindows) { '-C', 'target-feature=+crt-static' }
     # Panics name source files, and those of the crates are in the user folder.
     "--remap-path-prefix=$HOME=~"
 )
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f  # a folder name may have spaces
+# The same for the C and C++ code in crates; MSVC does not write full paths into it.
+if (-not $IsWindows) { $env:CFLAGS = $env:CXXFLAGS = "-ffile-prefix-map=$HOME=~" }
 Set-Location (Join-Path $PSScriptRoot '..')
 $programs = 'bunshn-server', 'bunshn-desktop'
-$cargo = Join-Path $HOME '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
+$exe = $IsWindows ? '.exe' : ''
+$cargo = Join-Path $HOME ".cargo/bin/cargo$exe"  # plain `cargo` may be a broken shim
 & $cargo build --release --locked ($programs | ForEach-Object { '-p', $_, '--bin', $_ })
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $target = (& $cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+$userFolder = $IsWindows ? '(?i)[a-z]:[\\/]Users[\\/][^\0]{0,80}' : "$([regex]::Escape($HOME))/[^\0]{0,80}"
 foreach ($p in $programs) {
-    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$target/release/$p.exe"))
-    if ($text -match '(?i)[a-z]:[\\/]Users[\\/][^\0]{0,80}') { throw "$p.exe names a user folder: $($Matches[0])" }
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$target/release/$p$exe"))
+    if ($text -match $userFolder) { throw "$p$exe names a user folder: $($Matches[0])" }
 }

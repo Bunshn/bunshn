@@ -92,11 +92,12 @@ fn workspace_file(link: &str, root: Option<&Path>) -> Option<(String, u32)> {
     {
         (path, line) = (file, Some(n));
     }
-    let path = local_path(path)?;
+    // Before the check: off Windows `\\host\a` is a file name, and would turn into `//host/a` after it.
+    let path = PathBuf::from(local_path(path)?.to_str()?.replace('\\', "/"));
     let path = workspace_relative(root?, &path)?.to_str()?;
     (!path.is_empty()).then(|| {
         let line = line.unwrap_or(1).saturating_sub(1);
-        (path.replace('\\', "/"), line)
+        (path.to_owned(), line)
     })
 }
 

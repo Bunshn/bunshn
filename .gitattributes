@@ -1,2 +1,4 @@
 # Hooks run under sh, which breaks on CRLF.
 .githooks/* text eol=lf
+# So does a shell script copied to Linux.
+*.sh text eol=lf
