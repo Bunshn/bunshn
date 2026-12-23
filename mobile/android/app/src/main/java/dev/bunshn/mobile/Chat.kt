@@ -78,6 +78,7 @@ import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.State
 import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.parseMarkdownFlow
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
@@ -86,7 +87,6 @@ import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Card
 import uniffi.bunshn_mobile_core.Chat
-import uniffi.bunshn_mobile_core.CoreException
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Picture
@@ -123,8 +123,10 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         if (finished && speakOn && !listening) {
             try {
                 for (text in core.speakable()) play(core.speak(text))
-            } catch (e: CoreException.Failed) {
-                error = e.why
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = why(e)
             }
         }
     }

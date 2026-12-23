@@ -189,6 +189,8 @@ class Recorder {
 
 /** Play speech from the server to its end. Cancelling stops it. */
 suspend fun play(audio: Audio) = withContext(Dispatchers.IO) {
+    // An emoji or a line has no sound, and Android refuses a track without any.
+    if (audio.pcm.isEmpty()) return@withContext
     val format = AudioFormat.Builder()
         .setSampleRate(audio.rate.toInt())
         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)

@@ -83,7 +83,8 @@ private fun isWeb(src: String) = src.startsWith("http://") || src.startsWith("ht
 
 private fun name(path: String) = path.substringAfterLast('/').substringAfterLast('\\')
 
-private fun why(e: Exception) = (e as? CoreException.Failed)?.why ?: e.message ?: "Failed"
+/** What to tell the user about `e`. */
+fun why(e: Exception) = (e as? CoreException.Failed)?.why ?: e.message ?: "Failed"
 
 /** A link in a reply: web addresses go to the browser, paths open here. */
 fun open(context: Context, uri: String) {
