@@ -146,6 +146,8 @@ Claude can set itself timers with its own tools (checked by hand on 2.1.355). Th
 
 Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the process running until then. Timers of `CronCreate` come back with `--resume`, without a line that says so; the one of `ScheduleWakeup` does not.
 
+While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project. Snapshots leave that file out (`checkpoint.rs` `EXCLUDE`), so it is no change of the turn and a rewind does not delete it.
+
 ## Mapping to Bunshn events
 
 | Claude | Bunshn |

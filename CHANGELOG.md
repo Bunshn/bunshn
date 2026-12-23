@@ -99,6 +99,7 @@ All notable changes to Bunshn are listed here. The format follows
 - Real Claude now shows its thinking (it needs `--thinking-display summarized`).
 - A thread shows as working while agents that Claude started work in the background, or Claude goes
   on by itself after a command or a timer; it looked idle, and Stop was missing.
+- The lock file Claude keeps in the project while it has a timer is not listed as a change.
 - A failing harness listing no longer starts `claude` again for every request.
 - The dictation model's SHA-256 is checked after download; a bad or oversized file is deleted.
 - Diagram render errors are no longer logged as crashes; failed settings saves are reported.

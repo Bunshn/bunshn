@@ -26,6 +26,9 @@ use crate::store::{Store, ThreadCtx, bad, internal, lock};
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Git output kept per command; the rest is discarded.
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+/// What snapshots leave out: `.git` (without a slash, so a worktree's `.git` file too), and the
+/// file Claude holds while it has a timer.
+const EXCLUDE: &str = ".git\n.claude/scheduled_tasks.lock\n";
 /// The file in a shadow repository whose time says when it was last maintained.
 const MAINTAINED: &str = "bunshn-maintained";
 const MAX_FILE_LINES: usize = 2000;
@@ -324,11 +327,10 @@ impl Checkpoints {
                 bail!("git init: {}", out.stderr.trim());
             }
         }
-        // `.git` without a slash also excludes a worktree's `.git` file.
         let exclude = repo.git_dir.join("info").join("exclude");
-        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(".git\n") {
+        if std::fs::read_to_string(&exclude).ok().as_deref() != Some(EXCLUDE) {
             std::fs::create_dir_all(exclude.parent().expect("has parent"))?;
-            std::fs::write(&exclude, ".git\n")?;
+            std::fs::write(&exclude, EXCLUDE)?;
         }
         let objects = target.project_path.join(".git").join("objects");
         let alternates = repo.git_dir.join("objects").join("info").join("alternates");
@@ -1048,6 +1050,8 @@ mod tests {
         let a = snap(&cp, &t, "a");
         write(&proj, "mod.txt", "one\nTWO\nthree\nfour\n");
         write(&proj, "new/add.txt", "fresh\n");
+        // Claude's own, not a change.
+        write(&proj, ".claude/scheduled_tasks.lock", "{}");
         std::fs::remove_file(proj.join("del.txt")).unwrap();
         std::fs::rename(proj.join("old name.txt"), proj.join("new name.txt")).unwrap();
         std::fs::write(proj.join("img.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
