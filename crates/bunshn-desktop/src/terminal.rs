@@ -433,9 +433,11 @@ pub fn key_bytes(ks: &Keystroke, app_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Text to paste, wrapped for bracketed paste when the shell asked for it.
+/// Text to paste, wrapped for bracketed paste when the shell asked for it. Control characters are
+/// left out: copied text could hold the mark that ends a paste, and then run what follows.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut text = text.replace("\r\n", "\r").replace('\n', "\r");
+    text.retain(|c| matches!(c, '\t' | '\r') || !c.is_control());
     if bracketed {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
@@ -1018,6 +1020,7 @@ mod tests {
         assert_eq!(key_bytes(&ks("delete"), false).unwrap(), b"\x1b[3~");
         assert_eq!(key_bytes(&ks("backspace"), false).unwrap(), b"\x7f");
         assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
+        assert_eq!(paste_bytes("a\x1b[201~\x03\n\tb", false), b"a[201~\r\tb");
     }
 
     #[core::prelude::v1::test]
