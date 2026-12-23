@@ -369,6 +369,10 @@ pub struct Settings {
     pub terminal_height: f32,
     /// Diff panel shows old and new side by side.
     pub diff_split: bool,
+    /// Long lines wrap in the Files and Diff tabs.
+    pub wrap_code: bool,
+    /// Kinds of markup files that open as source in the Files tab (`files::Markup::key`).
+    pub markup_source: Vec<String>,
     pub palette: PaletteChoice,
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
@@ -448,6 +452,8 @@ impl Default for Settings {
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
             diff_split: false,
+            wrap_code: true,
+            markup_source: Vec::new(),
             palette: PaletteChoice::default(),
             code_font: String::new(),
             syntax_theme: String::new(),

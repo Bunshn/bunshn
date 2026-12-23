@@ -114,31 +114,47 @@ fn paragraph_links(nodes: &[Node], definitions: &HashMap<&str, &str>) -> Option<
     (!links.is_empty()).then_some(links)
 }
 
-/// Give images in prose a clickable label when they require permission to load.
-fn click_to_load_links<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
-    if !text.contains("![") {
+fn has_pictures(text: &str) -> bool {
+    text.contains("![") || text.contains("<img")
+}
+
+/// Give pictures in prose that are not `drawn` a clickable label, or only their words where a
+/// link already holds them.
+pub(crate) fn label_pictures<'a>(text: &'a str, drawn: impl Fn(&str) -> bool) -> Cow<'a, str> {
+    if !has_pictures(text) {
         return text.into();
     }
     let Ok(document) = to_mdast(text, &ParseOptions::gfm()) else {
         return text.into();
     };
-    let mut pending = vec![&document];
+    let mut pending = vec![(&document, false)];
     let mut definitions = HashMap::new();
     let mut images = Vec::new();
-    while let Some(node) = pending.pop() {
+    let mut edits = Vec::new();
+    while let Some((node, linked)) = pending.pop() {
         match node {
             Node::Definition(definition) => {
                 definitions
                     .entry(definition.identifier.as_str())
                     .or_insert(definition.url.as_str());
             }
-            Node::Image(_) | Node::ImageReference(_) => images.push(node),
-            Node::Link(_) | Node::LinkReference(_) => {}
-            node => pending.extend(node.children().into_iter().flatten().rev()),
+            Node::Image(_) | Node::ImageReference(_) => images.push((node, linked)),
+            Node::Html(html) => {
+                let range = html.position.as_ref().map(|p| p.start.offset..p.end.offset);
+                edits.extend(
+                    range
+                        .into_iter()
+                        .flat_map(|r| label_tags(text, r, linked, &drawn)),
+                );
+            }
+            node => {
+                let linked = linked || matches!(node, Node::Link(_) | Node::LinkReference(_));
+                let children = node.children().into_iter().flatten().rev();
+                pending.extend(children.map(|child| (child, linked)));
+            }
         }
     }
-    let mut links = Cow::Borrowed(text);
-    for node in images.into_iter().rev() {
+    for (node, linked) in images {
         let (url, alt) = match node {
             Node::Image(image) => (image.url.as_str(), image.alt.as_str()),
             Node::ImageReference(image) => {
@@ -149,28 +165,75 @@ fn click_to_load_links<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
             }
             _ => continue,
         };
-        if !Source::from_link(url, root).is_some_and(|source| source.requires_click()) {
+        if drawn(url) {
             continue;
         }
         let Some(position) = node.position() else {
             continue;
         };
         let start = position.start.offset;
-        if text.get(start..start + 2) == Some("![") {
+        if linked {
+            let words = if alt.is_empty() { "Image" } else { alt };
+            let words = words.replace(['[', ']'], "");
+            edits.push((start..position.end.offset, words));
+        } else if text.get(start..start + 2) == Some("![") {
             let label = if alt.is_empty() { "[Load image" } else { "[" };
-            links.to_mut().replace_range(start..start + 2, label);
+            edits.push((start..start + 2, label.to_owned()));
         }
     }
-    links
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut labelled = Cow::Borrowed(text);
+    for (range, label) in edits.into_iter().rev() {
+        labelled.to_mut().replace_range(range, &label);
+    }
+    labelled
+}
+
+/// The same for `<img>` tags in the raw HTML at `html`: what to put in place of each.
+fn label_tags(
+    text: &str,
+    html: Range<usize>,
+    linked: bool,
+    drawn: impl Fn(&str) -> bool,
+) -> Vec<(Range<usize>, String)> {
+    let mut edits = Vec::new();
+    let mut at = html.start;
+    while let Some(start) = text[at..html.end].find("<img").map(|i| at + i) {
+        let end = text[start..html.end]
+            .find('>')
+            .map_or(html.end, |i| start + i + 1);
+        at = end;
+        let tag = &text[start..end];
+        let value = |name: &str| {
+            let (_, rest) = tag.split_once(name)?;
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            rest[1..].split(quote).next()
+        };
+        let Some(url) = value(" src=").filter(|url| !drawn(url)) else {
+            continue;
+        };
+        let words = value(" alt=").filter(|alt| !alt.is_empty());
+        // Inside a link when the last one that started before it has not ended.
+        let linked = linked || text[..start].rfind("<a ") > text[..start].rfind("</a>");
+        let label = if linked {
+            words.unwrap_or("Image").to_owned()
+        } else {
+            let words = words.unwrap_or("Load image");
+            format!("<a href=\"{}\">{words}</a>", url.replace('"', "%22"))
+        };
+        edits.push((start..end, label));
+    }
+    edits
 }
 
 /// Prepare the same Markdown segments that rich-text rendering gives to TextView.
 fn prepare_markdown<'a>(text: &'a str, root: Option<&Path>) -> Cow<'a, str> {
     let mut markdown = Cow::Borrowed(text);
-    if text.contains("![") {
+    if has_pictures(text) {
         for segment in crate::diagram::split(text).into_iter().rev() {
             if let crate::diagram::Segment::Text(part) = segment
-                && let Cow::Owned(links) = click_to_load_links(part, root)
+                && let Cow::Owned(links) =
+                    label_pictures(part, |url| linked_image::drawn(url, root))
             {
                 let range = text
                     .substr_range(part)
@@ -517,15 +580,38 @@ mod tests {
             "alongside ![local](local.png) and `![code](https://example.com/b.png)`.\n\n",
             "[remote]: https://example.com/c.png"
         );
-        let links = click_to_load_links(text, Some(Path::new("workspace")));
+        let drawn = |url: &str| linked_image::drawn(url, Some(Path::new("workspace")));
         assert_eq!(
-            links,
+            label_pictures(text, drawn),
             concat!(
                 "See [remote](https://example.com/a.png) or [Load image][remote], ",
                 "alongside ![local](local.png) and `![code](https://example.com/b.png)`.\n\n",
                 "[remote]: https://example.com/c.png"
             ),
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn a_picture_that_is_not_drawn_keeps_its_words() {
+        let drawn = |url: &str| linked_image::drawn(url, Some(Path::new("workspace")));
+        for (text, seen) in [
+            // A badge: the link stays, and nobody draws an SVG from the web.
+            (
+                "[![CI](https://a.test/ci.svg)](https://a.test/ci) ![](x.svg)",
+                "[CI](https://a.test/ci) [Load image](x.svg)",
+            ),
+            (
+                "<p align=\"center\">\n<a href=\"https://a.test\"><img src=\"https://a.test/a.png\" alt=\"Site\"></a>\n<img width=\"9\" src='https://a.test/b.png'>\n<img src=\"c.png\" alt=\"Drawn\"></p>",
+                "<p align=\"center\">\n<a href=\"https://a.test\">Site</a>\n<a href=\"https://a.test/b.png\">Load image</a>\n<img src=\"c.png\" alt=\"Drawn\"></p>",
+            ),
+            (
+                "Text <img src=\"https://a.test/a.png\" alt=\"in line\"> and `<img src=\"https://a.test/a.png\">`",
+                "Text <a href=\"https://a.test/a.png\">in line</a> and `<img src=\"https://a.test/a.png\">`",
+            ),
+            ("<img", "<img"),
+        ] {
+            assert_eq!(label_pictures(text, drawn), seen);
+        }
     }
 
     #[core::prelude::v1::test]

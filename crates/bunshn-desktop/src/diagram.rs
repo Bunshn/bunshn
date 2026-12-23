@@ -29,7 +29,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_info(info: &str) -> Option<Kind> {
+    pub(crate) fn from_info(info: &str) -> Option<Kind> {
         let lang = info.split_whitespace().next()?.to_ascii_lowercase();
         match lang.as_str() {
             "mermaid" | "mmd" => Some(Kind::Mermaid),
@@ -39,7 +39,15 @@ impl Kind {
         }
     }
 
-    fn label(self) -> &'static str {
+    /// HTML that only holds an SVG is drawn natively.
+    pub(crate) fn for_source(self, src: &str) -> Kind {
+        match self {
+            Kind::Html if is_svg(src) => Kind::Svg,
+            kind => kind,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Kind::Mermaid => "Mermaid",
             Kind::Svg => "SVG",
@@ -116,12 +124,7 @@ pub fn split(text: &str) -> Vec<Segment<'_>> {
                 open = None;
                 if let Some((kind, lang, src_start)) = diagram {
                     let src = &text[src_start..start];
-                    // An HTML fence that only holds an SVG is drawn natively.
-                    let kind = if kind == Kind::Html && is_svg(src) {
-                        Kind::Svg
-                    } else {
-                        kind
-                    };
+                    let kind = kind.for_source(src);
                     if fence_start > text_start {
                         out.push(Segment::Text(&text[text_start..fence_start]));
                     }
@@ -444,7 +447,8 @@ impl BunshnApp {
                     .chat_markdown(&format!("{id}-{i}"), t, pal, cx)
                     .into_any_element(),
                 Segment::Diagram { kind, lang, src } => {
-                    self.render_diagram(format!("{id}-{i}"), kind, lang, src, pal, cx)
+                    let id = format!("{id}-{i}");
+                    self.render_diagram(id, kind, lang, src, self.chat_w - 24., pal, cx)
                 }
             });
         }
@@ -503,19 +507,22 @@ impl BunshnApp {
         .detach();
     }
 
-    fn render_diagram(
+    /// A diagram in a card `width` px wide.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_diagram(
         &self,
         id: String,
         kind: Kind,
         lang: &str,
         src: &str,
+        width: f32,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colours = Colours::of(pal, cx.theme().is_dark());
         self.diagrams.retheme(&colours, cx);
         // Room left for the image inside the card.
-        let avail = (self.chat_w - 48.).max(120.);
+        let avail = (width - 24.).max(120.);
         // HTML is laid out at the card's width, in 50px steps so resizing rarely redraws.
         let html_w = ((avail / 50.).floor() * 50.).clamp(200., 1550.);
         let k = match kind {
@@ -640,7 +647,11 @@ impl BunshnApp {
                 )
                 .child(crate::timeline::markdown(
                     ElementId::Name(format!("{id}-src").into()),
-                    &format!("```{lang}\n{src}```"),
+                    // A file can be a megabyte, and every line here is laid out.
+                    &format!(
+                        "```{lang}\n{}\n```",
+                        src[..src.floor_char_boundary(8000)].trim_end()
+                    ),
                     pal,
                 ))
                 .into_any_element(),

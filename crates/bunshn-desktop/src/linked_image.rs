@@ -100,6 +100,29 @@ fn workspace_file(link: &str, root: Option<&Path>) -> Option<(String, u32)> {
     })
 }
 
+/// A link of a file in `folder` as the workspace's root sees it: `../a.md` in `docs/x` is
+/// `docs/a.md`, and `/a.md` is the root's own, as on GitHub. Other links stay as they are.
+pub(crate) fn from_root(link: &str, folder: &str) -> String {
+    if link.starts_with('#') || Url::parse(link).is_ok() {
+        return link.to_owned();
+    }
+    let at = link.find(['#', '?']).unwrap_or(link.len());
+    let (path, rest) = link.split_at(at);
+    let mut parts: Vec<&str> = match path.strip_prefix('/') {
+        Some(_) => Vec::new(),
+        None => folder.split('/').filter(|p| !p.is_empty()).collect(),
+    };
+    for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        // Above the root it keeps its `..`, which nothing here opens.
+        if part == ".." && parts.last().is_some_and(|p| *p != "..") {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
+    parts.join("/") + rest
+}
+
 /// Opens `link` in the browser if it is a web page, else says false. The system would run a
 /// program or script it is handed, and links come from agents' replies and from servers.
 pub(crate) fn open_web(link: &str, cx: &App) -> bool {
@@ -109,6 +132,11 @@ pub(crate) fn open_web(link: &str, cx: &App) -> bool {
         cx.open_url(url.as_str());
     }
     url.is_some()
+}
+
+/// Is the picture at `link` drawn in the text that holds it, without a click?
+pub(crate) fn drawn(link: &str, root: Option<&Path>) -> bool {
+    Source::from_link(link, root).is_some_and(|source| !source.requires_click())
 }
 
 impl Source {
@@ -732,15 +760,9 @@ impl BunshnApp {
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> TextView {
-        let app = cx.weak_entity();
-        let root = self.image_workspace();
-        let click_root = root.clone();
-        let inline_root = root.clone();
-        let cache = self.linked_images.clone();
-        let inline_cache = cache.clone();
         // GPUI caches tooltips by URL. A relative path can point to a different file
         // in another workspace.
-        let scope = hash(&(self.selected.as_ref(), root.as_deref()));
+        let scope = hash(&(self.selected.as_ref(), self.image_workspace()));
         // The parsed text outlives its row, so scrolling back does not parse it again.
         let state = self
             .tl
@@ -750,9 +772,34 @@ impl BunshnApp {
             .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)))
             .clone();
         state.update(cx, |s, cx| s.set_text(text, cx));
-        crate::timeline::styled(TextView::new(&state), pal)
+        self.linked(TextView::new(&state), None, pal, cx)
+    }
+
+    /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `folder` is that
+    /// of the file it shows, if it is one: its links start there.
+    pub(crate) fn linked(
+        &self,
+        view: TextView,
+        folder: Option<&str>,
+        pal: &theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let app = cx.weak_entity();
+        let root = self.image_workspace();
+        let click_root = root.clone();
+        let inline_root = root.clone();
+        let cache = self.linked_images.clone();
+        let inline_cache = cache.clone();
+        let folder: Option<Arc<str>> = folder.map(Into::into);
+        let in_file = folder.is_some();
+        let resolve = move |link: &str| match &folder {
+            Some(folder) => from_root(link, folder),
+            None => link.to_owned(),
+        };
+        let (click_link, inline_link) = (resolve.clone(), resolve.clone());
+        crate::timeline::styled(view, pal)
             .image_source(move |uri| {
-                let source = Source::from_link(uri.as_ref(), inline_root.as_deref());
+                let source = Source::from_link(&inline_link(uri), inline_root.as_deref());
                 let cache = inline_cache.clone();
                 ImageSource::from(move |window: &mut Window, cx: &mut App| {
                     let source = source.as_ref()?;
@@ -784,10 +831,13 @@ impl BunshnApp {
                 if !open {
                     return;
                 }
+                let url = &click_link(url);
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
                 } else if let Some((path, line)) = workspace_file(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
+                } else if let Some(name) = url.strip_prefix('#').filter(|_| in_file) {
+                    let _ = app.update(cx, |app, cx| app.files_heading(name, cx));
                 } else if !open_web(url, cx) {
                     window.push_notification(
                         Notification::warning("Only web pages and this project's files open here"),
@@ -796,7 +846,8 @@ impl BunshnApp {
                 }
             })
             .link_tooltip(move |url, window, cx| {
-                let Some(source) = Source::from_link(url, root.as_deref()) else {
+                let url = resolve(url);
+                let Some(source) = Source::from_link(&url, root.as_deref()) else {
                     // The words of a link can say anything, so show where it leads.
                     let url: String = url.chars().take(120).collect();
                     return Tooltip::new(url).build(window, cx);
@@ -1013,6 +1064,29 @@ mod tests {
             assert_eq!(file(outside), None, "{outside}");
         }
         assert_eq!(workspace_file("src/a.rs", None), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn links_of_a_file_start_from_its_folder() {
+        for (link, folder, seen) in [
+            ("b.md#top", "docs", "docs/b.md#top"),
+            ("./img/a.png", "docs/x", "docs/x/img/a.png"),
+            ("../../a%20b.rs#L3", "docs/x", "a%20b.rs#L3"),
+            ("/README.md", "docs/x", "README.md"),
+            ("README.md", "", "README.md"),
+            ("#top", "docs", "#top"),
+            (
+                "https://example.com/../a",
+                "docs",
+                "https://example.com/../a",
+            ),
+            ("../../secret.md", "docs", "../secret.md"),
+        ] {
+            assert_eq!(from_root(link, folder), seen, "{link} in {folder}");
+        }
+        // Out of the project it stays, and nothing opens it.
+        let root = std::env::temp_dir().join("bunshn-links");
+        assert_eq!(workspace_file("../secret.md", Some(&root)), None);
     }
 
     #[core::prelude::v1::test]

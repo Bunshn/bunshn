@@ -59,6 +59,9 @@ All notable changes to Bunshn are listed here. The format follows
   are built.
 - **Paired devices** (Settings › Environments) lists every phone and computer that may use this
   one, also while it is away. Remove cuts it off at once.
+- **Files open rendered.** The Files tab shows Markdown as a page, and Mermaid, SVG and HTML files
+  as a picture. The eye button switches to the source, and each kind opens the way you left it.
+- **Long lines wrap** in the Files and Diff tabs. A button in their toolbars turns it off.
 - Crash logs: the desktop appends panics to `desktop.log` in the data folder.
 
 ### Changed

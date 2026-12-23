@@ -165,6 +165,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) the toolbar says "Checking…" then a count; squiggles and the problems strip appear for an error; hover shows the type. Without it: "No language server" with the reason on hover.
 - [ ] Click a problem row: the cursor jumps to it.
+- [ ] A Markdown file opens as a page: its links lead to files, lines and headings, project pictures show, and a picture from the web is a link until it is clicked. The eye button shows the source, also for the next Markdown file. The wrap button works in Files and in both Diff views.
 - [ ] **Outline** (list icon in the Files toolbar): the file's definitions, nested; a click jumps to the line.
 - [ ] **Code** tab ("+" › Code): files ranked with importance bars; expand one, click a definition → Files opens at that line with its folders expanded.
 - [ ] Type in **Find a symbol**: results by name with path:line; clear it to return to the map.

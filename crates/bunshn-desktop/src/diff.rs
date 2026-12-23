@@ -42,7 +42,7 @@ pub struct DiffPanel {
     pub reverted: HashSet<String>,
     /// The flattened sections; only the rows on screen are built (`list`).
     rows: Vec<Row>,
-    list: ListState,
+    pub list: ListState,
     /// Bumped per fetch so a stale reply is dropped.
     generation: u64,
 }
@@ -577,6 +577,7 @@ impl BunshnApp {
         let right = div()
             .flex()
             .items_center()
+            .child(self.render_wrap_toggle(cx).mr(px(6.)))
             .child(
                 Button::new("diff-unified")
                     .icon(icon("rows-3"))
@@ -846,6 +847,7 @@ impl BunshnApp {
             return div().into_any_element();
         };
         let hunk = |i: usize, j: usize| self.diff.files.get(i).and_then(|f| f.hunks.get(j));
+        let wrap = self.settings.wrap_code;
         match row {
             Row::File(i) => match self.diff.files.get(i) {
                 Some(f) => self.render_file_header(i, f, &pal, cx),
@@ -875,13 +877,13 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::Line(i, j, k) => match hunk(i, j).and_then(|h| h.lines.get(k)) {
-                Some(l) => render_line(l, &pal).into_any_element(),
+                Some(l) => render_line(l, wrap, &pal).into_any_element(),
                 None => div().into_any_element(),
             },
             Row::Split(i, j, l, r) => match hunk(i, j) {
                 Some(h) => {
                     let get = |k: Option<usize>| k.and_then(|k| h.lines.get(k));
-                    render_split_line(get(l), get(r), &pal).into_any_element()
+                    render_split_line(get(l), get(r), wrap, &pal).into_any_element()
                 }
                 None => div().into_any_element(),
             },
@@ -1117,17 +1119,31 @@ impl BunshnApp {
     }
 }
 
-/// A line as it is drawn. No screen is this wide, and a line of a minified file can be megabytes.
-fn drawn(text: &str) -> String {
-    let end = text.char_indices().nth(2000).map_or(text.len(), |(i, _)| i);
-    if end == 0 {
-        return " ".into();
+/// A line as it is drawn, cut where nobody reads on: past the widest screen, or after pages of
+/// one wrapped line. A line of a minified file can be megabytes.
+fn drawn(text: &str, wrap: bool) -> String {
+    let most = if wrap { 20_000 } else { 2000 };
+    let cut = text.char_indices().nth(most).map(|(i, _)| i);
+    let mut s = text[..cut.unwrap_or(text.len())].replace('\t', "    ");
+    if cut.is_some() {
+        s.push('…');
+    } else if s.is_empty() {
+        s.push(' ');
     }
-    text[..end].replace('\t', "    ")
+    s
+}
+
+fn line_text(text: &str, wrap: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .pr(px(8.))
+        .when(!wrap, |d| d.whitespace_nowrap().overflow_hidden())
+        .child(drawn(text, wrap))
 }
 
 /// One unified-view line: both line numbers, the mark, the text.
-fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
+fn render_line(l: &bunshn_protocol::DiffLine, wrap: bool, pal: &theme::Palette) -> Div {
     let gutter = |n: Option<u32>, bg: Option<Hsla>| {
         div()
             .flex_none()
@@ -1145,8 +1161,7 @@ fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
     };
     div()
         .flex()
-        .h(px(20.))
-        .items_center()
+        .line_height(px(20.))
         .overflow_hidden()
         .font_family(theme::mono())
         .text_size(px(crate::theme::text::SM))
@@ -1161,13 +1176,14 @@ fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
                 .text_color(mark_color)
                 .child(mark),
         )
-        .child(div().whitespace_nowrap().child(drawn(&l.text)))
+        .child(line_text(&l.text, wrap))
 }
 
 /// One split-view row: old on the left, new on the right.
 fn render_split_line(
     l: Option<&bunshn_protocol::DiffLine>,
     r: Option<&bunshn_protocol::DiffLine>,
+    wrap: bool,
     pal: &theme::Palette,
 ) -> Div {
     let half = |l: Option<&bunshn_protocol::DiffLine>, left: bool| {
@@ -1187,8 +1203,6 @@ fn render_split_line(
             .flex()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .items_center()
             .overflow_hidden()
             .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
             .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
@@ -1202,21 +1216,16 @@ fn render_split_line(
                     .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
                     .child(n.map(|n| n.to_string()).unwrap_or_default()),
             )
-            .child(
-                div()
-                    .pl(px(6.))
-                    .whitespace_nowrap()
-                    .child(drawn(l.map_or("", |l| &l.text))),
-            )
+            .child(line_text(l.map_or("", |l| &l.text), wrap).pl(px(6.)))
     };
     div()
         .flex()
         .w_full()
-        .h(px(20.))
+        .line_height(px(20.))
         .font_family(theme::mono())
         .text_size(px(crate::theme::text::SM))
         .child(half(l, true))
-        .child(div().w(px(1.)).h_full().bg(pal.border))
+        .child(div().w(px(1.)).bg(pal.border))
         .child(half(r, false))
 }
 
@@ -1317,8 +1326,10 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn a_long_line_is_cut_between_characters() {
-        assert_eq!(drawn("\té"), "    é");
-        assert_eq!(drawn(""), " ");
-        assert_eq!(drawn(&"é".repeat(1 << 20)), "é".repeat(2000));
+        assert_eq!(drawn("\té", false), "    é");
+        assert_eq!(drawn("", true), " ");
+        let long = "é".repeat(1 << 20);
+        assert_eq!(drawn(&long, false), "é".repeat(2000) + "…");
+        assert_eq!(drawn(&long, true), "é".repeat(20_000) + "…");
     }
 }

@@ -1,16 +1,19 @@
 //! The real window, drawn without a screen or a server.
 
-use bunshn_protocol::{PermissionMode, ProjectId, Provider, Thread, ThreadId, ThreadStatus};
+use bunshn_protocol::{
+    DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk, PermissionMode, ProjectId, Provider,
+    Thread, ThreadId, ThreadStatus,
+};
 use gpui_kit::{
     Entity, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, TestAppContext,
     VisualTestContext, point, px,
 };
 
-use crate::settings::Settings;
+use crate::settings::{PanelTab, Settings};
 use crate::{BunshnApp, theme};
 
 /// The app in a window of its own, connected to nothing.
-fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
+pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
     let settings = Settings::default();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -20,10 +23,17 @@ fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext) {
     let (net, closed) = async_channel::unbounded();
     drop(closed);
     let dir = std::env::temp_dir().join("bunshn-no-such-folder");
-    cx.add_window_view(|window, cx| BunshnApp::new(net, dir, settings, window, cx))
+    let (app, cx) = cx.add_window_view(|window, cx| BunshnApp::new(net, dir, settings, window, cx));
+    // Settings are never saved, so a test leaves nothing on the disk. The notice about it needs
+    // a part of the window that only the program has.
+    app.update(cx, |app, _| {
+        app.settings.unread = Some("a test".into());
+        app.settings_err_shown.set(true);
+    });
+    (app, cx)
 }
 
-fn working(n: i64) -> Thread {
+pub(crate) fn working(n: i64) -> Thread {
     Thread {
         id: ThreadId(format!("t{n}")),
         project_id: ProjectId("p".into()),
@@ -47,6 +57,61 @@ fn working(n: i64) -> Thread {
         effort: None,
         pinned_at: None,
     }
+}
+
+#[gpui_kit::test]
+fn a_long_diff_line_wraps_until_turned_off(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let line = |text: String| DiffLine {
+        kind: DiffLineKind::Add,
+        old_line: None,
+        new_line: Some(1),
+        text,
+    };
+    let file = FileDiff {
+        path: "a.txt".into(),
+        old_path: None,
+        status: FileStatus::Modified,
+        additions: 2,
+        deletions: 0,
+        binary: false,
+        truncated: false,
+        hunks: vec![Hunk {
+            header: "@@".into(),
+            old_start: 1,
+            new_start: 1,
+            lines: vec![line("short".into()), line("word ".repeat(200))],
+        }],
+    };
+    app.update(cx, |app, _| {
+        app.threads = vec![working(1)];
+        app.selected = Some(app.threads[0].id.clone());
+        app.settings.details_open = true;
+        app.settings.panel_tabs = vec![PanelTab::Diff];
+        app.settings.panel_tab = PanelTab::Diff;
+        app.diff.files = vec![file];
+    });
+    // The heights of the two lines, below the rows of the file and the hunk.
+    let mut heights = |split: bool| {
+        app.update(cx, |app, cx| {
+            app.diff.layout(split);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.read_with(cx, |app, _| {
+            [2, 3].map(|ix| app.diff.list.bounds_for_item(ix).unwrap().size.height)
+        })
+    };
+    for split in [false, true] {
+        let [short, long] = heights(split);
+        assert!(short == px(20.) && long > px(60.), "{short} and {long}");
+    }
+    app.update_in(cx, |app, window, cx| app.toggle_wrap(window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let [short, long] = app.read_with(cx, |app, _| {
+        [2, 3].map(|ix| app.diff.list.bounds_for_item(ix).unwrap().size.height)
+    });
+    assert!(short == long, "{short} and {long}");
 }
 
 /// Press the left button. True when the app leaves the press to the system, which on Windows

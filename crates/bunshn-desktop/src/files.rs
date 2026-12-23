@@ -1,7 +1,8 @@
 //! Files tab: the thread's workspace as a lazy tree (one `ListDir` per opened folder), with
 //! uncommitted files marked from git status, and a read-only viewer (gpui-kit `Editor`) that
 //! takes the wide dock while a file is open. Supported languages get the server's language
-//! diagnostics (squiggles plus a problems strip) and hover.
+//! diagnostics (squiggles plus a problems strip) and hover. Markdown opens as a page, and
+//! Mermaid, SVG and HTML files as a picture; a toggle shows their source.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -14,6 +15,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{Editor, EditorState, HoverProvider, Position, Rope},
+    text::{
+        FrontmatterPlugin, MarkdownExtensions, MarkdownNode, TextView, TextViewState, markdown_ast,
+    },
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -105,9 +109,102 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
 }
 
 use crate::BunshnApp;
+use crate::diagram::Kind;
+use crate::image_gallery::label_pictures;
+use crate::linked_image;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
+
+/// Markup the viewer can draw, by the file's ending.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Markup {
+    Page,
+    Picture(Kind),
+}
+
+impl Markup {
+    fn of(path: &str) -> Option<Markup> {
+        match language(path).as_str() {
+            "md" | "markdown" | "mdown" | "mkd" | "mdx" => Some(Markup::Page),
+            ext => Kind::from_info(ext).map(Markup::Picture),
+        }
+    }
+
+    /// Its name in `Settings::markup_source`.
+    fn key(self) -> &'static str {
+        match self {
+            Markup::Page => "Markdown",
+            Markup::Picture(kind) => kind.label(),
+        }
+    }
+}
+
+/// How pages are read: front matter as a list, and diagram fences drawn by `app`.
+pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions {
+    MarkdownExtensions::default()
+        .frontmatter()
+        .plugin(FrontmatterPlugin::new())
+        .block_parser(|node, cx| {
+            let markdown_ast::Node::Code(code) = node else {
+                return None;
+            };
+            let lang = code.lang.clone()?;
+            let kind = Kind::from_info(&lang)?.for_source(&code.value);
+            Some(
+                MarkdownNode::new("diagram", (kind, lang, code.value.clone()))
+                    .text(code.value.clone())
+                    .markdown(cx.node_source(node).unwrap_or_default().to_owned()),
+            )
+        })
+        .block_renderer("diagram", move |node, _, cx| {
+            let drawn = node.data::<(Kind, String, String)>().and_then(|d| {
+                let id = format!("page-{}", node.source_range()?.start);
+                app.update(cx, |app, cx| {
+                    let width = app.file_room() - 2. * PAGE_PAD;
+                    app.render_diagram(id, d.0, &d.1, &d.2, width, &palette(cx), cx)
+                })
+                .ok()
+            });
+            drawn.unwrap_or_else(|| div().into_any_element())
+        })
+}
+
+/// Room at the sides of a page, px.
+const PAGE_PAD: f32 = 16.;
+
+/// Where the heading that `#name` links to starts in Markdown `text`. Named as on GitHub: in
+/// small letters, spaces as dashes, other marks left out.
+fn heading(text: &str, name: &str) -> Option<usize> {
+    let mut at = 0;
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        let title = line.trim_start_matches('#');
+        if fenced || title.len() == line.len() || !title.starts_with(' ') {
+            continue;
+        }
+        let slug: String = title
+            .trim()
+            .to_lowercase()
+            .chars()
+            .filter_map(|c| match c {
+                ' ' => Some('-'),
+                c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+                _ => None,
+            })
+            .collect();
+        if slug == name.to_lowercase() {
+            return Some(start);
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 pub(crate) struct FilesState {
@@ -128,6 +225,12 @@ pub(crate) struct Viewing {
     truncated: bool,
     /// `None` while loading or for a binary file.
     editor: Option<Entity<EditorState>>,
+    /// The text a markup file is drawn from; empty for other files.
+    text: SharedString,
+    /// A Markdown file's page.
+    page: Option<Entity<TextViewState>>,
+    /// Shown as source though it could be drawn.
+    source: bool,
     binary: bool,
     error: Option<String>,
     /// Language-server diagnostics; `checking` until they arrive.
@@ -142,6 +245,19 @@ pub(crate) struct Viewing {
     /// Line and column to put the cursor on once the text is in.
     goto: Option<(u32, u32)>,
     loaded: bool,
+}
+
+impl Viewing {
+    /// How the file is drawn now; `None` shows its text. One that was cut short may not draw.
+    fn drawn(&self) -> Option<Markup> {
+        let markup = Markup::of(&self.path)?;
+        let whole = markup == Markup::Page || !self.truncated;
+        (!self.source && !self.text.is_empty() && whole).then_some(markup)
+    }
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -251,18 +367,26 @@ impl BunshnApp {
         let Some(id) = self.files.thread.clone() else {
             return;
         };
-        // Keep the editor (and its scroll) when reloading the same file.
-        let editor = self
-            .files
-            .view
-            .take()
-            .filter(|v| v.path == path)
-            .and_then(|v| v.editor);
+        let markup = Markup::of(&path);
+        // Keep the editor and the page (and their scroll) when reloading the same file.
+        let old = self.files.view.take().filter(|v| v.path == path);
+        let source = match &old {
+            Some(v) => v.source,
+            None => markup.is_some_and(|m| {
+                let kinds = &self.settings.markup_source;
+                kinds.iter().any(|k| k == m.key())
+            }),
+        };
+        let fresh = old.is_none();
+        let (editor, page) = old.map_or((None, None), |v| (v.editor, v.page));
         self.files.view = Some(Viewing {
             path: path.clone(),
             size: 0,
             truncated: false,
             editor,
+            text: SharedString::default(),
+            page,
+            source,
             binary: false,
             error: None,
             diags: Vec::new(),
@@ -291,6 +415,8 @@ impl BunshnApp {
                     })
                     .cmds
                     .clone();
+                let wrap = app.settings.wrap_code;
+                let root = app.image_workspace();
                 let Some(v) = app.viewing(&id, &path) else {
                     return;
                 };
@@ -300,6 +426,28 @@ impl BunshnApp {
                         v.truncated = f.truncated;
                         v.binary = f.text.is_none();
                         if let Some(text) = f.text {
+                            if markup == Some(Markup::Page) {
+                                // shortcut: on the window's thread, 60 ms for 200 KB, 0.8 s for the
+                                // 1 MB limit; in the background if such pages are common.
+                                let page = label_pictures(&text, |url| {
+                                    linked_image::drawn(
+                                        &linked_image::from_root(url, folder(&path)),
+                                        root.as_deref(),
+                                    )
+                                });
+                                match &v.page {
+                                    Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
+                                    None => {
+                                        v.page =
+                                            Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
+                                    }
+                                }
+                                v.text = page.into_owned().into();
+                            } else if let Some(Markup::Picture(kind)) = markup {
+                                v.text = text.clone().into();
+                                // A drawn page runs no scripts, so one that needs them may be empty.
+                                v.source |= fresh && kind == Kind::Html && text.contains("<script");
+                            }
                             let lang = language(&path);
                             match &v.editor {
                                 Some(e) => e.update(cx, |s, cx| {
@@ -312,7 +460,7 @@ impl BunshnApp {
                                             .language(lang)
                                             .line_number(true)
                                             .searchable(true)
-                                            .soft_wrap(false)
+                                            .soft_wrap(wrap)
                                             .default_value(text)
                                     }));
                                 }
@@ -444,6 +592,7 @@ impl BunshnApp {
                 self.open_file(path, window, cx);
                 if let Some(v) = self.files.view.as_mut() {
                     v.goto = Some((line, column));
+                    v.source |= line > 0;
                 }
             }
         }
@@ -451,11 +600,86 @@ impl BunshnApp {
 
     /// Put the viewed file's cursor at `line`, `column` (scrolling to it).
     fn files_goto(&mut self, line: u32, column: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(e) = self.files.view.as_ref().and_then(|v| v.editor.clone()) {
+        let Some(v) = self.files.view.as_mut() else {
+            return;
+        };
+        // A page has no line numbers: to show a line, show the source.
+        v.source |= line > 0;
+        if let Some(e) = v.editor.clone() {
             e.update(cx, |s, cx| {
                 s.set_cursor_position(Position::new(line, column), window, cx)
             });
         }
+        cx.notify();
+    }
+
+    /// Scroll the shown page to the heading a `#name` link leads to.
+    pub(crate) fn files_heading(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(v) = &self.files.view else { return };
+        if let (Some(page), Some(at)) = (&v.page, heading(&v.text, name)) {
+            let end = v.text[at..].find('\n').map_or(v.text.len(), |i| at + i);
+            page.update(cx, |p, cx| {
+                if let Some(r) = p.rendered_text().range_for_source(at..end) {
+                    // Scrolled to from the end, a heading comes to the top, as in a browser.
+                    let list = p.list_state();
+                    list.scroll_to(ListOffset {
+                        item_ix: list.item_count(),
+                        offset_in_item: px(0.),
+                    });
+                    let _ = p.reveal_range(r, cx);
+                }
+            });
+        }
+    }
+
+    /// Show the viewed markup file drawn or as source, and open its kind that way from now on.
+    fn files_toggle_source(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.files.view.as_mut() else {
+            return;
+        };
+        let Some(markup) = Markup::of(&v.path) else {
+            return;
+        };
+        v.source = !v.source;
+        let kinds = &mut self.settings.markup_source;
+        kinds.retain(|k| k != markup.key());
+        if v.source {
+            kinds.push(markup.key().into());
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Wrap long lines in the Files and Diff tabs, or not.
+    pub(crate) fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.settings.wrap_code;
+        self.settings.wrap_code = on;
+        if let Some(e) = self.files.view.as_ref().and_then(|v| v.editor.clone()) {
+            e.update(cx, |s, cx| s.set_soft_wrap(on, window, cx));
+        }
+        self.diff.list.remeasure();
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn render_wrap_toggle(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("wrap-code")
+            .icon(icon("text-wrap"))
+            .ghost()
+            .small()
+            .selected(self.settings.wrap_code)
+            .tooltip("Wrap long lines")
+            .on_click(cx.listener(|app, _, window, cx| app.toggle_wrap(window, cx)))
+    }
+
+    /// Width of the tree beside the viewer, px.
+    fn tree_width(&self) -> f32 {
+        (self.panel_w * 0.32).clamp(150., 280.)
+    }
+
+    /// Width of the file viewer, px.
+    fn file_room(&self) -> f32 {
+        self.panel_w - self.tree_width()
     }
 
     /// Uncommitted status of `path` (a file), or of something under it (a folder).
@@ -500,9 +724,7 @@ impl BunshnApp {
         let tree = div()
             .id("files-tree")
             .flex_none()
-            .w(relative(0.32))
-            .min_w(px(150.))
-            .max_w(px(280.))
+            .w(px(self.tree_width()))
             .h_full()
             .overflow_y_scroll()
             .map(|d| {
@@ -690,9 +912,11 @@ impl BunshnApp {
     /// The viewer's toolbar: the viewed file's path and size, and Reload.
     fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
+        let view = self.files.view.as_ref();
+        let drawn = view.is_some_and(|v| v.drawn().is_some());
         crate::panel::toolbar(&pal)
             .min_w_0()
-            .when_some(self.files.view.as_ref(), |d, v| {
+            .when_some(view, |d, v| {
                 d.child(
                     div()
                         .min_w_0()
@@ -711,9 +935,27 @@ impl BunshnApp {
                             .child(size_label(v.size)),
                     )
                 })
-                .child(problems_summary(&pal, v))
+                .when(!drawn, |d| d.child(problems_summary(&pal, v)))
             })
             .child(div().flex_1())
+            .when(view.is_some() && !drawn, |d| {
+                d.child(self.render_wrap_toggle(cx))
+            })
+            .when(view.is_some_and(|v| Markup::of(&v.path).is_some()), |d| {
+                d.child(
+                    Button::new("files-drawn")
+                        .icon(icon("eye"))
+                        .ghost()
+                        .small()
+                        .selected(drawn)
+                        .tooltip(if drawn {
+                            "Show source"
+                        } else {
+                            "Show rendered"
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| app.files_toggle_source(cx))),
+                )
+            })
             .child(
                 Button::new("files-outline")
                     .icon(icon("list-tree"))
@@ -776,6 +1018,7 @@ impl BunshnApp {
         };
         let body: AnyElement = match (&v.editor, &v.error) {
             (_, Some(e)) => note(e.clone()),
+            _ if v.drawn().is_some() => self.render_drawn(v, pal, cx),
             (Some(ed), None) => div()
                 .flex_1()
                 .min_h_0()
@@ -805,6 +1048,37 @@ impl BunshnApp {
             .when(!v.diags.is_empty(), |d| {
                 d.child(problems_list(pal, &v.diags, cx))
             })
+            .into_any_element()
+    }
+
+    /// The viewed markup file as a page or a picture.
+    fn render_drawn(&self, v: &Viewing, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(Markup::Picture(kind)) = v.drawn() {
+            let kind = kind.for_source(&v.text);
+            let (lang, width) = (language(&v.path), self.file_room() - 2. * PAGE_PAD);
+            return div()
+                .id("file-picture")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(PAGE_PAD))
+                .child(self.render_diagram("file".into(), kind, &lang, &v.text, width, pal, cx))
+                .into_any_element();
+        }
+        let page = v.page.as_ref().map(|page| {
+            let page = TextView::new(page)
+                .markdown_extensions(self.page_ext.clone())
+                .scrollable(true)
+                .px(px(PAGE_PAD))
+                .py(px(12.));
+            self.linked(page, Some(folder(&v.path)), pal, cx)
+        });
+        // A page looks like a reply in the chat.
+        self.chat_row()
+            .flex_1()
+            .min_h_0()
+            .px_0()
+            .children(page)
             .into_any_element()
     }
 }
@@ -936,6 +1210,76 @@ fn problems_list(
 
 #[cfg(test)]
 mod tests {
+    use bunshn_protocol::{FileText, Request, Response};
+
+    use super::{Kind, Markup, heading};
+
+    #[gpui_kit::test]
+    fn markup_opens_drawn_until_its_kind_is_turned_off(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update(cx, |app, _| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![crate::drawn::working(1)];
+            app.selected = Some(app.threads[0].id.clone());
+        });
+        // Open a file, answer for the server, and see how it is drawn.
+        let mut open = |path: &str, line: u32| {
+            let content = if path == "app.html" {
+                "<script src=app.js></script>"
+            } else {
+                "# Hi"
+            };
+            app.update_in(cx, |app, window, cx| {
+                app.open_file_at(path.into(), line, 0, window, cx)
+            });
+            while let Ok(cmd) = asked.try_recv() {
+                if let Request::ReadFile { path, .. } = cmd.req {
+                    let (size, text, truncated) = (4, Some(content.into()), false);
+                    let file = FileText {
+                        path,
+                        size,
+                        text,
+                        truncated,
+                    };
+                    let _ = cmd.reply.try_send(Ok(Response::File(file)));
+                }
+            }
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| app.files.view.as_ref()?.drawn())
+        };
+        let svg = Some(Markup::Picture(Kind::Svg));
+        assert_eq!(open("src/main.rs", 0), None);
+        assert_eq!(open("docs/README.md", 0), Some(Markup::Page));
+        assert_eq!(open("logo.svg", 0), svg);
+        assert_eq!(
+            open("page.html", 0),
+            Some(Markup::Picture(Kind::Html)),
+            "a page that needs no scripts"
+        );
+        assert_eq!(open("app.html", 0), None);
+        // A line needs the source, and says nothing about the next file.
+        assert_eq!(open("a.md", 4), None);
+        assert_eq!(open("b.md", 0), Some(Markup::Page));
+        let next = app.update_in(cx, |app, window, cx| {
+            app.files_toggle_source(cx);
+            app.open_file("c.md".into(), window, cx);
+            app.files.view.as_ref().map(|v| v.source)
+        });
+        assert_eq!(next, Some(true), "the next Markdown file opens as source");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_link_finds_its_heading() {
+        let md =
+            "# One\n[Set up & run](#set-up--run)\n```sh\n# Set up & run\n```\n## Set up & run\n";
+        let at = heading(md, "set-up--run").unwrap();
+        assert_eq!(&md[at..], "## Set up & run\n");
+        assert_eq!(heading(md, "One"), Some(0));
+        assert_eq!(heading(md, "two"), None);
+        assert_eq!(heading("#tag\n", "tag"), None);
+    }
+
     #[core::prelude::v1::test]
     fn hover_text_has_no_pictures() {
         let md = "é ![a](data:image/svg+xml,x) <IMG src=x> <image href=x> <i>b</i> [c](d)";

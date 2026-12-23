@@ -229,6 +229,10 @@ struct BunshnApp {
     shell_key: String,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
+    /// Width of the tool panel in the last render.
+    panel_w: f32,
+    /// How the Files tab reads Markdown pages (`files::page_extensions`).
+    page_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
     /// A diagram maximised over the window.
@@ -462,6 +466,8 @@ impl BunshnApp {
             shells: HashMap::new(),
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
+            panel_w: PANEL_MIN,
+            page_ext: files::page_extensions(cx.weak_entity()),
             diagrams: Default::default(),
             viewer: None,
             html: Default::default(),
@@ -1474,6 +1480,11 @@ impl Render for BunshnApp {
                 .min(plan.dock_max)
                 .max(d.min.min(plan.dock_max)),
             None => 0.,
+        };
+        self.panel_w = if max {
+            win_w - if plan.sidebar { sidebar_w } else { 0. }
+        } else {
+            dock_w
         };
         self.chat_w = layout::chat_width(
             win_w,
