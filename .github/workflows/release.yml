@@ -24,8 +24,12 @@ jobs:
           }
           $notes = [regex]::Match((Get-Content -Raw CHANGELOG.md), "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.+?)(?=^## \[|\z)")
           if (-not $notes.Success) { throw "CHANGELOG.md has no section for $version" }
-          $notes.Groups[1].Value.Trim() | Set-Content notes.md
           $dir = "bunshn-$version-windows-x86_64"
+          # Above the long list of changes; GitHub shows the files below it.
+          $repo = "https://github.com/$env:GITHUB_REPOSITORY"
+          "**[Download for Windows]($repo/releases/download/v$version/$dir.zip)** · [How to install]($repo#install)`n" | Set-Content notes.md
+          # A release page breaks its lines where the changelog does, so join them.
+          $notes.Groups[1].Value.Trim() -replace '\r?\n  (?=[^\s-])', ' ' | Add-Content notes.md
           "DIR=$dir" >> $env:GITHUB_ENV
           ./scripts/release-notices.ps1 -Out $dir
       # No build cache: whatever got into one would ship.

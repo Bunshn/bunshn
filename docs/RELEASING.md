@@ -30,8 +30,8 @@ Append-only protocol additions are not breaking.
    config in `release.toml`) bumps the workspace version, commits `Release X.Y.Z`, tags
    `vX.Y.Z` and pushes main and the tag (`--no-push` to keep them local).
 4. The tag starts `.github/workflows/release.yml`. It builds `bunshn-X.Y.Z-windows-x86_64.zip` with
-   the licence notices (see below) and leaves it on GitHub as a draft release. The notes are the
-   version's `CHANGELOG.md` section.
+   the licence notices (see below) and leaves it on GitHub as a draft release. The notes are links
+   to the download and the install steps, then the version's `CHANGELOG.md` section.
 5. When CI is green on the release commit, download the draft's archive, start it, then publish the
    draft: `gh release edit vX.Y.Z --draft=false`.
 
