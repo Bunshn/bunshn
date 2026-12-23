@@ -27,7 +27,7 @@ Append-only protocol additions are not breaking.
 2. `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on a clean main.
 3. `cargo release minor` (or `patch`/`major`) shows what it would do; add `--execute` to do it.
    [cargo-release](https://github.com/crate-ci/cargo-release) (`cargo install cargo-release`,
-   config in `release.toml`) bumps the workspace version, commits `Release X.Y.Z`, tags
+   config in `release.toml`) bumps the workspace version, commits `chore: release X.Y.Z`, tags
    `vX.Y.Z` and pushes main and the tag (`--no-push` to keep them local).
 4. The tag starts `.github/workflows/release.yml`. It builds `bunshn-X.Y.Z-windows-x86_64.zip` with
    the licence notices (see below) and leaves it on GitHub as a draft release. The notes are links

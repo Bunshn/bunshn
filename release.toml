@@ -2,7 +2,7 @@
 # See docs/RELEASING.md.
 shared-version = true
 consolidate-commits = true
-pre-release-commit-message = "Release {{version}}"
+pre-release-commit-message = "chore: release {{version}}"
 allow-branch = ["main"]
 # Only bunshn-desktop tags (crates/bunshn-desktop/release.toml), so a release gets one vX.Y.Z tag.
 tag = false
