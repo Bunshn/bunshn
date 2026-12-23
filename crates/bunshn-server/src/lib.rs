@@ -251,7 +251,11 @@ impl Core {
                     Request::CodeSearch { query, .. } => {
                         Ok(Response::Symbols(code.search(&root, &query, 100)))
                     }
-                    _ => Ok(Response::CodeMap(code.map(&root, &[]))),
+                    _ => {
+                        let mut files = code.map(&root, &[]);
+                        code::trim_map(&mut files, code::MAP_SYMBOLS);
+                        Ok(Response::CodeMap(files))
+                    }
                 })
                 .await
                 .map_err(|e| crate::store::bad(e.to_string()))?

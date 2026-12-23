@@ -27,8 +27,10 @@ const SIGNATURE_MAX: usize = 160;
 /// How long a file listing is reused: listing runs git, which walks untracked folders.
 const LIST_TTL: Duration = Duration::from_secs(10);
 /// A workspace's symbols are dropped after this long unused (removed worktrees, old threads).
-const IDLE: Duration = Duration::from_secs(10 * 60);
+pub const IDLE: Duration = Duration::from_secs(10 * 60);
 const PARSE_THREADS: usize = 4;
+/// Symbols sent to a client with a map, at most: that of a big workspace would not fit a frame.
+pub const MAP_SYMBOLS: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
@@ -356,12 +358,16 @@ impl CodeIndex {
         })
     }
 
+    /// Forget the workspaces nobody has used for `idle`.
+    pub fn drop_unused(&self, idle: Duration) {
+        lock(&self.spaces).retain(|_, (used, _)| used.elapsed() < idle);
+    }
+
     /// Re-list `root`, re-parse what changed, and return every file's symbols. Blocking.
     fn refresh(&self, root: &Path) -> Snapshot {
         let ws = {
             let mut spaces = lock(&self.spaces);
             let now = Instant::now();
-            spaces.retain(|p, (used, _)| p == root || now - *used < IDLE);
             let (used, ws) = spaces
                 .entry(root.to_path_buf())
                 .or_insert_with(|| (now, Arc::default()));
@@ -645,6 +651,20 @@ impl CodeIndex {
     }
 }
 
+/// Leave only the best files their symbols, `left` in all. `defs` still counts the others', and
+/// `CodeOutline` has them.
+pub fn trim_map(files: &mut [CodeFile], mut left: usize) {
+    for f in files {
+        match left.checked_sub(f.symbols.len()) {
+            Some(rest) => left = rest,
+            None => {
+                left = 0;
+                f.symbols = Vec::new();
+            }
+        }
+    }
+}
+
 /// The map as compact text for an agent: files by rank, each with its definitions' signatures
 /// (nested ones indented), cut at `max_chars`.
 pub fn map_text(files: &[CodeFile], max_chars: usize) -> String {
@@ -705,6 +725,26 @@ mod tests {
         );
         let len = s.defs.iter().find(|d| d.name == "len").unwrap();
         assert_eq!(len.signature, "fn len(&self) -> i32");
+    }
+
+    #[test]
+    fn a_map_is_cut_to_size_and_its_index_forgotten() {
+        let root = std::env::temp_dir().join(format!("bunshn-code-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            let src = format!("fn {name}1() {{}}\nfn {name}2() {{}}\n");
+            std::fs::write(root.join(format!("{name}.rs")), src).unwrap();
+        }
+        let idx = CodeIndex::new();
+        let mut files = idx.map(&root, &[]);
+        trim_map(&mut files, 3);
+        let sizes: Vec<_> = files.iter().map(|f| (f.defs, f.symbols.len())).collect();
+        assert_eq!(sizes, [(2, 2), (2, 0), (2, 0)]);
+        idx.drop_unused(IDLE);
+        assert_eq!(lock(&idx.spaces).len(), 1);
+        idx.drop_unused(Duration::ZERO);
+        assert!(lock(&idx.spaces).is_empty());
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

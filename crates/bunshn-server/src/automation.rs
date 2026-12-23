@@ -382,6 +382,7 @@ impl Core {
             .into_iter()
             .filter(|a| a.enabled && a.next_run.is_some_and(|n| n <= now))
             .collect();
+        self.code.drop_unused(crate::code::IDLE);
         self.end_unused(now - UNUSED.as_millis() as i64).await;
         for a in due {
             self.run_automation(a, None).await;

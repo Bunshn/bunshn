@@ -456,6 +456,12 @@ fn clipboard_png(image: &RenderImage) -> Result<Image> {
     Ok(Image::from_bytes(gpui_kit::ImageFormat::Png, bytes))
 }
 
+/// Take a picture nothing will draw again out of the graphics memory. Not at once: GPUI passes
+/// over the window that is just being updated.
+pub(crate) fn free(image: Arc<RenderImage>, cx: &mut App) {
+    cx.defer(move |cx| cx.drop_image(image, None));
+}
+
 pub(crate) enum State {
     Loading {
         _task: Task<()>,
@@ -466,6 +472,14 @@ pub(crate) enum State {
         refresh: Option<Task<()>>,
     },
     Failed(SharedString),
+}
+
+impl State {
+    fn free(self, cx: &mut App) {
+        if let Self::Ready { image, .. } = self {
+            free(image.rendered.clone(), cx);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -587,7 +601,9 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
                 })
             };
             let Some(victim) = victim else { return };
-            cache.entries.remove(victim);
+            if let Some((_, state)) = cache.entries.remove(victim) {
+                state.free(cx);
+            }
         }
 
         let key = source.clone();
@@ -610,7 +626,7 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
                 if let Some((_, state)) =
                     cache.entries.iter_mut().find(|(source, _)| *source == key)
                 {
-                    *state = match loaded {
+                    let new = match loaded {
                         Ok(image) => State::Ready {
                             image: Arc::new(image),
                             loaded_at: Instant::now(),
@@ -618,6 +634,7 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
                         },
                         Err(error) => State::Failed(error.to_string().into()),
                     };
+                    std::mem::replace(state, new).free(cx);
                     cx.notify();
                 }
             });

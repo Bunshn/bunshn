@@ -836,7 +836,8 @@ pub enum Request {
         query: String,
     },
     /// Every source file ranked by how much the rest of the code depends on it, with its
-    /// top-level definitions. Responds `CodeMap`.
+    /// top-level definitions (in a big workspace only the best files have them; `defs` counts
+    /// those left out, and `CodeOutline` gives them). Responds `CodeMap`.
     CodeMap {
         thread_id: ThreadId,
     },

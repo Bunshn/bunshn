@@ -231,7 +231,7 @@ A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCa
 | `LspHover{thread_id, path, line, column}` | `Text` | none |
 | `CodeOutline{thread_id, path}` | `Symbols` | none |
 | `CodeSearch{thread_id, query}` | `Symbols` | none |
-| `CodeMap{thread_id}` | `CodeMap` | none |
+| `CodeMap{thread_id}` | `CodeMap`; in a big workspace only the best files carry their `symbols` (`defs` counts them all, `CodeOutline` has them) | none |
 
 ### Terminal
 

@@ -145,6 +145,30 @@ impl BunshnApp {
         });
     }
 
+    /// The definitions of a file that came without them: a big map has only the best files'.
+    fn code_outline(&self, path: String, cx: &mut Context<Self>) {
+        let Some(id) = self.code.thread.clone() else {
+            return;
+        };
+        let req = Request::CodeOutline {
+            thread_id: id.clone(),
+            path: path.clone(),
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            let Some(Ok(Response::Symbols(mut found))) = reply else {
+                return;
+            };
+            found.retain(|s| s.depth <= 1);
+            let mut files = app.code.map.iter_mut().flatten();
+            if app.code.thread.as_ref() == Some(&id)
+                && let Some(f) = files.find(|f| f.path == path)
+            {
+                f.symbols = found;
+                cx.notify();
+            }
+        });
+    }
+
     fn code_typed(&mut self, cx: &mut Context<Self>) {
         self.code.typed += 1;
         let typed = self.code.typed;
@@ -273,6 +297,7 @@ impl BunshnApp {
             let open = self.code.expanded.contains(&f.path);
             let (dir, name) = split_path(&f.path);
             let p = f.path.clone();
+            let left_out = f.symbols.is_empty() && f.defs > 0;
             rows.push(
                 div()
                     .id(("code-file", i))
@@ -348,6 +373,9 @@ impl BunshnApp {
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if !app.code.expanded.remove(&p) {
                             app.code.expanded.insert(p.clone());
+                            if left_out {
+                                app.code_outline(p.clone(), cx);
+                            }
                         }
                         cx.notify();
                     }))

@@ -62,7 +62,7 @@ impl BunshnApp {
     /// Take the QR code off the screen and out of the GPU.
     pub(crate) fn hide_pair_code(&mut self, cx: &mut Context<Self>) {
         if let Some((_, image)) = self.pair_phone.shown.take() {
-            cx.drop_image(image, None);
+            crate::linked_image::free(image, cx);
         }
     }
 

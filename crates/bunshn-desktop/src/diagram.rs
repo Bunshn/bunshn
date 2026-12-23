@@ -16,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::linked_image::free;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette};
 
@@ -162,22 +163,22 @@ impl Cache {
     pub fn clear(&self, cx: &mut App) {
         for (_, s) in self.map.borrow_mut().drain() {
             if let State::Ready { image, .. } = s {
-                cx.drop_image(image, None);
+                free(image, cx);
             }
         }
     }
 
     /// Store a finished render, unless a clear dropped its entry while it ran (then nothing
-    /// draws it again).
-    fn finish(&self, k: u64, state: State, cx: &mut App) {
-        match self.map.borrow_mut().get_mut(&k) {
-            Some(slot @ State::Pending) => *slot = state,
-            _ => {
-                if let State::Ready { image, .. } = state {
-                    cx.drop_image(image, None);
-                }
-            }
+    /// draws it).
+    fn finish(&self, k: u64, state: State) {
+        if let Some(slot @ State::Pending) = self.map.borrow_mut().get_mut(&k) {
+            *slot = state;
         }
+    }
+
+    fn has(&self, image: &Arc<RenderImage>) -> bool {
+        let same = |s: &State| matches!(s, State::Ready { image: i, .. } if Arc::ptr_eq(i, image));
+        self.map.borrow().values().any(same)
     }
 
     /// Drop every diagram when the palette changed: no key with the old colours comes back.
@@ -495,7 +496,7 @@ impl BunshnApp {
                 Err(_) => State::Failed("the webview closed".into()),
             };
             let _ = this.update(cx, |app, cx| {
-                app.diagrams.finish(k, state, cx);
+                app.diagrams.finish(k, state);
                 cx.notify();
             });
         })
@@ -540,7 +541,7 @@ impl BunshnApp {
                         .spawn(async move { render(kind, &src, &colours, &svgs) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
-                        app.diagrams.finish(k, state, cx);
+                        app.diagrams.finish(k, state);
                         cx.notify();
                     });
                 })
@@ -726,22 +727,25 @@ impl BunshnApp {
                     svgs.render_single_frame(svg.as_bytes(), scale).ok()
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| match (&mut app.viewer, hi) {
-                (Some(v), Some(hi)) if v.src == want => {
+            let _ = this.update(cx, |app, cx| {
+                if let (Some(v), Some(hi)) = (&mut app.viewer, hi)
+                    && v.src == want
+                {
                     v.hi = Some(hi);
                     cx.notify();
                 }
-                // Closed or replaced meanwhile: free it at once.
-                (_, Some(hi)) => cx.drop_image(hi, None),
-                _ => {}
             });
         })
         .detach();
     }
 
-    pub(crate) fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(hi) = self.viewer.take().and_then(|v| v.hi) {
-            cx.drop_image(hi, Some(window));
+    pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self.viewer.take() {
+            // The card's picture is the cache's, unless that was cleared under the viewer.
+            let own = (!self.diagrams.has(&v.image)).then_some(v.image);
+            for image in v.hi.into_iter().chain(own) {
+                free(image, cx);
+            }
         }
         cx.notify();
     }
@@ -830,7 +834,7 @@ impl BunshnApp {
             )
             .child(
                 tool("viewer-close", "x", "Close (Esc)")
-                    .on_click(cx.listener(|app, _, window, cx| app.close_viewer(window, cx))),
+                    .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx))),
             );
         let body = div()
             .id("viewer-body")
@@ -915,7 +919,7 @@ impl BunshnApp {
                     0.,
                     if cx.theme().is_dark() { 0.6 } else { 0.35 },
                 ))
-                .on_click(cx.listener(|app, _, window, cx| app.close_viewer(window, cx)))
+                .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx)))
                 .child(
                     div()
                         .id("viewer-card")

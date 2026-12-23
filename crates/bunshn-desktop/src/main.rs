@@ -1633,7 +1633,7 @@ impl Render for BunshnApp {
                     return;
                 }
                 if app.viewer.is_some() {
-                    app.close_viewer(window, cx);
+                    app.close_viewer(cx);
                 } else if app.renaming {
                     app.renaming = false;
                     cx.notify();
