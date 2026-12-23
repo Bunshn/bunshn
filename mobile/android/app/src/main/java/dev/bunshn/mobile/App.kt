@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import uniffi.bunshn_mobile_core.Core
 import uniffi.bunshn_mobile_core.Link
@@ -50,7 +51,10 @@ class App : Application(), Listener {
             NotificationChannel(LINK, "Connection", NotificationManager.IMPORTANCE_MIN)
         )
         prefs = Prefs(this)
-        core = Core(filesDir.path, this)
+        // The pairing opens the user's computer: Android must not copy it to their next phone.
+        val old = File(filesDir, "pairing.json")
+        if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
+        core = Core(noBackupFilesDir.path, this)
         keepLink()
     }
 
