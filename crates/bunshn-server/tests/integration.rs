@@ -678,6 +678,19 @@ impl Rig {
         }
     }
 
+    /// What the agent said since the last prompt, as kept.
+    fn said(&self) -> String {
+        let text = |(_, e): &(u64, Event)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        };
+        self.events.iter().filter_map(text).collect()
+    }
+
     async fn wait_idle_after_turn(&mut self) -> Event {
         let done = self
             .wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
@@ -1165,6 +1178,7 @@ async fn claude_ignored_interrupt_is_killed() {
     .await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    assert!(rig.said().starts_with("1\n2\n3\n"));
     // A new process takes the next turn.
     rig.prompt("[text]").await;
     let done = rig.wait_idle_after_turn().await;
@@ -2067,6 +2081,7 @@ async fn opencode_failures_complete_the_turn() {
     let done = rig.wait_idle_after_turn().await;
     let (ok, error) = completed(&done);
     assert!(!ok && error.unwrap().contains("boom"));
+    assert_eq!(rig.said(), "so far");
     rig.prompt("[text]").await;
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
@@ -6462,6 +6477,7 @@ async fn opencode_http_resume_failure_and_death() {
         !ok && error.as_deref().is_some_and(|e| e.contains("exited")),
         "{error:?}"
     );
+    assert_eq!(rig.said(), "working");
     // The next turn starts a new server and resumes the same session there.
     rig.prompt("hello").await;
     let done = rig.wait_idle_after_turn().await;

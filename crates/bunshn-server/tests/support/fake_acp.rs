@@ -135,6 +135,12 @@ fn main() {
                 log(&format!("prompt: {text}"));
                 match text {
                     t if t.contains("[crash]") => {
+                        send(
+                            &json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": fake.session_id, "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "so far"}}}}),
+                        );
                         eprintln!("boom");
                         std::process::exit(1);
                     }

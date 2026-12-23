@@ -89,13 +89,16 @@ impl Fake {
                    "model": {"providerID": "opencode-go", "id": "glm-5.3-flash"},
                    "assistantMessageID": "msg_1"}),
         );
-        let say = |t: &str| {
+        let stream = |t: &str| {
             let m = json!({"sessionID": s, "assistantMessageID": "msg_2", "ordinal": 0});
             self.emit("session.text.started", m.clone());
             let mut d = m.clone();
             d["delta"] = json!(t);
             self.emit_twice("session.text.delta", d);
-            let mut e = m;
+            m
+        };
+        let say = |t: &str| {
+            let mut e = stream(t);
             e["text"] = json!(t);
             self.emit("session.text.ended", e);
         };
@@ -104,7 +107,7 @@ impl Fake {
             std::process::exit(1);
         }
         if text.contains("[die]") {
-            say("working");
+            stream("working");
             // Let the event stream send it, so the process dies mid-turn.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             std::process::exit(3);

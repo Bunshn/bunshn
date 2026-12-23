@@ -52,6 +52,8 @@ struct SessionState {
     usage: Option<Usage>,
     /// Id of the assistant message currently streaming.
     stream_message: String,
+    /// What was streamed of a text whose whole message has not come yet.
+    said: String,
     stderr_tail: String,
     /// The session announced itself (`system`/`init`).
     started: bool,
@@ -409,6 +411,16 @@ impl ClaudeAdapter {
         };
         st.interrupting = false;
         let mut events = self.deny_all_pending(&mut st);
+        // The process ended in the middle of a reply: keep what it said so far.
+        let text = std::mem::take(&mut st.said);
+        if !text.trim().is_empty() {
+            events.push(Event::MessageAppended {
+                thread_id: s.thread_id.clone(),
+                role: Role::Assistant,
+                text,
+                message_id: Some(st.stream_message.clone()),
+            });
+        }
         events.push(Event::TurnCompleted {
             thread_id: s.thread_id.clone(),
             turn_id,
@@ -566,8 +578,10 @@ impl ClaudeAdapter {
                 let ev = &v["event"];
                 match ev["type"].as_str() {
                     Some("message_start") => {
+                        let mut st = s.state();
+                        st.said.clear();
                         if let Some(id) = ev["message"]["id"].as_str() {
-                            s.state().stream_message = id.to_owned();
+                            st.stream_message = id.to_owned();
                         }
                     }
                     // An empty delta still opens the "Thinking…" row when the summary is omitted.
@@ -599,6 +613,9 @@ impl ClaudeAdapter {
                             .as_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| s.state().stream_message.clone());
+                        if !thinking {
+                            s.state().said.push_str(text);
+                        }
                         let (thread_id, text) = (thread_id.clone(), text.to_owned());
                         lock(&self.0.store).ephemeral(if thinking {
                             EphemeralEvent::ReasoningDelta {
@@ -623,6 +640,7 @@ impl ClaudeAdapter {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => {
+                            s.state().said.clear();
                             let text = block["text"].as_str().unwrap_or_default();
                             if !text.trim().is_empty() {
                                 events.push(Event::MessageAppended {

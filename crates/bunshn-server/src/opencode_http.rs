@@ -809,7 +809,8 @@ impl OpenCodeHttp {
             }
         });
         let mut st = s.state();
-        let mut events = self.deny_all_pending(&mut st, &s.thread_id);
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         if let Some(turn_id) = st.turn.take() {
             let tail = lock(&s.stderr).trim().to_owned();
             events.push(Event::TurnCompleted {
