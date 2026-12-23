@@ -228,7 +228,13 @@ impl Core {
         // the held ones wait for its turn to end well.
         if idle && held {
             match self.send_prompt(thread.clone(), text.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // No turn will end to send the held ones.
+                    if crate::commands::is_clear(&text) {
+                        self.send_queued(thread).await;
+                    }
+                    return Ok(());
+                }
                 Err(e) if e.code == ErrorCode::BadRequest => {}
                 Err(e) => return Err(e),
             }
@@ -247,24 +253,32 @@ impl Core {
     }
 
     /// Send `thread`'s next queued prompt, if any (not user prompts held after a failure).
-    async fn send_queued(&self, thread_id: &ThreadId) {
+    pub(crate) async fn send_queued(&self, thread_id: &ThreadId) {
         let gate = lock(&self.auto.sending)
             .entry(thread_id.clone())
             .or_default()
             .clone();
         let _one = gate.lock().await;
-        let next = match lock(&self.store).pop_prompt(thread_id) {
-            Ok(Some(next)) => next,
-            Ok(None) => return,
-            Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
-        };
-        if let Err(e) = self.send_prompt(thread_id.clone(), next.text.clone()).await {
-            // Still busy (a user prompt won the race): keep it at the front.
-            eprintln!("automation: queued prompt not sent yet: {}", e.message);
-            if let Err(e) = lock(&self.store).requeue(&next) {
-                eprintln!("automation: queued prompt lost: {}", e.message);
+        loop {
+            let next = match lock(&self.store).pop_prompt(thread_id) {
+                Ok(Some(next)) => next,
+                Ok(None) => return,
+                Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
+            };
+            match self.send_prompt(thread_id.clone(), next.text.clone()).await {
+                // `/clear` starts no turn, so the one behind it goes now.
+                Ok(()) if crate::commands::is_clear(&next.text) => continue,
+                Ok(()) => {}
+                // Still busy (a user prompt won the race): keep it at the front.
+                Err(e) => {
+                    eprintln!("automation: queued prompt not sent yet: {}", e.message);
+                    if let Err(e) = lock(&self.store).requeue(&next) {
+                        eprintln!("automation: queued prompt lost: {}", e.message);
+                    }
+                    self.claude.make_way(thread_id);
+                }
             }
-            self.claude.make_way(thread_id);
+            return;
         }
     }
 

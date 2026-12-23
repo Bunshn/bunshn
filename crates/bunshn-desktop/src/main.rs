@@ -1390,6 +1390,16 @@ impl BunshnApp {
                     sum.0.cost_usd += u.cost_usd;
                     sum.1 += 1;
                 }
+                // `/clear` emptied the context: how full it was is stale.
+                if matches!(&ev, Event::MessageAppended { role: Role::System, text, .. }
+                    if text == bunshn_protocol::CONTEXT_CLEARED)
+                {
+                    self.usage.remove(&thread_id);
+                    if self.selected.as_ref() == Some(&thread_id) {
+                        self.fetch_turns(window, cx);
+                    }
+                    self.overview_queue(cx);
+                }
                 if matches!(ev, Event::TurnCompleted { .. }) {
                     self.activity_refresh(&thread_id, cx);
                 }

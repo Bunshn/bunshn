@@ -15,6 +15,9 @@ pub use frame::{
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 7;
+
+/// The system message the server records when `/clear` empties a thread's context.
+pub const CONTEXT_CLEARED: &str = "Context cleared";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.

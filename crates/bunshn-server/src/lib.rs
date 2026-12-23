@@ -179,6 +179,9 @@ impl Core {
     ) -> Result<(), ProtoError> {
         // A prompt answers (and closes) Codex's open async question.
         self.codex.dismiss_question(&thread_id);
+        if commands::is_clear(&text) {
+            return self.clear_context(&thread_id, &text).await;
+        }
         let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
         self.snapshot_before(&ctx, &turn_id).await;
         let text = match &ctx.rewind_note {
@@ -201,13 +204,33 @@ impl Core {
         Ok(())
     }
 
+    /// `/clear`: end the thread's agent and forget its session. No turn: the next prompt starts
+    /// with an empty context.
+    async fn clear_context(
+        &self,
+        thread_id: &bunshn_protocol::ThreadId,
+        text: &str,
+    ) -> Result<(), ProtoError> {
+        if lock(&self.store).ctx(thread_id)?.thread.status != bunshn_protocol::ThreadStatus::Idle {
+            return Err(bad("a turn is already in progress"));
+        }
+        // First, so the old agent cannot store its session id again.
+        self.end_session(thread_id).await;
+        lock(&self.store).clear_context(thread_id, text)
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::SendPrompt { thread_id, text } => {
                 if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
                     eprintln!("automation: resetting the budget: {}", e.message);
                 }
-                self.send_prompt(thread_id, text).await?;
+                let cleared = commands::is_clear(&text);
+                self.send_prompt(thread_id.clone(), text).await?;
+                // No turn will end to send what was held.
+                if cleared {
+                    self.send_queued(&thread_id).await;
+                }
                 Ok(Response::Ok)
             }
             Request::QueuePrompt { thread_id, text } => {
@@ -396,9 +419,11 @@ impl Core {
                     .find(|p| p.id == project_id)
                     .map(|p| p.path)
                     .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
-                Ok(Response::Commands(
-                    self.listing(provider, dir).await?.commands,
-                ))
+                let listed = self.listing(provider, dir).await.unwrap_or_else(|e| {
+                    eprintln!("commands: {}", e.message);
+                    Default::default()
+                });
+                Ok(Response::Commands(commands::with_clear(listed.commands)))
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))

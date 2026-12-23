@@ -11,12 +11,12 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_UNSENT, Message,
-    MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
-    ProtoError, Provider, QueuedPrompt, Request, Response, Role, ScratchPage, Snapshot, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Unsent, Usage, Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
+    EphemeralEvent, ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
+    MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, ScratchPage, Snapshot,
+    Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
+    TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -1686,6 +1686,37 @@ impl Store {
             touch(tx, events, &thread_id)?;
             Ok(Response::Ok)
         })
+    }
+
+    /// `/clear`: forget the thread's session and how full its context was, and say so.
+    pub fn clear_context(&mut self, thread_id: &ThreadId, text: &str) -> Result<(), ProtoError> {
+        if self.ctx(thread_id)?.thread.status != ThreadStatus::Idle {
+            return Err(bad("a turn is already in progress"));
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL
+                 WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "UPDATE turns SET usage = json_set(usage, '$.context_used', NULL)
+                 WHERE thread_id = ?1 AND usage IS NOT NULL",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+            let note = Event::MessageAppended {
+                thread_id: thread_id.clone(),
+                role: Role::System,
+                text: CONTEXT_CLEARED.to_owned(),
+                message_id: None,
+            };
+            record(tx, events, note)?;
+            touch(tx, events, thread_id)
+        })?;
+        self.sent(MessageTo::Thread(thread_id.clone()), text);
+        Ok(())
     }
 
     pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
