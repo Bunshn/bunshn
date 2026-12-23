@@ -1263,6 +1263,9 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::ScratchDeleted { thread_id, id }) => {
                 return self.pad_gone(&thread_id, id, window, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::Shown { thread_id, place }) => {
+                return self.agent_shows(&thread_id, place, window, cx);
+            }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
                 if !remote::shown(&env_id, &p.id) => {}
@@ -1799,10 +1802,10 @@ impl BunshnApp {
                 cx.notify();
             }
             Key::ToggleDetails => {
-                let (s, new) = (&self.settings, self.offers.dots.first());
+                let (s, new) = (&self.settings, self.offers.dots.first().map(|(t, _)| t));
                 let last = (!s.panel_tabs.is_empty()).then_some(&s.panel_tab);
                 let tab = new.or(last).copied().unwrap_or_default();
-                self.set_panel_tab(tab, window, cx);
+                self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),

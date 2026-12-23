@@ -5,8 +5,8 @@ use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
     EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
     PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
-    Response, Role, ScratchPage, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
-    Unsent, Workspace,
+    Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin, ThreadSetup,
+    ThreadStatus, Unsent, Workspace,
 };
 use bunshn_server::{Config, Server};
 
@@ -7172,6 +7172,79 @@ async fn a_thread_with_no_project_has_a_folder_of_its_own() {
     let server = start_fake(&data).await;
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     assert_eq!(w.snapshot.unwrap().projects, listed);
+    server.shutdown().await;
+}
+
+/// An agent shows the user a file of its workspace, a page, or what its turn changed. Clients get
+/// the place as they name it themselves, however the agent wrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_shows_the_user_a_place() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/Loader.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(data.join("secret.txt"), "x").unwrap();
+    let me = rig.thread.clone();
+    let turn = turn_in(&mut rig, &me, &dir, "[fs write b.txt=1] [text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let mut seen = async || loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv());
+        let next = next.await.expect("nothing was shown").unwrap();
+        if let ServerMsg::Ephemeral(EphemeralEvent::Shown { thread_id, place }) = next {
+            assert_eq!(thread_id, me);
+            return place;
+        }
+    };
+
+    let file = |path: &str, line| ShownPlace::File {
+        path: path.into(),
+        line,
+    };
+    let loader = dir.join("src").join("Loader.rs").display().to_string();
+    let spelled = [
+        json!({"file": "src/Loader.rs", "line": 1}),
+        json!({"file": loader, "line": "1"}),
+        json!({"file": loader.replace('\\', "/"), "line": 1}),
+        json!({"file": "./src/Loader.rs", "line": 1}),
+    ];
+    for args in spelled {
+        mcp.tool("show", args.clone()).await.unwrap();
+        assert_eq!(seen().await, file("src/Loader.rs", Some(1)), "{args}");
+    }
+    let page = json!({"text": "# Plan"});
+    let page = mcp.tool("scratchpad_write", page).await.unwrap()["page"].clone();
+    let id = page.as_i64().unwrap();
+
+    // What is refused reaches nobody: the next place seen is the one after it.
+    let secret = data.join("secret.txt").display().to_string();
+    for args in [
+        json!({}),
+        json!({"line": 3}),
+        json!({"file": secret}),
+        json!({"file": "../secret.txt"}),
+        json!({"file": "src"}),
+        json!({"file": "gone.rs"}),
+        json!({"page": id + 1}),
+        json!({"page": id, "file": "b.txt"}),
+    ] {
+        assert!(mcp.tool("show", args.clone()).await.is_err(), "{args}");
+    }
+    mcp.tool("show", json!({"page": id})).await.unwrap();
+    assert_eq!(seen().await, ShownPlace::Page(id));
+
+    // A deleted file has changes, though it cannot be opened.
+    let diff = |path: Option<&str>| ShownPlace::Diff {
+        turn_id: turn.turn_id.clone(),
+        path: path.map(str::to_owned),
+    };
+    mcp.tool("show", json!({"diff": true})).await.unwrap();
+    assert_eq!(seen().await, diff(None));
+    let gone = json!({"diff": true, "file": dir.join("gone.rs")});
+    mcp.tool("show", gone).await.unwrap();
+    assert_eq!(seen().await, diff(Some("gone.rs")));
     server.shutdown().await;
 }
 

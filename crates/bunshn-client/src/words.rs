@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use bunshn_protocol::{Thread, ThreadId, Workspace};
+use bunshn_protocol::{ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
 /// `38s` under a minute, then `2m 5s`.
@@ -174,10 +174,10 @@ fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
     (end > 0).then(|| rest[..end].to_owned())
 }
 
-/// The number in a tool's `page` argument; some models write it as text.
-fn page_arg(v: &Value) -> Option<i64> {
-    let page = &v["page"];
-    page.as_i64().or_else(|| page.as_str()?.trim().parse().ok())
+/// A number among a tool's arguments; some models write it as text.
+fn number_arg(v: &Value, key: &str) -> Option<i64> {
+    let n = &v[key];
+    n.as_i64().or_else(|| n.as_str()?.trim().parse().ok())
 }
 
 /// The scratchpad page a step is about, and whether the step writes on it. A new page's number
@@ -191,11 +191,39 @@ pub fn scratch_page(name: &str, input_json: &str, output: Option<&str>) -> Optio
         let end = rest.find(|c: char| !c.is_ascii_digit());
         rest[..end.unwrap_or(rest.len())].parse().ok()
     };
-    let page = given.as_ref().and_then(page_arg);
+    let page = given.as_ref().and_then(|v| number_arg(v, "page"));
     match tool {
         "read" => Some((page?, false)),
         _ => Some((page.or_else(made)?, true)),
     }
+}
+
+/// The place a step shows the user, in the workspace at `root`. Changes are those of `turn`, the
+/// one the step is in.
+pub fn shown_place(
+    name: &str,
+    input_json: &str,
+    root: &str,
+    turn: Option<&TurnId>,
+) -> Option<ShownPlace> {
+    own_tool(name).filter(|tool| *tool == "show")?;
+    let v: Value = serde_json::from_str(input_json).ok()?;
+    let path = field(&v, &["file"]).map(|f| {
+        let path = shorten(f, root).replace('\\', "/");
+        path.trim_start_matches("./").to_owned()
+    });
+    if v["diff"].as_bool() == Some(true) {
+        let turn_id = turn?.clone();
+        return Some(ShownPlace::Diff { turn_id, path });
+    }
+    if let Some(page) = number_arg(&v, "page") {
+        return Some(ShownPlace::Page(page));
+    }
+    let line = number_arg(&v, "line").and_then(|n| u32::try_from(n).ok());
+    Some(ShownPlace::File {
+        path: path?,
+        line: line.filter(|n| *n > 0),
+    })
 }
 
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
@@ -221,7 +249,7 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             .map(|id| thread(&id))
     };
     let page = || {
-        let page = page_arg(v)?;
+        let page = number_arg(v, "page")?;
         said.borrow_mut().push("page");
         Some(format!("page {page}"))
     };
@@ -384,6 +412,21 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 "Changing scratchpad",
                 page().unwrap_or_default(),
             )
+        }
+        "show" => {
+            let target = match (flag("diff"), page(), s("file")) {
+                (Some(true), _, file) if file.is_empty() => "changes".to_owned(),
+                (Some(true), _, file) => format!("changes in {file}"),
+                (_, Some(page), _) => page,
+                (_, None, file) => match number_arg(v, "line") {
+                    Some(line) => {
+                        said.borrow_mut().push("line");
+                        format!("{file}:{line}")
+                    }
+                    None => file,
+                },
+            };
+            ("eye", "Show you a place?", "Showed", "Showing", target)
         }
         _ => (
             "bot",
@@ -716,7 +759,7 @@ pub fn describe(
             icon: c.glyph,
             verb: c.verb,
             verb_run: c.verb_run,
-            target: c.target,
+            target: shorten(&c.target, root),
             scope: None,
             added: 0,
             removed: 0,
@@ -939,6 +982,44 @@ mod tests {
         let code = "await tools.bunshn.scratchpad_write({text})";
         let said = words("execute", serde_json::json!({"code": code}));
         assert_eq!(said, ("Wrote on scratchpad", String::new()));
+    }
+
+    #[test]
+    fn a_show_step_leads_to_its_place() {
+        let turn = TurnId("t".into());
+        let place = |args: &str| shown_place("mcp__bunshn__show", args, "C:/w/p", Some(&turn));
+        let file = |line| {
+            let path = "src/a.rs".to_owned();
+            Some(ShownPlace::File { path, line })
+        };
+        assert_eq!(place(r#"{"file":"src/a.rs"}"#), file(None));
+        assert_eq!(
+            place(r#"{"file":"./src/a.rs","line":"13"}"#),
+            file(Some(13))
+        );
+        let full = r#"{"file":"C:\\W\\p\\src\\a.rs","line":13}"#;
+        assert_eq!(place(full), file(Some(13)));
+        assert_eq!(place(r#"{"page":2}"#), Some(ShownPlace::Page(2)));
+        let diff = |path: Option<&str>| {
+            Some(ShownPlace::Diff {
+                turn_id: turn.clone(),
+                path: path.map(str::to_owned),
+            })
+        };
+        assert_eq!(place(r#"{"diff":true}"#), diff(None));
+        let changed = r#"{"diff":true,"file":"src/a.rs"}"#;
+        assert_eq!(place(changed), diff(Some("src/a.rs")));
+        assert_eq!(shown_place("bunshn_show", changed, "", None), None);
+        assert_eq!(place("{}"), None);
+        assert_eq!(shown_place("show", r#"{"page":2}"#, "", None), None);
+
+        let said = |args: &str| {
+            let d = describe("bunshn.show", "", args, "C:/w/p", &str::to_owned);
+            format!("{} {}", d.verb, d.target)
+        };
+        assert_eq!(said(full), "Showed src\\a.rs:13");
+        assert_eq!(said(changed), "Showed changes in src/a.rs");
+        assert_eq!(said(r#"{"page":2}"#), "Showed page 2");
     }
 
     #[test]

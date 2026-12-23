@@ -16,9 +16,9 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
-    AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProjectId, ProtoError, Provider,
-    Request, Response, Role, ScratchPage, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
-    Workspace, page_title,
+    AgentAccess, Automation, AutomationTarget, ClientMsg, EphemeralEvent, Event, ProjectId,
+    ProtoError, Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread,
+    ThreadId, ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -27,8 +27,8 @@ use crate::{Core, store::lock};
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
-/// Tools that never ask the user: they only read, or write on the scratchpad.
-pub const FREE_TOOLS: [&str; 17] = [
+/// Tools that never ask the user: they only read, write on the scratchpad, or show something.
+pub const FREE_TOOLS: [&str; 18] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -46,6 +46,7 @@ pub const FREE_TOOLS: [&str; 17] = [
     "scratchpad_read",
     "scratchpad_write",
     "scratchpad_edit",
+    "show",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -351,7 +352,8 @@ lsp_symbols to understand code instead of guessing. For an overview of an unfami
 start with code_map; code_symbols and code_outline find definitions without a language server. \
 The scratchpad_* tools write pages that stay open beside the chat: use them for what the user \
 should keep in view or work out with you, such as a plan, notes, a comparison or a diagram. The \
-user writes on the same pages, so read a page again before you rely on it.";
+user writes on the same pages, so read a page again before you rely on it. When you talk about \
+one place, such as the line with a bug, call show and the user sees it beside the chat.";
 
 /// Added for the main thread of a project in one-main-thread mode, to the instructions and to
 /// each prompt (`Core::send_prompt`).
@@ -490,7 +492,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     ];
     out.extend(lsp_tools());
     out.extend(code_tools());
-    out.extend(scratch_tools());
+    out.extend(panel_tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -743,8 +745,9 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
     .map_err(|e| e.to_string())?
 }
 
-/// The scratchpad: the caller's own tree has one, whatever its access level.
-fn scratch_tools() -> Vec<Value> {
+/// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
+/// access level, and the place it shows.
+fn panel_tools() -> Vec<Value> {
     let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
     // Codex asks the user about every other kind of tool.
     let own = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
@@ -775,21 +778,85 @@ fn scratch_tools() -> Vec<Value> {
             }, "required": ["page", "new_text"]},
             "annotations": own,
         }),
+        json!({
+            "name": "show",
+            "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it, and it opens by itself where it does not disturb them. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
+            "inputSchema": {"type": "object", "properties": {
+                "file": {"type": "string", "description": "A file in your workspace."},
+                "line": {"type": "integer", "description": "With file: the line to show, from 1."},
+                "diff": {"type": "boolean", "description": "Show what you changed in this turn, at file if given. It opens when the turn ends."},
+                "page": {"type": "integer", "description": "A scratchpad page, instead of a file."},
+            }},
+            "annotations": own,
+        }),
     ]
+}
+
+/// A number among the arguments. Some models write it as text.
+fn arg_number(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    match &args[key] {
+        Value::Null => Ok(None),
+        v => (v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .map(Some)
+            .ok_or_else(|| format!("{key} is not a number")),
+    }
+}
+
+/// A file as the workspace's root sees it. Agents name files in full too, with the root as they
+/// were started in it or as the system calls it. One that is `gone` need not be there.
+fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
+    let why = |e: anyhow::Error| format!("{e:#}");
+    let root = crate::files::resolve(cwd, "").map_err(why)?;
+    let rel = crate::lsp::rel_of(&root, Path::new(&crate::lsp::rel_of(cwd, Path::new(file))));
+    match crate::files::resolve(&root, &rel) {
+        Ok(full) if full.is_file() => Ok(crate::lsp::rel_of(&root, &full)),
+        Ok(_) => Err(format!("not a file: {file}")),
+        Err(_) if gone => crate::checkpoint::clean_path(&rel).map_err(why),
+        Err(e) => Err(why(e)),
+    }
+}
+
+fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
+    let st = lock(&core.store);
+    let diff = args["diff"].as_bool() == Some(true);
+    let cwd = PathBuf::from(st.ctx(caller).map_err(|e| e.message)?.cwd);
+    let file = args["file"].as_str().filter(|f| !f.trim().is_empty());
+    let path = file.map(|f| arg_file(&cwd, f, diff)).transpose()?;
+    let line = arg_number(args, "line")?.and_then(|n| u32::try_from(n).ok());
+    let place = match (arg_number(args, "page")?, path) {
+        (None, path) if diff => {
+            let turn = st.turns(caller).map_err(|e| e.message)?.pop();
+            let turn_id = turn.ok_or("nothing has changed yet")?.turn_id;
+            ShownPlace::Diff { turn_id, path }
+        }
+        (None, Some(path)) => ShownPlace::File {
+            path,
+            line: line.filter(|n| *n > 0),
+        },
+        (Some(n), None) if !diff => {
+            let pages = st.scratch(caller).map_err(|e| e.message)?;
+            if !pages.iter().any(|p| p.id == n) {
+                return Err(format!("no page {n}; scratchpad_read lists them"));
+            }
+            ShownPlace::Page(n)
+        }
+        (None, None) => return Err("missing file, diff or page".into()),
+        _ => return Err("show one place at a time: a file, or a page".into()),
+    };
+    let shown = EphemeralEvent::Shown {
+        thread_id: caller.clone(),
+        place,
+    };
+    st.ephemeral(shown);
+    Ok(json!({"shown": true}))
 }
 
 fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
     // One lock for reading and writing: nobody else changes the page in between.
     let st = lock(&core.store);
     let pages = st.scratch(caller).map_err(|e| e.message)?;
-    // Some models write numbers as text; without its page a change would become a new page.
-    let number = |key: &str| match &args[key] {
-        Value::Null => Ok(None),
-        v => (v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
-            .map(Some)
-            .ok_or_else(|| format!("{key} is not a number")),
-    };
-    let page = match number("page")? {
+    // Without the page that was asked for, a change would become a new page.
+    let page = match arg_number(args, "page")? {
         Some(n) => {
             let page = pages.iter().find(|p| p.id == n);
             Some(page.ok_or_else(|| format!("no page {n}; scratchpad_read lists them"))?)
@@ -819,7 +886,8 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
         }
         ("scratchpad_write", None) => (arg_str(args, "text")?.to_owned(), 0),
         ("scratchpad_write", Some(p)) => {
-            let read = number("version")?.ok_or("missing version: read the page first")?;
+            let read =
+                arg_number(args, "version")?.ok_or("missing version: read the page first")?;
             if read != p.version as i64 {
                 let (n, by) = (p.version, by(p));
                 return Err(format!(
@@ -999,6 +1067,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name.starts_with("scratchpad_") {
         return call_scratch(core, caller, name, args);
+    }
+    if name == "show" {
+        return call_show(core, caller, args);
     }
     match name {
         "list_threads" => {

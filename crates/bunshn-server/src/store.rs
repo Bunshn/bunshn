@@ -1889,7 +1889,7 @@ impl Store {
         })
     }
 
-    fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
+    pub(crate) fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
         self.db
             .prepare(
                 "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,

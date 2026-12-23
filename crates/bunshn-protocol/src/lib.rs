@@ -451,6 +451,21 @@ pub struct ScratchPage {
 pub const MAX_SCRATCH: usize = 256 * 1024;
 pub const MAX_SCRATCH_PAGES: usize = 50;
 
+/// A place that an agent shows the user (`EphemeralEvent::Shown`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPlace {
+    /// A file of the thread's workspace, `/` between its folders. Lines count from 1.
+    File { path: String, line: Option<u32> },
+    /// What a turn changed, at one of its files. The turn may still run; its changes are known
+    /// once it has ended.
+    Diff {
+        turn_id: TurnId,
+        path: Option<String>,
+    },
+    /// A page of the thread's scratchpad.
+    Page(i64),
+}
+
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
 pub fn page_title(text: &str) -> String {
     let mut lines = text.lines().map(|l| {
@@ -1555,6 +1570,12 @@ pub enum EphemeralEvent {
     ScratchDeleted {
         thread_id: ThreadId,
         id: i64,
+    },
+    /// The thread's agent shows the user a place. A client opens it if the user looks at this
+    /// thread and it takes nothing from them that they opened themselves.
+    Shown {
+        thread_id: ThreadId,
+        place: ShownPlace,
     },
 }
 

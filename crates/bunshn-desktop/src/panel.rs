@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use bunshn_protocol::{Thread, ThreadId};
+use bunshn_protocol::{ShownPlace, Thread, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -123,8 +123,10 @@ pub(crate) fn page_tab(
 /// What agents want to show in the panel.
 #[derive(Default)]
 pub(crate) struct Offers {
-    /// Tabs with something that is not on show: a dot stands for it.
-    pub dots: Vec<PanelTab>,
+    /// Tabs with something that is not on show: a dot stands for it, and leads to the place.
+    pub dots: Vec<(PanelTab, Option<ShownPlace>)>,
+    /// What a turn changed, to show once it has ended.
+    pub at_end: Option<ShownPlace>,
     /// An agent opened the panel, and the user has not used it since.
     pub by_agent: bool,
     /// Threads in which the user closed the panel: there it stays closed.
@@ -213,18 +215,73 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// An agent has something for the open thread in `tab`. It comes to the front if the user
-    /// has nothing open there and did not close the panel in this thread; otherwise a dot says
-    /// so. True when it is in front.
+    /// The open thread's agent shows the user a place. In any other thread it waits as a button
+    /// in the chat.
+    pub(crate) fn agent_shows(
+        &mut self,
+        id: &ThreadId,
+        place: ShownPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_ref() != Some(id) {
+            return;
+        }
+        let tab = match &place {
+            ShownPlace::File { .. } => PanelTab::Files,
+            ShownPlace::Page(_) => PanelTab::Scratch,
+            ShownPlace::Diff { turn_id, .. } => {
+                let turn = self.turns.iter().find(|t| t.turn_id == *turn_id);
+                match turn.filter(|t| t.has_checkpoint) {
+                    Some(t) if t.files_changed > 0 => PanelTab::Diff,
+                    Some(_) => return,
+                    // The changes are known once the turn has ended: `fetch_turns` asks again.
+                    None => {
+                        self.offers.at_end = Some(place);
+                        return;
+                    }
+                }
+            }
+        };
+        self.offer_tab(tab, Some(place), window, cx);
+    }
+
+    /// Open a place that an agent shows.
+    pub(crate) fn go_to(&mut self, place: ShownPlace, window: &mut Window, cx: &mut Context<Self>) {
+        match place {
+            ShownPlace::File { path, line } => {
+                self.open_file_at(path, line.unwrap_or(1).saturating_sub(1), 0, window, cx)
+            }
+            ShownPlace::Diff { turn_id, path } => {
+                self.open_diff_turn(Some(turn_id), window, cx);
+                self.diff.go_to = path;
+            }
+            ShownPlace::Page(id) => self.open_scratch(id, window, cx),
+        }
+    }
+
+    /// The user picks a tab. A dot on it leads to what an agent shows there.
+    pub(crate) fn pick_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        let dot = self.offers.dots.iter().find(|(t, _)| *t == tab);
+        match dot.and_then(|(_, place)| place.clone()) {
+            Some(place) => self.go_to(place, window, cx),
+            None => self.set_panel_tab(tab, window, cx),
+        }
+    }
+
+    /// An agent has something for the open thread in `tab`, at `place` if it is one place. It
+    /// comes to the front if the user has nothing open there and did not close the panel in this
+    /// thread; otherwise a dot says so. True when it is in front.
     pub(crate) fn offer_tab(
         &mut self,
         tab: PanelTab,
+        place: Option<ShownPlace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let s = &mut self.settings;
         let chat = self.view == crate::View::Chat;
-        if chat && s.details_open && s.panel_tab == tab {
+        if chat && s.details_open && s.panel_tab == tab && place.is_none() {
             return true;
         }
         let quiet = self
@@ -233,7 +290,12 @@ impl BunshnApp {
             .is_none_or(|id| self.offers.quiet.contains(id));
         let free = self.offers.by_agent || !s.details_open && !quiet;
         if chat && free {
-            self.set_panel_tab(tab, window, cx);
+            // Maximised, it would cover the chat.
+            s.panel_max &= s.details_open;
+            match place {
+                Some(place) => self.go_to(place, window, cx),
+                None => self.set_panel_tab(tab, window, cx),
+            }
             self.offers.by_agent = true;
             return true;
         }
@@ -241,8 +303,9 @@ impl BunshnApp {
             s.panel_tabs.push(tab);
             self.save_settings();
         }
-        if !self.offers.dots.contains(&tab) {
-            self.offers.dots.push(tab);
+        match self.offers.dots.iter_mut().find(|(t, _)| *t == tab) {
+            Some((_, old)) => *old = place.or(old.take()),
+            None => self.offers.dots.push((tab, place)),
         }
         cx.notify();
         false
@@ -251,6 +314,12 @@ impl BunshnApp {
     /// Another thread comes on screen. A panel that an agent opened and nobody used goes with
     /// the old one.
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
+        if self.selected.as_ref() != to {
+            // Files and changes are the thread's own; the scratchpad is the whole tree's.
+            self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
+            self.offers.at_end = None;
+            self.diff.go_to = None;
+        }
         let [from, to] = [self.selected.as_ref(), to].map(|id| id.map(|id| self.top_of(id)));
         if from != to {
             self.pad_seen(cx);
@@ -306,7 +375,7 @@ impl BunshnApp {
                             .icon(icon(t.glyph()))
                             .checked(panel_open && open_tabs.contains(&t))
                             .on_click(move |_, window, cx| {
-                                app.update(cx, |a, cx| a.set_panel_tab(t, window, cx));
+                                app.update(cx, |a, cx| a.pick_tab(t, window, cx));
                             }),
                     );
                 }
@@ -344,7 +413,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.offers.by_agent = false;
-        self.offers.dots.retain(|t| *t != tab);
+        self.offers.dots.retain(|(t, _)| *t != tab);
         self.settings.panel_tab = tab;
         self.settings.details_open = true;
         if !self.settings.panel_tabs.contains(&tab) {
@@ -387,7 +456,7 @@ impl BunshnApp {
         tabs.remove(i);
         if self.settings.panel_tab == tab {
             match tabs.get(i.saturating_sub(1)).or(tabs.first()).copied() {
-                Some(next) => return self.set_panel_tab(next, window, cx),
+                Some(next) => return self.pick_tab(next, window, cx),
                 None => {
                     self.hide_panel();
                     self.settings.panel_max = false;
@@ -501,14 +570,16 @@ impl BunshnApp {
                     )
                 })
                 .when(!named, |d| d.tooltip(tip(name.to_string())))
-                .when(self.offers.dots.contains(&t), |d| d.child(dot(&pal)))
+                .when(self.offers.dots.iter().any(|(tab, _)| *tab == t), |d| {
+                    d.child(dot(&pal))
+                })
                 // Only the selected tab carries a close button; middle-click closes any tab.
                 .when(on, |d| d.child(close))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |app, _, window, cx| app.close_panel_tab(t, window, cx)),
                 )
-                .on_click(cx.listener(move |app, _, window, cx| app.set_panel_tab(t, window, cx)))
+                .on_click(cx.listener(move |app, _, window, cx| app.pick_tab(t, window, cx)))
         }));
         let body: AnyElement = match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
@@ -619,5 +690,139 @@ impl BunshnApp {
                     .child(body),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::{
+        FileDiff, FileStatus, Request, Response, Role, ShownPlace, ThreadId, TurnId, TurnInfo,
+    };
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use crate::drawn;
+    use crate::settings::PanelTab;
+    use crate::timeline::{Item, ToolItem};
+
+    /// The `n`th turn, and how many files it changed if it has ended.
+    fn turn(n: u32, changed: Option<u32>) -> TurnInfo {
+        TurnInfo {
+            turn_id: TurnId(format!("turn {n}")),
+            thread_id: ThreadId("t1".into()),
+            started_at: 0,
+            finished_at: changed.map(|_| 1),
+            ok: changed.map(|_| true),
+            has_checkpoint: changed.is_some(),
+            reverted: false,
+            files_changed: changed.unwrap_or(0),
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn what_a_turn_changed_is_shown_once_it_has_ended(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        let [here, other] = ["t1", "t2"].map(|id| ThreadId(id.into()));
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![drawn::working(1), drawn::working(2)];
+            app.select(here.clone(), window, cx);
+        });
+        let file = |path: &str| FileDiff {
+            path: path.into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+            truncated: false,
+            hunks: Vec::new(),
+        };
+        // The thread has these turns now. Gives the tab on show and the file it is at.
+        let now = |turns: &[TurnInfo], cx: &mut VisualTestContext| {
+            app.update_in(cx, |app, window, cx| app.fetch_turns(window, cx));
+            while let Ok(cmd) = asked.try_recv() {
+                let answer = match cmd.req {
+                    Request::GetTurns { .. } => Response::Turns(turns.to_vec()),
+                    Request::GetDiff { .. } => Response::Diff(vec![file("a.rs"), file("b.rs")]),
+                    _ => continue,
+                };
+                let _ = cmd.reply.try_send(Ok(answer));
+                cx.run_until_parked();
+            }
+            app.read_with(cx, |app, _| {
+                let s = &app.settings;
+                s.details_open.then_some((s.panel_tab, app.diff.selected))
+            })
+        };
+        let show = |n: u32, cx: &mut VisualTestContext| {
+            let place = ShownPlace::Diff {
+                turn_id: TurnId(format!("turn {n}")),
+                path: Some("b.rs".into()),
+            };
+            app.update_in(cx, |app, window, cx| {
+                app.agent_shows(&here, place, window, cx)
+            });
+        };
+        // A turn that changed nothing has nothing to show.
+        now(&[turn(1, None)], cx);
+        show(1, cx);
+        assert_eq!(now(&[turn(1, None)], cx), None);
+        assert_eq!(now(&[turn(1, Some(0))], cx), None);
+        // The call may be here before the window knows of the turn.
+        show(2, cx);
+        assert_eq!(now(&[turn(1, Some(0)), turn(2, None)], cx), None);
+        let done = [turn(1, Some(0)), turn(2, Some(2))];
+        assert_eq!(now(&done, cx), Some((PanelTab::Diff, 1)));
+        // It does not wait for a user who went elsewhere meanwhile.
+        show(3, cx);
+        for id in [other, here.clone()] {
+            app.update_in(cx, |app, window, cx| app.select(id, window, cx));
+        }
+        assert_eq!(now(&[turn(3, Some(2))], cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_chat_has_a_button_for_each_place_shown(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        let show = |input: &str, ok| {
+            Item::Tool(ToolItem {
+                call_id: input.into(),
+                name: "mcp__bunshn__show".into(),
+                summary: String::new(),
+                input_json: input.into(),
+                ok,
+                output: None,
+                expanded: false,
+                shown: Default::default(),
+                started_at: 0,
+                finished_at: None,
+            })
+        };
+        let asked = || Item::message(Role::User, "Hello".into(), 0);
+        app.update(cx, |app, _| {
+            app.turns = vec![turn(1, Some(2)), turn(2, Some(0))];
+            app.tl.items = vec![
+                asked(),
+                show(r#"{"file":"src/a.rs","line":13}"#, Some(true)),
+                show(r#"{"file":"/w/p/src/a.rs","line":13}"#, Some(true)),
+                show(r#"{"file":"src/none.rs"}"#, Some(false)),
+                show(r#"{"diff":true,"file":"src/a.rs"}"#, Some(true)),
+                show(r#"{"diff":true}"#, None),
+                asked(),
+                show(r#"{"diff":true}"#, Some(true)),
+                show(r#"{"page":9}"#, Some(true)),
+            ];
+            let names = |range| {
+                let places = app.places(&range, "/w/p").into_iter();
+                places.map(|(_, name)| name).collect::<Vec<_>>().join(", ")
+            };
+            assert_eq!(names(1..6), "a.rs:13, a.rs, Changes");
+            // This turn changed nothing, and the page is gone.
+            assert_eq!(names(7..9), "");
+        });
     }
 }

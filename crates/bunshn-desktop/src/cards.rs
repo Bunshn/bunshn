@@ -2,10 +2,12 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, scratch_page, shorten, visible,
+    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, scratch_page, shorten,
+    shown_place, visible,
 };
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
+    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, ShownPlace, Thread,
+    Workspace,
 };
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
@@ -142,6 +144,45 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// The places that the steps at `range` of the chat lead to, with their names: the pages they
+    /// wrote on, and what they showed the user in the workspace at `root`.
+    pub(crate) fn places(&self, range: &Range<usize>, root: &str) -> Vec<(ShownPlace, String)> {
+        let pages = self.pages_written(range).into_iter();
+        let mut places: Vec<_> = pages
+            .map(|(id, name)| (ShownPlace::Page(id), name))
+            .collect();
+        let items = &self.tl.items;
+        // The k-th user message belongs to the k-th turn.
+        let asked = |i: &&Item| matches!(i, Item::Msg { role, .. } if *role == Role::User);
+        let users = self.tl.users_before + items[..range.start].iter().filter(asked).count();
+        let turn = users.checked_sub(1).and_then(|n| self.turns.get(n));
+        let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
+        for item in &items[range.clone()] {
+            let Item::Tool(t) = item else { continue };
+            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id));
+            let Some(place) = place.filter(|_| t.ok != Some(false)) else {
+                continue;
+            };
+            let file = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+            let name = match &place {
+                ShownPlace::File { path, line } => match line {
+                    Some(line) => Some(format!("{}:{line}", file(path))),
+                    None => Some(file(path)),
+                },
+                ShownPlace::Diff { path, .. } => {
+                    Some(path.as_deref().map_or("Changes".into(), file))
+                }
+                ShownPlace::Page(id) => self.scratch_title(*id),
+            };
+            if let Some(name) = name
+                && !places.iter().any(|(p, _)| *p == place)
+            {
+                places.push((place, name));
+            }
+        }
+        places
+    }
+
     /// One "N steps" row over the tool calls at `range` of the item list.
     pub(crate) fn render_work_group(
         &self,
@@ -197,10 +238,16 @@ impl BunshnApp {
                     .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })),
             )
             .children(took.map(fmt_secs));
-        let pages = self.pages_written(&range);
-        let chips = pages.into_iter().map(|(id, title)| {
+        let places = self.places(&range, root).into_iter().enumerate();
+        let chips = places.map(|(ix, (place, name))| {
+            let (mark, full) = match &place {
+                ShownPlace::File { path, .. } => ("file-code", Some(path)),
+                ShownPlace::Diff { path, .. } => ("diff", path.as_ref()),
+                ShownPlace::Page(_) => ("notebook-pen", None),
+            };
+            let full = full.filter(|path| path.contains('/')).cloned();
             div()
-                .id(SharedString::from(format!("page-{id}-{}", range.start)))
+                .id(SharedString::from(format!("place-{}-{ix}", range.start)))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -213,16 +260,19 @@ impl BunshnApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.accent.opacity(0.5)))
                 .text_size(px(theme::text::MD))
-                .child(glyph("notebook-pen", theme::glyph::MD, pal.muted_fg))
+                .when_some(full, |d, path| d.tooltip(crate::panel::tip(path)))
+                .child(glyph(mark, theme::glyph::MD, pal.muted_fg))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(title),
+                        .child(name),
                 )
                 .child(glyph("arrow-up-right", theme::glyph::SM, pal.muted_fg))
-                .on_click(cx.listener(move |app, _, window, cx| app.open_scratch(id, window, cx)))
+                .on_click(
+                    cx.listener(move |app, _, window, cx| app.go_to(place.clone(), window, cx)),
+                )
         });
         let chips: Vec<_> = chips.collect();
         div()

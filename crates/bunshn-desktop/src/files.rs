@@ -14,7 +14,7 @@ use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Editor, EditorState, HoverProvider, Position, Rope},
+    input::{Editor, EditorState, HoverProvider, Position, Rope, RopeExt as _},
     text::{
         FrontmatterPlugin, MarkdownExtensions, MarkdownNode, TextView, TextViewState, markdown_ast,
     },
@@ -290,7 +290,6 @@ struct Viewing {
     symbols: Option<Result<Vec<CodeSymbol>, String>>,
     /// Line and column to put the cursor on once the text is in.
     goto: Option<(u32, u32)>,
-    loaded: bool,
 }
 
 impl Viewing {
@@ -300,6 +299,25 @@ impl Viewing {
         let whole = markup == Markup::Page || !self.truncated;
         (!self.source && !self.text.is_empty() && whole).then_some(markup)
     }
+}
+
+/// Put the cursor at a line and column, and the keyboard too if `focus`. The line is marked
+/// either way, unless it is the first: that is the whole file.
+fn put_cursor(
+    editor: &Entity<EditorState>,
+    (line, column): (u32, u32),
+    focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    editor.update(cx, |e, cx| {
+        let at = e.text().position_to_offset(&Position::new(line, column));
+        e.set_selected_range(at..at, cx);
+        e.set_active_line_only_when_focused(line == 0, window, cx);
+        if focus {
+            e.focus(window, cx);
+        }
+    });
 }
 
 fn folder(path: &str) -> &str {
@@ -435,7 +453,7 @@ impl BunshnApp {
     }
 
     /// Show `path` in its tab, or in a new one, and read it. A file read before keeps what it
-    /// shows (and its scroll) until the answer is in.
+    /// shows until the answer is in, and its scroll after that.
     pub(crate) fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.files.thread.clone() else {
             return;
@@ -450,7 +468,6 @@ impl BunshnApp {
         self.files.shown = ix;
         self.files.tabs.scroll_to_item(ix);
         let v = &mut self.files.views[ix];
-        v.loaded = false;
         v.goto = None;
         v.error = None;
         cx.notify();
@@ -473,6 +490,8 @@ impl BunshnApp {
                     .clone();
                 let wrap = app.settings.wrap_code;
                 let root = app.image_workspace();
+                // The user may be typing while an agent shows a file.
+                let focus = !app.offers.by_agent;
                 let Some(v) = app.viewing(&id, &path) else {
                     return;
                 };
@@ -506,10 +525,17 @@ impl BunshnApp {
                                 v.source |= fresh && kind == Kind::Html && text.contains("<script");
                             }
                             let lang = language(&path);
+                            // An editor puts its cursor in the middle when it is first laid out;
+                            // later it only brings it into view.
+                            v.editor = v.editor.take().filter(|_| v.goto.is_none());
                             match &v.editor {
                                 Some(e) => e.update(cx, |s, cx| {
                                     s.set_highlighter(lang, cx);
-                                    s.set_value(text, window, cx)
+                                    let (at, scroll) = (s.cursor_position(), s.scroll_offset());
+                                    s.set_value(text, window, cx);
+                                    let at = s.text().position_to_offset(&at);
+                                    s.set_selected_range(at..at, cx);
+                                    s.set_scroll_offset(scroll, cx);
                                 }),
                                 None => {
                                     v.editor = Some(cx.new(|cx| {
@@ -518,6 +544,9 @@ impl BunshnApp {
                                             .line_number(true)
                                             .searchable(true)
                                             .soft_wrap(wrap)
+                                            // As many as half the view has.
+                                            .cursor_surrounding_lines(Some(1000))
+                                            .active_line_only_when_focused(true)
                                             .default_value(text)
                                     }));
                                 }
@@ -534,11 +563,9 @@ impl BunshnApp {
                                     s.refresh(cx);
                                 });
                             }
-                            v.loaded = true;
-                            if let (Some(e), Some((l, c))) = (&v.editor, v.goto.take()) {
-                                e.update(cx, |s, cx| {
-                                    s.set_cursor_position(Position::new(l, c), window, cx)
-                                });
+                            // Kept for the next answer, if the place was asked for twice.
+                            if let (Some(e), Some(at)) = (&v.editor, v.goto) {
+                                put_cursor(e, at, focus, window, cx);
                             }
                             app.outline_fetch(id.clone(), path.clone(), cx);
                             app.check_file(id, path, window, cx);
@@ -661,15 +688,11 @@ impl BunshnApp {
                 self.files_fetch(dir.clone(), cx);
             }
         }
-        match self.files.view() {
-            Some(v) if v.path == path && v.loaded => self.files_goto(line, column, window, cx),
-            _ => {
-                self.open_file(path, window, cx);
-                if let Some(v) = self.files.view_mut() {
-                    v.goto = Some((line, column));
-                    v.source |= line > 0;
-                }
-            }
+        // Read again even if it is open: it is a line of the file as it is now.
+        self.open_file(path, window, cx);
+        if let Some(v) = self.files.view_mut() {
+            v.goto = Some((line, column));
+            v.source |= line > 0;
         }
     }
 
@@ -680,10 +703,8 @@ impl BunshnApp {
         };
         // A page has no line numbers: to show a line, show the source.
         v.source |= line > 0;
-        if let Some(e) = v.editor.clone() {
-            e.update(cx, |s, cx| {
-                s.set_cursor_position(Position::new(line, column), window, cx)
-            });
+        if let Some(e) = &v.editor {
+            put_cursor(e, (line, column), true, window, cx);
         }
         cx.notify();
     }
@@ -1277,9 +1298,11 @@ fn problems_list(
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{FileText, Request, Response};
+    use bunshn_protocol::{FileText, Request, Response, ShownPlace};
+    use gpui_kit::Focusable as _;
 
     use super::{Kind, Markup, heading};
+    use crate::settings::PanelTab;
 
     #[gpui_kit::test]
     fn markup_opens_drawn_until_its_kind_is_turned_off(cx: &mut gpui_kit::TestAppContext) {
@@ -1412,6 +1435,103 @@ mod tests {
         assert_eq!(tabs(cx), (vec![], "[src/a.rs]".into()));
         close(0, cx);
         assert_eq!(tabs(cx), (vec![], String::new()));
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_shows_a_line_and_takes_nothing_from_the_user(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.selected = Some(app.threads[0].id.clone());
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            // The panel was closed while it covered the chat.
+            app.settings.panel_max = true;
+            app.settings.details_open = false;
+        });
+        // Every file has this many lines.
+        let serve = |lines: usize, cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                let answer = match cmd.req {
+                    Request::ListDir { .. } => Response::Dir(vec![]),
+                    Request::ReadFile { path, .. } => Response::File(FileText {
+                        path,
+                        size: 4,
+                        text: Some("one\n".repeat(lines)),
+                        truncated: false,
+                    }),
+                    _ => continue,
+                };
+                let _ = cmd.reply.try_send(Ok(answer));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let show = |thread: usize, path: &str, line, cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                let id = app.threads[thread].id.clone();
+                let place = ShownPlace::File {
+                    path: path.into(),
+                    line: Some(line),
+                };
+                app.agent_shows(&id, place, window, cx);
+            });
+        };
+        // The line on show, whether the message box still has the keyboard, and the dots.
+        let seen = |cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                let s = &app.settings;
+                let file = app.files.view().filter(|_| s.details_open && !s.panel_max);
+                let file = file.map(|v| {
+                    let e = v.editor.as_ref().unwrap().read(cx);
+                    let line = e.cursor_position().line as usize;
+                    let rows = e.visible_row_range().unwrap();
+                    let off = line.abs_diff((rows.start + rows.end) / 2);
+                    let place = if off < 3 { "" } else { ", not in the middle" };
+                    format!("{}:{}{place}", v.path, line + 1)
+                });
+                let typing = app.input.read(cx).focus_handle(cx).is_focused(window);
+                (file.unwrap_or_default(), typing, app.offers.dots.len())
+            })
+        };
+        // Another thread's agent has to wait until the user is there.
+        show(1, "src/a.rs", 150, cx);
+        serve(200, cx);
+        assert_eq!(seen(cx), (String::new(), true, 0));
+        show(0, "src/a.rs", 150, cx);
+        serve(200, cx);
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), true, 0));
+        // The turn ends, and the file is read again: the line stays where it is.
+        app.update_in(cx, |app, window, cx| app.files_refresh(window, cx));
+        serve(200, cx);
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), true, 0));
+        // A line that the file did not have before, and one that is asked for twice.
+        show(0, "src/a.rs", 250, cx);
+        serve(300, cx);
+        assert_eq!(seen(cx), ("src/a.rs:250".into(), true, 0));
+        show(0, "src/a.rs", 100, cx);
+        show(0, "src/a.rs", 100, cx);
+        serve(300, cx);
+        assert_eq!(seen(cx), ("src/a.rs:100".into(), true, 0));
+        // The user reads the file: the next one waits behind a dot, which leads to it.
+        app.update(cx, |app, _| app.offers.by_agent = false);
+        show(0, "src/b.rs", 200, cx);
+        serve(300, cx);
+        assert_eq!(seen(cx), ("src/a.rs:100".into(), true, 1));
+        let pick = |cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                app.pick_tab(PanelTab::Files, window, cx)
+            });
+            serve(300, cx);
+        };
+        pick(cx);
+        assert_eq!(seen(cx), ("src/b.rs:200".into(), false, 0));
+        // A line that is not there leads to the end.
+        show(0, "src/b.rs", 5000, cx);
+        pick(cx);
+        assert_eq!(seen(cx).0, "src/b.rs:301, not in the middle");
     }
 
     #[core::prelude::v1::test]

@@ -284,6 +284,7 @@ pub(crate) fn clean_path(path: &str) -> Result<String> {
     for c in p.components() {
         match c {
             Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
             _ => bail!("path must be relative to the project: {path}"),
         }
     }

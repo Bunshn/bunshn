@@ -630,7 +630,8 @@ impl BunshnApp {
             | EphemeralEvent::ReasoningDelta { .. }
             | EphemeralEvent::UnsentChanged(_)
             | EphemeralEvent::ScratchChanged { .. }
-            | EphemeralEvent::ScratchDeleted { .. } => return,
+            | EphemeralEvent::ScratchDeleted { .. }
+            | EphemeralEvent::Shown { .. } => return,
         }
         cx.notify();
     }

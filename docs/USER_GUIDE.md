@@ -252,6 +252,17 @@ any tab. The maximise button lets the panel take the chat's place.
 
 The "+" menu also toggles the terminal and has a Git submenu.
 
+### What an agent shows you
+
+An agent can show you the place it talks about: a file at a line, what it changed in its turn, or
+a scratchpad page.
+
+- **Ask for it:** "show me where that happens".
+- The chat has a button for each place, so you can go back to it.
+- **It opens by itself** while the panel is closed, and never takes the keyboard from you. If you
+  have a tab open, or closed the panel in this thread, you see a dot instead, which leads to the
+  place.
+
 ### Scratchpad
 
 Pages for a plan, notes or a drawing that you and the agents work on together. They are not files

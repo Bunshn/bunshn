@@ -11,7 +11,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
   | Harness | Injection |
   |---|---|
-  | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the read-only and scratchpad tools |
+  | Claude | `--mcp-config <data>/mcp/<thread>.json`, plus `--allowedTools` for the tools that never ask |
   | OpenCode / Grok (ACP) | `mcpServers` in `session/new` and `session/load` |
   | Codex | `config.mcp_servers.bunshn` on `thread/start` and `thread/resume` |
 
@@ -30,6 +30,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
+| `show` | Shows the user one place beside the chat: a `file` of the workspace, at a `line`; with `diff: true`, what this turn changed, once it has ended; or a scratchpad `page` |
 | `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
 | `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
@@ -44,7 +45,7 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
-Approvals follow the thread's permission mode. The read-only and scratchpad tools never ask.
+Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools and `show` never ask.
 
 ## Guardrails
 
@@ -92,7 +93,7 @@ Further limits:
 
 ## Approvals and stalls
 
-- Read-only and scratchpad tools (`mcp.rs` `FREE_TOOLS`) never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
+- Read-only tools, scratchpad tools and `show` (`mcp.rs` `FREE_TOOLS`) never ask on any harness (Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

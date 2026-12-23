@@ -238,7 +238,7 @@ impl BunshnApp {
         } else if self.pads.all[&top].sheets.iter().any(|s| s.news.is_some()) && !self.pad_on_show()
         {
             // Written while another thread was open.
-            self.offers.dots.push(PanelTab::Scratch);
+            self.offers.dots.push((PanelTab::Scratch, None));
         }
         self.pad_show(window, cx);
     }
@@ -345,7 +345,7 @@ impl BunshnApp {
         if self.selected.as_ref().map(|id| self.top_of(id)).as_ref() != Some(top) {
             return;
         }
-        if news && self.offer_tab(PanelTab::Scratch, window, cx) && self.offers.by_agent {
+        if news && self.offer_tab(PanelTab::Scratch, None, window, cx) && self.offers.by_agent {
             self.scratch_turn(id);
         }
         self.pad_show(window, cx);
@@ -451,6 +451,7 @@ impl BunshnApp {
                     .line_number(true)
                     .searchable(true)
                     .soft_wrap(true)
+                    .active_line_only_when_focused(true)
                     .default_value(text)
             });
             cx.subscribe(&editor, move |app, editor, ev: &InputEvent, cx| {
@@ -877,7 +878,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Request, Response, Role, ScratchPage, ThreadId};
+    use bunshn_protocol::{Request, Response, Role, ScratchPage, ShownPlace, ThreadId};
     use gpui_kit::component::input::EditorState;
     use gpui_kit::{Entity, EntityInputHandler as _, TestAppContext, VisualTestContext};
 
@@ -1035,7 +1036,7 @@ mod tests {
                 let s = &app.settings;
                 (
                     s.details_open.then_some(s.panel_tab),
-                    app.offers.dots.clone(),
+                    app.offers.dots.iter().map(|(t, _)| *t).collect(),
                 )
             })
         }
@@ -1185,6 +1186,15 @@ mod tests {
         pads.act(|app, window, cx| app.open_scratch(1, window, cx));
         pads.agent(2, "# Two and more");
         assert_eq!(pads.sheet(|s, _| s.id()), 1);
+        // A page that the agent shows waits behind a dot, which leads to it.
+        let here = |pads: &mut Pads| (pads.sheet(|s, _| s.id()), pads.panel().1);
+        pads.act(|app, window, cx| {
+            let place = ShownPlace::Page(2);
+            app.agent_shows(&ThreadId("t1".into()), place, window, cx)
+        });
+        assert_eq!(here(&mut pads), (1, vec![scratch]));
+        pads.act(|app, window, cx| app.pick_tab(scratch, window, cx));
+        assert_eq!(here(&mut pads), (2, vec![]));
         // Another tab that the user opened stays, and so does a panel that was closed here.
         pads.act(|app, window, cx| app.set_panel_tab(PanelTab::Context, window, cx));
         pads.agent(1, "# Plan");
