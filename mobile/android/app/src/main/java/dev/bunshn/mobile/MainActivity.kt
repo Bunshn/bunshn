@@ -137,7 +137,12 @@ private fun PairScreen(app: App, version: Int) {
     var scanning by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
     val error = remember(version) { app.core.pairError() }
-    val camera = rememberLauncherForActivityResult(RequestPermission()) { scanning = it }
+    fun noCamera() =
+        Toast.makeText(app, "The camera cannot be used. Paste the link instead.", Toast.LENGTH_LONG).show()
+    val camera = rememberLauncherForActivityResult(RequestPermission()) {
+        scanning = it
+        if (!it) noCamera()
+    }
     Scaffold { inner ->
         Column(
             Modifier.padding(inner).padding(24.dp).fillMaxSize(),
@@ -152,7 +157,7 @@ private fun PairScreen(app: App, version: Int) {
             if (scanning) {
                 Scanner(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.extraLarge)) {
                     scanning = false
-                    app.core.pair(it)
+                    if (it == null) noCamera() else app.core.pair(it)
                 }
                 OutlinedButton({ scanning = false }, Modifier.fillMaxWidth()) { Text("Cancel") }
             } else {

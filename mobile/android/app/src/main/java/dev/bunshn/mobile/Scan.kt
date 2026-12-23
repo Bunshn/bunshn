@@ -8,6 +8,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -16,21 +17,32 @@ import uniffi.bunshn_mobile_core.decodeQr
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** The back camera's picture; calls `onCode` once with the first pairing link it sees. */
+/** Reads the pictures, one after the other. */
+private val reader = Executors.newSingleThreadExecutor()
+
+/**
+ * The back camera's picture. Calls `onCode` once: with the first pairing link it sees, or with
+ * null if there is no camera to use.
+ */
 @Composable
-fun Scanner(modifier: Modifier, onCode: (String) -> Unit) {
+fun Scanner(modifier: Modifier, onCode: (String?) -> Unit) {
     val activity = LocalContext.current as ComponentActivity
+    val cameras = remember { ProcessCameraProvider.getInstance(activity) }
+    // It has called `onCode`, or is gone from the screen.
+    val over = remember { AtomicBoolean(false) }
     AndroidView(modifier = modifier, factory = { context ->
         val view = PreviewView(context)
-        val found = AtomicBoolean(false)
-        val cameras = ProcessCameraProvider.getInstance(context)
+        fun end(code: String?) {
+            if (over.compareAndSet(false, true)) view.post { onCode(code) }
+        }
         cameras.addListener({
+            if (over.get()) return@addListener
             val preview = Preview.Builder().build()
             preview.surfaceProvider = view.surfaceProvider
             val frames = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
-            frames.setAnalyzer(Executors.newSingleThreadExecutor()) { image ->
+            frames.setAnalyzer(reader) { image ->
                 // Plane 0 is the brightness; rows may be padded.
                 val plane = image.planes[0]
                 val (w, h) = image.width to image.height
@@ -41,16 +53,20 @@ fun Scanner(modifier: Modifier, onCode: (String) -> Unit) {
                 }
                 image.close()
                 val text = decodeQr(luma, w.toUInt(), h.toUInt())
-                if (text != null && text.startsWith("bunshn://") && found.compareAndSet(false, true)) {
-                    view.post { onCode(text) }
-                }
+                if (text != null && text.startsWith("bunshn://")) end(text)
             }
-            cameras.get().unbindAll()
-            cameras.get().bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, frames)
+            runCatching {
+                cameras.get().unbindAll()
+                cameras.get().bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, frames)
+            }.onFailure { end(null) }
         }, ContextCompat.getMainExecutor(context))
         view
     })
     DisposableEffect(Unit) {
-        onDispose { ProcessCameraProvider.getInstance(activity).get().unbindAll() }
+        onDispose {
+            over.set(true)
+            // If they are not ready yet, no camera runs, and none will.
+            if (cameras.isDone) runCatching { cameras.get().unbindAll() }
+        }
     }
 }
