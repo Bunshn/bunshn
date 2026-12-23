@@ -1607,6 +1607,24 @@ impl Store {
         Ok((fresh, turn_id))
     }
 
+    /// A turn the agent began by itself. `why` stands in for the prompt: the apps pair each turn
+    /// with a user message. What the next prompt has to tell the agent still waits for that one.
+    pub fn begin_own_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        why: &str,
+    ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
+        let kept = self.db.execute(
+            "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+            params![thread_id.0, ctx.rewind_note],
+        );
+        if let Err(e) = kept {
+            eprintln!("keeping the note about a rewind: {e}");
+        }
+        Ok((ctx, turn_id))
+    }
+
     /// Persist and broadcast provider events for a thread, optionally changing its status,
     /// all in one transaction.
     pub fn emit(
@@ -3393,6 +3411,25 @@ mod tests {
         let kept = s.attach(None).unwrap().unsent;
         assert_eq!(kept.len(), full);
         assert!(kept.iter().map(|u| u.text.len()).sum::<usize>() < MAX_FRAME / 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_turn_the_agent_begins_leaves_the_rewind_note_for_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let note = "UPDATE threads SET rewind_note = 'files are back' WHERE id = ?1";
+        s.db.execute(note, [&t.0]).unwrap();
+        s.begin_own_turn(&t, "[Bunshn] A timer went off.").unwrap();
+        s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
+        let (ctx, _) = s.begin_turn(&t, "go").unwrap();
+        assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
         std::fs::remove_dir_all(dir).ok();
     }
 

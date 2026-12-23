@@ -20,7 +20,7 @@ use bunshn_protocol::{
     ThreadId, ThreadStatus, TurnId,
 };
 
-use crate::store::{Store, bad, internal, lock};
+use crate::store::{Store, ThreadCtx, bad, internal, lock};
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -836,6 +836,16 @@ pub fn rewind(
         .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
     lock(store).release(thread_id);
     res.map(|()| Response::Ok)
+}
+
+/// Snapshot the work tree as it is before the turn. A failure is logged and the turn runs without
+/// a checkpoint.
+pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) {
+    let cp = lock(store).checkpoints();
+    match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
+        Ok(commit) => lock(store).set_turn_before(turn_id, &commit),
+        Err(e) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
+    }
 }
 
 /// Persist provider events for a thread. A `TurnCompleted` among them is held back until the

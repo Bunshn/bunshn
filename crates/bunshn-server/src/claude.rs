@@ -42,11 +42,14 @@ struct Pending {
 
 #[derive(Default)]
 struct SessionState {
+    /// The open turn. After Claude's reply it stays open while background agents work.
     turn: Option<TurnId>,
     interrupting: bool,
     pending: HashMap<ApprovalId, Pending>,
     /// `total_cost_usd` is cumulative per process; this is the last value seen.
     cost_base: f64,
+    /// What the replies of the open turn used.
+    usage: Option<Usage>,
     /// Id of the assistant message currently streaming.
     stream_message: String,
     stderr_tail: String,
@@ -56,8 +59,45 @@ struct SessionState {
     prompt: Option<String>,
     /// An error result said the resumed conversation is gone.
     resume_missing: bool,
-    /// When it last wrote a line (Unix ms). Its background agents work on after a turn.
+    /// When it last wrote a line (Unix ms).
     heard: i64,
+    /// Claude is at a reply: from our prompt, or its own start, to the `result`.
+    replying: bool,
+    /// Our prompt waits behind a reply Claude began by itself, whose `result` is not ours.
+    behind: bool,
+    /// What Claude started works in the background: an agent, or anything at all.
+    agents: bool,
+    background: bool,
+    /// The calls that started such agents. Each stays open until its agent ends.
+    agent_calls: HashSet<String>,
+    /// Why Claude goes on by itself.
+    woke: Option<String>,
+}
+
+impl SessionState {
+    fn open(&mut self, turn_id: TurnId) {
+        self.turn = Some(turn_id);
+        self.interrupting = false;
+        self.behind = false;
+        self.usage = None;
+        self.woke = None;
+    }
+
+    /// Whether the open turn has its reply and only waits for background agents.
+    fn only_waits(&self) -> bool {
+        self.turn.is_some() && !self.replying && !self.interrupting && self.pending.is_empty()
+    }
+
+    /// The thread's status after an approval.
+    fn status(&self) -> ThreadStatus {
+        if !self.pending.is_empty() {
+            ThreadStatus::NeedsYou
+        } else if self.turn.is_some() {
+            ThreadStatus::Working
+        } else {
+            ThreadStatus::Idle
+        }
+    }
 }
 
 struct Session {
@@ -324,28 +364,153 @@ impl ClaudeAdapter {
             }
             return;
         }
-        let mut events = self.deny_all_pending(&mut st);
-        if let Some(turn_id) = st.turn.take() {
-            let tail = st.stderr_tail.trim();
-            events.push(Event::TurnCompleted {
+        // Its background agents ended with it.
+        let ended = st
+            .agent_calls
+            .drain()
+            .map(|call_id| Event::ToolCallFinished {
                 thread_id: s.thread_id.clone(),
-                turn_id,
+                call_id,
                 ok: false,
-                error: Some(if st.interrupting {
-                    // Killed after ignoring the interrupt.
-                    "interrupted".to_owned()
-                } else if tail.is_empty() {
-                    "claude exited".to_owned()
-                } else {
-                    format!("claude exited: {tail}")
-                }),
-                usage: None,
+                output_excerpt: String::new(),
             });
-            drop(st);
+        let ended: Vec<_> = ended.collect();
+        if !ended.is_empty() {
+            self.emit(&s.thread_id, None, ended);
+        }
+        if st.turn.is_some() {
+            let tail = st.stderr_tail.trim();
+            let error = if st.interrupting {
+                // Killed after ignoring the interrupt.
+                "interrupted".to_owned()
+            } else if tail.is_empty() {
+                "claude exited".to_owned()
+            } else {
+                format!("claude exited: {tail}")
+            };
+            return self.end_turn(s, st, Some(error));
+        }
+        let events = self.deny_all_pending(&mut st);
+        drop(st);
+        if !events.is_empty() {
             self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
-        } else if !events.is_empty() {
+        }
+    }
+
+    /// End the open turn, if any.
+    fn end_turn(
+        &self,
+        s: &Session,
+        mut st: std::sync::MutexGuard<'_, SessionState>,
+        error: Option<String>,
+    ) {
+        let Some(turn_id) = st.turn.take() else {
+            return;
+        };
+        st.interrupting = false;
+        let mut events = self.deny_all_pending(&mut st);
+        events.push(Event::TurnCompleted {
+            thread_id: s.thread_id.clone(),
+            turn_id,
+            ok: error.is_none(),
+            error,
+            usage: st.usage.take(),
+        });
+        drop(st);
+        self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+    }
+
+    /// Claude works although no turn is open: a timer went off, a command it left running ended.
+    /// Open one, so the thread shows it. The store refuses while the last turn is still being
+    /// recorded; the next line of the reply tries again.
+    fn own_turn(&self, s: &Session, mut st: std::sync::MutexGuard<'_, SessionState>, why: &str) {
+        let why = format!("[Bunshn] {}", st.woke.as_deref().unwrap_or(why));
+        let begun = lock(&self.0.store).begin_own_turn(&s.thread_id, &why);
+        let Ok((ctx, turn_id)) = begun else {
+            return;
+        };
+        st.open(turn_id.clone());
+        let store = self.0.store.clone();
+        std::thread::spawn(move || crate::checkpoint::snapshot_before(&store, &ctx, &turn_id));
+    }
+
+    /// A prompt may wait for the thread's turn to end. One that is only open for background agents
+    /// ends now: they work on, and the prompt goes at once.
+    pub fn make_way(&self, thread_id: &ThreadId) {
+        let session = lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.clone());
+        let Some(s) = session else {
+            return;
+        };
+        let st = s.state();
+        if st.only_waits() && lock(&self.0.store).has_queued(thread_id) {
+            self.end_turn(&s, st, None);
+        }
+    }
+
+    /// Whether agents work in the background of the thread. They can be quiet for long.
+    pub fn has_agents(&self, thread_id: &ThreadId) -> bool {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| s.state().agents)
+    }
+
+    /// `tasks` is all that Claude runs in the background now.
+    fn background_changed(&self, s: &Arc<Session>, tasks: &Value) {
+        let mut st = s.state();
+        (st.agents, st.background) = (false, false);
+        for t in tasks.as_array().into_iter().flatten() {
+            // Claude's own housekeeping.
+            if t["ambient"] == true {
+                continue;
+            }
+            st.background = true;
+            st.agents |= matches!(
+                t["task_type"].as_str(),
+                Some("local_agent" | "local_workflow")
+            );
+        }
+        if st.agents && st.turn.is_none() {
+            self.own_turn(s, st, "A background agent goes on.");
+        } else if !st.agents && !st.replying && st.interrupting {
+            // Stopped while only agents worked: no `result` follows.
+            self.end_turn(s, st, Some("interrupted".to_owned()));
+        } else if !st.agents && st.only_waits() {
+            // Claude replies to what they found at once. Should it ever not, the turn still ends.
+            let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(CANCEL_GRACE).await;
+                let st = s.state();
+                if st.only_waits() && !st.agents && st.turn == turn {
+                    this.end_turn(&s, st, None);
+                }
+            });
+        }
+    }
+
+    /// Something in the background ended.
+    fn task_ended(&self, s: &Session, v: &Value) {
+        let summary = v["summary"].as_str().unwrap_or_default();
+        let call_id = v["tool_use_id"].as_str().unwrap_or_default();
+        let mut st = s.state();
+        if v["summary_is_report"] == true {
+            st.woke = Some("A background agent finished.".to_owned());
+        } else if v["owned_by_subagent"] != true {
+            // Of a command: `Background command "…" completed (exit code 0)`.
+            let line = summary.lines().next().unwrap_or_default();
+            st.woke = Some(truncate(line, SUMMARY_MAX));
+        }
+        if st.agent_calls.remove(call_id) {
             drop(st);
-            self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+            let ended = Event::ToolCallFinished {
+                thread_id: s.thread_id.clone(),
+                call_id: call_id.to_owned(),
+                ok: v["status"] == "completed",
+                output_excerpt: truncate(summary, OUTPUT_EXCERPT_MAX),
+            };
+            self.emit(&s.thread_id, None, vec![ended]);
         }
     }
 
@@ -359,9 +524,38 @@ impl ClaudeAdapter {
         {
             eprintln!("claude: failed to store its timer: {e}");
         }
+        if !nested && matches!(v["type"].as_str(), Some("stream_event" | "assistant")) {
+            let mut st = s.state();
+            st.replying = true;
+            if st.turn.is_none() {
+                self.own_turn(s, st, "Claude goes on by itself.");
+            }
+        }
         match v["type"].as_str() {
+            Some("system") if v["subtype"] == "background_tasks_changed" => {
+                self.background_changed(s, &v["tasks"]);
+            }
+            Some("system") if v["subtype"] == "task_notification" => self.task_ended(s, v),
+            // What became of a prompt: ours, named by its turn, or one Claude gave itself.
+            Some("command_lifecycle") => {
+                let mut st = s.state();
+                if v["wakeup_source"].is_string() {
+                    st.woke = Some("A timer went off.".to_owned());
+                }
+                if st
+                    .turn
+                    .as_ref()
+                    .is_some_and(|t| v["command_uuid"] == t.0.as_str())
+                {
+                    st.behind = v["state"] == "queued";
+                }
+            }
             Some("system") if v["subtype"] == "init" => {
-                s.state().started = true;
+                {
+                    let mut st = s.state();
+                    st.started = true;
+                    st.replying = true;
+                }
                 if let Some(id) = v["session_id"].as_str()
                     && let Err(e) = lock(&self.0.store).set_session_id(thread_id, id)
                 {
@@ -466,12 +660,21 @@ impl ClaudeAdapter {
                 }
             }
             Some("user") if !nested => {
+                let result = &v["tool_use_result"];
+                // The call started an agent, or `SendMessage` woke one, that works on by itself.
+                let agent =
+                    result["status"] == "async_launched" || result["resumedAgentId"].is_string();
                 let mut events = Vec::new();
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
+                        let call_id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                        if agent {
+                            s.state().agent_calls.insert(call_id);
+                            continue;
+                        }
                         events.push(Event::ToolCallFinished {
                             thread_id: thread_id.clone(),
-                            call_id: block["tool_use_id"].as_str().unwrap_or_default().to_owned(),
+                            call_id,
                             ok: !block["is_error"].as_bool().unwrap_or(false),
                             output_excerpt: truncate(
                                 &tool_result_text(&block["content"]),
@@ -496,11 +699,7 @@ impl ClaudeAdapter {
                 if let Some(id) = found {
                     let p = st.pending.remove(&id).expect("found");
                     lock(&self.0.approvals).remove(&id);
-                    let status = if st.pending.is_empty() {
-                        ThreadStatus::Working
-                    } else {
-                        ThreadStatus::NeedsYou
-                    };
+                    let status = st.status();
                     drop(st);
                     self.emit(
                         thread_id,
@@ -610,13 +809,13 @@ impl ClaudeAdapter {
         }
         lock(&self.0.approvals).remove(approval_id);
         let session = session.ok_or_else(|| bad("approval is no longer pending"))?;
-        let (pending, remaining) = {
+        let (pending, status) = {
             let mut st = session.state();
             let p = st
                 .pending
                 .remove(approval_id)
                 .ok_or_else(|| bad("approval is no longer pending"))?;
-            (p, st.pending.len())
+            (p, st.status())
         };
         if decision == ApprovalDecision::AllowAlways {
             lock(&self.0.threads)
@@ -639,17 +838,14 @@ impl ClaudeAdapter {
         });
         self.emit(
             &thread_id,
-            Some(if remaining == 0 {
-                ThreadStatus::Working
-            } else {
-                ThreadStatus::NeedsYou
-            }),
+            Some(status),
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
                 thread_id: thread_id.clone(),
             }],
         );
+        self.make_way(&thread_id);
         Ok(())
     }
 
@@ -664,26 +860,12 @@ impl ClaudeAdapter {
             s.kill();
             return;
         }
-        let Some(turn_id) = st.turn.take() else {
+        // The reply to a prompt behind this one is still to come.
+        st.replying = st.behind;
+        st.woke = None;
+        if st.turn.is_none() {
             return;
-        };
-        let interrupted = std::mem::take(&mut st.interrupting);
-        let mut events = self.deny_all_pending(&mut st);
-        let ok = v["subtype"] == "success" && !v["is_error"].as_bool().unwrap_or(false);
-        let error = if ok {
-            None
-        } else if interrupted {
-            Some("interrupted".to_owned())
-        } else {
-            Some(
-                v["result"]
-                    .as_str()
-                    .filter(|r| !r.is_empty())
-                    .or(v["subtype"].as_str())
-                    .unwrap_or("error")
-                    .to_owned(),
-            )
-        };
+        }
         let usage = &v["usage"];
         let total = v["total_cost_usd"].as_f64().unwrap_or(0.0);
         let cost = (total - st.cost_base).max(0.0);
@@ -703,12 +885,8 @@ impl ClaudeAdapter {
         let context_window = v["modelUsage"]
             .as_object()
             .and_then(|m| m.values().filter_map(|x| x["contextWindow"].as_u64()).max());
-        events.push(Event::TurnCompleted {
-            thread_id: s.thread_id.clone(),
-            turn_id,
-            ok,
-            error,
-            usage: usage.is_object().then(|| Usage {
+        if usage.is_object() {
+            let mut sum = Usage {
                 input_tokens: n("input_tokens")
                     + n("cache_creation_input_tokens")
                     + n("cache_read_input_tokens"),
@@ -716,10 +894,38 @@ impl ClaudeAdapter {
                 cost_usd: cost,
                 context_used,
                 context_window,
-            }),
-        });
-        drop(st);
-        self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+            };
+            // Claude replies once more when its background agents are done.
+            if let Some(before) = &st.usage {
+                sum.input_tokens += before.input_tokens;
+                sum.output_tokens += before.output_tokens;
+                sum.cost_usd += before.cost_usd;
+            }
+            st.usage = Some(sum);
+        }
+        if st.behind {
+            return;
+        }
+        let ok = v["subtype"] == "success" && !v["is_error"].as_bool().unwrap_or(false);
+        // The turn goes on with its agents, unless a prompt waits for it to end.
+        if ok && st.agents && !(st.only_waits() && lock(&self.0.store).has_queued(&s.thread_id)) {
+            return;
+        }
+        let error = if ok {
+            None
+        } else if st.interrupting {
+            Some("interrupted".to_owned())
+        } else {
+            Some(
+                v["result"]
+                    .as_str()
+                    .filter(|r| !r.is_empty())
+                    .or(v["subtype"].as_str())
+                    .unwrap_or("error")
+                    .to_owned(),
+            )
+        };
+        self.end_turn(s, st, error);
     }
 
     /// Start a process for `ctx` and send it the turn.
@@ -843,8 +1049,12 @@ impl ProviderAdapter for ClaudeAdapter {
 
     async fn end_unused(&self, before: i64) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
+            let quiet = |s: &Session| {
+                let st = s.state();
+                st.heard <= before && !st.background
+            };
             if let Some(s) = &t.session
-                && s.state().heard <= before
+                && quiet(s)
                 && unused(&self.0.store, id, &s.tree, before)
             {
                 s.kill();
@@ -864,15 +1074,18 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 }
 
-/// Make `text` the session's current turn and send it.
+/// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
+/// says what became of it (`command_lifecycle`).
 fn begin(s: &Session, turn_id: TurnId, text: String) {
+    let message = json!({"type": "user", "uuid": turn_id.0,
+        "message": {"role": "user", "content": text}});
     {
         let mut st = s.state();
-        st.turn = Some(turn_id);
-        st.interrupting = false;
-        st.prompt = Some(text.clone());
+        st.open(turn_id);
+        st.replying = true;
+        st.prompt = Some(text);
     }
-    s.send(json!({"type": "user", "message": {"role": "user", "content": text}}));
+    s.send(message);
 }
 
 /// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the

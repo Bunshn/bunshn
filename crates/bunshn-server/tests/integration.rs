@@ -2462,20 +2462,308 @@ async fn unused_agents_stop_and_resume() {
     tokio::join!(claude, acp, http);
 }
 
-/// A timer goes off only while its agent runs, so an agent that set itself one stays.
+/// A timer goes off only while its agent runs, and only that agent hears that a command it left
+/// running ended. So an agent that waits for either stays.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_with_a_timer_stays() {
+async fn an_agent_that_waits_for_something_stays() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let mut starts = Vec::new();
-    for text in ["[timer]", "[timer off]", "[text]"] {
+    for text in [
+        "[timer]",
+        "[timer off]",
+        "[command]",
+        "[command ends]",
+        "[text]",
+    ] {
         rig.turn(text).await;
         starts.push(rig.fake_log().matches("args:").count());
         server.end_unused_agents(Duration::ZERO).await;
     }
-    assert_eq!(starts, [1, 1, 2]);
+    assert_eq!(starts, [1, 1, 2, 2, 3]);
     server.shutdown().await;
+}
+
+// ---- What Claude does by itself ----
+
+impl Rig {
+    async fn wait_reply(&mut self, text: &str) {
+        let is_it = |e: &Event| matches!(e, Event::MessageAppended { role: Role::Assistant, text: t, .. } if t.contains(text));
+        self.wait_event(is_it).await;
+    }
+
+    async fn wait_turns(&mut self, done: usize) {
+        while self.turns_done() < done {
+            let msg = self.next_msg().await;
+            self.absorb(msg);
+        }
+    }
+
+    /// Everything that happens in the next moment.
+    async fn settle(&mut self) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        self.timeline().await;
+    }
+
+    fn count(&self, pred: impl Fn(&Event) -> bool) -> usize {
+        self.events.iter().filter(|(_, e)| pred(e)).count()
+    }
+
+    fn turns_done(&self) -> usize {
+        self.count(|e| matches!(e, Event::TurnCompleted { .. }))
+    }
+
+    fn status(&self) -> Option<ThreadStatus> {
+        self.events.iter().rev().find_map(|(_, e)| match e {
+            Event::ThreadUpdated(t) if t.id == self.thread => Some(t.status),
+            _ => None,
+        })
+    }
+
+    /// Let the stand-in's agent end, or its timer go off.
+    fn go_on(&self) {
+        std::fs::write(self.dir.join("go-on"), "").unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_lasts_until_its_background_agents_are_done() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent]").await;
+    rig.wait_reply("DONE").await;
+    rig.settle().await;
+    let call = |e: &Event| matches!(e, Event::ToolCallFinished { .. });
+    assert_eq!((rig.turns_done(), rig.count(call)), (0, 0));
+    assert_eq!(rig.status(), Some(ThreadStatus::Working));
+
+    rig.go_on();
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    // The agent's step ends with its report, and both replies count.
+    let report = |e: &Event| matches!(e, Event::ToolCallFinished { ok: true, output_excerpt, .. } if output_excerpt == "OK");
+    assert_eq!((rig.count(report), rig.count(call)), (1, 1));
+    let Event::TurnCompleted { usage: Some(u), .. } = done else {
+        panic!("no usage")
+    };
+    assert_eq!(u.output_tokens, 174 + 30);
+    assert!((u.cost_usd - 0.005825065).abs() < 1e-9, "{u:?}");
+    assert_eq!(rig.count(|e| matches!(e, Event::TurnStarted { .. })), 1);
+
+    // Should Claude not say a word about an agent that is done, the turn ends all the same.
+    std::fs::remove_file(rig.dir.join("go-on")).unwrap();
+    rig.prompt("[agent]").await;
+    std::fs::write(rig.dir.join("go-silent"), "").unwrap();
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_background_agents() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent]").await;
+    rig.wait_reply("DONE").await;
+    rig.settle().await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let stopped = |e: &Event| matches!(e, Event::ToolCallFinished { ok: false, .. });
+    assert_eq!(rig.count(stopped), 1);
+    // Claude itself lives on: it was not killed for not answering.
+    rig.turn("[text]").await;
+    assert_eq!(rig.fake_log().matches("args:").count(), 1);
+    server.shutdown().await;
+}
+
+/// A message goes at once, whether it came before the reply was over or after. The agent works on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_does_not_wait_for_background_agents() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let queue = Request::QueuePrompt {
+        thread_id: rig.thread.clone(),
+        text: "[text]".into(),
+    };
+    rig.prompt("[agent late]").await;
+    rig.wait_reply("DONE").await;
+    assert_eq!(rig.turns_done(), 0);
+    rig.call(queue.clone()).await;
+    rig.wait_reply("pong").await;
+    rig.settle().await;
+    assert_eq!(rig.turns_done(), 1);
+    assert_eq!(rig.status(), Some(ThreadStatus::Working));
+
+    rig.call(queue).await;
+    let pong = |e: &Event| matches!(e, Event::MessageAppended { role: Role::Assistant, text, .. } if text == "pong");
+    while rig.count(pong) < 2 {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    rig.settle().await;
+    assert_eq!(rig.turns_done(), 2);
+    rig.go_on();
+    rig.wait_turns(3).await;
+    rig.settle().await;
+    assert_eq!(rig.status(), Some(ThreadStatus::Idle));
+    server.shutdown().await;
+}
+
+/// What an agent asks after Claude's reply still gets its answer, and the thread then works on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_agent_can_ask() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[agent asks]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let Event::ApprovalRequested { approval_id, .. } = asked else {
+        unreachable!()
+    };
+    rig.settle().await;
+    assert_eq!(rig.status(), Some(ThreadStatus::NeedsYou));
+    rig.answer(&approval_id, ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.status(), Some(ThreadStatus::Working));
+    assert!(rig.fake_log().contains("\"behavior\":\"allow\""));
+    rig.go_on();
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    server.shutdown().await;
+}
+
+/// A reply to no prompt gets a turn of its own, with the reason in place of the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_own_replies_are_turns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[timer]").await;
+    rig.settle().await;
+    rig.events.clear();
+    rig.go_on();
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    let said = rig.events.iter().filter_map(|(_, e)| match e {
+        Event::MessageAppended { role, text, .. } => Some((*role, text.as_str())),
+        _ => None,
+    });
+    let timer = (Role::User, "[Bunshn] A timer went off.");
+    assert_eq!(said.collect::<Vec<_>>(), [timer, (Role::Assistant, "PING")]);
+
+    // A prompt that comes while Claude is at such a reply waits for its own.
+    rig.turn("[behind]").await;
+    let texts = rig.events.iter().filter_map(|(_, e)| match e {
+        Event::MessageAppended { text, .. } => Some(text.as_str()),
+        Event::TurnCompleted { .. } => Some("(done)"),
+        _ => None,
+    });
+    assert_eq!(
+        texts.collect::<Vec<_>>(),
+        ["[behind]", "PING", "pong", "(done)"]
+    );
+    server.shutdown().await;
+}
+
+/// The same with the real Claude, which does not document the lines this goes by. Two minutes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude CLI"]
+async fn real_claude_works_by_itself() {
+    const AGENT: &str = "Call the Agent tool exactly once with run_in_background true, \
+        subagent_type general-purpose, description \"waits\", and this prompt: \"Run 2 separate \
+        Bash calls one after another, not in the background, each exactly: sleep 8 && echo step. \
+        Then reply with OK.\" Then end your turn at once with the word DONE. Do not wait for the \
+        agent.";
+    async fn haiku() -> (Server, Rig) {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = start(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        rig.call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .await;
+        (server, rig)
+    }
+    let working = Some(ThreadStatus::Working);
+
+    let message = async {
+        let (server, mut rig) = haiku().await;
+        rig.prompt(AGENT).await;
+        rig.wait_reply("DONE").await;
+        rig.settle().await;
+        assert_eq!((rig.turns_done(), rig.status()), (0, working));
+        rig.call(Request::QueuePrompt {
+            thread_id: rig.thread.clone(),
+            text: "Reply with the word HELLO only.".into(),
+        })
+        .await;
+        rig.wait_reply("HELLO").await;
+        rig.settle().await;
+        assert_eq!((rig.turns_done(), rig.status()), (1, working));
+        rig.wait_turns(2).await;
+        let report = |e: &Event| matches!(e, Event::ToolCallFinished { ok: true, output_excerpt, .. } if output_excerpt.contains("OK"));
+        assert_eq!(rig.count(report), 1);
+        server.shutdown().await;
+    };
+
+    let stop_then_command = async {
+        let (server, mut rig) = haiku().await;
+        rig.prompt(AGENT).await;
+        rig.wait_reply("DONE").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (start, thread_id) = (std::time::Instant::now(), rig.thread.clone());
+        rig.call(Request::Interrupt { thread_id }).await;
+        let done = completed(&rig.wait_idle_after_turn().await);
+        assert_eq!(done, (false, Some("interrupted".into())));
+        assert!(start.elapsed() < Duration::from_secs(4), "it was killed");
+
+        rig.prompt(
+            "Call Bash once with run_in_background true and the command: sleep 6 && echo finished . \
+             Then end your turn with the word DONE. When the command has ended, create the file \
+             done.txt with the Write tool, with ok in it, and reply FINISHED.",
+        )
+        .await;
+        rig.wait_turns(2).await;
+        rig.settle().await;
+        let own = |e: &Event| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text.starts_with("[Bunshn] Background command"));
+        assert_eq!(rig.count(own), 1);
+        let changed = rig.events.iter().filter_map(|(_, e)| match e {
+            Event::TurnCheckpointed { turn, .. } => Some(turn.files_changed),
+            _ => None,
+        });
+        assert_eq!(changed.collect::<Vec<_>>(), [0, 1]);
+        server.shutdown().await;
+    };
+
+    let timer = async {
+        use chrono::Timelike as _;
+        let (server, mut rig) = haiku().await;
+        let now = chrono::Local::now();
+        let at = now + chrono::TimeDelta::minutes(if now.second() < 35 { 1 } else { 2 });
+        rig.prompt(&format!(
+            "Call CronCreate once with cron \"{}\", recurring false, prompt \"Reply only with the \
+             word PING\". Then end your turn with the word DONE.",
+            at.format("%-M %-H %-d %-m *")
+        ))
+        .await;
+        rig.wait_turns(1).await;
+        rig.settle().await;
+        server.end_unused_agents(Duration::ZERO).await;
+        rig.wait_turns(2).await;
+        let own = |e: &Event| matches!(e, Event::MessageAppended { role: Role::User, text, .. } if text == "[Bunshn] A timer went off.");
+        assert_eq!(rig.count(own), 1);
+        rig.wait_reply("PING").await;
+        server.shutdown().await;
+    };
+    tokio::join!(message, stop_then_command, timer);
 }
 
 /// Stop ends a turn whose agent does not get ready, and that agent (Codex's serves other threads

@@ -144,8 +144,12 @@ Delete never touches your project folder or your own branches. An agent keeps it
 conversation, such as Claude in `~/.claude`; Bunshn does not delete that one.
 
 An agent nobody has used for 30 minutes stops, which frees its memory. Your next message starts it
-again where it left off. It stays while a command it started still runs, such as a development
-server, and while it waits for a timer it set itself.
+again where it left off. It stays while something it started still runs, such as a development
+server or an agent of its own, and while it waits for a timer it set itself.
+
+Claude can go on after its reply. The thread shows as working until the agents Claude started are
+done. When a command it left running ends, or its timer goes off, Claude replies without a message
+from you; that turn starts with the reason, such as "[Bunshn] A timer went off.".
 
 ### Global orchestrator
 
@@ -174,8 +178,9 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
-  order. After a failed turn, queued prompts wait until you write again.
-- **Stop:** the Stop button or Ctrl+. stops the running turn.
+  order. After a failed turn, queued prompts wait until you write again. While only agents that
+  Claude started still work, a prompt does not wait: it goes at once.
+- **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
 - **Unsent text** stays with its thread, also after you close the app, and shows on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
   its model, mode and worktree. Text over 256 KB goes when you close the app.

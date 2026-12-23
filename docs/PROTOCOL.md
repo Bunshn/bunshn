@@ -207,6 +207,8 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 
 A turn's events, in order: `TurnStarted`; then any of `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested` (+ `QuestionAsked`), `ApprovalResolved`, `PlanUpdated`, `MessageAppended` (Assistant), `ThreadUpdated`; then `TurnCompleted`, `TurnCheckpointed`, `ThreadUpdated` (Idle, or NeedsYou when a Codex question follows the turn). `TurnCompleted` is logged only once the after-snapshot exists, so the thread stays Working until then. After it: the parent's `MessageAppended` (System, the child's report) for spawned children, and `GitStatusChanged` in git repos.
 
+A turn can begin without a request, when Claude goes on by itself: the `MessageAppended` (User) before its `TurnStarted` is then `[Bunshn] ` and the reason. The `ToolCallFinished` of a call that started a background agent comes when that agent ends, which can be in a later turn.
+
 ### Git and worktrees
 
 | Request | Response | Events |

@@ -1,6 +1,6 @@
 # Claude Code provider (verified)
 
-Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/bunshn-server/tests/fixtures/claude/` (trimmed: hooks, rate-limit lines, the tool/skill lists and thinking signatures are removed). The fixtures cover a text turn, a tool turn, an approval allow, an approval deny, an interrupt and a resumed turn.
+Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/bunshn-server/tests/fixtures/claude/` (trimmed: hooks, rate-limit lines, the tool/skill lists and thinking signatures are removed). The fixtures cover a text turn, a tool turn, an approval allow, an approval deny, an interrupt, a resumed turn, a timer and a background agent.
 
 ## Process
 
@@ -15,7 +15,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 
 Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's workspace.
 
-- One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless a command it ran still runs, such as a development server, or a timer it set itself has yet to go off (see Timers); the next turn resumes.
+- One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless something it started still runs, such as a development server or an agent (see Background work), or a timer it set itself has yet to go off (see Timers); the next turn resumes.
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
 - **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again. The earlier context is lost.
 - `--thinking-display summarized` makes thinking deltas carry a prose summary (see the stdout table).
@@ -34,7 +34,8 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 
 | `type` | Notes |
 |---|---|
-| `system` | `subtype`: `init` (has `session_id`, `model`, `permissionMode`, `tools`), `status`, `hook_started`/`hook_response`, `thinking_tokens`. Ignore all but `init`. |
+| `system` | `subtype`: `init` (has `session_id`, `model`, `permissionMode`, `tools`), `background_tasks_changed` and `task_notification` (see Background work), `status`, `hook_started`/`hook_response`, `thinking_tokens`. The last four are ignored. |
+| `command_lifecycle` | What became of a prompt, see Background work. |
 | `stream_event` | Raw API stream under `event`. Text arrives as `event.type == "content_block_delta"`, `event.delta.type == "text_delta"`, `event.delta.text`. The line also has `api_message_id` (same id as the final `assistant` message) and `parent_tool_use_id`. Tool input streams as `input_json_delta` (ignored). Thinking streams as `thinking_delta` with `delta.thinking`: empty under the default display (`thinking_display:"updates"`, as in these transcripts), a prose summary with `--thinking-display summarized` (checked by hand on 2.1.345, haiku), which Bunshn passes. Bunshn sends `ReasoningDelta`: an empty one on each `thinking` `content_block_start` (so the row shows even when no text comes), then the text. |
 | `assistant` | One line per content block, not per message: `message.id`, `message.content[]` with `{type:"text",text}`, `{type:"tool_use",id,name,input}` or `{type:"thinking"}`. Text lines arrive after the deltas of that block. |
 | `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
@@ -50,10 +51,10 @@ Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagen
 User turn:
 
 ```json
-{"type":"user","message":{"role":"user","content":"prompt text"}}
+{"type":"user","uuid":"<turn id>","message":{"role":"user","content":"prompt text"}}
 ```
 
-Several turns work on one process: send the next message after the `result` of the previous one. Sending while a turn runs is not used by Bunshn (it rejects the prompt).
+`uuid` is the id of Bunshn's turn; `command_lifecycle` names the prompt by it. Several turns work on one process: send the next message after the `result` of the previous one. Bunshn sends none while Claude is at a reply (the prompt waits in the queue), but it does while only background agents work.
 
 ## Approvals
 
@@ -102,13 +103,36 @@ stdin:
 
 stdout: `{"type":"control_response","response":{"subtype":"success","request_id":"<same>","response":{"still_queued":[]}}}`, then the partial `assistant` message, a `user` line with `[Request interrupted by user]`, and finally a `result` with `subtype: "error_during_execution"`, `is_error: true`, `terminal_reason: "aborted_streaming"`. The process stays alive and accepts the next turn. Bunshn maps this to `TurnCompleted { ok: false, error: "interrupted" }`.
 
+While only background agents work, an interrupt stops those: `task_notification` with `status: "stopped"`, an empty `background_tasks_changed`, the `control_response`, and **no `result`**.
+
 If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the process; the turn ends as interrupted and the next turn resumes the session in a new process.
 
 ## Result
 
-`result` has `subtype` (`success` | `error_during_execution` | ...), `is_error`, `result` (final text), `usage` (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`; per turn), and `total_cost_usd`, which is **cumulative for the process**, so Bunshn reports the difference from the previous result. Bunshn's `Usage.input_tokens` includes the cache read and creation tokens.
+`result` ends a reply. It has `subtype` (`success` | `error_during_execution` | ...), `is_error`, `result` (final text), `usage` (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`; per reply), and `total_cost_usd`, which is **cumulative for the process**, so Bunshn reports the difference from the previous result. A turn with several replies (see Background work) reports their sum. Bunshn's `Usage.input_tokens` includes the cache read and creation tokens.
 
 Context: `context_used` is the last entry of `usage.iterations` (input + cache read + cache creation + output tokens), `context_window` the largest `modelUsage.*.contextWindow`.
+
+## Background work
+
+Claude's agents and commands can work on after its reply, and Claude replies by itself when one of them ends or a timer goes off (checked by hand on 2.1.355). Every reply lies between a `system`/`init` and a `result`, also one no prompt asked for.
+
+| Line | Meaning |
+|---|---|
+| `system`/`background_tasks_changed` `{tasks: [{task_id, task_type, description, start_time, ambient?}], waiting_task_ids?}` | All that works in the background, sent at each change. `task_type` is `local_agent`, `local_workflow`, `local_bash`, …; `ambient` ones are Claude's own housekeeping. An agent that waits for a command of its own is only in `waiting_task_ids` |
+| `system`/`task_notification` `{tool_use_id, status, summary, summary_is_report?, owned_by_subagent?}` | One of them `completed`, `failed` or was `stopped`. `summary` is the agent's report, or a line about the command |
+| `user` with `tool_use_result.status: "async_launched"`, or with `tool_use_result.resumedAgentId` | The call started an agent, or woke one (`SendMessage`) |
+| `command_lifecycle` `{command_uuid, state, wakeup_source?}` | A prompt is `queued`, `started` or `completed`. `wakeup_source` says that a timer gave it |
+
+What Bunshn makes of it:
+
+- The turn stays open, and the thread `Working`, until Claude's agents are done and it has replied to them. The call that started an agent stays open too; the report becomes its output. A command does not keep the turn open: a development server may never end.
+- A prompt sent meanwhile ends that turn and goes at once. The agents work on, now as part of the new turn.
+- A reply that no prompt asked for is a turn of its own. Its user message is `[Bunshn] ` and the reason, such as "A timer went off.".
+- A prompt can meet a reply Claude has just begun by itself. It is `queued` then, and the next `result` is not its own.
+- Should Claude stay silent after its last agent, the turn ends 5 s later (`CANCEL_GRACE`).
+
+An event of the `Monitor` tool also starts a reply, but no line says why.
 
 ## Timers
 
@@ -134,7 +158,9 @@ Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the
 | `control_request` `can_use_tool` | `ApprovalRequested`, thread `NeedsYou` |
 | `AnswerApproval` | `control_response`, `ApprovalResolved`, thread `Working` |
 | `can_use_tool` `AskUserQuestion` | `ApprovalRequested` + `QuestionAsked`; `AnswerQuestion` allows with `answers` |
-| `result` | `TurnCompleted`, thread `Idle` |
+| `result` | `TurnCompleted`, thread `Idle`; neither while background agents work |
+| `task_notification` of an agent | `ToolCallFinished` of the call that started it |
+| a reply no prompt asked for | `MessageAppended(User)` `[Bunshn] <reason>`, `TurnStarted`, thread `Working` |
 | process exit mid-turn | `TurnCompleted { ok: false, error: "claude exited: <stderr tail>" }` |
 
 ## Windows

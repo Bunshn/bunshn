@@ -156,19 +156,14 @@ impl Core {
         Ok(Response::Clients(list))
     }
 
-    /// Snapshot the work tree before the provider sees the prompt. A failure is logged and the
-    /// turn runs without a checkpoint.
+    /// Snapshot the work tree before the provider sees the prompt.
     async fn snapshot_before(&self, ctx: &store::ThreadCtx, turn_id: &bunshn_protocol::TurnId) {
-        let cp = lock(&self.store).checkpoints();
-        let target = ctx.target();
-        let (thread_id, turn) = (ctx.thread.id.clone(), turn_id.clone());
-        let res =
-            tokio::task::spawn_blocking(move || cp.snapshot(&target, &thread_id, &turn, "before"))
-                .await;
-        match res {
-            Ok(Ok(commit)) => lock(&self.store).set_turn_before(turn_id, &commit),
-            Ok(Err(e)) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
-            Err(e) => eprintln!("checkpoint: before snapshot panicked: {e}"),
+        let (store, ctx, turn) = (self.store.clone(), ctx.clone(), turn_id.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            checkpoint::snapshot_before(&store, &ctx, &turn);
+        });
+        if let Err(e) = res.await {
+            eprintln!("checkpoint: before snapshot panicked: {e}");
         }
     }
 

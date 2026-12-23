@@ -76,7 +76,7 @@ All notable changes to Bunshn are listed here. The format follows
 - Esc denies an approval only when the chat or composer has focus, and a key answers an approval
   only once it has been in view for 0.7 seconds.
 - An agent whose thread has been idle for 30 minutes stops, which frees hundreds of MB; the next
-  message resumes it. It stays while a command it started still runs or a timer it set itself has
+  message resumes it. It stays while something it started still runs or a timer it set itself has
   yet to go off.
 - With the terminal drawer open, looking at another thread no longer starts a shell there: a click
   or Enter does.
@@ -97,6 +97,8 @@ All notable changes to Bunshn are listed here. The format follows
   ignore Stop end after a short grace period.
 - Codex questions (sent at the end of a turn) are shown instead of being lost.
 - Real Claude now shows its thinking (it needs `--thinking-display summarized`).
+- A thread shows as working while agents that Claude started work in the background, or Claude goes
+  on by itself after a command or a timer; it looked idle, and Stop was missing.
 - A failing harness listing no longer starts `claude` again for every request.
 - The dictation model's SHA-256 is checked after download; a bad or oversized file is deleted.
 - Diagram render errors are no longer logged as crashes; failed settings saves are reported.

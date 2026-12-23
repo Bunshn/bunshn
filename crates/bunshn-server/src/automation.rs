@@ -136,6 +136,7 @@ impl Core {
             }
         }
         lock(&self.store).queue_prompt(thread, &text, false)?;
+        self.claude.make_way(thread);
         Ok(false)
     }
 
@@ -241,6 +242,7 @@ impl Core {
         if idle && !held {
             self.send_queued(thread).await;
         }
+        self.claude.make_way(thread);
         Ok(())
     }
 
@@ -262,6 +264,7 @@ impl Core {
             if let Err(e) = lock(&self.store).requeue(&next) {
                 eprintln!("automation: queued prompt lost: {}", e.message);
             }
+            self.claude.make_way(thread_id);
         }
     }
 
@@ -478,6 +481,9 @@ impl Stalls {
 
 impl Core {
     fn warn_stalled(&self, thread: &ThreadId) {
+        if self.claude.has_agents(thread) {
+            return;
+        }
         let mut st = lock(&self.store);
         let Ok(ctx) = st.ctx(thread) else { return };
         let name = provider_name(ctx.thread.provider);

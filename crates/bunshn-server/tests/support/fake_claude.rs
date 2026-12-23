@@ -4,7 +4,11 @@
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
 //! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
-//! one for in an hour) or `[timer off]`. `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
+//! one for in an hour), `[timer off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
+//! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
+//! late) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
+//! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
+//! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
@@ -15,9 +19,15 @@
 use std::{
     fs,
     io::{BufRead, Write},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[allow(dead_code)]
 #[path = "common.rs"]
@@ -34,27 +44,40 @@ fn log(line: &str) {
     );
 }
 
+/// The text turn, with `line` in it.
+fn text_turn_with(line: &str) -> Vec<String> {
+    let mut lines = fixture("text_turn");
+    lines.insert(1, line.to_owned());
+    lines
+}
+
+fn emit(session_id: &str, lines: &[String]) {
+    let recorded = lines.iter().find_map(|l| {
+        serde_json::from_str::<Value>(l).ok()?["session_id"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let mut out = std::io::stdout().lock();
+    for l in lines {
+        let l = match &recorded {
+            Some(r) => l.replace(r, session_id),
+            None => l.clone(),
+        };
+        writeln!(out, "{l}").unwrap();
+    }
+    out.flush().unwrap();
+}
+
 struct Fake {
     session_id: String,
     stdin: std::io::StdinLock<'static>,
+    /// The agent at work in the background, and whether it was stopped.
+    agent: Option<Arc<AtomicBool>>,
 }
 
 impl Fake {
     fn emit(&self, lines: &[String]) {
-        let recorded = lines.iter().find_map(|l| {
-            serde_json::from_str::<Value>(l).ok()?["session_id"]
-                .as_str()
-                .map(str::to_owned)
-        });
-        let mut out = std::io::stdout().lock();
-        for l in lines {
-            let l = match &recorded {
-                Some(r) => l.replace(r, &self.session_id),
-                None => l.clone(),
-            };
-            writeln!(out, "{l}").unwrap();
-        }
-        out.flush().unwrap();
+        emit(&self.session_id, lines);
     }
 
     /// Read stdin until a message of `kind` arrives; `None` on EOF.
@@ -65,13 +88,72 @@ impl Fake {
             if self.stdin.read_line(&mut line).ok()? == 0 {
                 return None;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(&line)
-                && v["type"] == kind
-            {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["type"] == kind {
                 log(&format!("{kind}: {}", line.trim()));
                 return Some(v);
             }
+            if v["type"] == "control_response" {
+                log(&format!("control_response: {}", line.trim()));
+            }
+            if v["request"]["subtype"] == "interrupt"
+                && let Some(stopped) = self.agent.take()
+            {
+                stopped.store(true, Ordering::Relaxed);
+                self.agent_stopped(&v["request_id"]);
+            }
         }
+    }
+
+    /// `lines` up to their first result. The rest is what Claude does by itself after that.
+    fn goes_on(&mut self, lines: &[String], late: bool) {
+        let at = lines.iter().position(|l| l.contains("\"result\"")).unwrap();
+        self.emit(&lines[..at]);
+        if late {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        self.emit(&lines[at..=at]);
+        let (session, mut rest) = (self.session_id.clone(), lines[at + 1..].to_vec());
+        let stopped = Arc::new(AtomicBool::new(false));
+        self.agent = Some(stopped.clone());
+        std::thread::spawn(move || {
+            while !Path::new("go-on").exists() {
+                if Path::new("go-silent").exists() {
+                    let gone = rest.iter().position(|l| l.contains("\"tasks\":[]"));
+                    rest.truncate(gone.unwrap() + 1);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !stopped.load(Ordering::Relaxed) {
+                emit(&session, &rest);
+            }
+        });
+    }
+
+    fn agent(&mut self, text: &str) {
+        let mut lines = fixture("background_agent");
+        let at = |lines: &[String], what: &str| lines.iter().position(|l| l.contains(what));
+        let ask = at(&lines, "\"control_request\"").unwrap();
+        let ask = lines.remove(ask);
+        if text.contains("asks") {
+            // Before the reply ends, so it outlasts the result.
+            lines.insert(at(&lines, "\"result\"").unwrap(), ask);
+        }
+        self.goes_on(&lines, text.contains("late"));
+    }
+
+    /// An interrupt while only an agent works: it is stopped, and no result follows.
+    fn agent_stopped(&self, request_id: &Value) {
+        let mut lines = fixture("background_agent");
+        lines.retain(|l| l.contains("task_notification") || l.contains("\"tasks\":[]"));
+        lines[0] = lines[0].replace("\"completed\"", "\"stopped\"");
+        let done = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": request_id, "response": {"still_queued": []}}});
+        lines.push(done.to_string());
+        self.emit(&lines);
     }
 
     fn approval(&mut self, name: &str) {
@@ -103,14 +185,25 @@ impl Fake {
     }
 
     fn timer(&mut self) {
-        let lines = fixture("timer");
-        let at = lines.iter().position(|l| l.contains("\"result\"")).unwrap();
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
         let later = (now + 3_600_000).to_string();
-        let lines = lines[..=at]
-            .iter()
-            .map(|l| l.replace("1798016520000", &later));
-        self.emit(&lines.collect::<Vec<_>>());
+        let lines = fixture("timer");
+        let lines = lines.iter().map(|l| l.replace("1798016520000", &later));
+        self.goes_on(&lines.collect::<Vec<_>>(), false);
+    }
+
+    /// The prompt came while Claude was at a reply of its own (its timer went off).
+    fn behind(&self, uuid: &Value) {
+        let prompt = |state: &str| {
+            json!({"type": "command_lifecycle", "command_uuid": uuid, "state": state}).to_string()
+        };
+        let own = fixture("timer");
+        let at = own.iter().position(|l| l.contains("\"result\"")).unwrap();
+        self.emit(&[prompt("queued")]);
+        self.emit(&own[at + 1..]);
+        std::thread::sleep(Duration::from_millis(500));
+        self.emit(&[prompt("started")]);
+        self.emit(&fixture("text_turn"));
     }
 
     /// Stream like `[slow]`, then ignore the interrupt until killed.
@@ -172,6 +265,7 @@ fn main() {
         let mut fake = Fake {
             session_id: String::new(),
             stdin: Box::leak(Box::new(std::io::stdin())).lock(),
+            agent: None,
         };
         while let Some(req) = fake.wait_for("control_request") {
             if req["request"]["subtype"] == "initialize" {
@@ -202,6 +296,7 @@ fn main() {
     let mut fake = Fake {
         session_id,
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
+        agent: None,
     };
     if forget.is_some() {
         // The same, reported as an error result; the process then waits for more input.
@@ -245,12 +340,17 @@ fn main() {
             t if t.contains("[hang]") => fake.hang(),
             t if t.contains("[resume]") => fake.emit(&fixture("resume_turn")),
             t if t.contains("[timer]") => fake.timer(),
-            t if t.contains("[timer off]") => {
-                let mut lines = fixture("text_turn");
-                let off = r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"id":"5d794c23"}}"#;
-                lines.insert(1, off.into());
-                fake.emit(&lines);
-            }
+            t if t.contains("[timer off]") => fake.emit(&text_turn_with(
+                r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"id":"5d794c23"}}"#,
+            )),
+            t if t.contains("[command]") => fake.emit(&text_turn_with(
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
+            )),
+            t if t.contains("[command ends]") => fake.emit(&text_turn_with(
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+            )),
+            t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[behind]") => fake.behind(&msg["uuid"]),
             _ => fake.emit(&fixture("text_turn")),
         }
     }
