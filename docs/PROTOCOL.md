@@ -107,14 +107,15 @@ sequenceDiagram
     S-->>C: Event GitStatusChanged (git repos only)
 ```
 
-`AnswerApproval` is answered out of band (see below), so its `Response` may come before or after its events.
-
 ## Requests and responses
 
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
-- Most requests run in order on the connection. Before writing their `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
-- These run out of band, so events and other replies keep flowing while they wait, and their events may arrive after the reply: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `Interrupt`, `AnswerApproval`, `AnswerQuestion`.
-- `Commit`, `Push`, `CreatePullRequest` and `GetGitStatus` share one queue per connection: out of band, but in order among themselves.
+- Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
+- Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in order among themselves in one thread: `Commit`, `Push`, `CreatePullRequest`, `GetGitStatus`;
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `DeleteThread`;
+  - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
 ## Events

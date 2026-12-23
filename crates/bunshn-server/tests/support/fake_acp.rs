@@ -7,7 +7,7 @@
 //! ignoring `session/cancel`); anything else is a plain text turn. In a transcript, `< ` lines are sent to the client and `> ` lines
 //! are points where the real exchange waited for the client (a permission answer or a
 //! `session/cancel`). Everything the client sends that matters is appended to `fake-acp.log`
-//! in the working directory.
+//! in the working directory. With a file `hang-start` there, it never gets ready.
 
 use std::{fs, path::PathBuf};
 
@@ -92,6 +92,7 @@ fn main() {
         let id = m["id"].clone();
         let p = &m["params"];
         match method.as_str() {
+            "initialize" if common::hangs() => common::hang("fake-acp.log"),
             "initialize" => fake.reply(&id, fake.handshake["initialize"].clone()),
             "session/new" => {
                 fake.session_id = format!("ses_fake{}", std::process::id());

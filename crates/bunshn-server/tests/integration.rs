@@ -2462,6 +2462,54 @@ async fn unused_agents_stop_and_resume() {
     tokio::join!(claude, acp, http);
 }
 
+/// Stop ends a turn whose agent does not get ready, and that agent (Codex's serves other threads
+/// too, so it stays). The next message starts another.
+async fn stops_while_starting(server: Server, mut rig: Rig, log: &str, ends: bool) {
+    let (mark, log) = (rig.dir.join("hang-start"), rig.dir.join(log));
+    let waits = || std::fs::read_to_string(&log).map_or(0, |t| t.matches("not ready").count());
+    std::fs::write(&mark, "").unwrap();
+    rig.prompt("[text]").await;
+    while waits() == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    let done = tokio::time::timeout(Duration::from_secs(10), rig.wait_idle_after_turn()).await;
+    let done = completed(&done.expect("Stop must not wait for the agent"));
+    assert_eq!(done, (false, Some("interrupted".into())), "{log:?}");
+    if ends {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let then = waits();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(waits(), then, "the agent still runs: {log:?}");
+    }
+    std::fs::remove_file(&mark).unwrap();
+    rig.prompt("[text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_agent_can_be_stopped() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let rig = opencode_rig(server.pairing(), &dir).await;
+    let acp = stops_while_starting(server, rig, "fake-acp.log", true);
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let rig = opencode_rig(server.pairing(), &dir).await;
+    let http = stops_while_starting(server, rig, "fake-opencode.log", true);
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let codex = stops_while_starting(server, rig, "fake-codex.log", false);
+    tokio::join!(acp, http, codex);
+}
+
 /// Codex runs every thread in one process: it closes the threads nobody uses, and ends with the
 /// last one. A command that goes on after its turn keeps its thread open.
 #[tokio::test(flavor = "multi_thread")]
@@ -3465,6 +3513,48 @@ fn non_log(files: Vec<FileDiff>) -> Vec<String> {
     v
 }
 
+/// A push that waits (a hook, the network) holds up its thread's later git actions, and nothing
+/// else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_push_holds_up_only_its_own_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    repo_with_origin(&dir);
+    git_in(&dir, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let hook = dir.join(".git").join("hooks").join("pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let wait =
+        "#!/bin/sh\nn=0\nwhile [ ! -e go ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done\n";
+    std::fs::write(&hook, wait).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (pushes, other) = (rig.new_thread("a").await, rig.new_thread("b").await);
+    let status = |t: &ThreadId| Request::GetGitStatus {
+        thread_id: t.clone(),
+    };
+    let push = Request::Push {
+        thread_id: pushes.clone(),
+    };
+    for (id, req) in [(101, push), (102, status(&pushes)), (103, status(&other))] {
+        let msg = ClientMsg::Request { id, req };
+        rig.tx.send(&msg).await.unwrap();
+    }
+    let mut answered = Vec::new();
+    while answered.len() < 3 {
+        if let ServerMsg::Response { id, result } = rig.next_msg().await {
+            result.unwrap();
+            answered.push(id);
+            std::fs::write(dir.join("go"), "").unwrap();
+        }
+    }
+    assert_eq!(answered, [103, 101, 102]);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worktree_turn_commit_push_pull_request_remove() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -4411,6 +4501,42 @@ async fn stdio_starts_a_server_when_none_runs() {
     tokio::task::spawn_blocking(move || stdio_round_trip(data))
         .await
         .unwrap();
+}
+
+/// The other end of an SSH connection learns that the server here is gone, although it says
+/// nothing itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ssh_relay_ends_with_its_server() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let data = temp_dir("stdio-end");
+    let server = start(&data).await;
+    let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .args(["--stdio", "--data-dir"])
+        .arg(&data)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut to = relay.stdin.take().unwrap();
+    let mut from = relay.stdout.take().unwrap();
+    let hello = bunshn_protocol::encode(&ClientMsg::Hello {
+        protocol_version: bunshn_protocol::PROTOCOL_VERSION,
+        token: String::new(),
+        last_seq: None,
+    });
+    to.write_all(&hello.unwrap()).await.unwrap();
+    let mut buf = vec![0u8; 65536];
+    assert!(from.read(&mut buf).await.unwrap() > 0);
+    server.shutdown().await;
+    let end = async {
+        while from.read(&mut buf).await.unwrap() > 0 {}
+        relay.wait_with_output().await.unwrap()
+    };
+    let end = tokio::time::timeout(Duration::from_secs(15), end).await;
+    end.expect("the relay must end with its server");
+    drop(to);
 }
 
 #[tokio::test(flavor = "multi_thread")]

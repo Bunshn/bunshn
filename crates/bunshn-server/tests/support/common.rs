@@ -32,6 +32,19 @@ pub fn append(path: impl AsRef<Path>, line: &str) {
     writeln!(f, "{line}").unwrap();
 }
 
+/// Whether the test wants an agent that never gets ready.
+pub fn hangs() -> bool {
+    Path::new("hang-start").exists()
+}
+
+/// Stay for ever, and say so in the log for as long as this process lives.
+pub fn hang(log: &str) -> ! {
+    loop {
+        append(log, "not ready");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Write one JSON line to stdout.
 pub fn send(v: &Value) {
     let mut out = std::io::stdout().lock();

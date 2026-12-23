@@ -18,9 +18,24 @@ use crate::{Config, Server};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// stdin, read by a thread of its own. With tokio's own stdin the process would stay until the
+/// client says something, and a waiting client would never learn that the server is gone.
+fn stdin() -> tokio::io::DuplexStream {
+    use std::io::Read as _;
+    let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+    let rt = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = std::io::stdin().read(&mut buf)
+            && rt.block_on(theirs.write_all(&buf[..n])).is_ok()
+        {}
+    });
+    ours
+}
+
 /// Proxy stdin/stdout to a local server until either side closes.
 pub async fn run(config: Config) -> Result<()> {
-    let mut stdin = tokio::io::stdin();
+    let mut stdin = stdin();
     let mut stdout = tokio::io::stdout();
 
     // The first frame must be the hello.

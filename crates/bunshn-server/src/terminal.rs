@@ -7,7 +7,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,7 +57,8 @@ struct Scroll {
 /// is dropped: once the shell has gone, nothing may keep a `Term`.
 struct Term {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// To the thread that writes: it waits while no program reads.
+    typed: Sender<Vec<u8>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     out: Arc<Mutex<Scroll>>,
 }
@@ -127,8 +131,16 @@ impl Terminals {
             .context("starting the shell")?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let (typed, keys) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(data) = keys.recv()
+                && writer.write_all(&data).is_ok()
+                && writer.flush().is_ok()
+            {}
+        });
         let term = Arc::new(Term {
-            writer: Mutex::new(pair.master.take_writer()?),
+            typed,
             master: Mutex::new(pair.master),
             killer: Mutex::new(child.clone_killer()),
             out: Arc::new(Mutex::new(Scroll {
@@ -202,13 +214,10 @@ impl Terminals {
             .context("the thread has no terminal open")
     }
 
-    /// Write input; blocks while the shell is not reading, so call it off the runtime.
-    pub fn input(&self, thread_id: &ThreadId, data: &[u8]) -> Result<()> {
-        let t = self.get(thread_id)?;
-        let mut w = lock(&t.writer);
-        w.write_all(data)?;
-        w.flush()?;
-        Ok(())
+    /// Write input, once the programs have read what came before it.
+    pub fn input(&self, thread_id: &ThreadId, data: Vec<u8>) -> Result<()> {
+        let sent = self.get(thread_id)?.typed.send(data);
+        sent.ok().context("the terminal has closed")
     }
 
     pub fn resize(&self, thread_id: &ThreadId, cols: u16, rows: u16) -> Result<()> {

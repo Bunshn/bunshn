@@ -1865,13 +1865,14 @@ impl Store {
     }
 
     /// For a thread that is idle and has not changed since `before`: when its first tool call
-    /// since `start` began, or `i64::MAX` if it made none. `None` for a thread in use. All in
-    /// Unix milliseconds.
+    /// since `start` began, or `i64::MAX` if it made none, or is deleted. `None` for a thread in
+    /// use. All in Unix milliseconds.
     pub fn quiet(&self, id: &ThreadId, before: i64, start: i64) -> Option<i64> {
         let first = self.db.query_row(
             "SELECT COALESCE((SELECT MIN(c.started_at) FROM tool_calls c
                               WHERE c.thread_id = t.id AND c.started_at >= ?3), ?4)
-             FROM threads t WHERE t.id = ?1 AND t.updated_at <= ?2 AND t.status = ?5",
+             FROM (SELECT 1) LEFT JOIN threads t ON t.id = ?1
+             WHERE t.id IS NULL OR (t.updated_at <= ?2 AND t.status = ?5)",
             params![
                 id.0,
                 before,
@@ -3488,6 +3489,40 @@ mod tests {
         assert!(s.handle(create.clone()).is_err());
         s.release_doomed(&doomed);
         assert!(s.handle(create).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The agent of a thread deleted while it started counts as unused, so it is ended.
+    #[test]
+    fn a_thread_that_is_gone_is_quiet() {
+        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let Response::Project(p) = s
+            .handle(Request::AddProject {
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .unwrap()
+        else {
+            panic!("project")
+        };
+        let Response::Thread(t) = s
+            .handle(Request::CreateThread {
+                project_id: p.id,
+                title: "T".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            })
+            .unwrap()
+        else {
+            panic!("thread")
+        };
+        assert_eq!(s.quiet(&t.id, t.updated_at - 1, 0), None, "used since");
+        assert_eq!(s.quiet(&t.id, t.updated_at, 0), Some(i64::MAX));
+        let doomed = s.doom_thread(&t.id).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        assert_eq!(s.quiet(&t.id, 0, 0), Some(i64::MAX));
         std::fs::remove_dir_all(dir).ok();
     }
 

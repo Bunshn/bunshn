@@ -9,7 +9,7 @@
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
-//! concerns.
+//! concerns. With a file `hang-start` there, that thread is never opened.
 
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -101,6 +101,10 @@ fn main() {
                 let cwd = p["cwd"].as_str().unwrap_or(".");
                 log(cwd, &format!("args: {}", args.join(" ")));
                 log(cwd, &format!("start {thread} {p}"));
+                if PathBuf::from(cwd).join("hang-start").exists() {
+                    log(cwd, "not ready");
+                    continue;
+                }
                 fake.open(&id, thread, p);
             }
             "thread/resume" => {

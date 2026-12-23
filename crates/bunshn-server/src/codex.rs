@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use bunshn_protocol::{
@@ -29,6 +30,9 @@ use crate::{
     provider::ProviderAdapter,
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
+
+/// How long the app-server may take to answer what needs no model.
+const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `BUNSHN_CODEX_BIN`, else `codex` on `PATH`.
 pub fn resolve(bin: Option<OsString>) -> OsString {
@@ -148,8 +152,14 @@ impl CodexAdapter {
         }
     }
 
-    /// The running app-server, started (and initialised) if there is none.
+    /// The running app-server, started (and initialised) if there is none. The start goes on when
+    /// the caller gives up: the process is for every thread.
     async fn ensure_proc(&self) -> anyhow::Result<Arc<Proc>> {
+        let this = self.clone();
+        tokio::spawn(async move { this.start_proc().await }).await?
+    }
+
+    async fn start_proc(&self) -> anyhow::Result<Arc<Proc>> {
         let mut slot = self.0.proc.lock().await;
         if let Some(p) = slot.as_ref().filter(|p| !p.rpc.is_closed()) {
             p.used.store(now_ms(), Ordering::Relaxed);
@@ -166,10 +176,11 @@ impl CodexAdapter {
             "initialize",
             json!({"clientInfo": {"name": "bunshn", "title": "Bunshn", "version": env!("CARGO_PKG_VERSION")}}),
         );
-        if let Err(e) = init.await {
+        let init = async { init.await.map_err(|e| anyhow::anyhow!("initialize: {e}")) };
+        if let Err(e) = crate::provider::start(|| false, init).await {
             // Its reader holds the process (through `cell`): kill it, or it runs on untracked.
             rpc.kill();
-            anyhow::bail!("initialize: {e}");
+            return Err(e);
         }
         rpc.notify("initialized", Value::Null);
         let p = Arc::new(Proc {
@@ -182,15 +193,19 @@ impl CodexAdapter {
         Ok(p)
     }
 
+    /// Ask the app-server for something it has at hand.
+    async fn ask(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let answer = self.ensure_proc().await?.rpc.request(method, params);
+        match tokio::time::timeout(ASK_TIMEOUT, answer).await {
+            Ok(res) => res.map_err(|e| anyhow::anyhow!("{method}: {e}")),
+            Err(_) => anyhow::bail!("{method}: no answer"),
+        }
+    }
+
     /// The models the account may use (`model/list`, hidden ones left out).
     pub async fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
-        let proc = self.ensure_proc().await?;
-        let res = proc
-            .rpc
-            .request("model/list", json!({}))
-            .await
-            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
-        Ok(parse_model_list(&res))
+        let list = self.ask("model/list", json!({})).await?;
+        Ok(parse_model_list(&list))
     }
 
     /// Enabled skills for `cwd` with their `SKILL.md` paths (`skills/list`).
@@ -198,28 +213,14 @@ impl CodexAdapter {
         &self,
         cwd: &str,
     ) -> anyhow::Result<Vec<(bunshn_protocol::CommandInfo, String)>> {
-        let proc = self.ensure_proc().await?;
-        let res = proc
-            .rpc
-            .request("skills/list", json!({"cwds": [cwd]}))
-            .await
-            .map_err(|e| anyhow::anyhow!("skills/list: {e}"))?;
-        Ok(crate::commands::parse_codex(&res))
+        let list = self.ask("skills/list", json!({"cwds": [cwd]})).await?;
+        Ok(crate::commands::parse_codex(&list))
     }
 
     /// The model Codex runs when none is picked: `config/read`'s `model`, else `model/list`'s.
     pub async fn default_model(&self) -> anyhow::Result<crate::defaults::Default> {
-        let proc = self.ensure_proc().await?;
-        let config = proc
-            .rpc
-            .request("config/read", json!({}))
-            .await
-            .map_err(|e| anyhow::anyhow!("config/read: {e}"))?;
-        let list = proc
-            .rpc
-            .request("model/list", json!({}))
-            .await
-            .map_err(|e| anyhow::anyhow!("model/list: {e}"))?;
+        let config = self.ask("config/read", json!({})).await?;
+        let list = self.ask("model/list", json!({})).await?;
         Ok(crate::defaults::parse_codex(&config, &list))
     }
 
@@ -277,16 +278,21 @@ impl CodexAdapter {
             let proc = self.ensure_proc().await?;
             let id = self.open_thread(&proc, &ctx).await?;
             anyhow::Ok((proc, id))
-        }
-        .await;
-        let (proc, codex_thread) = match opened {
+        };
+        let stopped = || self.run(&thread_id, |r| r.interrupt_requested);
+        let (proc, codex_thread) = match crate::provider::start(stopped, opened).await {
             Ok(v) => v,
             Err(e) => {
-                self.run(&thread_id, |r| {
+                let interrupted = self.run(&thread_id, |r| {
                     r.starting = false;
-                    r.interrupt_requested = false;
+                    std::mem::take(&mut r.interrupt_requested)
                 });
-                self.fail_turn(&thread_id, turn_id, format!("failed to start codex: {e}"));
+                let why = if interrupted {
+                    "interrupted".to_owned()
+                } else {
+                    format!("failed to start codex: {e}")
+                };
+                self.fail_turn(&thread_id, turn_id, why);
                 return;
             }
         };

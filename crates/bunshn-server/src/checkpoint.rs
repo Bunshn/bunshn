@@ -10,11 +10,11 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use bunshn_protocol::{
     DiffLine, DiffLineKind, DiffScope, Event, FileDiff, FileStatus, Hunk, ProtoError, Response,
     ThreadId, ThreadStatus, TurnId,
@@ -121,6 +121,7 @@ impl Repo {
 
     /// Stage the whole work tree into the private index and write it as a tree.
     fn write_tree(&self) -> Result<String> {
+        self.unlock();
         self.stage().or_else(|e| {
             // An index can be broken, or name files that `maintain` dropped: start a new one.
             eprintln!("checkpoint: {e:#}");
@@ -136,6 +137,17 @@ impl Repo {
             eprintln!("checkpoint: git add: {}", add.stderr.trim());
         }
         self.ok(&["write-tree"])
+    }
+
+    /// Remove the locks of a git that was killed, or lost its power: they would stop every later
+    /// one. Call with the project's lock held, so no git is at work here.
+    fn unlock(&self) {
+        for lock in [
+            self.index.with_extension("lock"),
+            self.git_dir.join("packed-refs.lock"),
+        ] {
+            let _ = std::fs::remove_file(lock);
+        }
     }
 
     /// Without a parent: a snapshot that led to another thread's would keep that thread's files
@@ -175,29 +187,45 @@ fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
     run_with(cmd, stdin, GIT_TIMEOUT)
 }
 
-/// Spawn `cmd`, feed `stdin`, and collect its output, killing it after `timeout`.
+/// Spawn `cmd`, feed `stdin`, and collect its output. After `timeout` it is killed, and so is what
+/// it started (git's ssh, a hook), which would go on and hold the pipes. What git leaves behind
+/// when it is done in time, such as a credential daemon, stays.
 pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
+    spawn_collect(cmd, stdin, timeout, true)
+}
+
+/// [`run_with`] for a harness: nothing it started outlives it.
+pub(crate) fn run_harness(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
     spawn_collect(cmd, stdin, timeout, false)
 }
 
-/// [`run_with`] for a harness: its whole process tree dies with it. An npm harness runs behind
-/// `cmd.exe`, so killing the child alone leaves node holding the pipes and the timeout waits on
-/// them. Not for git: a tree would also end the daemons git leaves behind (fsmonitor).
-pub(crate) fn run_harness(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
-    spawn_collect(cmd, stdin, timeout, true)
+/// Read `pipe` to its end on a thread of its own, which hands over the first `max` bytes.
+fn drain(mut pipe: impl Read + Send + 'static, max: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut pipe).take(max as u64).read_to_end(&mut buf);
+        // Keep draining so the command never blocks on a full pipe.
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 fn spawn_collect(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
-    contain: bool,
+    keep: bool,
 ) -> Result<Output> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    // A process group of its own, to be killed as one.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -207,57 +235,47 @@ fn spawn_collect(
     .stderr(Stdio::piped());
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().with_context(|| format!("running {program}"))?;
-    let tree = contain.then(|| crate::job::contain_std(&child));
-    let writer = stdin.map(|data| {
+    let tree = crate::job::contain_std(&child, keep);
+    if let Some(data) = stdin {
         let mut pipe = child.stdin.take().expect("piped stdin");
         let data = data.to_vec();
         std::thread::spawn(move || {
             let _ = pipe.write_all(&data);
-        })
-    });
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(MAX_OUTPUT as u64).read_to_end(&mut buf);
-        // Keep draining so git never blocks on a full pipe.
-        let _ = std::io::copy(&mut out, &mut std::io::sink());
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf);
-        let _ = std::io::copy(&mut err, &mut std::io::sink());
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+        });
+    }
+    let out = drain(child.stdout.take().expect("piped stdout"), MAX_OUTPUT);
+    let err = drain(child.stderr.take().expect("piped stderr"), 64 * 1024);
     let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if Instant::now() >= deadline {
-            if let Some(t) = &tree {
-                t.kill();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+        if left().is_zero() {
             break None;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    match status {
-        Some(status) => Ok(Output {
-            ok: status.success(),
-            stdout,
-            stderr,
-        }),
-        None => Err(anyhow!("command timed out after {}s", timeout.as_secs())),
-    }
+    // Something it left running can hold the pipes after it has ended.
+    let done = status.and_then(|status| {
+        let stdout = out.recv_timeout(left()).ok()?;
+        Some((status, stdout, err.recv_timeout(left()).ok()?))
+    });
+    let Some((status, stdout, stderr)) = done else {
+        tree.kill();
+        #[cfg(unix)]
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("command timed out after {}s", timeout.as_secs());
+    };
+    Ok(Output {
+        ok: status.success(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// A project-relative path that stays inside the project and avoids `.git`.
@@ -343,6 +361,7 @@ impl Checkpoints {
             return Ok(());
         };
         let _ = std::fs::remove_file(repo.git_dir.join(MAINTAINED));
+        repo.unlock();
         let refs = repo.ok(&[
             "for-each-ref",
             "--format=%(refname)",
@@ -393,6 +412,7 @@ impl Checkpoints {
         }
         // Also if it fails: not again after every turn.
         let _ = std::fs::write(&mark, b"");
+        repo.unlock();
         if let Err(e) = repo.unchain() {
             return eprintln!("checkpoint: {e:#}");
         }
@@ -937,6 +957,61 @@ mod tests {
         let start = Instant::now();
         assert!(run_harness(cmd, None, Duration::from_secs(1)).is_err());
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Git waits for what it started, here a shell in place of ssh or a hook. At the limit the
+    /// call comes back, and that shell is gone too.
+    #[test]
+    fn a_time_limit_ends_what_git_started() {
+        let dir = tmp("limit");
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "alias.slow=!sleep 5; touch late", "slow"])
+            .current_dir(&dir);
+        let start = Instant::now();
+        assert!(run_with(cmd, None, Duration::from_secs(1)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_secs(7).saturating_sub(start.elapsed()));
+        assert!(!dir.join("late").exists());
+    }
+
+    /// Also when git itself is done, and what it left holds the pipes.
+    #[test]
+    fn a_time_limit_holds_after_git_has_ended() {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "alias.leave=!sleep 30 &", "leave"])
+            .current_dir(tmp("left"));
+        let start = Instant::now();
+        let _ = run_with(cmd, None, Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The locks of a git that was killed do not stop the next one.
+    #[test]
+    fn left_over_locks_are_removed() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+        };
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "a");
+        let repo = cp.existing("p", "th").unwrap();
+        repo.ok(&["pack-refs", "--all"]).unwrap();
+        let lock = || {
+            for name in ["bunshn-index-th.lock", "packed-refs.lock"] {
+                std::fs::write(repo.git_dir.join(name), "").unwrap();
+            }
+        };
+        lock();
+        write(&proj, "a.txt", "two\n");
+        let b = snap(&cp, &t, "b");
+        assert_eq!(repo.ok(&["show", &format!("{b}:a.txt")]).unwrap(), "two");
+        lock();
+        cp.forget_thread("p", "th").unwrap();
+        assert_eq!(repo.ok(&["for-each-ref"]).unwrap(), "");
     }
 
     #[test]

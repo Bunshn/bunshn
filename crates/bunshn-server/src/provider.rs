@@ -1,7 +1,7 @@
 //! Provider adapter interface. An adapter owns the agent processes for its threads and maps
 //! the provider's native events onto Bunshn events through the store.
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use bunshn_protocol::{ApprovalDecision, ApprovalId, ProtoError, ThreadId, TurnId};
 
@@ -41,6 +41,28 @@ pub trait ProviderAdapter {
 
     /// Stop all agent processes.
     async fn shutdown(&self);
+}
+
+/// How long an agent may take to get ready. OpenCode installs its plugins at the first start.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Wait for an agent to get ready, but not after `START_TIMEOUT`, nor once `stopped` says that
+/// the turn it starts for is not wanted any more. On an error the caller ends the agent.
+pub async fn start<T>(
+    stopped: impl Fn() -> bool,
+    ready: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let stop = async {
+        while !stopped() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        r = tokio::time::timeout(START_TIMEOUT, ready) => r.unwrap_or_else(|_| {
+            anyhow::bail!("no answer in {} seconds", START_TIMEOUT.as_secs())
+        }),
+        () = stop => anyhow::bail!("interrupted"),
+    }
 }
 
 /// Whether the agent in `tree` can stop until its thread's next prompt: nobody has used it since

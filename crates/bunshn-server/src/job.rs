@@ -20,7 +20,7 @@ unsafe impl Sync for Tree {}
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
-    return new(child.raw_handle());
+    return new(child.raw_handle(), false);
     #[cfg(not(windows))]
     {
         let _ = child;
@@ -28,21 +28,23 @@ pub fn contain(child: &tokio::process::Child) -> Tree {
     }
 }
 
-/// [`contain`] for a `std` child.
-pub fn contain_std(child: &std::process::Child) -> Tree {
+/// [`contain`] for a `std` child. With `keep`, what it leaves running outlives the tree: only
+/// [`Tree::kill`] ends that.
+pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
     #[cfg(windows)]
-    return new(Some(std::os::windows::io::AsRawHandle::as_raw_handle(
-        child,
-    )));
+    return new(
+        Some(std::os::windows::io::AsRawHandle::as_raw_handle(child)),
+        keep,
+    );
     #[cfg(not(windows))]
     {
-        let _ = child;
+        let _ = (child, keep);
         Tree { since: now_ms() }
     }
 }
 
 #[cfg(windows)]
-fn new(child: Option<std::os::windows::io::RawHandle>) -> Tree {
+fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
     {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -57,7 +59,9 @@ fn new(child: Option<std::os::windows::io::RawHandle>) -> Tree {
                 return Tree { job, since };
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if !keep {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,

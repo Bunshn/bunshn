@@ -10,7 +10,8 @@
 //! - `[crash]`: exits with "boom" on stderr
 //! - `[die]`: streams "working", then exits silently
 //!
-//! Requests that matter are appended to `fake-opencode.log` in the working directory.
+//! Requests that matter are appended to `fake-opencode.log` in the working directory. With a file
+//! `hang-start` there, it never gets ready.
 
 use std::sync::{
     Arc, Mutex,
@@ -366,6 +367,9 @@ async fn main() {
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(4096);
     let password = std::env::var("OPENCODE_SERVER_PASSWORD").unwrap_or_default();
+    if common::hangs() {
+        common::hang("fake-opencode.log");
+    }
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     println!("opencode server listening on http://127.0.0.1:{port}");
     let fake = Arc::new(Fake {

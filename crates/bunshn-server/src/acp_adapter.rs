@@ -216,8 +216,7 @@ impl AcpAdapter {
         let (this, s) = (self.clone(), session.clone());
         let proc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&s, inc))?;
         let _ = session.proc.set(proc.clone());
-        // A failed handshake kills the process: its reader holds the session, which holds it.
-        let opened: anyhow::Result<()> = async {
+        let opened = async {
             let init = proc
                 .request(
                     "initialize",
@@ -331,10 +330,11 @@ impl AcpAdapter {
                     None => eprintln!("{}: the session offers no effort option", spec.name),
                 }
             }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = opened {
+            anyhow::Ok(())
+        };
+        let stopped = || self.thread_state(&ctx.thread.id, |t| t.interrupt_requested);
+        // A failed start kills the process: its reader holds the session, which holds it.
+        if let Err(e) = crate::provider::start(stopped, opened).await {
             proc.kill();
             return Err(e);
         }
@@ -412,6 +412,9 @@ impl AcpAdapter {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        if interrupted {
+            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+        }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
@@ -423,13 +426,9 @@ impl AcpAdapter {
         let session_id = {
             let mut st = session.state();
             st.turn = Some(turn_id);
-            st.interrupting = interrupted;
+            st.interrupting = false;
             st.session_id.clone().unwrap_or_default()
         };
-        if interrupted {
-            self.finish_turn(&session, Ok(json!({"stopReason": "cancelled"})));
-            return;
-        }
         let res = session
             .proc()
             .request(
@@ -1106,11 +1105,10 @@ impl ProviderAdapter for AcpAdapter {
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let (session, starting) = self.thread_state(thread_id, |t| (t.session.clone(), t.starting));
-        if starting {
-            self.thread_state(thread_id, |t| t.interrupt_requested = true);
-            return Ok(());
-        }
+        let session = self.thread_state(thread_id, |t| {
+            t.interrupt_requested |= t.starting;
+            t.session.clone().filter(|_| !t.starting)
+        });
         let Some(session) = session else {
             return Ok(());
         };

@@ -33,6 +33,7 @@ mod transcribe;
 mod workspace;
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -43,7 +44,7 @@ use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
     ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, close, encode, read_frame,
+    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame,
     read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
@@ -56,6 +57,7 @@ use tokio::sync::{
     broadcast::error::{RecvError, TryRecvError},
     mpsc,
 };
+use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 
 /// Whoever connects could fill the memory before their token is checked, so until then they get
@@ -464,10 +466,8 @@ impl Core {
                 })
             }
             Request::TerminalInput { thread_id, data } => {
-                let terms = self.terminals.clone();
-                tokio::task::spawn_blocking(move || terms.input(&thread_id, &data))
-                    .await
-                    .map_err(|e| internal_err(e.into()))?
+                self.terminals
+                    .input(&thread_id, data)
                     .map_err(internal_err)?;
                 Ok(Response::Ok)
             }
@@ -1088,25 +1088,14 @@ async fn serve_connection(
     });
 
     let (done_tx, mut done_rx) = mpsc::channel::<(u64, Result<Response, ProtoError>)>(8);
-    let (git_tx, mut git_rx) = mpsc::unbounded_channel::<(u64, Request)>();
-    let (git_core, git_done) = (core.clone(), done_tx.clone());
-    tokio::spawn(async move {
-        while let Some((id, req)) = git_rx.recv().await {
-            if git_done
-                .send((id, git_core.handle(req).await))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    // The last request of each lane that has an order.
+    let mut lanes = HashMap::<(Lane, Option<ThreadId>), JoinHandle<()>>::new();
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
     let mut unsent = attach.unsent_changes;
     let mut last_sent = attach.head;
     loop {
-        tokio::select! {
+        let (id, result) = tokio::select! {
             msg = req_rx.recv() => {
                 // Reader gone means the client disconnected.
                 let Some(msg) = msg else { return Ok(()) };
@@ -1114,48 +1103,21 @@ async fn serve_connection(
                     conn.close(close::BAD_HELLO.into(), b"unexpected hello");
                     return Ok(());
                 };
-                // MCP calls can wait for minutes (`wait_thread`), language servers for seconds,
-                // and harness calls (polish, starting an agent to list its models, commands or
-                // defaults, an interrupt) up to minutes: answer them out of band, so events and
-                // other replies keep flowing. Their events may then arrive after the reply. So is
-                // a new thread, which shows in the list while its worktree is made.
-                // Git writes (hooks, network) are slow too but must keep their order, so they
-                // share one queue; worktree changes stay inline, as a prompt may follow at once.
-                if matches!(
-                    req,
-                    Request::Commit { .. }
-                        | Request::Push { .. }
-                        | Request::CreatePullRequest { .. }
-                        | Request::GetGitStatus { .. }
-                ) {
-                    let _ = git_tx.send((id, req));
-                    continue;
-                }
-                if matches!(
-                    req,
-                    Request::Mcp { .. }
-                        | Request::LspDiagnostics { .. }
-                        | Request::LspHover { .. }
-                        | Request::CodeOutline { .. }
-                        | Request::CodeSearch { .. }
-                        | Request::CodeMap { .. }
-                        | Request::PolishText { .. }
-                        | Request::Transcribe { .. }
-                        | Request::Speak { .. }
-                        | Request::ListModels { .. }
-                        | Request::ListAgents { .. }
-                        | Request::ListCommands { .. }
-                        | Request::HarnessDefault { .. }
-                        | Request::GenerateCommitMessage { .. }
-                        | Request::StartThread(_)
-                        | Request::Interrupt { .. }
-                        | Request::AnswerApproval { .. }
-                        | Request::AnswerQuestion { .. }
-                ) {
+                let lane = lane(&req);
+                if lane != Lane::Line {
+                    let key = (lane, req.thread_id().cloned());
+                    let last = lanes.remove(&key);
                     let (core, done) = (core.clone(), done_tx.clone());
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
+                        if let Some(last) = last {
+                            let _ = last.await;
+                        }
                         let _ = done.send((id, core.handle(req).await)).await;
                     });
+                    if lane != Lane::Free {
+                        lanes.retain(|_, t| !t.is_finished());
+                        lanes.insert(key, task);
+                    }
                     continue;
                 }
                 let result = match req {
@@ -1168,61 +1130,135 @@ async fn serve_connection(
                     }
                     req => core.handle(req).await,
                 };
-                // Anything the response reflects was broadcast before the store lock was
-                // released, so flush those events first: a client can then treat events that
-                // arrive before a response as already covered by it.
-                loop {
-                    match live.try_recv() {
-                        Ok((seq, event)) if seq > last_sent => {
-                            last_sent = seq;
-                            write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
-                        }
-                        Ok(_) => {}
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Lagged(_)) => {
-                            conn.close(close::LAGGED.into(), b"lagged");
-                            return Ok(());
-                        }
-                        Err(TryRecvError::Closed) => return Ok(()),
+                (id, result)
+            }
+            Some(done) = done_rx.recv() => done,
+            ev = ephemeral.recv() => {
+                match ev {
+                    Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
+                    // Deltas are best-effort; the final message covers anything dropped.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return Ok(()),
+                }
+                continue;
+            }
+            change = unsent.recv() => {
+                match change {
+                    Ok(u) => {
+                        let event = EphemeralEvent::UnsentChanged(u);
+                        write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
                     }
+                    // Nothing covers a missed change, as with `live` below.
+                    Err(RecvError::Lagged(_)) => {
+                        conn.close(close::LAGGED.into(), b"lagged");
+                        return Ok(());
+                    }
+                    Err(RecvError::Closed) => return Ok(()),
                 }
-                send.write_all(&response_frame(id, result)?).await?;
+                continue;
             }
-            Some((id, result)) = done_rx.recv() => {
-                send.write_all(&response_frame(id, result)?).await?;
+            ev = live.recv() => {
+                match ev {
+                    Ok((seq, event)) if seq > last_sent => {
+                        last_sent = seq;
+                        write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
+                    }
+                    Ok(_) => {}
+                    // Too slow to keep up; the client reconnects and resumes from its last seq.
+                    Err(RecvError::Lagged(_)) => {
+                        conn.close(close::LAGGED.into(), b"lagged");
+                        return Ok(());
+                    }
+                    Err(RecvError::Closed) => return Ok(()),
+                }
+                continue;
             }
-            ev = ephemeral.recv() => match ev {
-                Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
-                // Deltas are best-effort; the final message covers anything dropped.
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return Ok(()),
-            },
-            change = unsent.recv() => match change {
-                Ok(u) => {
-                    let event = EphemeralEvent::UnsentChanged(u);
-                    write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
-                }
-                // Nothing covers a missed change, as with `live` below.
-                Err(RecvError::Lagged(_)) => {
-                    conn.close(close::LAGGED.into(), b"lagged");
-                    return Ok(());
-                }
-                Err(RecvError::Closed) => return Ok(()),
-            },
-            ev = live.recv() => match ev {
+        };
+        // Anything the response reflects was broadcast before the store lock was released, so
+        // flush those events first: a client can then treat events that arrive before a response
+        // as already covered by it.
+        loop {
+            match live.try_recv() {
                 Ok((seq, event)) if seq > last_sent => {
                     last_sent = seq;
                     write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
                 }
                 Ok(_) => {}
-                // Too slow to keep up; the client reconnects and resumes from its last seq.
-                Err(RecvError::Lagged(_)) => {
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Lagged(_)) => {
                     conn.close(close::LAGGED.into(), b"lagged");
                     return Ok(());
                 }
-                Err(RecvError::Closed) => return Ok(()),
-            },
+                Err(TryRecvError::Closed) => return Ok(()),
+            }
         }
+        send.write_all(&response_frame(id, result)?).await?;
+    }
+}
+
+/// Which of a connection's requests wait for each other, so that a slow one holds up nothing
+/// else.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    /// In the order they came; events and other replies wait too.
+    Line,
+    /// Beside everything else.
+    Free,
+    /// Beside everything else, but in order among themselves: a thread's git actions (hooks,
+    /// network) ...
+    Git,
+    /// ... what starts, stops or undoes a thread's work, or moves it (a snapshot can wait for
+    /// minutes while another one is tidied up) ...
+    Work,
+    /// ... and the sign-ins to git hosts (network).
+    Forge,
+}
+
+fn lane(req: &Request) -> Lane {
+    match req {
+        // MCP calls can wait for minutes (`wait_thread`), language servers for seconds, and
+        // harness calls (polish, starting an agent to list its models, commands or defaults) up
+        // to minutes. A new thread shows in the list while its worktree is made.
+        Request::Mcp { .. }
+        | Request::LspDiagnostics { .. }
+        | Request::LspHover { .. }
+        | Request::CodeOutline { .. }
+        | Request::CodeSearch { .. }
+        | Request::CodeMap { .. }
+        | Request::PolishText { .. }
+        | Request::Transcribe { .. }
+        | Request::Speak { .. }
+        | Request::ListModels { .. }
+        | Request::ListAgents { .. }
+        | Request::ListCommands { .. }
+        | Request::ListHarnesses
+        | Request::HarnessDefault { .. }
+        | Request::GenerateCommitMessage { .. }
+        | Request::StartThread(_)
+        | Request::SpawnThread { worktree: true, .. }
+        | Request::RunAutomation { .. }
+        | Request::RemoveProject { .. }
+        | Request::BrowseFolders { .. }
+        | Request::AnswerApproval { .. }
+        | Request::AnswerQuestion { .. } => Lane::Free,
+        Request::Commit { .. }
+        | Request::Push { .. }
+        | Request::CreatePullRequest { .. }
+        | Request::GetGitStatus { .. } => Lane::Git,
+        Request::SendPrompt { .. }
+        | Request::QueuePrompt { .. }
+        | Request::Interrupt { .. }
+        | Request::CreateWorktree { .. }
+        | Request::RemoveWorktree { .. }
+        | Request::RevertFile { .. }
+        | Request::RewindToTurn { .. }
+        | Request::DeleteThread { .. } => Lane::Work,
+        Request::ListForges
+        | Request::ForgeSignIn { .. }
+        | Request::ForgeSignInPoll { .. }
+        | Request::ForgeSetToken { .. }
+        | Request::ForgeSignOut { .. } => Lane::Forge,
+        _ => Lane::Line,
     }
 }
 

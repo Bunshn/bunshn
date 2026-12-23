@@ -35,8 +35,6 @@ use crate::{
 };
 
 const NAME: &str = "opencode";
-/// How long `opencode serve` may take to listen (it installs plugins on first run).
-const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// Event ids remembered to drop the duplicates the stream sometimes sends.
 const SEEN_MAX: usize = 512;
 
@@ -330,17 +328,28 @@ impl OpenCodeHttp {
 
     /// Start `opencode serve`, subscribe to its events, and open or resume the session.
     async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
-        let session = self.spawn_server(ctx).await?;
+        let (session, listens) = self.spawn_server(ctx)?;
+        let opened = async {
+            if listens.await.is_err() {
+                anyhow::bail!("opencode serve did not start");
+            }
+            self.open_session(&session, ctx).await
+        };
+        let stopped = || self.thread_state(&ctx.thread.id, |t| t.interrupt_requested);
         // A failed start ends the server: its own tasks would keep it running untracked.
-        if let Err(e) = self.open_session(&session, ctx).await {
+        if let Err(e) = crate::provider::start(stopped, opened).await {
             session.kill();
-            return Err(e);
+            let why = format!("{e:#}\n{}", lock(&session.stderr));
+            anyhow::bail!("{}", why.trim());
         }
         Ok(session)
     }
 
-    /// Start `opencode serve` and wait until it listens.
-    async fn spawn_server(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+    /// Start `opencode serve`. The receiver hears once it listens.
+    fn spawn_server(
+        &self,
+        ctx: &ThreadCtx,
+    ) -> anyhow::Result<(Arc<Session>, oneshot::Receiver<()>)> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
@@ -415,15 +424,7 @@ impl OpenCodeHttp {
             let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
             this.on_exit(&s);
         });
-        match tokio::time::timeout(START_TIMEOUT, ready_rx).await {
-            Ok(Ok(())) => {}
-            _ => {
-                session.kill();
-                let tail = lock(&session.stderr).trim().to_owned();
-                anyhow::bail!("opencode serve did not start: {tail}");
-            }
-        }
-        Ok(session)
+        Ok((session, ready_rx))
     }
 
     /// Subscribe to events and open or resume the thread's session in a started server.
@@ -672,6 +673,9 @@ impl OpenCodeHttp {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        if interrupted {
+            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+        }
         let s = match started {
             Ok(s) => s,
             Err(e) => {
@@ -683,10 +687,6 @@ impl OpenCodeHttp {
                 return;
             }
         };
-        if interrupted {
-            self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
-            return;
-        }
         let (sid, subagent) = {
             let mut st = s.state();
             st.turn = Some(turn_id.clone());
@@ -1146,11 +1146,10 @@ impl ProviderAdapter for OpenCodeHttp {
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let (session, starting) = self.thread_state(thread_id, |t| (t.session.clone(), t.starting));
-        if starting {
-            self.thread_state(thread_id, |t| t.interrupt_requested = true);
-            return Ok(());
-        }
+        let session = self.thread_state(thread_id, |t| {
+            t.interrupt_requested |= t.starting;
+            t.session.clone().filter(|_| !t.starting)
+        });
         let Some(s) = session else { return Ok(()) };
         {
             let mut st = s.state();
