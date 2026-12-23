@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use bunshn_protocol::{Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
 /// `38s` under a minute, then `2m 5s`.
@@ -83,22 +84,55 @@ pub struct Described {
     pub removed: usize,
 }
 
-/// What goes with a thread that is deleted, for the user to read before they say yes.
-pub fn deleted_with(sub_threads: usize, worktree: bool) -> String {
-    let what = match sub_threads {
-        0 => "Its conversation, checkpoints and history are deleted".to_owned(),
+/// What goes with the thread `id` of `threads` when it is deleted, for the user to read before
+/// they say yes. A sub-thread leaves the scratchpad to the others, and any thread the worktree or
+/// folder that others still work in.
+pub fn deleted_with(threads: &[Thread], id: &ThreadId) -> String {
+    let mut gone = vec![id];
+    let mut i = 0;
+    while i < gone.len() {
+        let below = threads
+            .iter()
+            .filter(|t| t.parent_id.as_ref() == Some(gone[i]));
+        let below: Vec<_> = below.map(|t| &t.id).collect();
+        gone.extend(below);
+        i += 1;
+    }
+    let (its, others): (Vec<_>, Vec<_>) = threads.iter().partition(|t| gone.contains(&&t.id));
+    let goes = |t: &&&Thread| !others.iter().any(|o| o.workspace == t.workspace);
+    let going = |kind: fn(&Workspace) -> bool| its.iter().filter(goes).any(|t| kind(&t.workspace));
+    let top = its.iter().any(|t| t.id == *id && t.parent_id.is_none());
+    let more = format!(
+        "{}{}",
+        if going(|w| matches!(w, Workspace::Folder { .. })) {
+            "files, "
+        } else {
+            ""
+        },
+        if top { "scratchpad, " } else { "" }
+    );
+    let what = match gone.len() - 1 {
+        0 => format!("Its conversation, {more}checkpoints and history are deleted"),
         n => format!(
-            "It and its {n} sub-thread{} are deleted with their conversations, checkpoints and \
-             history",
+            "It and its {n} sub-thread{} are deleted with their conversations, {more}checkpoints \
+             and history",
             if n == 1 { "" } else { "s" }
         ),
     };
-    let tree = if worktree {
+    let tree = if going(|w| matches!(w, Workspace::Worktree { .. })) {
         ", and its worktree and branch are removed"
     } else {
         ""
     };
-    format!("{what}{tree}. This cannot be undone. Files in the project folder are untouched.")
+    let kept = if its
+        .iter()
+        .all(|t| matches!(t.workspace, Workspace::Folder { .. }))
+    {
+        ""
+    } else {
+        " Files in the project folder are untouched."
+    };
+    format!("{what}{tree}. This cannot be undone.{kept}")
 }
 
 /// The first of `keys` that `v` has as a text.
@@ -140,6 +174,93 @@ fn bunshn_tool(name: &str, v: &Value) -> Option<String> {
     (end > 0).then(|| rest[..end].to_owned())
 }
 
+/// A number among a tool's arguments; some models write it as text.
+fn number_arg(v: &Value, key: &str) -> Option<i64> {
+    let n = &v[key];
+    n.as_i64().or_else(|| n.as_str()?.trim().parse().ok())
+}
+
+/// The scratchpad page a step is about, and whether the step writes on it. A new page's number
+/// is only in what the tool returned.
+pub fn scratch_page(name: &str, input_json: &str, output: Option<&str>) -> Option<(i64, bool)> {
+    let tool = own_tool(name)?.strip_prefix("scratchpad_")?;
+    let given = serde_json::from_str(input_json).ok();
+    let made = || {
+        let (_, rest) = output?.split_once("page")?;
+        let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        rest[..end.unwrap_or(rest.len())].parse().ok()
+    };
+    let page = given.as_ref().and_then(|v| number_arg(v, "page"));
+    match tool {
+        "read" => Some((page?, false)),
+        _ => Some((page.or_else(made)?, true)),
+    }
+}
+
+/// The one of the thread's `runs` that a step is about, and whether the step began it. The number
+/// of a new one is in what the tool returned; until then its text tells.
+pub fn step_run<'a>(
+    name: &str,
+    input_json: &str,
+    output: Option<&str>,
+    runs: &'a [Run],
+) -> Option<(&'a Run, bool)> {
+    let tool = own_tool(name).filter(|_| !runs.is_empty())?;
+    let given = || serde_json::from_str::<Value>(input_json).ok();
+    let by_id = |id: u64| runs.iter().find(|r| r.id == id);
+    match (tool, output) {
+        ("run_command", Some(out)) => {
+            let (_, rest) = out.split_once("Command ")?;
+            let id = rest.split(' ').next()?.parse().ok()?;
+            Some((by_id(id)?, true))
+        }
+        ("run_command", None) => {
+            let v = given()?;
+            let command = field(&v, &["command"])?;
+            let mut going = runs.iter().filter(|r| r.ended_at.is_none());
+            Some((going.find(|r| r.command == command)?, true))
+        }
+        ("read_command" | "stop_command", _) => {
+            let id = number_arg(&given()?, "id")?.try_into().ok()?;
+            Some((by_id(id)?, false))
+        }
+        _ => None,
+    }
+}
+
+/// The place a step shows the user, in the workspace at `root`. Changes are those of `turn`, the
+/// one the step is in.
+pub fn shown_place(
+    name: &str,
+    input_json: &str,
+    root: &str,
+    turn: Option<&TurnId>,
+) -> Option<ShownPlace> {
+    own_tool(name).filter(|tool| *tool == "show")?;
+    let v: Value = serde_json::from_str(input_json).ok()?;
+    let path = field(&v, &["file"]).map(|f| {
+        let path = shorten(f, root).replace('\\', "/");
+        path.trim_start_matches("./").to_owned()
+    });
+    let page = number_arg(&v, "page");
+    if let (None, None, Some(run)) = (&path, page, number_arg(&v, "command")) {
+        return Some(ShownPlace::Run(run.try_into().ok()?));
+    }
+    if v["diff"].as_bool() == Some(true) {
+        let turn_id = turn?.clone();
+        return Some(ShownPlace::Diff { turn_id, path });
+    }
+    if let Some(page) = page {
+        return Some(ShownPlace::Page(page));
+    }
+    let line = number_arg(&v, "line").and_then(|n| u32::try_from(n).ok());
+    Some(ShownPlace::File {
+        path: path?,
+        line: line.filter(|n| *n > 0),
+    })
+}
+
 /// Describe a Bunshn tool call; `thread` names a thread id (its title when known).
 pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Option<BunshnCall> {
     let tool = bunshn_tool(name, v)?;
@@ -161,6 +282,13 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
         Some(s("thread_id"))
             .filter(|id| !id.is_empty())
             .map(|id| thread(&id))
+    };
+    let numbered = |what: &str, k: &'static str| {
+        let Some(n) = number_arg(v, k) else {
+            return String::new();
+        };
+        said.borrow_mut().push(k);
+        format!("{what} {n}")
     };
     let first_line = |t: String| t.lines().next().unwrap_or_default().to_owned();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -289,6 +417,85 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Deleting automation",
             s("id"),
         ),
+        "scratchpad_read" => (
+            "notebook-pen",
+            "Read the scratchpad?",
+            "Read scratchpad",
+            "Reading scratchpad",
+            numbered("page", "page"),
+        ),
+        "scratchpad_write" => {
+            let text = s("text");
+            let title = match text.as_str() {
+                "" => String::new(),
+                text => bunshn_protocol::page_title(text),
+            };
+            fields.push(("Text".into(), text));
+            (
+                "notebook-pen",
+                "Write on the scratchpad?",
+                "Wrote on scratchpad",
+                "Writing on scratchpad",
+                title,
+            )
+        }
+        "scratchpad_edit" => {
+            fields.push(("Old text".into(), s("old_text")));
+            fields.push(("New text".into(), s("new_text")));
+            (
+                "notebook-pen",
+                "Change the scratchpad?",
+                "Changed scratchpad",
+                "Changing scratchpad",
+                numbered("page", "page"),
+            )
+        }
+        "run_command" => ("terminal", "Run command?", "Ran", "Running", s("command")),
+        "read_command" if number_arg(v, "id").is_none() => (
+            "list-tree",
+            "List commands?",
+            "Listed commands",
+            "Listing commands",
+            String::new(),
+        ),
+        "read_command" if number_arg(v, "wait_seconds").is_some_and(|n| n > 0) => (
+            "hourglass",
+            "Wait on a command?",
+            "Waited on",
+            "Waiting on",
+            numbered("command", "id"),
+        ),
+        "read_command" => (
+            "book-open",
+            "Read a command's output?",
+            "Read output of",
+            "Reading output of",
+            numbered("command", "id"),
+        ),
+        "stop_command" => (
+            "square",
+            "Stop a command?",
+            "Stopped",
+            "Stopping",
+            numbered("command", "id"),
+        ),
+        "show" => {
+            let page = numbered("page", "page");
+            let target = match (flag("diff"), s("file")) {
+                (Some(true), file) if file.is_empty() => "changes".to_owned(),
+                (Some(true), file) => format!("changes in {file}"),
+                _ if !page.is_empty() => page,
+                (_, file) if file.is_empty() => numbered("command", "command"),
+                (_, file) => match number_arg(v, "line") {
+                    Some(line) => {
+                        said.borrow_mut().push("line");
+                        format!("{file}:{line}")
+                    }
+                    None => file,
+                },
+            };
+            ("eye", "Show you a place?", "Showed", "Showing", target)
+        }
         _ => (
             "bot",
             "Use a Bunshn tool?",
@@ -462,8 +669,11 @@ pub fn permit(
         title: format!("Use {}?", visible(name)),
         ..Permit::default()
     };
-    match name.to_ascii_lowercase().as_str() {
-        _ if own_tool(name).is_some() => {
+    // A command is one, whichever tool runs it.
+    let own = own_tool(name).filter(|tool| *tool != "run_command");
+    let tool = name.to_ascii_lowercase();
+    match own_tool(&tool).unwrap_or(&tool) {
+        _ if own.is_some() => {
             if let Some(c) = bunshn_call(name, &v, thread) {
                 (p.glyph, p.title, p.target) = (c.glyph, c.ask.to_owned(), visible(&c.target));
                 for (name, value) in c.fields {
@@ -487,7 +697,7 @@ pub fn permit(
             plan.push(' ', &take(&mut rest, &["plan"]).unwrap_or_default());
             p.texts.push(plan);
         }
-        "bash" | "shell" | "execute" | "run" | "powershell" => {
+        "bash" | "shell" | "execute" | "run" | "powershell" | "run_command" => {
             let command = take(&mut rest, &["command", "cmd"]);
             let what = if rest.contains_key("code") {
                 "code"
@@ -620,7 +830,11 @@ pub fn describe(
             icon: c.glyph,
             verb: c.verb,
             verb_run: c.verb_run,
-            target: c.target,
+            target: if c.glyph == "terminal" {
+                shorten_cmd(&c.target, root)
+            } else {
+                shorten(&c.target, root)
+            },
             scope: None,
             added: 0,
             removed: 0,
@@ -815,6 +1029,181 @@ mod tests {
     }
 
     #[test]
+    fn a_scratchpad_step_names_its_page() {
+        let (write, edit) = ("mcp__bunshn__scratchpad_write", "bunshn_scratchpad_edit");
+        // A new page's number is in the answer, also when that is JSON inside JSON.
+        let new = r##"{"text":"# Page 7"}"##;
+        let out = "{\n  \"page\": 12,\n  \"title\": \"Page 7\",\n  \"version\": 1\n}";
+        assert_eq!(scratch_page(write, new, Some(out)), Some((12, true)));
+        let inside = r#"[{"text":"{\"page\":12,\"title\":\"Page 7\"}"}]"#;
+        assert_eq!(scratch_page(write, new, Some(inside)), Some((12, true)));
+        assert_eq!(scratch_page(write, new, None), None);
+        // One that is there is named by the call.
+        let there = r#"{"page":"4"}"#;
+        assert_eq!(scratch_page(edit, there, None), Some((4, true)));
+        let read = "bunshn.scratchpad_read";
+        assert_eq!(scratch_page(read, there, Some(out)), Some((4, false)));
+        assert_eq!(scratch_page(read, "{}", Some(out)), None);
+        assert_eq!(scratch_page("Write", there, Some(out)), None);
+
+        let words = |tool: &str, v: Value| {
+            let c = bunshn_call(tool, &v, &str::to_owned).unwrap();
+            (c.verb, c.target)
+        };
+        let said = words(write, serde_json::json!({"text": "\n# My *plan*\n\nText"}));
+        assert_eq!(said, ("Wrote on scratchpad", "My plan".to_owned()));
+        let said = words(edit, serde_json::json!({"page": "4", "new_text": "a"}));
+        assert_eq!(said, ("Changed scratchpad", "page 4".to_owned()));
+        let code = "await tools.bunshn.scratchpad_write({text})";
+        let said = words("execute", serde_json::json!({"code": code}));
+        assert_eq!(said, ("Wrote on scratchpad", String::new()));
+    }
+
+    #[test]
+    fn a_show_step_leads_to_its_place() {
+        let turn = TurnId("t".into());
+        let place = |args: &str| shown_place("mcp__bunshn__show", args, "C:/w/p", Some(&turn));
+        let file = |line| {
+            let path = "src/a.rs".to_owned();
+            Some(ShownPlace::File { path, line })
+        };
+        assert_eq!(place(r#"{"file":"src/a.rs"}"#), file(None));
+        assert_eq!(
+            place(r#"{"file":"./src/a.rs","line":"13"}"#),
+            file(Some(13))
+        );
+        let full = r#"{"file":"C:\\W\\p\\src\\a.rs","line":13}"#;
+        assert_eq!(place(full), file(Some(13)));
+        assert_eq!(place(r#"{"page":2}"#), Some(ShownPlace::Page(2)));
+        let diff = |path: Option<&str>| {
+            Some(ShownPlace::Diff {
+                turn_id: turn.clone(),
+                path: path.map(str::to_owned),
+            })
+        };
+        assert_eq!(place(r#"{"diff":true}"#), diff(None));
+        let changed = r#"{"diff":true,"file":"src/a.rs"}"#;
+        assert_eq!(place(changed), diff(Some("src/a.rs")));
+        assert_eq!(place(r#"{"command":"7"}"#), Some(ShownPlace::Run(7)));
+        assert_eq!(shown_place("bunshn_show", changed, "", None), None);
+        assert_eq!(place("{}"), None);
+        assert_eq!(shown_place("show", r#"{"page":2}"#, "", None), None);
+
+        let said = |args: &str| {
+            let d = describe("bunshn.show", "", args, "C:/w/p", &str::to_owned);
+            format!("{} {}", d.verb, d.target)
+        };
+        assert_eq!(said(full), "Showed src\\a.rs:13");
+        assert_eq!(said(changed), "Showed changes in src/a.rs");
+        assert_eq!(said(r#"{"page":2}"#), "Showed page 2");
+        assert_eq!(said(r#"{"command":7}"#), "Showed command 7");
+    }
+
+    #[test]
+    fn a_step_finds_the_command_it_is_about() {
+        let run = |id: u64, command: &str, ended_at| Run {
+            id,
+            command: command.into(),
+            started_at: 0,
+            ended_at,
+            code: None,
+            last_line: String::new(),
+        };
+        let runs = [
+            run(4, "npm test", Some(1)),
+            run(7, "npm run dev", None),
+            run(9, "npm test", None),
+        ];
+        let about = |tool: &str, input: &str, output| {
+            step_run(tool, input, output, &runs).map(|(run, began)| (run.id, began))
+        };
+        let (start, dev) = ("bunshn_run_command", r#"{"command":"npm run dev"}"#);
+        // The number is in the answer, also when that is JSON.
+        let said = "Command 7 runs, since 10 s: npm run dev\n\nCommand 4 of 9";
+        assert_eq!(about(start, dev, Some(said)), Some((7, true)));
+        let inside = r#"[{"text":"Command 7 runs, since 10 s: npm run dev"}]"#;
+        assert_eq!(about(start, dev, Some(inside)), Some((7, true)));
+        let gone = "Command 5 did not run: the user said no: npm run dev";
+        assert_eq!(about(start, dev, Some(gone)), None);
+        // While the agent still waits for the answer, the user can watch it.
+        let test = r#"{"command":"npm test"}"#;
+        assert_eq!(about(start, test, None), Some((9, true)));
+        assert_eq!(about(start, r#"{"command":"npm"}"#, None), None);
+        let read = "mcp__bunshn__read_command";
+        assert_eq!(about(read, r#"{"id":"4"}"#, None), Some((4, false)));
+        assert_eq!(about(read, "{}", Some(said)), None);
+        assert_eq!(about("Bash", dev, Some(said)), None);
+
+        let said = |tool: &str, input: &str| {
+            let d = describe(tool, "", input, "C:/w/p", &str::to_owned);
+            format!("{} {}", d.verb, d.target)
+        };
+        let there = r#"{"command":"cd C:/w/p && npm test"}"#;
+        assert_eq!(said(start, there), "Ran npm test");
+        assert_eq!(said(read, r#"{"id":4}"#), "Read output of command 4");
+        let wait = r#"{"id":4,"wait_seconds":60}"#;
+        assert_eq!(said(read, wait), "Waited on command 4");
+        assert_eq!(said(read, "{}"), "Listed commands ");
+        let stop = "bunshn__stop_command";
+        assert_eq!(said(stop, r#"{"id":4}"#), "Stopped command 4");
+    }
+
+    #[test]
+    fn the_delete_question_names_only_what_goes() {
+        let thread = |id: &str, parent: Option<&str>, workspace: &Workspace| Thread {
+            id: ThreadId(id.into()),
+            project_id: bunshn_protocol::ProjectId("p".into()),
+            title: id.into(),
+            created_at: 0,
+            updated_at: 0,
+            status: bunshn_protocol::ThreadStatus::Idle,
+            provider: bunshn_protocol::Provider::ClaudeCode,
+            model: None,
+            permission_mode: Default::default(),
+            parent_id: parent.map(|p| ThreadId(p.into())),
+            origin: None,
+            workspace: workspace.clone(),
+            branch: None,
+            pr: None,
+            agent: None,
+            agent_access: None,
+            auto_continue: false,
+            archived: false,
+            settled_at: None,
+            effort: None,
+            pinned_at: None,
+        };
+        let tree = |path: &str| Workspace::Worktree {
+            path: path.into(),
+            branch: "b".into(),
+        };
+        let folder = Workspace::Folder { path: "f".into() };
+        let threads = [
+            thread("main", None, &Workspace::Main),
+            thread("work", None, &tree("w")),
+            thread("beside", Some("work"), &tree("w")),
+            thread("own", Some("beside"), &tree("o")),
+            thread("loose", None, &folder),
+            thread("helper", Some("loose"), &folder),
+        ];
+        let says = |id: &str, words: [bool; 4]| {
+            let text = deleted_with(&threads, &ThreadId(id.into()));
+            let looked = ["scratchpad", "worktree", "files, ", "project folder"];
+            assert_eq!(looked.map(|w| text.contains(w)), words, "{id}: {text}");
+            text
+        };
+        says("main", [true, false, false, true]);
+        let all = says("work", [true, true, false, true]);
+        assert!(all.starts_with("It and its 2 sub-threads are deleted"));
+        // Its own sub-thread's worktree goes, the one it shares with its parent stays.
+        says("beside", [false, true, false, true]);
+        let last = threads[..3].to_vec();
+        assert!(!deleted_with(&last, &last[2].id).contains("worktree"));
+        says("loose", [true, false, true, false]);
+        says("helper", [false, false, false, false]);
+    }
+
+    #[test]
     fn a_powershell_step_reads_as_a_command() {
         let step = |tool| {
             let d = describe(tool, "", r#"{"command":"ls -Force"}"#, "", &str::to_owned);
@@ -859,6 +1248,10 @@ mod tests {
             (
                 "shell",
                 serde_json::json!({"command": "pwsh -c ls", "cwd": "/other", "reason": "May I?"}),
+            ),
+            (
+                "bunshn__run_command",
+                serde_json::json!({"command": "ls\nrm b", "why": "Clean"}),
             ),
             (
                 "Edit",
@@ -906,6 +1299,14 @@ mod tests {
                 serde_json::json!({"code": "wipe() # tools.bunshn.list_threads("}),
             ),
             ("mcp__other__say", serde_json::json!("just a text")),
+            (
+                "mcp__bunshn__scratchpad_write",
+                serde_json::json!({"text": "# Plan\n\n- [ ] Wipe it", "page": "3", "version": "8"}),
+            ),
+            (
+                "bunshn__scratchpad_edit",
+                serde_json::json!({"page": "3", "old_text": "Keep it", "new_text": "Wipe it"}),
+            ),
         ] {
             let card = card(name, &input);
             for t in texts(&input).into_iter().filter(|t| !t.starts_with("@@")) {
@@ -915,6 +1316,11 @@ mod tests {
                 );
             }
         }
+        // The same question, whichever tool runs the command.
+        let command = serde_json::json!({"command": "rm b"});
+        let ask = card("bunshn__run_command", &command);
+        assert!(ask.contains("Run command?") && ask.contains("$rm b"));
+        assert_eq!(ask, card("Bash", &command));
         let flag = serde_json::json!({"dry_run": false});
         assert!(card("mcp__other__run", &flag).contains("dry run: false"));
         // Code that only names a Bunshn tool is not that tool.

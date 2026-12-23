@@ -419,9 +419,8 @@ impl BunshnApp {
                 .chain([(ADD_HOST.to_owned(), false)])
                 .collect();
             let project_items: Vec<(String, bool)> = self
-                .projects
+                .projects_on(&env_id)
                 .iter()
-                .filter(|p| self.project_env.get(&p.id) == Some(&env_id))
                 .map(|p| (p.name.clone(), p.id == view.project_id))
                 .collect();
             let pick_host: Rc<PickFn> = Rc::new(|a, l, window, cx| a.set_host(l, window, cx));
@@ -576,7 +575,8 @@ impl BunshnApp {
                     .and_then(|id| self.render_queued(id, cx)),
             )
             .child(self.complete_keys(card, cx))
-            .child(ws_row)
+            // Without a project there is no checkout to choose.
+            .children(self.project(&view.project_id).map(|_| ws_row))
             .into_any_element()
     }
 
@@ -824,7 +824,7 @@ impl BunshnApp {
             .filter(|p| {
                 p.single_thread || self.settings.new_opens(&project_id.0) == NewOpens::Default
             })
-            .map(|p| p.default_thread_id.clone())
+            .and_then(|p| p.main_thread().cloned())
         {
             self.select(t, window, cx);
             self.input.update(cx, |i, cx| i.focus(window, cx));
@@ -877,6 +877,7 @@ impl BunshnApp {
             return false;
         };
         self.view = crate::View::Chat;
+        self.leave_thread(None, cx);
         self.selected = None;
         self.draft = Some(draft);
         self.tl = Default::default();

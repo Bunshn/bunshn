@@ -1,4 +1,4 @@
-//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, latest changes, usage (cost per
+//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, running commands, latest changes, usage (cost per
 //! turn, how full the model's context is) and details (harness, workspace, branch, agent tools).
 
 use bunshn_client::choices::mode_label;
@@ -14,7 +14,7 @@ use crate::sidebar::{icon, rel_time, spinner};
 use crate::theme::palette;
 
 impl BunshnApp {
-    /// The Session tab: Tasks, Sub-threads and Changes open; Usage and Details closed. A card
+    /// The Session tab: Tasks, Sub-threads, Running and Changes open; Usage and Details closed. A card
     /// with nothing to show is left out.
     pub(crate) fn render_context(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
@@ -40,10 +40,10 @@ impl BunshnApp {
                 .truncate()
                 .child(text)
         };
-        let project = self.projects.iter().find(|p| p.id == t.project_id);
-        let path = project.map_or_else(String::new, |p| {
-            ellipsize_middle(&crate::palette::short_path(&p.path), 30)
-        });
+        let path = match self.project(&t.project_id) {
+            Some(p) => ellipsize_middle(&crate::palette::short_path(&p.path), 30),
+            None => "No project".to_owned(),
+        };
         let worktree = matches!(t.workspace, Workspace::Worktree { .. });
         let git = self.git.get(&t.id);
         let branch_el = self.branch_of(t).map(|b| {
@@ -204,6 +204,9 @@ impl BunshnApp {
                     .into_any_element();
             let summary = kids.len().to_string();
             c = c.child(self.card("subs", "Sub-threads", summary, true, rows, cx));
+        }
+        if let Some((summary, rows)) = self.render_runs(cx) {
+            c = c.child(self.card("running", "Running", summary, true, rows, cx));
         }
         if let Some(block) = self.render_changes_block(cx) {
             let n = self.latest.as_ref().map_or(0, |l| l.files.len());

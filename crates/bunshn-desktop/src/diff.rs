@@ -36,6 +36,8 @@ pub struct DiffPanel {
     pub loading: bool,
     pub error: Option<String>,
     pub selected: usize,
+    /// The file to go to once the diff is here.
+    pub go_to: Option<String>,
     /// Paths of collapsed file sections.
     pub collapsed: HashSet<String>,
     /// Files restored since the panel was last re-scoped.
@@ -67,6 +69,7 @@ impl DiffPanel {
             loading: false,
             error: None,
             selected: 0,
+            go_to: None,
             collapsed: HashSet::new(),
             reverted: HashSet::new(),
             rows: Vec::new(),
@@ -268,6 +271,9 @@ impl BunshnApp {
                     app.sync_turn_sel(window, cx);
                     app.refresh_diff(cx);
                     app.refresh_latest(cx);
+                    if let Some(place) = app.offers.at_end.take() {
+                        app.agent_shows(&id, place, window, cx);
+                    }
                     cx.notify();
                 }
             },
@@ -318,7 +324,7 @@ impl BunshnApp {
             self.save_settings();
             cx.notify();
         } else {
-            self.set_panel_tab(PanelTab::Diff, window, cx);
+            self.pick_tab(PanelTab::Diff, window, cx);
         }
     }
 
@@ -387,7 +393,16 @@ impl BunshnApp {
                         app.diff.error = Some(e);
                     }
                 }
+                let go_to = app.diff.go_to.take();
+                if let Some(path) = &go_to {
+                    app.diff.collapsed.remove(path);
+                }
                 app.diff.layout(app.settings.diff_split);
+                let mut files = app.diff.files.iter();
+                if let Some(ix) = files.position(|f| Some(&f.path) == go_to.as_ref()) {
+                    app.diff.selected = ix;
+                    app.diff.scroll_to_file(ix);
+                }
                 cx.notify();
             },
         );

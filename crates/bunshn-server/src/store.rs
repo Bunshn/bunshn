@@ -12,10 +12,11 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin,
-    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
+    ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_UNSENT, Message,
+    MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
+    ProtoError, Provider, QueuedPrompt, Request, Response, Role, ScratchPage, Snapshot, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -42,7 +43,9 @@ pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
-    unsent_bus: broadcast::Sender<Unsent>,
+    /// Changes that are not in the log, but that a client must not miss: unsent text and
+    /// scratchpads.
+    kept_bus: broadcast::Sender<EphemeralEvent>,
     checkpoints: Arc<Checkpoints>,
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
@@ -86,6 +89,8 @@ pub struct Doomed {
     pub checkpoints: Vec<(String, String)>,
     /// (project path, worktree path, branch) of worktrees no other thread uses.
     pub worktrees: Vec<(String, String, String)>,
+    /// The folders of threads with no project.
+    pub folders: Vec<String>,
     /// Set when the whole project goes.
     pub project: Option<Project>,
 }
@@ -98,8 +103,8 @@ pub struct Attach {
     pub live: broadcast::Receiver<SeqEvent>,
     pub ephemeral: broadcast::Receiver<EphemeralEvent>,
     pub unsent: Vec<Unsent>,
-    /// Later changes to it.
-    pub unsent_changes: broadcast::Receiver<Unsent>,
+    /// Later changes to it, and to scratchpads.
+    pub kept_changes: broadcast::Receiver<EphemeralEvent>,
 }
 
 /// A thread title from a prompt: its first non-empty line, at most 60 characters.
@@ -189,6 +194,10 @@ CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT 
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scratch(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+    version INTEGER NOT NULL, by_thread TEXT, mark INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS scratch_thread ON scratch(thread_id);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -430,6 +439,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
             r.get::<_, Option<String>>(12)?,
         ) {
             (Some(path), Some(branch)) => Workspace::Worktree { path, branch },
+            (Some(path), None) => Workspace::Folder { path },
             _ => Workspace::Main,
         },
         branch: r.get(13)?,
@@ -504,14 +514,28 @@ impl Store {
         )?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
-        let (unsent_bus, _) = broadcast::channel(1024);
+        let (kept_bus, _) = broadcast::channel(1024);
         let data_dir = path.parent().unwrap_or(Path::new("."));
+        // The place of threads with no project. It has no default thread ('', where a project
+        // from an older database has NULL) and comes last in the list. No event tells of it: a
+        // client that knows it has never seen this server without it.
+        let folders = data_dir.join("threads");
+        std::fs::create_dir_all(&folders)?;
+        let folders = folders.to_string_lossy();
+        let moved = "UPDATE projects SET path = ?1 WHERE default_thread_id = ''";
+        if db.execute(moved, [&folders])? == 0 {
+            db.execute(
+                "INSERT INTO projects(id, path, name, created_at, default_thread_id)
+                 VALUES (?1, ?2, 'No project', ?3, '')",
+                params![new_id(), folders, i64::MAX],
+            )?;
+        }
         let checkpoints = Arc::new(Checkpoints::new(data_dir));
         let mut store = Self {
             db,
             bus,
             eph,
-            unsent_bus,
+            kept_bus,
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
@@ -577,7 +601,8 @@ impl Store {
         .map_err(|e| anyhow::anyhow!(e.message))
     }
 
-    fn head(&self) -> Result<u64> {
+    /// The number of the last event. It only grows, also across restarts.
+    pub fn head(&self) -> Result<u64> {
         let head: Option<i64> = self
             .db
             .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
@@ -649,7 +674,7 @@ impl Store {
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
-        let unsent_changes = self.unsent_bus.subscribe();
+        let kept_changes = self.kept_bus.subscribe();
         let unsent = self.unsent()?;
         let head = self.head()?;
         let first: Option<i64> = self
@@ -671,7 +696,7 @@ impl Store {
                 live,
                 ephemeral,
                 unsent,
-                unsent_changes,
+                kept_changes,
             }),
             None => Ok(Attach {
                 head,
@@ -680,7 +705,7 @@ impl Store {
                 live,
                 ephemeral,
                 unsent,
-                unsent_changes,
+                kept_changes,
             }),
         }
     }
@@ -736,7 +761,7 @@ impl Store {
         }
         .map_err(internal)?;
         // No receivers is fine.
-        let _ = self.unsent_bus.send(u);
+        let _ = self.kept_bus.send(EphemeralEvent::UnsentChanged(u));
         Ok(Response::Ok)
     }
 
@@ -752,6 +777,117 @@ impl Store {
         if let Err(e) = emptied {
             eprintln!("unsent text: {}", e.message);
         }
+    }
+
+    /// The thread at the top of `thread`'s tree, which has the scratchpad for all of it.
+    fn top(&self, thread: &ThreadId) -> Result<ThreadId, ProtoError> {
+        let mut t = self.ctx(thread)?.thread;
+        while let Some(p) = t.parent_id {
+            t = self.ctx(&p)?.thread;
+        }
+        Ok(t.id)
+    }
+
+    /// The scratchpad `thread` shares, oldest page first.
+    pub fn scratch(&self, thread: &ThreadId) -> Result<Vec<ScratchPage>, ProtoError> {
+        let top = self.top(thread)?;
+        self.db
+            .prepare(
+                "SELECT id, text, version, by_thread, mark FROM scratch
+                 WHERE thread_id = ?1 ORDER BY id",
+            )
+            .and_then(|mut s| {
+                s.query_map([top.0], |r| {
+                    Ok(ScratchPage {
+                        id: r.get(0)?,
+                        text: r.get(1)?,
+                        version: r.get::<_, i64>(2)? as u64,
+                        by: r.get::<_, Option<String>>(3)?.map(ThreadId),
+                        mark: r.get::<_, i64>(4)? as u64,
+                    })
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Write a page of the scratchpad `thread` shares, or a new one, and tell every connection.
+    /// Returns it as it is now: untouched when it is not at version `base` any more. `mark` is
+    /// the user's (`SetScratch`); without one it is `thread`'s agent that writes. Not an event,
+    /// for the same reason as unsent text.
+    pub fn set_scratch(
+        &self,
+        thread: &ThreadId,
+        id: Option<i64>,
+        text: &str,
+        base: u64,
+        mark: Option<u64>,
+    ) -> Result<ScratchPage, ProtoError> {
+        let text = text.replace("\r\n", "\n");
+        if text.len() > MAX_SCRATCH {
+            let kb = MAX_SCRATCH / 1024;
+            return Err(bad(format!("a scratchpad page holds at most {kb} KB")));
+        }
+        let pages = self.scratch(thread)?;
+        let mut page = match id {
+            Some(id) => (pages.into_iter().find(|p| p.id == id))
+                .ok_or_else(|| not_found("scratchpad page"))?,
+            None if pages.len() >= MAX_SCRATCH_PAGES => {
+                let full = format!("the scratchpad has {MAX_SCRATCH_PAGES} pages, the most it can");
+                return Err(bad(full));
+            }
+            None => ScratchPage {
+                id: 0,
+                text: String::new(),
+                version: base,
+                by: None,
+                mark: 0,
+            },
+        };
+        if page.version != base {
+            return Ok(page);
+        }
+        page.text = text;
+        page.version += 1;
+        page.by = mark.is_none().then(|| thread.clone());
+        page.mark = mark.unwrap_or(page.mark);
+        let top = self.top(thread)?;
+        self.db
+            .execute(
+                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET text = excluded.text, version = excluded.version,
+                     by_thread = excluded.by_thread, mark = excluded.mark",
+                params![
+                    id,
+                    top.0,
+                    page.text,
+                    page.version as i64,
+                    page.by.as_ref().map(|t| &t.0),
+                    page.mark as i64
+                ],
+            )
+            .map_err(internal)?;
+        page.id = id.unwrap_or_else(|| self.db.last_insert_rowid());
+        let _ = self.kept_bus.send(EphemeralEvent::ScratchChanged {
+            thread_id: top,
+            page: page.clone(),
+        });
+        Ok(page)
+    }
+
+    fn delete_scratch(&self, thread: &ThreadId, id: i64) -> Result<Response, ProtoError> {
+        let thread_id = self.top(thread)?;
+        self.db
+            .execute(
+                "DELETE FROM scratch WHERE id = ?1 AND thread_id = ?2",
+                params![id, thread_id.0],
+            )
+            .map_err(internal)?;
+        let _ = self
+            .kept_bus
+            .send(EphemeralEvent::ScratchDeleted { thread_id, id });
+        Ok(Response::Ok)
     }
 
     /// Live-only events from now on.
@@ -776,6 +912,24 @@ impl Store {
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
         let _ = self.eph.send(event);
+    }
+
+    /// The same for one that no client may miss.
+    pub fn kept(&self, event: EphemeralEvent) {
+        let _ = self.kept_bus.send(event);
+    }
+
+    /// The thread's latest call of Bunshn's tool `tool` that has not returned yet. Each harness
+    /// puts its own prefix before the name.
+    pub fn open_call(&self, thread: &ThreadId, tool: &str) -> Option<String> {
+        let call = self.db.query_row(
+            "SELECT call_id FROM tool_calls
+             WHERE thread_id = ?1 AND ok IS NULL AND substr(name, -length(?2)) = ?2
+             ORDER BY rowid DESC LIMIT 1",
+            [&thread.0, tool],
+            |r| r.get(0),
+        );
+        call.optional().ok().flatten()
     }
 
     pub fn handle(&mut self, req: Request) -> Result<Response, ProtoError> {
@@ -847,6 +1001,17 @@ impl Store {
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
             Request::SetUnsent(u) => self.set_unsent(u),
+            Request::GetScratch { thread_id } => self.scratch(&thread_id).map(Response::Scratch),
+            Request::SetScratch {
+                thread_id,
+                id,
+                text,
+                base,
+                mark,
+            } => self
+                .set_scratch(&thread_id, id, &text, base, Some(mark))
+                .map(|page| Response::Scratch(vec![page])),
+            Request::DeleteScratch { thread_id, id } => self.delete_scratch(&thread_id, id),
             Request::SetProjectSingleThread { project_id, on } => {
                 self.set_single_thread(&project_id, on)
             }
@@ -913,7 +1078,9 @@ impl Store {
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
-            | Request::RemoveProject { .. } => Err(bad("request needs the server core")),
+            | Request::RemoveProject { .. }
+            | Request::GetRuns { .. }
+            | Request::Run { .. } => Err(bad("request needs the server core")),
         }
     }
 
@@ -1043,7 +1210,7 @@ impl Store {
         };
         let started = format!("{what} \u{201c}{}\u{201d}", parent.title);
         self.mutate(|tx, events| {
-            let child = insert_thread_row(
+            let mut child = insert_thread_row(
                 tx,
                 project,
                 title,
@@ -1051,7 +1218,11 @@ impl Store {
                 parent.model.clone(),
                 parent.permission_mode,
             )?;
-            let sql = if same_project && !own_checkout {
+            let beside = same_project && !own_checkout;
+            if !beside {
+                own_folder(tx, &mut child)?;
+            }
+            let sql = if beside {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
                     (workspace_path, workspace_branch, branch, agent) =
                     (SELECT workspace_path, workspace_branch, branch, agent
@@ -1533,7 +1704,9 @@ impl Store {
                     let project_path: String = r.get(24)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
-                            Workspace::Worktree { path, .. } => path.clone(),
+                            Workspace::Worktree { path, .. } | Workspace::Folder { path } => {
+                                path.clone()
+                            }
                             Workspace::Main => project_path.clone(),
                         },
                         thread,
@@ -1737,7 +1910,7 @@ impl Store {
         })
     }
 
-    fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
+    pub(crate) fn turns(&self, thread_id: &ThreadId) -> Result<Vec<TurnInfo>, ProtoError> {
         self.db
             .prepare(
                 "SELECT turn_id, started_at, finished_at, ok, before_commit, after_commit, reverted,
@@ -2034,7 +2207,9 @@ impl Store {
         })
     }
 
-    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change.
+    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change. Not a
+    /// change to the thread itself: this runs when it is opened, which must not move it up the
+    /// list.
     pub fn set_branch(
         &mut self,
         thread_id: &ThreadId,
@@ -2050,7 +2225,8 @@ impl Store {
                 params![thread_id.0, branch],
             )
             .map_err(internal)?;
-            touch(tx, events, thread_id)
+            let thread = thread_by_id(tx, thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))
         })
     }
 
@@ -2355,7 +2531,8 @@ impl Store {
         let project = self
             .projects()?
             .into_iter()
-            .find(|p| p.id == *id)
+            // "No project" stays.
+            .find(|p| p.id == *id && p.main_thread().is_some())
             .ok_or_else(|| not_found("project"))?;
         self.doom(
             "SELECT id, 0 FROM threads WHERE project_id = ?1",
@@ -2385,6 +2562,7 @@ impl Store {
             ids,
             checkpoints: Vec::new(),
             worktrees: Vec::new(),
+            folders: Vec::new(),
             project,
         };
         let threads = self.threads()?;
@@ -2414,16 +2592,22 @@ impl Store {
             doomed
                 .checkpoints
                 .push((t.project_id.0.clone(), t.id.0.clone()));
-            if let Workspace::Worktree { path, branch } = &t.workspace {
-                // Children share their parent's worktree; one used outside the subtree stays.
-                let shared = threads
-                    .iter()
-                    .any(|o| !doomed.ids.contains(&o.id) && o.workspace == t.workspace);
-                if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) {
+            // Children share their parent's worktree or folder; one used outside the subtree stays.
+            let shared = threads
+                .iter()
+                .any(|o| !doomed.ids.contains(&o.id) && o.workspace == t.workspace);
+            match &t.workspace {
+                Workspace::Worktree { path, branch }
+                    if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) =>
+                {
                     doomed
                         .worktrees
                         .push((ctx.project_path.clone(), path.clone(), branch.clone()));
                 }
+                Workspace::Folder { path } if !shared && !doomed.folders.contains(path) => {
+                    doomed.folders.push(path.clone());
+                }
+                _ => {}
             }
         }
         let project_held = doomed
@@ -2480,6 +2664,7 @@ impl Store {
                     "auto_turns",
                     "queue_hold",
                     "unsent",
+                    "scratch",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -2599,7 +2784,8 @@ impl Store {
         self.mutate(|tx, events| {
             let changed = tx
                 .execute(
-                    "UPDATE projects SET single_thread = ?2 WHERE id = ?1 AND id != ?3",
+                    "UPDATE projects SET single_thread = ?2
+                     WHERE id = ?1 AND id != ?3 AND default_thread_id != ''",
                     params![project_id.0, on, ORCHESTRATOR_PROJECT],
                 )
                 .map_err(internal)?;
@@ -2838,19 +3024,19 @@ impl Store {
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
-        let default = self
+        let project = self
             .projects()?
             .into_iter()
             .find(|p| &p.id == project_id)
             .ok_or_else(|| not_found("project"))?;
-        let base = self.ctx(&default.default_thread_id)?.thread;
-        match self.create_thread(
-            project_id.clone(),
-            title,
-            base.provider,
-            base.model,
-            base.permission_mode,
-        )? {
+        let (provider, model, permission_mode) = match project.main_thread() {
+            Some(main) => {
+                let main = self.ctx(main)?.thread;
+                (main.provider, main.model, main.permission_mode)
+            }
+            None => (Provider::ClaudeCode, None, PermissionMode::Default),
+        };
+        match self.create_thread(project.id, title, provider, model, permission_mode)? {
             Response::Thread(t) => Ok(t),
             _ => Err(internal("create_thread returned no thread")),
         }
@@ -3088,9 +3274,35 @@ fn insert_thread(
     model: Option<String>,
     permission_mode: PermissionMode,
 ) -> Result<Thread, ProtoError> {
-    let thread = insert_thread_row(tx, project_id, title, provider, model, permission_mode)?;
+    let mut thread = insert_thread_row(tx, project_id, title, provider, model, permission_mode)?;
+    own_folder(tx, &mut thread)?;
     append(tx, events, Event::ThreadCreated(thread.clone()))?;
     Ok(thread)
+}
+
+/// Make the folder a new thread works in when it has no project.
+fn own_folder(tx: &Transaction<'_>, thread: &mut Thread) -> Result<(), ProtoError> {
+    let folders: Option<String> = tx
+        .query_row(
+            "SELECT path FROM projects WHERE id = ?1 AND default_thread_id = ''",
+            [&thread.project_id.0],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(folders) = folders else {
+        return Ok(());
+    };
+    let dir = Path::new(&folders).join(&thread.id.0);
+    std::fs::create_dir_all(&dir).map_err(internal)?;
+    let path = dir.to_string_lossy().into_owned();
+    tx.execute(
+        "UPDATE threads SET workspace_path = ?2 WHERE id = ?1",
+        params![thread.id.0, path],
+    )
+    .map_err(internal)?;
+    thread.workspace = Workspace::Folder { path };
+    Ok(())
 }
 
 fn insert_thread_row(
@@ -3176,6 +3388,18 @@ fn set_status(
     id: &ThreadId,
     status: ThreadStatus,
 ) -> Result<(), ProtoError> {
+    // The server's own question (`runs.rs`) and those of the harness do not know of each other.
+    let asks = "SELECT EXISTS(SELECT 1 FROM approvals WHERE thread_id = ?1)";
+    let status = match status {
+        ThreadStatus::Working
+            if tx
+                .query_row(asks, [&id.0], |r| r.get(0))
+                .map_err(internal)? =>
+        {
+            ThreadStatus::NeedsYou
+        }
+        s => s,
+    };
     tx.execute(
         "UPDATE threads SET status = ?2 WHERE id = ?1",
         params![id.0, status_to_i(status)],
@@ -3411,6 +3635,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_scratchpad_fits_in_one_answer() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let add = |text: &str| s.set_scratch(&t, None, text, 0, Some(1));
+        assert!(add(&"x".repeat(MAX_SCRATCH + 1)).is_err());
+        let long = "x".repeat(MAX_SCRATCH);
+        let pages = (0..100).take_while(|_| add(&long).is_ok()).count();
+        assert_eq!(pages, MAX_SCRATCH_PAGES);
+        let all = Response::Scratch(s.scratch(&t).unwrap());
+        assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
+    }
+
+    #[test]
     fn a_turn_the_agent_begins_leaves_the_rewind_note_for_the_prompt() {
         let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
@@ -3563,6 +3805,15 @@ mod tests {
         };
         assert_eq!(s.quiet(&t.id, t.updated_at - 1, 0), None, "used since");
         assert_eq!(s.quiet(&t.id, t.updated_at, 0), Some(i64::MAX));
+        // Opening it reads its branch, which is no use.
+        s.db.execute("UPDATE threads SET updated_at = 1", [])
+            .unwrap();
+        s.set_branch(&t.id, Some("main")).unwrap();
+        let opened = s.ctx(&t.id).unwrap().thread;
+        assert_eq!(
+            (opened.updated_at, opened.branch.as_deref()),
+            (1, Some("main"))
+        );
         let doomed = s.doom_thread(&t.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert_eq!(s.quiet(&t.id, 0, 0), Some(i64::MAX));
@@ -3924,6 +4175,18 @@ mod tests {
         assert!(missing.is_err());
     }
 
+    /// An automation can start its threads in "No project", which has no main thread to take the
+    /// harness from.
+    #[test]
+    fn an_automation_starts_a_thread_with_no_project() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let none = s.projects().unwrap().pop().unwrap();
+        assert!(none.main_thread().is_none());
+        let t = s.new_top_thread(&none.id, "Daily".into()).unwrap();
+        assert!(matches!(t.workspace, Workspace::Folder { .. }));
+    }
+
     #[test]
     fn orchestrator_is_projectless_and_reaches_everything() {
         let dir = crate::temp::temp_dir("store");
@@ -3948,7 +4211,8 @@ mod tests {
         };
         assert_eq!(again.id, o.id);
         // Never listed as a project.
-        assert_eq!(s.projects().unwrap(), vec![p.clone()]);
+        let listed = s.projects().unwrap();
+        assert!(listed.contains(&p) && listed.iter().all(|p| p.id.0 != ORCHESTRATOR_PROJECT));
         // A child in a real project works there, not in the orchestrator's folder.
         let child = s
             .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()), false)

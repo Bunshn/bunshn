@@ -288,7 +288,7 @@ impl Emit<'_> {
             project: self
                 .projects
                 .iter()
-                .find(|p| p.id == t.project_id)
+                .find(|p| p.id == t.project_id && p.main_thread().is_some())
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
                 .into(),
@@ -546,7 +546,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                     }
                 }
                 let count = project_count(p);
-                if count == 0 && i.filter != Filter::All {
+                if count == 0 && (i.filter != Filter::All || p.main_thread().is_none()) {
                     continue;
                 }
                 let open = !i.collapsed_projects.contains(&p.id);
@@ -903,7 +903,7 @@ impl BunshnApp {
                     .gap(px(2.))
                     .invisible()
                     .group_hover("project", |s| s.visible())
-                    .child(
+                    .children(project.main_thread().map(|_| {
                         Button::new(("remove-project", pix))
                             .icon(icon("trash"))
                             .ghost()
@@ -912,8 +912,8 @@ impl BunshnApp {
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
                                 app.confirm_remove_project(pid3.clone(), window, cx);
-                            })),
-                    )
+                            }))
+                    }))
                     .child(
                         Button::new(("new-in", pix))
                             .icon(icon("plus"))
@@ -1445,9 +1445,9 @@ fn names_project(t: &ThreadRow) -> bool {
 }
 
 /// The project chip on line 2, unless the row sits under its project or already shows the
-/// project's name as its title.
+/// project's name as its title, or there is no project.
 fn show_project_chip(t: &ThreadRow) -> bool {
-    t.chip != Chip::None && !names_project(t)
+    t.chip != Chip::None && !names_project(t) && !t.project.is_empty()
 }
 
 fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
@@ -1745,6 +1745,23 @@ mod tests {
             c.lines(),
             ["[p1 3]", "d1", "x", "  x1", "[p2 2]", "d2", "y"]
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn no_project_is_a_group_while_it_has_threads_and_never_a_chip() {
+        let mut c = projects_case(Group::Projects);
+        c.projects.push(proj("none", ""));
+        let before = c.lines();
+        assert_eq!(before.last().unwrap(), "y");
+        c.threads.push(th("z", "none", None, Idle, 50));
+        assert_eq!(c.lines()[before.len()..], ["[none 1]", "z"]);
+        c.group = Group::None;
+        let rows = c.rows();
+        let chip = |id: &str| {
+            rows.iter()
+                .any(|r| matches!(r, Row::Thread(t) if t.id.0 == id && show_project_chip(t)))
+        };
+        assert!(chip("y") && !chip("z"));
     }
 
     #[core::prelude::v1::test]

@@ -1068,7 +1068,7 @@ impl OpenCodeHttp {
         if let Some(c) = &call_id {
             events.extend(start_tool(st, &s.thread_id, c));
         }
-        if own_tool(&action).is_some_and(crate::mcp::is_read_tool) {
+        if own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
             let (ep, dir, path) = (
                 s.ep.clone(),
                 crate::http::encode(&s.dir),

@@ -99,6 +99,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Drag to select, Ctrl+Shift+C copies (paste elsewhere); Ctrl+C with a selection copies, without one interrupts.
 - [ ] `less` a long file: the wheel scrolls it; `vim` with `:set mouse=a`: clicks move the cursor.
 - [ ] Drag the drawer's top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
+- [ ] Ask an agent to start a development server with `run_command`: a card asks with the whole command. Allow it: a chip with a green dot in the chat, a tab in the drawer, a line under **Running** in the Session tab. Type in it. **Stop** ends it, and no process of it is left in the task manager.
 - [ ] Two threads: each has its own shell. With the drawer open, the second one starts on a click or Enter.
 
 ### 5. A second machine over the network (QUIC)
@@ -163,10 +164,11 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
 
-- [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) the toolbar says "Checking…" then a count; squiggles and the problems strip appear for an error; hover shows the type. Without it: "No language server" with the reason on hover.
+- [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) a spinner shows beside the wrap button while it checks; squiggles and the problems strip appear for an error; hover shows the type. Without it: an unplugged icon there, with the reason on hover.
+- [ ] Each file opens in its own tab. A tab closes by its x or a middle-click, keeps its place in the file, and is still there after a visit to another thread. Two files of the same name show their folders.
 - [ ] Click a problem row: the cursor jumps to it.
 - [ ] A Markdown file opens as a page: its links lead to files, lines and headings, project pictures show, and a picture from the web is a link until it is clicked. The eye button shows the source, also for the next Markdown file. The wrap button works in Files and in both Diff views.
-- [ ] **Outline** (list icon in the Files toolbar): the file's definitions, nested; a click jumps to the line.
+- [ ] **Outline** (list icon above the Files tree): the file's definitions, nested; a click jumps to the line.
 - [ ] **Code** tab ("+" › Code): files ranked with importance bars; expand one, click a definition → Files opens at that line with its folders expanded.
 - [ ] Type in **Find a symbol**: results by name with path:line; clear it to return to the map.
 - [ ] After an agent turn that edits code, the map refreshes.

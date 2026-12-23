@@ -93,13 +93,17 @@ deleted. A paired server needs its token again to come back.
 ## Projects and threads
 
 A **project** is a folder on one environment. A **thread** is one conversation with one agent
-in that project.
+in that project, or in none.
 
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
   are marked). Works for remote environments too.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
   Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
   text and the row goes.
+- **No project:** the first choice in the project menu of a new thread, for a question, a plan or a
+  lesson that belongs to no folder. The agent works in an empty folder of its own and shows you
+  things on the [scratchpad](#scratchpad). When you start Bunshn for the first time, **Start
+  without one** does the same.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
   whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
 - **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
@@ -138,7 +142,7 @@ flowchart TD
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
-| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
 | Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches. An agent keeps its own copy of a
@@ -237,16 +241,47 @@ any tab. The maximise button lets the panel take the chat's place.
 
 | Tab | Shows |
 |---|---|
-| Session | tasks, sub-threads, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
+| Session | tasks, sub-threads, running commands, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
 | Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
 | Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### What an agent shows you
+
+An agent can show you the place it talks about: a file at a line, what it changed in its turn, a
+scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs).
+
+- **Ask for it:** "show me where that happens".
+- The chat has a button for each place, so you can go back to it.
+- **It opens by itself** while the panel is closed, and never takes the keyboard from you. If you
+  have a tab open, or closed the panel in this thread, you see a dot instead, which leads to the
+  place.
+
+### Scratchpad
+
+Pages for a plan, notes or a drawing that you and the agents work on together. They are not files
+of the project. A thread shares its scratchpad with all its sub-threads.
+
+- **Ask for it:** "put the plan on the scratchpad", "draw how this works", "read what I changed".
+  The chat shows a button for each page an agent wrote.
+- **Change a page yourself:** the buttons on the right show the page, its text, or both side by
+  side. Tasks can be ticked on the page. What you type is saved as you go and never overwritten:
+  a change an agent makes at the same time is put together with yours.
+- **Drawings** are Mermaid, in a code block that starts with three backticks and `mermaid`.
+- **What is new:** a page an agent changed has its logo on the tab, and the new words are
+  highlighted until you type, turn the page or send a message.
+- **It opens by itself** when an agent writes on it while the panel is closed. If you have another
+  tab open, or closed the panel in this thread, you see a dot instead.
+
+The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
+file.
 
 ## Diff, revert and rewind
 
@@ -295,6 +330,22 @@ thread's workspace. With the drawer open, another thread's shell starts on a cli
   selection, copies. Ctrl+Shift+V pastes.
 - Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
   one.
+
+### Commands an agent runs
+
+An agent can run something that goes on for longer, such as a development server or a long build,
+on a terminal that you both see.
+
+- **Ask for it:** "start the dev server and keep it running".
+- **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
+  this thread, until the server restarts. In the Bypass mode it runs at once, in Plan not at all.
+- **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
+  has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
+  answer a question.
+- **Stop it** with the Stop button. That ends everything it started as well.
+
+A command goes on after the agent's turn. It ends when you archive or delete the thread, or when
+the server stops.
 
 ## Overview
 

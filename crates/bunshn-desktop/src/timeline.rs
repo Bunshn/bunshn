@@ -951,7 +951,7 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::Work(a, b) => {
-                self.render_work_group(a.ix..b.ix + 1, &self.project_root(), working, cx)
+                self.render_work_group(a.ix..b.ix + 1, &self.thread_root(), working, cx)
             }
             Row::Changed(t) => match self.turns.get(t) {
                 Some(t) => self.render_changed_row(t, cx),
@@ -1126,7 +1126,7 @@ impl BunshnApp {
     }
 
     pub(crate) fn render_no_thread(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.projects.is_empty() {
+        if self.projects.iter().all(|p| p.main_thread().is_none()) {
             return self.render_onboarding(cx);
         }
         let pal = palette(cx);
@@ -1160,11 +1160,9 @@ impl BunshnApp {
         }
         let pal = palette(cx);
         let project = self
-            .project_root()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+            .cview()
+            .and_then(|v| self.project(&v.project_id))
+            .map(|p| p.name.as_str());
         let key = |k: &'static str, what: &'static str| {
             div()
                 .flex()
@@ -1203,17 +1201,16 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.foreground)
-                    .child(if project.is_empty() {
-                        "What should we work on?".to_owned()
-                    } else {
-                        format!("What should we work on in {project}?")
+                    .child(match project {
+                        Some(name) => format!("What should we work on in {name}?"),
+                        None => "What should we work on?".to_owned(),
                     }),
             )
-            .child(
+            .children(project.map(|_| {
                 div()
                     .text_size(px(crate::theme::text::MD))
-                    .child("Describe a task, or mention files with @."),
-            )
+                    .child("Describe a task, or mention files with @.")
+            }))
             .child(
                 div()
                     .mt(px(14.))

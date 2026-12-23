@@ -242,8 +242,9 @@ pub const SYNTAX_MATCH: &str = "Match palette";
 /// The chosen syntax theme; empty matches the palette family.
 static SYNTAX: Mutex<String> = Mutex::new(String::new());
 
-/// Syntax colours for code blocks and the Files viewer. Names are gpui-kit highlight names.
-fn highlight(dark: bool) -> Value {
+/// Syntax colours for code blocks and the editors, which are as the panel around them. Names are
+/// gpui-kit highlight names.
+fn highlight(dark: bool, background: &str, line: &str) -> Value {
     let chosen = SYNTAX.lock().map(|s| s.clone()).unwrap_or_default();
     let name = match (chosen.as_str(), family()) {
         ("", PaletteChoice::Catppuccin) => "Catppuccin",
@@ -271,7 +272,8 @@ fn highlight(dark: bool) -> Value {
         var,
     ] = if dark { *d } else { *l };
     let c = |v: u32| json!({ "color": format!("#{v:06X}") });
-    json!({ "syntax": {
+    // gpui-kit without tree-sitter reads this name, not the documented `editor.background`.
+    json!({ "editor_background": background, "editor_active_line": line, "syntax": {
         "keyword": c(kw), "preproc": c(kw), "tag": c(kw),
         "string": c(string), "string.special": c(string), "text.literal": c(string),
         "comment": { "color": format!("#{comment:06X}"), "font_style": "italic" },
@@ -394,7 +396,7 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "radius.lg": bunshn_brand::radius::LG,
         "shadow": false,
         "colors": colors,
-        "highlight": highlight(dark),
+        "highlight": highlight(dark, &h("background"), &a("accent", 0xCC)),
     }))
     .expect("valid theme config")
 }

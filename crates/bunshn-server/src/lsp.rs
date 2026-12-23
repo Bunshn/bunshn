@@ -169,7 +169,7 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// `abs` relative to `root` with forward slashes, or `abs` itself when outside it.
-fn rel_of(root: &Path, abs: &Path) -> String {
+pub(crate) fn rel_of(root: &Path, abs: &Path) -> String {
     let (r, a) = (norm(root), norm(abs));
     let full = abs.to_string_lossy().replace('\\', "/");
     match a.strip_prefix(&r).and_then(|t| t.strip_prefix('/')) {

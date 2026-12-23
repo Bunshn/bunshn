@@ -28,12 +28,9 @@ impl BunshnApp {
         let pal = palette(cx);
         let open = thread.is_some() || self.draft.is_some();
         let project_row = thread
-            .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id))
-            .or_else(|| {
-                self.draft
-                    .as_ref()
-                    .and_then(|d| self.projects.iter().find(|p| p.id == d.project_id))
-            });
+            .map(|t| &t.project_id)
+            .or(self.draft.as_ref().map(|d| &d.project_id))
+            .and_then(|id| self.project(id));
         // A default thread is titled with its project name: show a "default" tag instead of
         // repeating the name in a chip.
         let is_default = thread

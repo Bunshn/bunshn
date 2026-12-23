@@ -38,6 +38,8 @@ mod prefs;
 mod preview;
 mod providers;
 mod remote;
+mod runs;
+mod scratchpad;
 mod settings;
 mod shell;
 mod sidebar;
@@ -59,7 +61,7 @@ use async_channel::Sender;
 use bunshn_client::choices::{MODES, mode_label};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
-    Project, ProjectId, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Thread, ThreadId,
     ThreadStatus, TurnInfo, Unsent, Usage,
 };
 use gpui_kit::component::{
@@ -204,6 +206,8 @@ struct BunshnApp {
     /// Turns of the selected thread, oldest first.
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
+    offers: panel::Offers,
+    pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
     turn_sel: Entity<Choice>,
@@ -231,8 +235,9 @@ struct BunshnApp {
     chat_w: f32,
     /// Width of the tool panel in the last render.
     panel_w: f32,
-    /// How the Files tab reads Markdown pages (`files::page_extensions`).
+    /// How the Files tab reads Markdown pages (`files::page_extensions`), and the Scratchpad.
     page_ext: gpui_kit::component::text::MarkdownExtensions,
+    scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
     /// A diagram maximised over the window.
@@ -244,8 +249,13 @@ struct BunshnApp {
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
-    /// Terminals seen this session, by thread.
-    terms: HashMap<ThreadId, terminal::TermView>,
+    /// Terminals seen this session.
+    terms: HashMap<terminal::TermId, terminal::TermView>,
+    /// The commands that agents run, by thread.
+    runs: HashMap<ThreadId, Vec<Run>>,
+    /// The one of a thread's terminals that is in front, if it is not the user's own.
+    term_front: HashMap<ThreadId, u64>,
+    term_tabs: ScrollHandle,
     /// The terminal drawer is shown (for whichever thread is selected).
     term_open: bool,
     term_focus: FocusHandle,
@@ -402,23 +412,29 @@ impl BunshnApp {
         .detach();
         // Each second: save what was typed, and re-render so "Working for Ns" and running
         // durations tick.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0u64;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
                 tick += 1;
-                let alive = this.update(cx, |app, cx| {
+                let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
+                    app.save_pads(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app
                         .cview()
                         .is_some_and(|v| v.status == ThreadStatus::Working)
-                        // The Overview's "now" and running bars move slowly: every 10 s.
-                        || (app.view == View::Overview
-                            && tick.is_multiple_of(10)
-                            && (busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)))
+                        // The Overview's "now" and running bars move slowly: every 10 s. So do
+                        // the minutes of a command.
+                        || (tick.is_multiple_of(10)
+                            && match app.view {
+                                View::Overview => {
+                                    busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)
+                                }
+                                _ => app.runs_here().iter().any(|r| r.ended_at.is_none()),
+                            })
                     {
                         cx.notify();
                     }
@@ -452,6 +468,8 @@ impl BunshnApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            offers: Default::default(),
+            pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
             turn_sel,
@@ -467,7 +485,8 @@ impl BunshnApp {
             shell_key: String::new(),
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
-            page_ext: files::page_extensions(cx.weak_entity()),
+            page_ext: files::page_extensions(cx.weak_entity(), Self::file_room),
+            scratch_ext: files::page_extensions(cx.weak_entity(), Self::scratch_room),
             diagrams: Default::default(),
             viewer: None,
             html: Default::default(),
@@ -475,6 +494,9 @@ impl BunshnApp {
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
+            runs: HashMap::new(),
+            term_front: HashMap::new(),
+            term_tabs: ScrollHandle::new(),
             term_open: false,
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
@@ -592,6 +614,37 @@ impl BunshnApp {
             .get(p)
             .and_then(|id| self.env(id))
             .unwrap_or(&self.envs[0])
+    }
+
+    /// The project with this id. `None` for "No project": nothing names it beside a thread.
+    pub(crate) fn project(&self, id: &ProjectId) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|p| &p.id == id && p.main_thread().is_some())
+    }
+
+    /// The projects a new thread in `env` can be for, "No project" first.
+    pub(crate) fn projects_on(&self, env: &env::EnvId) -> Vec<&Project> {
+        let its = |p: &&Project| self.project_env.get(&p.id) == Some(env);
+        let mut list: Vec<_> = self.projects.iter().filter(its).collect();
+        list.sort_by_key(|p| p.main_thread().is_some());
+        list
+    }
+
+    /// The main thread of a project, for "No project" the newest one.
+    pub(crate) fn leading_thread(&self, p: &Project) -> Option<ThreadId> {
+        let newest = || {
+            let its = self.threads.iter().filter(|t| t.project_id == p.id);
+            its.filter(|t| t.parent_id.is_none() && !t.archived)
+                .max_by_key(|t| t.updated_at)
+                .map(|t| &t.id)
+        };
+        p.main_thread().or_else(newest).cloned()
+    }
+
+    /// The thread to open when none is asked for.
+    pub(crate) fn first_thread(&self) -> Option<ThreadId> {
+        self.projects.iter().find_map(|p| self.leading_thread(p))
     }
 
     pub(crate) fn status(&self) -> &Status {
@@ -796,6 +849,7 @@ impl BunshnApp {
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
         };
+        self.leave_thread(Some(&id), cx);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -811,8 +865,10 @@ impl BunshnApp {
         self.fetch_turns(window, cx);
         self.activity_sync(cx);
         self.fetch_git(cx);
-        self.files_sync(cx);
+        self.files_sync(window, cx);
         self.code_sync(cx);
+        self.pad_sync(window, cx);
+        self.runs_sync(cx);
         cx.notify();
     }
 
@@ -828,12 +884,7 @@ impl BunshnApp {
             .map(|p| SharedString::from(p.name.clone()));
         // Only the projects of the thread's environment.
         let env = self.env_of_project(&v.project_id).cfg.id.clone();
-        let names = opts(
-            self.projects
-                .iter()
-                .filter(|p| self.project_env.get(&p.id) == Some(&env))
-                .map(|p| p.name.as_str()),
-        );
+        let names = opts(self.projects_on(&env).iter().map(|p| p.name.as_str()));
         self.project_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
             if let Some(p) = &project {
@@ -1001,6 +1052,7 @@ impl BunshnApp {
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
+        self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
         self.send_message(u, window, cx);
     }
@@ -1164,6 +1216,7 @@ impl BunshnApp {
                     e.status = s;
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.pads_back(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
@@ -1178,8 +1231,10 @@ impl BunshnApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
-                    self.files_sync(cx);
+                    self.files_sync(window, cx);
                     self.code_sync(cx);
+                    self.pad_sync(window, cx);
+                    self.runs_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
                 }
@@ -1206,9 +1261,8 @@ impl BunshnApp {
                 self.automations.extend(automations);
                 if self.selected.is_none()
                     && self.draft.is_none()
-                    && let Some(p) = self.projects.first()
+                    && let Some(id) = self.first_thread()
                 {
-                    let id = p.default_thread_id.clone();
                     self.write_to(MessageTo::Thread(id.clone()), window, cx);
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
@@ -1219,14 +1273,28 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
+                return self.pad_page(&thread_id, page, false, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchDeleted { thread_id, id }) => {
+                return self.pad_gone(&thread_id, id, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::Shown { thread_id, place }) => {
+                return self.agent_shows(&thread_id, place, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
+                return self.run_changed(thread_id, run, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
+                return self.run_removed(thread_id, id, window, cx);
+            }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
                 if !remote::shown(&env_id, &p.id) => {}
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t))
                 if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
-                self.project_env.insert(p.id.clone(), env_id);
-                upsert(&mut self.projects, p, |p| &p.id);
+                self.put_project(env_id, p);
                 self.sync_selects(window, cx);
                 self.sync_prefs_projects(window, cx);
             }
@@ -1750,15 +1818,16 @@ impl BunshnApp {
                 self.save_settings();
                 cx.notify();
             }
-            Key::ToggleDetails => {
-                self.settings.details_open = !self.settings.details_open;
-                if self.settings.panel_tabs.is_empty() {
-                    self.settings.panel_tabs.push(settings::PanelTab::Context);
-                    self.settings.panel_tab = settings::PanelTab::Context;
-                }
+            Key::ToggleDetails if self.settings.details_open => {
+                self.hide_panel();
                 self.save_settings();
-                self.refresh_latest(cx);
                 cx.notify();
+            }
+            Key::ToggleDetails => {
+                let (s, new) = (&self.settings, self.offers.dots.first().map(|(t, _)| t));
+                let last = (!s.panel_tabs.is_empty()).then_some(&s.panel_tab);
+                let tab = new.or(last).copied().unwrap_or_default();
+                self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),

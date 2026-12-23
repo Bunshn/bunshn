@@ -5,7 +5,8 @@ use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
     EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
     PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
-    Response, Role, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
+    Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin, ThreadSetup,
+    ThreadStatus, Unsent, Workspace,
 };
 use bunshn_server::{Config, Server};
 
@@ -104,11 +105,11 @@ async fn end_to_end() {
     let pairing = server.pairing().clone();
     assert_eq!(load_pairing(&data).unwrap(), pairing);
 
-    // Fresh server: Welcome carries an empty snapshot.
+    // Fresh server: the snapshot has only "No project".
     let (mut tx, mut rx, w) = welcome(&pairing, None).await;
     assert_eq!(w.seq, 0);
     let snap = w.snapshot.expect("snapshot on first connect");
-    assert!(snap.projects.is_empty() && snap.threads.is_empty());
+    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 0));
 
     let (resp, events) = call(
         &mut tx,
@@ -248,7 +249,7 @@ async fn end_to_end() {
     // Unknown seq (ahead of the log) falls back to a snapshot.
     let (_t, _r, w) = welcome(&pairing, Some(999)).await;
     let snap = w.snapshot.expect("snapshot");
-    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
+    assert_eq!((snap.projects.len(), snap.threads.len()), (2, 3));
 
     // State and the certificate survive a restart; the local token lasts one run.
     drop((tx, rx, _tx2, rx2));
@@ -4808,7 +4809,7 @@ async fn stdio_proxies_to_the_running_server() {
     // The project went to the running server.
     let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
     let _ = (&mut tx, &mut rx);
-    assert_eq!(w.snapshot.unwrap().projects.len(), 1);
+    assert_eq!(w.snapshot.unwrap().projects.len(), 2);
     server.shutdown().await;
 }
 
@@ -5335,6 +5336,14 @@ impl Mcp {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["id"], self.next, "{v}");
         v
+    }
+
+    /// What a tool answers in words, also when it fails.
+    async fn say(&mut self, name: &str, args: serde_json::Value) -> String {
+        let call = serde_json::json!({"name": name, "arguments": args});
+        let v = self.rpc("tools/call", call).await;
+        let text = v["result"]["content"][0]["text"].as_str();
+        text.unwrap_or_default().to_owned()
     }
 
     /// Call a tool: `Ok(structured result)` or `Err(error text)`.
@@ -7056,4 +7065,696 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .all(|m| !m.text.contains("one main thread"))
     );
     server.shutdown().await;
+}
+
+/// Every server lists "No project", last. A thread there works in a folder of its own, which its
+/// sub-threads share and which goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_with_no_project_has_a_folder_of_its_own() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    let listed = w.snapshot.unwrap().projects;
+    let none = listed[1].clone();
+    assert_eq!(listed, [rig.project.clone(), none.clone()]);
+    assert!(rig.project.main_thread().is_some() && none.main_thread().is_none());
+
+    rig.project = none.clone();
+    let (a, b) = (rig.new_thread("A").await, rig.new_thread("B").await);
+    let spawn = |worktree| Request::SpawnThread {
+        parent_id: a.clone(),
+        title: "Child".into(),
+        worktree,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn(false)).await else {
+        panic!("expected thread")
+    };
+    // An agent that may reach everything can start one there too.
+    let Response::Thread(orchestrator) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    let home = data.join("orchestrator");
+    turn_in(&mut rig, &orchestrator.id, &home, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &orchestrator.id));
+    let args = json!({"prompt": "[text]", "project": "no project"});
+    let c = mcp.tool("spawn_thread", args).await.unwrap();
+    let c = ThreadId(c["thread_id"].as_str().unwrap().into());
+    let ends =
+        |e: &Event| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == c);
+    rig.wait_event(ends).await;
+    let mut folder = async |t: &ThreadId| {
+        let t = rig.snapshot_thread(t).await;
+        let Workspace::Folder { path } = t.workspace else {
+            panic!("no folder: {t:?}")
+        };
+        PathBuf::from(path)
+    };
+    let (in_a, in_b, in_c) = (folder(&a).await, folder(&b).await, folder(&c).await);
+    assert_eq!(folder(&child.id).await, in_a);
+    let all = data.join("threads");
+    let folders = || {
+        let names = std::fs::read_dir(&all).unwrap();
+        names.map(|f| f.unwrap().path()).collect::<Vec<_>>()
+    };
+    assert_eq!(folders().len(), 3, "{:?}", folders());
+    assert!([&in_a, &in_b, &in_c].iter().all(|f| folders().contains(f)));
+
+    // The agent works there, is told so, and what it changes can be shown and undone.
+    let turn = turn_in(&mut rig, &a, &in_a, "[fs write out.txt=1] [text]").await;
+    assert!(in_a.join("out.txt").exists());
+    assert!(turn.has_checkpoint && turn.files_changed > 0, "{turn:?}");
+    let told = async |t: &ThreadId| {
+        let mut mcp = Mcp::start(&data, &mcp_token(&data, t));
+        let hello = mcp.rpc("initialize", json!({})).await;
+        let told = hello["result"]["instructions"].as_str().unwrap();
+        told.contains("no project")
+    };
+    assert!(told(&a).await && !told(&orchestrator.id).await);
+
+    // No git there, so no worktree, and nothing of the try is left.
+    assert!(rig.try_call(spawn(true)).await.is_err());
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::New(none.id.clone()),
+        text: "[text]".into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: true,
+            base: None,
+        }),
+    });
+    let refused = rig.try_call(start).await.unwrap_err();
+    assert!(refused.message.contains("not a git repository"));
+    assert_eq!(folders().len(), 3, "{:?}", folders());
+
+    // The folder goes with its last thread, read-only files as well.
+    let locked = in_a.join("locked.txt");
+    std::fs::write(&locked, "x").unwrap();
+    let mut access = std::fs::metadata(&locked).unwrap().permissions();
+    access.set_readonly(true);
+    std::fs::set_permissions(&locked, access).unwrap();
+    let delete = |t: &ThreadId| Request::DeleteThread {
+        thread_id: t.clone(),
+    };
+    rig.call(delete(&child.id)).await;
+    assert!(locked.exists());
+    rig.call(delete(&a)).await;
+    assert!(!in_a.exists() && in_b.exists() && in_c.exists());
+
+    // "No project" itself stays as it is, also after a restart.
+    let remove = Request::RemoveProject {
+        project_id: none.id.clone(),
+    };
+    let single = Request::SetProjectSingleThread {
+        project_id: none.id.clone(),
+        on: true,
+    };
+    assert!(rig.try_call(remove).await.is_err());
+    assert!(rig.try_call(single).await.is_err());
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects, listed);
+    server.shutdown().await;
+}
+
+fn asks_to_run(e: &Event) -> bool {
+    matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "bunshn__run_command")
+}
+
+/// The number in "Command 12 runs, ...".
+fn run_id(said: &str) -> u64 {
+    let id = said.split(' ').nth(1).and_then(|n| n.parse().ok());
+    id.unwrap_or_else(|| panic!("{said}"))
+}
+
+/// What an agent wants to run on a terminal runs only as the user or the thread's permission mode
+/// allows it. The server asks, whatever the harness thinks of the tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_runs_only_as_the_user_allows_it() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let run = |command: &str| {
+        let secs = if command.contains("sleep") { 2 } else { 20 };
+        json!({"command": command, "wait_seconds": secs})
+    };
+
+    // Beside a question of the harness: once that is answered, the thread still needs the user.
+    rig.prompt("[allow]").await;
+    let any = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let harness = approval_id(&rig.wait_event(any).await);
+    let resolved = |e: &Event, id: &bunshn_protocol::ApprovalId| matches!(e, Event::ApprovalResolved { approval_id, .. } if approval_id == id);
+    let (said, input) = tokio::join!(mcp.say("run_command", run("echo one > ran.txt")), async {
+        let own = rig.wait_event(asks_to_run).await;
+        rig.answer(&harness, ApprovalDecision::AllowOnce, None)
+            .await;
+        let id = approval_id(&own);
+        rig.wait_event(|e| resolved(e, &id)).await;
+        let Event::ApprovalRequested { input_json, .. } = own else {
+            panic!()
+        };
+        input_json
+    });
+    assert_eq!(input, r#"{"command":"echo one > ran.txt"}"#);
+    // Nobody can answer it after the turn.
+    assert!(said.contains("did not run: your turn ended"), "{said}");
+    let mut after = rig
+        .events
+        .iter()
+        .skip_while(|(_, e)| !resolved(e, &harness));
+    let status = after.find_map(|(_, e)| match e {
+        Event::ThreadUpdated(t) => Some(t.status),
+        _ => None,
+    });
+    assert_eq!(status, Some(ThreadStatus::NeedsYou));
+
+    // "No" reaches the agent in the user's words.
+    rig.prompt("[slow]").await;
+    let mut ask =
+        async |rig: &mut Rig, command, answer: Option<(ApprovalDecision, Option<&str>)>| {
+            rig.events.clear();
+            let thread_id = rig.thread.clone();
+            let asked = async {
+                let approval_id = approval_id(&rig.wait_event(asks_to_run).await);
+                let list = Request::GetRuns {
+                    thread_id: thread_id.clone(),
+                };
+                let Response::Runs(runs) = rig.call(list).await else {
+                    panic!()
+                };
+                assert!(!runs.iter().any(|r| r.command == command));
+                let Some((decision, why)) = answer else {
+                    rig.call(Request::Interrupt { thread_id }).await;
+                    return;
+                };
+                rig.answer(&approval_id, decision, why).await;
+                let again = Request::AnswerApproval {
+                    approval_id,
+                    decision: ApprovalDecision::AllowOnce,
+                    message: None,
+                };
+                assert!(rig.try_call(again).await.is_err());
+            };
+            tokio::join!(mcp.say("run_command", run(command)), asked).0
+        };
+    let no = Some((ApprovalDecision::Deny, Some("use bun")));
+    let said = ask(&mut rig, "echo two; sleep 60", no).await;
+    assert!(
+        said.contains("did not run: the user said no: use bun"),
+        "{said}"
+    );
+    // "Always" is for this command as it is, and for no other.
+    let always = Some((ApprovalDecision::AllowAlways, None));
+    let seen = rig.events.last().unwrap().0;
+    let said = ask(&mut rig, "echo two; sleep 60", always).await;
+    // No number comes back after a restart of the server: steps in old chats name them.
+    assert!(run_id(&said) >= seen);
+    assert!(
+        said.contains(" runs, since ") && said.ends_with("\n\ntwo"),
+        "{said}"
+    );
+    let other = ask(&mut rig, "echo two; sleep 61", None).await;
+    assert!(other.contains("did not run: your turn ended"), "{other}");
+    rig.wait_idle_after_turn().await;
+
+    // No question from here on. One that runs already is not started twice.
+    rig.events.clear();
+    let first = run_id(&said);
+    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    assert_eq!(run_id(&again), first);
+    let said = mcp.say("stop_command", json!({"id": first})).await;
+    assert!(said.contains(" ended after "), "{said}");
+    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    assert!(
+        run_id(&again) > first && again.contains(" runs, "),
+        "{again}"
+    );
+    let mut mode = async |permission_mode| {
+        let options = Request::SetThreadOptions {
+            thread_id: me.clone(),
+            model: None,
+            permission_mode,
+        };
+        rig.call(options).await;
+    };
+    mode(PermissionMode::Plan).await;
+    let said = mcp.say("run_command", run("echo three")).await;
+    assert!(said.contains("plan mode"), "{said}");
+    mode(PermissionMode::BypassPermissions).await;
+    let said = mcp.say("run_command", run("echo three")).await;
+    assert!(
+        said.contains("exit code 0") && said.ends_with("\n\nthree"),
+        "{said}"
+    );
+    let fails = if cfg!(windows) {
+        "cmd /c exit 3"
+    } else {
+        "sh -c 'exit 3'"
+    };
+    for (command, code) in [(fails, "exit code 3:"), ("cat nowhere # x", "exit code 1:")] {
+        let said = mcp.say("run_command", run(command)).await;
+        assert!(said.contains(code), "{said}");
+    }
+    let said = mcp.say("show", json!({"command": 1})).await;
+    assert!(said.contains("no such command"), "{said}");
+
+    // Of those that have ended, only the last few stay. So many run at once, and no more.
+    let list = mcp.say("read_command", json!({})).await;
+    assert_eq!(list.lines().filter(|l| l.contains(" runs, ")).count(), 1);
+    assert_eq!(list.lines().count(), 7, "{list}");
+    for n in 0..7 {
+        let long = json!({"command": format!("sleep 7{n}"), "wait_seconds": 0});
+        mcp.say("run_command", long).await;
+    }
+    let said = mcp.say("run_command", run("echo four")).await;
+    assert!(said.contains("stop one with stop_command"), "{said}");
+    assert!(!rig.events.iter().any(|(_, e)| asks_to_run(e)));
+    assert!(!dir.join("ran.txt").exists());
+    server.shutdown().await;
+}
+
+/// The user sees what an agent runs, types in it and stops it, and the agent is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_types_in_an_agents_command_and_stops_it() {
+    use bunshn_protocol::{Run, RunOp};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let free = Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(free).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let mut next = async |want: &dyn Fn(&EphemeralEvent) -> bool| loop {
+        let next = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+        if let ServerMsg::Ephemeral(e) = next.await.expect("not told").unwrap()
+            && want(&e)
+        {
+            return e;
+        }
+    };
+
+    let command = if cfg!(windows) {
+        "echo ready; $x = Read-Host; echo \"got $x\"; sleep 60"
+    } else {
+        "echo ready; read x; echo \"got $x\"; sleep 60"
+    };
+    let said = mcp
+        .say(
+            "run_command",
+            json!({"command": command, "wait_seconds": 2}),
+        )
+        .await;
+    let id = run_id(&said);
+    let get = Request::GetRuns {
+        thread_id: me.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get.clone()).await else {
+        panic!()
+    };
+    let [run] = &runs[..] else { panic!("{runs:?}") };
+    assert_eq!(
+        (run.id, run.command.as_str(), run.ended_at),
+        (id, command, None)
+    );
+    let op = |op| Request::Run {
+        thread_id: me.clone(),
+        id,
+        op,
+    };
+    // A client gets the output with the size it was written for.
+    let open = op(RunOp::Open { cols: 90, rows: 20 });
+    let Response::RunOpened {
+        scrollback,
+        cols: 120,
+        rows: 30,
+        ..
+    } = rig.call(open.clone()).await
+    else {
+        panic!()
+    };
+    assert!(String::from_utf8_lossy(&scrollback).contains("ready"));
+
+    rig.call(op(RunOp::Input(b"hi\r".to_vec()))).await;
+    let output = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunOutput { id: i, data, .. } if *i == id && String::from_utf8_lossy(data).contains("got hi"));
+    let line = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunChanged { run: Run { last_line, .. }, .. } if last_line == "got hi");
+    // They come over two channels, so in either order.
+    let seen = std::cell::Cell::new((false, false));
+    next(&|e| {
+        let (o, l) = seen.get();
+        seen.set((o || output(e), l || line(e)));
+        seen.get() == (true, true)
+    })
+    .await;
+    let said = mcp.say("read_command", json!({"id": id, "lines": 1})).await;
+    assert!(said.ends_with("\n\ngot hi"), "{said}");
+
+    assert!(rig.try_call(op(RunOp::Remove)).await.is_err(), "it runs");
+    rig.call(op(RunOp::Stop)).await;
+    // Stopped, it has no exit code that means anything.
+    let ended = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunChanged { run, .. } if run.ended_at.is_some() && run.code.is_none());
+    next(&ended).await;
+    let again = rig.call(open).await;
+    assert!(
+        matches!(
+            again,
+            Response::RunOpened {
+                cols: 90,
+                rows: 20,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+    let said = mcp.say("read_command", json!({"id": id})).await;
+    assert!(
+        said.contains("the user stopped it") && said.contains("got hi"),
+        "{said}"
+    );
+    assert!(rig.try_call(op(RunOp::Input(vec![13]))).await.is_err());
+    rig.call(op(RunOp::Remove)).await;
+    next(&|e| matches!(e, EphemeralEvent::RunRemoved { id: i, .. } if *i == id)).await;
+    assert_eq!(rig.call(get).await, Response::Runs(Vec::new()));
+    let said = mcp.say("read_command", json!({"id": id})).await;
+    assert!(said.contains("no command"), "{said}");
+    server.shutdown().await;
+}
+
+/// A command that does not mind Ctrl+C is stopped all the same, with what it started, and so are
+/// all of a thread that is put away. Windows keeps a file that a program has open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_command_leaves_nothing_running() {
+    use bunshn_protocol::RunOp;
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.new_thread("Server").await;
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let free = Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(free).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let started = async |mcp: &mut Mcp, out: &str| {
+        let command = if cfg!(windows) {
+            format!(
+                "[Console]::TreatControlCAsInput = $true; \
+                 Start-Process -WindowStyle Hidden cmd '/c pause > {out}'; sleep 60"
+            )
+        } else {
+            format!("trap '' INT; (echo 1 > {out}; sleep 60) & sleep 60; sleep 60")
+        };
+        let run = json!({"command": command, "wait_seconds": 1});
+        let id = run_id(&mcp.say("run_command", run).await);
+        let out = dir.join(out);
+        let there = async {
+            while !std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, there).await.expect("it runs");
+        assert_eq!(std::fs::remove_file(&out).is_err(), cfg!(windows));
+        (id, out)
+    };
+    let gone = async |out: PathBuf| {
+        let gone = async {
+            while cfg!(windows) && std::fs::remove_file(&out).is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(15);
+        tokio::time::timeout(limit, gone).await.expect("it ended");
+    };
+
+    let (id, out) = started(&mut mcp, "one.txt").await;
+    let stop = Request::Run {
+        thread_id: me.clone(),
+        id,
+        op: RunOp::Stop,
+    };
+    rig.call(stop).await;
+    let read = json!({"id": id, "wait_seconds": 20});
+    let said = mcp.say("read_command", read).await;
+    assert!(said.contains(" ended after "), "{said}");
+    gone(out).await;
+
+    let (_, out) = started(&mut mcp, "two.txt").await;
+    let archive = Request::ArchiveThread {
+        thread_id: me.clone(),
+        archived: true,
+    };
+    rig.call(archive).await;
+    gone(out).await;
+    let mut left = 2;
+    while left > 0 {
+        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv());
+        if let ServerMsg::Ephemeral(EphemeralEvent::RunRemoved { .. }) =
+            next.await.expect("still listed").unwrap()
+        {
+            left -= 1;
+        }
+    }
+    let get = Request::GetRuns { thread_id: me };
+    assert_eq!(rig.call(get).await, Response::Runs(Vec::new()));
+    server.shutdown().await;
+}
+
+/// An agent shows the user a file of its workspace, a page, or what its turn changed. Clients get
+/// the place as they name it themselves, however the agent wrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_shows_the_user_a_place() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/Loader.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(data.join("secret.txt"), "x").unwrap();
+    let me = rig.thread.clone();
+    let turn = turn_in(&mut rig, &me, &dir, "[fs write b.txt=1] [text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let mut seen = async || loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv());
+        let next = next.await.expect("nothing was shown").unwrap();
+        if let ServerMsg::Ephemeral(EphemeralEvent::Shown { thread_id, place }) = next {
+            assert_eq!(thread_id, me);
+            return place;
+        }
+    };
+
+    let file = |path: &str, line| ShownPlace::File {
+        path: path.into(),
+        line,
+    };
+    let loader = dir.join("src").join("Loader.rs").display().to_string();
+    let spelled = [
+        json!({"file": "src/Loader.rs", "line": 1}),
+        json!({"file": loader, "line": "1"}),
+        json!({"file": loader.replace('\\', "/"), "line": 1}),
+        json!({"file": "./src/Loader.rs", "line": 1}),
+    ];
+    for args in spelled {
+        mcp.tool("show", args.clone()).await.unwrap();
+        assert_eq!(seen().await, file("src/Loader.rs", Some(1)), "{args}");
+    }
+    let page = json!({"text": "# Plan"});
+    let page = mcp.tool("scratchpad_write", page).await.unwrap()["page"].clone();
+    let id = page.as_i64().unwrap();
+
+    // What is refused reaches nobody: the next place seen is the one after it.
+    let secret = data.join("secret.txt").display().to_string();
+    for args in [
+        json!({}),
+        json!({"line": 3}),
+        json!({"file": secret}),
+        json!({"file": "../secret.txt"}),
+        json!({"file": "src"}),
+        json!({"file": "gone.rs"}),
+        json!({"page": id + 1}),
+        json!({"page": id, "file": "b.txt"}),
+    ] {
+        assert!(mcp.tool("show", args.clone()).await.is_err(), "{args}");
+    }
+    mcp.tool("show", json!({"page": id})).await.unwrap();
+    assert_eq!(seen().await, ShownPlace::Page(id));
+
+    // A deleted file has changes, though it cannot be opened.
+    let diff = |path: Option<&str>| ShownPlace::Diff {
+        turn_id: turn.turn_id.clone(),
+        path: path.map(str::to_owned),
+    };
+    mcp.tool("show", json!({"diff": true})).await.unwrap();
+    assert_eq!(seen().await, diff(None));
+    let gone = json!({"diff": true, "file": dir.join("gone.rs")});
+    mcp.tool("show", gone).await.unwrap();
+    assert_eq!(seen().await, diff(Some("gone.rs")));
+    server.shutdown().await;
+}
+
+/// A thread and its sub-threads have one scratchpad, which the user and their agents write. A
+/// change that was made to an older text of a page is refused. Every client hears of a change;
+/// none is in the event log. The pages outlive a restart and go with the top thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (top, project_id) = (rig.thread.clone(), rig.project.id.clone());
+    let other = rig.new_thread("Other").await;
+    let spawn = Request::SpawnThread {
+        parent_id: top.clone(),
+        title: "Child".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    let (_tx, mut rx, w) = welcome(server.pairing(), None).await;
+    let head = w.seq;
+    let mut changed = async || {
+        let read = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    ServerMsg::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
+                        return (thread_id, page);
+                    }
+                    ServerMsg::Event { event, .. } => panic!("logged: {event:?}"),
+                    _ => {}
+                }
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        read.expect("no change arrived")
+    };
+    let get = |t: &ThreadId| Request::GetScratch {
+        thread_id: t.clone(),
+    };
+
+    // An agent adds a page. The sub-thread has it too, another thread does not.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &top));
+    let text = "# Plan\r\n\r\n- [ ] one\r\n";
+    let new = mcp.tool("scratchpad_write", json!({"text": text})).await;
+    let new = new.unwrap();
+    let id = new["page"].as_i64().unwrap();
+    assert_eq!(new, json!({"page": id, "title": "Plan", "version": 1}));
+    let page = |text: &str, version, by, mark| ScratchPage {
+        id,
+        text: text.into(),
+        version,
+        by,
+        mark,
+    };
+    let first = page("# Plan\n\n- [ ] one\n", 1, Some(top.clone()), 0);
+    assert_eq!(changed().await, (top.clone(), first.clone()));
+    let only = Response::Scratch(vec![first]);
+    assert_eq!(rig.call(get(&child.id)).await, only);
+    assert_eq!(rig.call(get(&other)).await, Response::Scratch(vec![]));
+
+    // The user changes it from the sub-thread, and once more to a text that is old by then.
+    let set = |text: &str, base, mark| Request::SetScratch {
+        thread_id: child.id.clone(),
+        id: Some(id),
+        text: text.into(),
+        base,
+        mark,
+    };
+    let ticked = page("# Plan\n\n- [x] one\n", 2, None, 77);
+    let only = Response::Scratch(vec![ticked.clone()]);
+    assert_eq!(rig.call(set(&ticked.text, 1, 77)).await, only);
+    assert_eq!(rig.call(set("too late", 1, 78)).await, only);
+    assert_eq!(changed().await, (top.clone(), ticked));
+
+    // The agent cannot write over that unread. A small change fits in, also with the page's
+    // number as text, and the page still says which save of the user it has.
+    let mut tool = async |name: &str, args| mcp.tool(name, args).await;
+    let old = json!({"page": id, "version": 1, "text": "mine"});
+    let refused = tool("scratchpad_write", old).await.unwrap_err();
+    assert!(refused.contains("version 2 now, last changed by the user"));
+    let edit =
+        |old: &str, new: &str| json!({"page": id.to_string(), "old_text": old, "new_text": new});
+    for no in [edit("[ ] one", "gone"), edit("n", "in both words")] {
+        assert!(tool("scratchpad_edit", no).await.is_err());
+    }
+    let two = edit("- [x] one", "- [x] one\r\n- [ ] two");
+    assert_eq!(tool("scratchpad_edit", two).await.unwrap()["version"], 3);
+    let end = json!({"page": id, "new_text": "End"});
+    assert_eq!(tool("scratchpad_edit", end).await.unwrap()["version"], 4);
+    let last = page(
+        "# Plan\n\n- [x] one\n- [ ] two\nEnd",
+        4,
+        Some(top.clone()),
+        77,
+    );
+    let only = Response::Scratch(vec![last.clone()]);
+    assert_eq!(rig.call(get(&top)).await, only);
+    let list = tool("scratchpad_read", json!({})).await.unwrap();
+    assert_eq!(list["pages"][0]["last_changed_by"], "you");
+    let read = json!({"name": "scratchpad_read", "arguments": {"page": id}});
+    let read = mcp.rpc("tools/call", read).await;
+    let read = read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(read.starts_with(&format!("Page {id}, version 4,")) && read.ends_with(&last.text));
+
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.seq, head, "a page is in the event log");
+    drop(rig);
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &temp_dir("elsewhere")).await;
+    assert_eq!(rig.call(get(&top)).await, only);
+    // Only its own threads delete a page.
+    let delete = |t: &ThreadId| Request::DeleteScratch {
+        thread_id: t.clone(),
+        id,
+    };
+    rig.call(delete(&other)).await;
+    rig.call(Request::DeleteThread {
+        thread_id: child.id.clone(),
+    })
+    .await;
+    assert_eq!(rig.call(get(&top)).await, only);
+    rig.call(delete(&top)).await;
+    assert_eq!(rig.call(get(&top)).await, Response::Scratch(vec![]));
+    let add = Request::SetScratch {
+        thread_id: top.clone(),
+        id: None,
+        text: "secret".into(),
+        base: 0,
+        mark: 1,
+    };
+    let Response::Scratch(pages) = rig.call(add).await else {
+        panic!("expected pages")
+    };
+    assert!(pages[0].id > id, "a page's number was used again");
+    rig.call(Request::RemoveProject { project_id }).await;
+    server.shutdown().await;
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    let left = db.query_row("SELECT COUNT(*) FROM scratch", [], |r| r.get::<_, i64>(0));
+    assert_eq!(left.unwrap(), 0);
 }

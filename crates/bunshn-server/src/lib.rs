@@ -25,6 +25,7 @@ mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
+mod runs;
 mod speak;
 pub mod stdio;
 mod store;
@@ -46,9 +47,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame,
-    read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError,
+    Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame, read_frame_within,
+    write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -282,6 +283,12 @@ impl Core {
             } => {
                 let deny = decision == bunshn_protocol::ApprovalDecision::Deny;
                 let message = message.filter(|m| deny && !m.trim().is_empty());
+                let runs = self.terminals.runs.clone();
+                let (id, why) = (approval_id.clone(), message.clone());
+                let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
+                if let Some(told) = own.await.map_err(internal)? {
+                    return told.map(|()| Response::Ok);
+                }
                 let left = if self.opencode.has_approval(&approval_id) {
                     self.opencode
                         .answer_approval(&approval_id, decision, message)
@@ -486,9 +493,13 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::CloseTerminal { thread_id } => {
-                self.terminals.close(&thread_id);
+                self.terminals.close_shell(&thread_id);
                 Ok(Response::Ok)
             }
+            Request::GetRuns { thread_id } => {
+                Ok(Response::Runs(self.terminals.runs.list(&thread_id)))
+            }
+            Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
                 self.delete(doomed).await
@@ -626,13 +637,15 @@ impl Core {
     }
 
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
-    /// branches), then their rows and checkpoints. The project folder itself is never touched.
+    /// branches) and, with no project, their folder, then their rows and checkpoints. The project
+    /// folder itself is never touched.
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         for id in &doomed.ids {
             self.terminals.close(id);
             self.end_session(id).await;
         }
-        for (_, path, _) in &doomed.worktrees {
+        let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
+        for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;
         }
         let store = self.store.clone();
@@ -647,7 +660,9 @@ impl Core {
                 )
             };
             let roots = [data_dir.join("worktrees"), root.clone()];
-            if let Err(e) = remove_worktrees(&doomed, &roots, &prefix) {
+            let removed = remove_worktrees(&doomed, &roots, &prefix)
+                .and_then(|()| remove_folders(&doomed.folders, &data_dir.join("threads")));
+            if let Err(e) = removed {
                 lock(&store).release_doomed(&doomed);
                 return Err(bad(format!("{e:#}")));
             }
@@ -737,6 +752,31 @@ fn remove_worktrees(
                 }
             }
             Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Delete the folders of threads with no project, only ever straight in `root`, where Bunshn makes
+/// them. Tried again for a while: on Windows a file stays open for a moment after the agent or
+/// shell that used it has ended.
+fn remove_folders(folders: &[String], root: &std::path::Path) -> Result<()> {
+    let root = root.canonicalize()?;
+    for path in folders {
+        let real = std::path::Path::new(path).canonicalize();
+        if real.is_ok_and(|p| p.parent() != Some(&root)) {
+            eprintln!("delete: left {path} on disk");
+            continue;
+        }
+        let mut tries = 0;
+        while let Err(e) = std::fs::remove_dir_all(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tries += 1;
+            if tries == 10 {
+                anyhow::bail!("cannot delete {path}: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
     Ok(())
@@ -1096,7 +1136,7 @@ async fn serve_connection(
     let mut lanes = HashMap::<(Lane, Option<ThreadId>), JoinHandle<()>>::new();
     let mut live = attach.live;
     let mut ephemeral = attach.ephemeral;
-    let mut unsent = attach.unsent_changes;
+    let mut kept = attach.kept_changes;
     let mut last_sent = attach.head;
     loop {
         let (id, result) = tokio::select! {
@@ -1146,12 +1186,9 @@ async fn serve_connection(
                 }
                 continue;
             }
-            change = unsent.recv() => {
+            change = kept.recv() => {
                 match change {
-                    Ok(u) => {
-                        let event = EphemeralEvent::UnsentChanged(u);
-                        write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
-                    }
+                    Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {
                         conn.close(close::LAGGED.into(), b"lagged");
@@ -1278,6 +1315,23 @@ mod tests {
         assert!(local("127.0.0.1", "127.0.0.1") && local("::1", ""));
         assert!(local("192.168.1.5", "192.168.1.5") && local("::ffff:192.168.1.5", "192.168.1.5"));
         assert!(!local("192.168.1.6", "192.168.1.5") && !local("192.168.1.5", ""));
+    }
+
+    /// Whatever the database says, only a thread's own folder goes.
+    #[test]
+    fn only_folders_made_for_threads_are_deleted() {
+        let dir = temp::temp_dir("folders");
+        let root = dir.join("threads");
+        let (own, gone, other) = (root.join("t"), root.join("gone"), dir.join("project"));
+        let kept = [root.clone(), other.clone(), root.join("u/deep")];
+        for d in kept.iter().chain([&own]) {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let up = root.join("t/../../project");
+        let all = kept.iter().chain([&up, &gone, &own]);
+        let all: Vec<String> = all.map(|p| p.to_string_lossy().into_owned()).collect();
+        remove_folders(&all, &root).unwrap();
+        assert!(kept.iter().all(|d| d.exists()) && !own.exists());
     }
 
     #[test]

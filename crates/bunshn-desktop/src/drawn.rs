@@ -1,8 +1,8 @@
 //! The real window, drawn without a screen or a server.
 
 use bunshn_protocol::{
-    DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk, PermissionMode, ProjectId, Provider,
-    Thread, ThreadId, ThreadStatus,
+    DiffLine, DiffLineKind, FileDiff, FileStatus, Hunk, PermissionMode, Project, ProjectId,
+    Provider, Thread, ThreadId, ThreadStatus,
 };
 use gpui_kit::{
     Entity, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, TestAppContext,
@@ -57,6 +57,53 @@ pub(crate) fn working(n: i64) -> Thread {
         effort: None,
         pinned_at: None,
     }
+}
+
+pub(crate) fn project(id: &str, main_thread: &str) -> Project {
+    Project {
+        id: ProjectId(id.into()),
+        path: format!("/{id}"),
+        name: id.into(),
+        default_thread_id: ThreadId(main_thread.into()),
+        single_thread: false,
+    }
+}
+
+#[gpui_kit::test]
+fn a_thread_needs_no_project(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        let names = |list: Vec<&Project>| list.iter().map(|p| p.id.0.clone()).collect::<Vec<_>>();
+        let id = |t: Option<ThreadId>| t.map(|t| t.0);
+
+        // The first start: "No project" is all there is.
+        app.put_project(env.clone(), project("none", ""));
+        assert_eq!(app.first_thread(), None);
+        app.new_draft_here(window, cx);
+        assert_eq!(app.draft.as_ref().unwrap().project_id.0, "none");
+        assert!(!app.can_new_worktree(), "there is nothing to branch from");
+
+        // Its newest thread stands for it, never a sub-thread or an archived one.
+        app.threads = (1..=4).map(working).collect();
+        for t in &mut app.threads {
+            t.project_id.0 = "none".into();
+        }
+        app.threads[2].parent_id = Some(app.threads[0].id.clone());
+        app.threads[3].archived = true;
+        assert_eq!(id(app.first_thread()).as_deref(), Some("t2"));
+
+        // Behind the projects in the list, before them where a new thread chooses.
+        app.put_project(env.clone(), project("a", "main-a"));
+        app.put_project(env.clone(), project("b", "main-b"));
+        assert_eq!(names(app.projects.iter().collect()), ["a", "b", "none"]);
+        assert_eq!(names(app.projects_on(&env)), ["none", "a", "b"]);
+        assert_eq!(id(app.first_thread()).as_deref(), Some("main-a"));
+        app.draft = None;
+        app.new_draft_here(window, cx);
+        assert_eq!(app.draft.as_ref().unwrap().project_id.0, "a");
+        assert!(app.can_new_worktree());
+    });
 }
 
 #[gpui_kit::test]
