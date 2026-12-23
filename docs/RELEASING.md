@@ -38,12 +38,25 @@ for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs
 
 If a run fails, nothing was published: fix it with a new push, or re-run the failed jobs.
 
-`gh workflow run release.yml` builds the archives without a release; they are then artifacts of the run.
+`gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 `Cargo.toml` always says `0.0.0-dev`; the workflow puts the real version in before it builds.
 Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
 Anyone can check that a download came from this workflow: `gh attestation verify FILE -R Bunshn/bunshn`.
+
+## Downloads
+
+| File | Made by |
+|---|---|
+| `bunshn-X.Y.Z-windows-x86_64.zip`, `-setup.exe` | `packaging/windows/package.ps1` (NSIS, `bunshn.nsi`; the runner installs it with choco) |
+| `bunshn-X.Y.Z-linux-x86_64.tar.gz`, `.deb` | `packaging/linux/package.sh` (`dpkg-deb`) |
+
+Both take a folder with the two programs and `licences/`, so they also run on your machine. A test
+installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
+The `.deb`'s `Depends` is written by hand in `package.sh`; check it when gpui changes.
+`scripts/install.ps1` and `install.sh` download from a release and check the SHA-256 GitHub gives for
+the file. People run them from `main`, so a change to them reaches users with the next merge there.
 
 ## Licence notices
 

@@ -1,6 +1,6 @@
 name: Release
 # A push to main or dev is checked and, if a commit asks for a new version, built and published
-# (docs/RELEASING.md). Started by hand it only builds: the archives are then artifacts of the run.
+# (docs/RELEASING.md). Started by hand it only builds: the downloads are then artifacts of the run.
 on:
   push:
     branches: [main, dev]
@@ -74,21 +74,30 @@ jobs:
       # What can be wrong with the licences comes before the long build.
       - run: ./scripts/release-notices.ps1 -Out $env:DIR
       - run: ./scripts/release-build.ps1
-      - name: Archive
+      # The installers are built from the same folder as the archives (packaging/).
+      # The runner image has no NSIS.
+      - if: runner.os == 'Windows'
+        run: choco install nsis --version=3.13.0 --yes --no-progress
+      - name: Package
         run: |
           if ($IsWindows) {
             Copy-Item target/release/bunshn-server.exe, target/release/bunshn-desktop.exe $env:DIR
-            Compress-Archive $env:DIR "$env:DIR.zip"
+            ./packaging/windows/package.ps1 -Dir $env:DIR -Version $env:VERSION
           } else {
             Copy-Item target/release/bunshn-server, target/release/bunshn-desktop $env:DIR
-            tar -czf "$env:DIR.tar.gz" $env:DIR  # a zip would lose the right to run
+            sh packaging/linux/package.sh $env:DIR $env:VERSION
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+        env:
+          VERSION: ${{ needs.version.outputs.version || '0.0.0-test' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ runner.os }}
           path: |
             bunshn-*.zip
             bunshn-*.tar.gz
+            bunshn-*-setup.exe
+            bunshn-*.deb
           if-no-files-found: error
 
   # Jobs of their own: the build runs the code of hundreds of crates, so it may not write to GitHub,

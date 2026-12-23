@@ -41,24 +41,47 @@ too, but is not tested.
    [Claude Code](https://code.claude.com/docs/en/setup),
    [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/) or
    [Grok Build](https://docs.grok.com/build/overview).
-2. Download the zip of the [latest release](https://github.com/Bunshn/bunshn/releases/latest) and
-   unpack it.
-3. Start `bunshn-desktop.exe` in the unpacked folder. Bunshn is not signed yet, so the first time
-   Windows says "Windows protected your PC": choose **More info**, then **Run anyway**.
+2. Install Bunshn, in PowerShell:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.ps1 | iex
+   ```
+
+   Or download and run `bunshn-<version>-windows-x86_64-setup.exe` from the
+   [latest release](https://github.com/Bunshn/bunshn/releases/latest). It installs for your user
+   only, without admin rights. Bunshn is not signed yet, so for a downloaded installer Windows says
+   "Windows protected your PC": choose **More info**, then **Run anyway**.
+3. Start Bunshn from the Start menu.
+
+Without installing: unpack the zip of the release and start `bunshn-desktop.exe` in the folder
+(Windows warns the same way).
+
+The script and the installers work from the first release that has them; older releases have only
+the archives.
 
 Where Smart App Control is on (Settings › Windows Security › App & browser control), Windows
 blocks every unsigned program it does not know, so Bunshn cannot run there yet.
 
-To update, quit Bunshn from its tray icon, then unpack and start the new version. Your threads and
-settings are kept; they are in `%APPDATA%\bunshn`.
+To update, run the script or the new installer again; it closes a running Bunshn first. With the
+zip, quit Bunshn from its tray icon and unpack the new one. To remove an installed Bunshn, use
+Settings › Apps. Your threads and settings are kept; they are in `%APPDATA%\bunshn`.
 
 ### Linux
 
 For 64-bit Intel or AMD, on Ubuntu 22.04 or another system with glibc 2.35 or newer, and a Vulkan
 driver. This build is new: it passes the automatic tests, but has not been tried by hand yet; see
-[Platforms](#platforms) for what is missing. Install git and an agent as above, unpack the
-`.tar.gz` of the latest release and start `bunshn-desktop` in the unpacked folder. Your threads and
-settings are kept outside that folder, so an update only replaces it.
+[Platforms](#platforms) for what is missing. Install git and an agent as above, then Bunshn, without
+root, on any distribution:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.sh | sh
+```
+
+Run it again to update, or with `sh -s -- --uninstall` to remove it. On Debian and Ubuntu you can
+instead install the `.deb` of the latest release: `sudo apt install ./bunshn-<version>-linux-x86_64.deb`.
+Or unpack the `.tar.gz` and start `bunshn-desktop` in the folder. Your threads and settings are kept
+in `~/.local/share/bunshn` whichever you use. The script and the `.deb` work from the first release
+that has the installers.
 
 ### Check a download
 

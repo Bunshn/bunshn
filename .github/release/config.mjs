@@ -17,7 +17,8 @@ const bunshn = {
   },
   generateNotes(_, { nextRelease: { version } }) {
     const file = `${repo}/releases/download/v${version}/bunshn-${version}`;
-    return `**[Download for Windows](${file}-windows-x86_64.zip)** · **[Download for Linux](${file}-linux-x86_64.tar.gz)** · [How to install](${repo}#install)`;
+    const link = (text, end) => `[${text}](${file}-${end})`;
+    return `**${link("Windows installer", "windows-x86_64-setup.exe")}** · **${link("Linux .deb", "linux-x86_64.deb")}** · Archives: ${link("Windows zip", "windows-x86_64.zip")}, ${link("Linux tar.gz", "linux-x86_64.tar.gz")} · [How to install](${repo}#install)`;
   },
 };
 
@@ -32,7 +33,7 @@ export default {
     [
       { ...github },
       // No comments or labels on issues and PRs: the token may not write there.
-      { assets: ["bunshn-*.zip", "bunshn-*.tar.gz"], successComment: false, failComment: false, failTitle: false, releasedLabels: false },
+      { assets: ["bunshn-*.zip", "bunshn-*.tar.gz", "bunshn-*-setup.exe", "bunshn-*.deb"], successComment: false, failComment: false, failTitle: false, releasedLabels: false },
     ],
   ],
 };
