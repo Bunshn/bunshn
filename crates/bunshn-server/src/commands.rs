@@ -76,6 +76,21 @@ impl Commands {
     }
 }
 
+/// The user's command to start again with an empty context. The server's own: no harness sees it.
+const CLEAR: &str = "/clear";
+
+pub fn is_clear(prompt: &str) -> bool {
+    prompt.trim() == CLEAR
+}
+
+/// `listed` with Bunshn's `/clear` in place of the harness's own.
+pub fn with_clear(mut listed: Vec<CommandInfo>) -> Vec<CommandInfo> {
+    listed.retain(|c| c.text != CLEAR);
+    let about = "Start again with an empty context";
+    listed.push(item(CommandKind::Command, "/", "clear", Some(about)));
+    listed
+}
+
 /// Ask the harness for its list in `dir`.
 pub async fn probe(
     p: Provider,
@@ -340,6 +355,16 @@ mod real {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_clear_once() {
+        let own = item(CommandKind::Command, "/", "clear", Some("The harness's"));
+        let list = with_clear(vec![own]);
+        assert_eq!(list.len(), 1);
+        let about = list[0].description.as_deref();
+        assert_eq!(about, Some("Start again with an empty context"));
+        assert_eq!(with_clear(Vec::new()).len(), 1);
+    }
 
     #[test]
     fn finds_mentions() {

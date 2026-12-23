@@ -1586,6 +1586,78 @@ async fn user_queue_is_held_after_a_failed_turn() {
     server.shutdown().await;
 }
 
+/// The system messages that say the context was cleared.
+async fn cleared(rig: &mut Rig) -> usize {
+    let messages = rig.timeline().await.messages;
+    let note = |m: &&bunshn_protocol::Message| {
+        m.role == Role::System && m.text == bunshn_protocol::CONTEXT_CLEARED
+    };
+    messages.iter().filter(note).count()
+}
+
+/// `/clear` makes no turn, and the next prompt starts a session instead of resuming one.
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_starts_a_new_session() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt(" /clear ").await;
+    assert!(!rig.kinds().contains(&"turn_started"));
+    assert_eq!(cleared(&mut rig).await, 1);
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(user_texts(&mut rig).await, ["[text]", "again [text]"]);
+    let log = rig.fake_log();
+    let args: Vec<&str> = log.lines().filter(|l| l.starts_with("args:")).collect();
+    assert_eq!(args.len(), 2, "{log}");
+    assert!(args[1].contains("--session-id ") && !args[1].contains("--resume"));
+    server.shutdown().await;
+}
+
+/// A `/clear` queued during a turn takes its turn in the queue, and what is behind it still goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_clear_runs_in_order() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[allow]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    for text in ["/clear", "after [text]"] {
+        let thread_id = rig.thread.clone();
+        let text = text.into();
+        let r = rig.call(Request::QueuePrompt { thread_id, text }).await;
+        assert_eq!(r, Response::Ok);
+    }
+    assert_eq!(cleared(&mut rig).await, 0);
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    wait_users(&mut rig, &["[allow]", "after [text]"]).await;
+    let texts: Vec<_> = rig.timeline().await.messages;
+    let at = |want: &str| texts.iter().position(|m| m.text == want).unwrap();
+    assert!(at(bunshn_protocol::CONTEXT_CLEARED) < at("after [text]"));
+    while rig
+        .events
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::TurnCompleted { .. }))
+        .count()
+        < 2
+    {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    let log = rig.fake_log();
+    let last = log.lines().rev().find(|l| l.starts_with("args:")).unwrap();
+    assert!(
+        last.contains("--session-id ") && !last.contains("--resume"),
+        "{log}"
+    );
+    server.shutdown().await;
+}
+
 /// A prompt queued during a turn the user interrupts runs straight after.
 #[tokio::test(flavor = "multi_thread")]
 async fn user_queue_runs_after_an_interrupt() {

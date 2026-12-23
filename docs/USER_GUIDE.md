@@ -191,6 +191,8 @@ sub-threads in any project. It cannot be archived or deleted.
   its model, mode and worktree. Text over 256 KB goes when you close the app.
 - **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
   harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
+- **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
+  worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
 - **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
   to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
   the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
