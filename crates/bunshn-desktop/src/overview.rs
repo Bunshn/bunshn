@@ -726,8 +726,9 @@ impl BunshnApp {
             .border_b_1()
             .border_color(pal.border)
             .child(
-                div()
+                crate::chrome::drag_region(div())
                     .flex()
+                    .h_full()
                     .items_center()
                     .gap_2()
                     .text_size(px(crate::theme::text::LG))

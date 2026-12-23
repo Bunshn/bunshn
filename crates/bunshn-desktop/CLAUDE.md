@@ -15,7 +15,7 @@ Native UI on GPUI via `gpui-kit`. A thin view: state lives on the server.
   - Leave out rows and figures that are zero or empty, and anything shown elsewhere on the same screen.
   - A folded card shows a one-line summary; an open card does not repeat it.
   - Explain colour in a tooltip, not a legend. Empty states are a few words, not a sentence about the feature.
-- Window chrome (`chrome.rs`): header spacers are drag areas. Never wrap buttons in one (on Windows a click there is a title-bar click). The rightmost header leaves `reserved_right()` free for the caption buttons.
+- Window chrome (`chrome.rs`): every view starts with a header row, and its text and empty parts are drag areas: there is no title bar to move the window by. Never wrap buttons in one (on Windows a click there is a title-bar click). The rightmost header leaves `reserved_right()` free for the caption buttons.
 - Network: no tokio. quinn `runtime-smol` on GPUI's background executor. Requests go through `Env::dispatch`; replies are matched in `net.rs`.
 - A new tool panel tab: a `PanelTab` variant (`settings.rs`) plus a render arm in `render_panel` (`panel.rs`).
 - Webview is a last resort: only `html.rs` (HTML snapshots) and `preview.rs` (interactive preview). Load lazily and cost nothing when closed.

@@ -1,7 +1,10 @@
 //! The real window, drawn without a screen or a server.
 
 use bunshn_protocol::{PermissionMode, ProjectId, Provider, Thread, ThreadId, ThreadStatus};
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    Entity, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, TestAppContext,
+    VisualTestContext, point, px,
+};
 
 use crate::settings::Settings;
 use crate::{BunshnApp, theme};
@@ -44,6 +47,54 @@ fn working(n: i64) -> Thread {
         effort: None,
         pinned_at: None,
     }
+}
+
+/// Press the left button. True when the app leaves the press to the system, which on Windows
+/// then moves the window (one press) or maximises it (the second).
+fn press(cx: &mut VisualTestContext, position: Point<Pixels>, click_count: usize) -> bool {
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        click_count,
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        window
+            .dispatch_event(PlatformInput::MouseDown(down), cx)
+            .propagate
+    })
+}
+
+#[gpui_kit::test]
+fn the_window_can_be_dragged_with_and_without_a_thread(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let long = Thread {
+        title: "A long title ".repeat(40),
+        ..working(0)
+    };
+    let mut drag = Default::default();
+    for threads in [vec![], vec![long]] {
+        app.update(cx, |app, cx| {
+            app.settings.details_open = false;
+            app.selected = threads.first().map(|t| t.id.clone());
+            app.threads = threads;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        drag = cx.debug_bounds("drag").expect("a place to drag by");
+        assert!(
+            drag.size.width > px(200.) && drag.size.height > px(30.),
+            "too small to drag by: {drag:?}"
+        );
+        // Elsewhere the press starts the move itself, which a test window cannot do.
+        if cfg!(windows) {
+            assert!(press(cx, drag.center(), 1), "the press must reach Windows");
+        }
+    }
+    // The title is part of that place; a double-click on it renames instead of maximising.
+    let title = point(drag.left() + px(20.), drag.center().y);
+    assert!(!press(cx, title, 2), "Windows would maximise the window");
+    assert!(app.read_with(cx, |app, _| app.renaming));
 }
 
 #[gpui_kit::test]

@@ -136,6 +136,8 @@ All notable changes to Bunshn are listed here. The format follows
 - Alt+Tab, the taskbar and screen readers name the window, and Windows shows the version of the
   program.
 - A changed line is coloured across the whole Diff tab.
+- The window can be moved from every screen, also before the first thread is open and when a long
+  title fills the header. The title itself drags the window too.
 
 ### Security
 

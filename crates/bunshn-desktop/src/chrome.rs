@@ -43,9 +43,10 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
-/// Make an empty part of a header row (a spacer) drag the window; double-click maximises.
-/// Never wrap buttons: on Windows a click inside the area is a title-bar click.
+/// Make a part of a header row (its text, the space beside it) drag the window; double-click
+/// maximises. Never wrap buttons: on Windows a click inside the area is a title-bar click.
 pub fn drag_region(d: Div) -> Div {
+    let d = d.debug_selector(|| "drag".into());
     if cfg!(target_os = "windows") {
         d.window_control_area(WindowControlArea::Drag)
     } else {

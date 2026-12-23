@@ -26,6 +26,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
+        let open = thread.is_some() || self.draft.is_some();
         let project_row = thread
             .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id))
             .or_else(|| {
@@ -65,29 +66,17 @@ impl BunshnApp {
         };
         // The rightmost header leaves room for the caption buttons.
         let rightmost = !self.settings.details_open;
-        div()
+        // The title, the chips and the space after them all drag the window: with the space alone,
+        // a long title left nothing to drag by.
+        let named = chrome::drag_region(div())
             .flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            // Not while renaming: it would cut the field's focus ring.
+            .when(!self.renaming, |d| d.overflow_hidden())
             .items_center()
             .gap_2()
-            .flex_none()
-            .h(px(layout::TOPBAR))
-            .px_4()
-            .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
-            .text_size(px(crate::theme::text::LG))
-            .when(!self.settings.sidebar_open, |d| {
-                d.child(
-                    Button::new("show-sidebar")
-                        .icon(icon("panel-left"))
-                        .ghost()
-                        .tooltip(format!(
-                            "Show sidebar ({})",
-                            hint(Cmd::ToggleSidebar).unwrap_or("")
-                        ))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.run(Cmd::ToggleSidebar, window, cx)
-                        })),
-                )
-            })
             .when_some(parent, |d, p| {
                 d.child(
                     div()
@@ -112,6 +101,8 @@ impl BunshnApp {
             })
             .child(if self.renaming && thread.is_some() {
                 div()
+                    // A press in here is for the text, not for the window.
+                    .occlude()
                     .w(px(320.))
                     .child(Input::new(&self.rename_input).small())
                     .into_any_element()
@@ -126,22 +117,50 @@ impl BunshnApp {
                             gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
                                 .build(window, cx)
                         })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                                if ev.click_count == 2 {
+                                    // Left to the system, it would maximise the window.
+                                    cx.stop_propagation();
+                                    app.start_rename(window, cx);
+                                }
+                            }),
+                        )
                     })
-                    .on_click(cx.listener(|app, ev: &ClickEvent, window, cx| {
-                        if ev.click_count() == 2 {
-                            app.start_rename(window, cx);
-                        }
-                    }))
                     .child(title)
                     .into_any_element()
             })
             // Same chip as project and branch, so the header row reads as one set.
             .when(is_default, |d| d.child(chip(None, "default".into())))
             .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)))
-            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)))
-            .child(chrome::drag_region(div().flex_1().h_full()))
+            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)));
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .h(px(layout::TOPBAR))
+            .px_4()
+            .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
+            .text_size(px(crate::theme::text::LG))
+            .when(!self.settings.sidebar_open, |d| {
+                d.child(
+                    Button::new("show-sidebar")
+                        .icon(icon("panel-left"))
+                        .ghost()
+                        .tooltip(format!(
+                            "Show sidebar ({})",
+                            hint(Cmd::ToggleSidebar).unwrap_or("")
+                        ))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.run(Cmd::ToggleSidebar, window, cx)
+                        })),
+                )
+            })
+            .child(named)
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
-            .when(rightmost, |d| {
+            .when(rightmost && open, |d| {
                 d.child(self.render_tools_menu(cx))
                     .child(self.render_panel_toggle(cx))
             })

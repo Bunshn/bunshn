@@ -412,7 +412,11 @@ impl BunshnApp {
                             .overflow_hidden()
                             .child(tabs),
                     )
-                    .child(chrome::drag_region(div().flex_1().h_full()))
+                    .child(
+                        chrome::drag_region(div().flex_1().h_full())
+                            // Maximised, this row is the only place to drag the window by.
+                            .when(max, |d| d.min_w(px(40.))),
+                    )
                     .child(
                         div()
                             .flex()

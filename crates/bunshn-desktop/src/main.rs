@@ -1541,10 +1541,18 @@ impl Render for BunshnApp {
                 .into_any_element(),
             _ => div()
                 .flex()
+                .flex_col()
                 .size_full()
-                .items_center()
-                .justify_center()
-                .child(self.render_no_thread(cx))
+                .child(self.render_header(String::new(), None, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .child(self.render_no_thread(cx)),
+                )
                 .into_any_element(),
         };
         let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
