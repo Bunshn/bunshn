@@ -125,6 +125,13 @@ All notable changes to Bunshn are listed here. The format follows
 - A server that listens on one address of its computer lets the desktop on that computer in.
 - Off Windows, what an agent started ends with it, and the server ends its agents when the system
   or a closing terminal ends the server.
+- While an agent works, the desktop no longer builds its whole window again for every step of a
+  turning spinner. With many threads that kept a processor core busy.
+- An opened step shows the whole command and all of its output in one box that scrolls.
+- An automation form, a code search and an opened file stay with the thread they belong to.
+- The list of commands closes when the word it completes is gone.
+- Terminals work again after the server restarts.
+- A changed line is coloured across the whole Diff tab.
 
 ### Security
 
