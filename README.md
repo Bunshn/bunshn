@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://bunshn.dev"><img src="./crates/bunshn-desktop/assets/icon/bunshn-256.png" alt="wssh" width="140"></a><br />
+  <a href="https://bunshn.dev"><img src="./crates/bunshn-desktop/assets/icon/bunshn-256.png" alt="Bunshn" width="140"></a><br />
   Bunshn - the desktop app for your coding agents.<br />
   <a href="https://bunshn.dev/docs/">View the docs at our website.</a>
 </p>
@@ -32,6 +32,29 @@ Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast an
 
 New to Bunshn? Read the [user guide](docs/USER_GUIDE.md).
 
+## Install
+
+For Windows 11 on a 64-bit Intel or AMD processor. Windows 10 (version 1903 or later) should work
+too, but is not tested.
+
+1. Install [git](https://git-scm.com/install/windows) and at least one agent, and sign in to it:
+   [Claude Code](https://code.claude.com/docs/en/setup),
+   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/) or
+   [Grok Build](https://docs.grok.com/build/overview).
+2. Download the zip of the [latest release](https://github.com/Bunshn/bunshn/releases/latest) and
+   unpack it.
+3. Start `bunshn-desktop.exe` in the unpacked folder. Bunshn is not signed yet, so the first time
+   Windows says "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+Where Smart App Control is on (Settings › Windows Security › App & browser control), Windows
+blocks every unsigned program it does not know, so Bunshn cannot run there yet.
+
+To update, quit Bunshn from its tray icon, then unpack and start the new version. Your threads and
+settings are kept; they are in `%APPDATA%\bunshn`.
+
+GitHub builds each zip from this repository. To check yours, run
+`gh attestation verify FILE -R Bunshn/bunshn`.
+
 ## Platforms
 
 Windows comes first: it is the only platform built and tested in CI. The code also targets
@@ -46,7 +69,7 @@ window zoom.
 2. `cargo build --release`
 3. Run `target/release/bunshn-desktop`. It starts `bunshn-server` from the same folder when none
    is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`)
-   and `git` on `PATH`; `gh` is optional, for pull requests.
+   and `git` on `PATH`.
 
 Or hand it to a coding agent:
 
