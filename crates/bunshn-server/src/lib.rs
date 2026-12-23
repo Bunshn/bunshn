@@ -37,7 +37,7 @@ mod workspace;
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -848,7 +848,7 @@ impl Server {
                 // This machine's own clients get in however many others knock.
                 let stranger = match strangers.clone().try_acquire_owned() {
                     Ok(permit) => Some(permit),
-                    Err(_) if is_local(incoming.remote_address()) => None,
+                    Err(_) if is_local(incoming.remote_address(), incoming.local_ip()) => None,
                     Err(_) => {
                         incoming.refuse();
                         continue;
@@ -990,8 +990,11 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
-fn is_local(addr: SocketAddr) -> bool {
-    addr.ip().to_canonical().is_loopback()
+/// Whether the client at `peer`, which reached the server at `here`, runs on this machine.
+fn is_local(peer: SocketAddr, here: Option<IpAddr>) -> bool {
+    let peer = peer.ip().to_canonical();
+    // A server that listens on one address of the machine sees its own clients come from there.
+    peer.is_loopback() || here.is_some_and(|ip| ip.to_canonical() == peer)
 }
 
 /// `stranger` is held until the client has proved itself.
@@ -1032,7 +1035,7 @@ async fn serve_connection(
     }
     // Three ways in: the local token (this machine only), a pairing code (once), or a paired
     // device's own token.
-    let local = is_local(conn.remote_address());
+    let local = is_local(conn.remote_address(), conn.local_ip());
     let code = client_token.starts_with(bunshn_protocol::PAIR_CODE_PREFIX) && {
         let data = lock(&core.store).data_dir().to_path_buf();
         bunshn_client::take_pair_code(&data, &client_token)
@@ -1267,6 +1270,16 @@ fn lane(req: &Request) -> Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_machine_is_local() {
+        let local = |peer: &str, here: &str| {
+            is_local(SocketAddr::new(peer.parse().unwrap(), 9), here.parse().ok())
+        };
+        assert!(local("127.0.0.1", "127.0.0.1") && local("::1", ""));
+        assert!(local("192.168.1.5", "192.168.1.5") && local("::ffff:192.168.1.5", "192.168.1.5"));
+        assert!(!local("192.168.1.6", "192.168.1.5") && !local("192.168.1.5", ""));
+    }
 
     #[test]
     fn oversize_response_becomes_an_error() {
