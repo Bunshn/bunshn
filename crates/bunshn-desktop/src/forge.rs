@@ -15,7 +15,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::git::ask;
+use crate::env::{self, EnvId};
+use crate::git::wait_for_reply;
+use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
@@ -67,8 +69,10 @@ fn token_step(kind: ForgeKind) -> &'static str {
 }
 
 impl BunshnApp {
+    /// Sign the computer `env` in to a host.
     pub(crate) fn open_forge_sign_in(
         &mut self,
+        env: EnvId,
         forge: Forge,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -82,9 +86,21 @@ impl BunshnApp {
             return;
         };
         let app = cx.entity().downgrade();
-        let title = format!("Sign in to {}", name(&forge.host));
+        let mut title = format!("Sign in to {}", name(&forge.host));
+        // The token goes there, and the thread that is open does not have to be on it.
+        if self.envs.len() > 1
+            && let Some(e) = self.env(&env)
+        {
+            let machine = if env == env::LOCAL {
+                "this computer"
+            } else {
+                &e.cfg.name
+            };
+            title = format!("{title} on {machine}");
+        }
         let view = cx.new(|cx| SignInView {
             app,
+            env,
             // Without a sign-in app for the host, the token steps are the only way.
             mode: if forge.code_sign_in {
                 Mode::Intro
@@ -108,41 +124,27 @@ impl BunshnApp {
         });
     }
 
-    /// Sign in to `host` from outside settings: ask the server about it first.
+    /// Sign in to `host` for the open thread, from outside settings: ask its server first.
     pub(crate) fn forge_sign_in_host(
         &mut self,
         host: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_in(
-            Request::ListForges,
-            window,
-            cx,
-            move |app, reply, window, cx| {
+        let env = self.current_env().cfg.id.clone();
+        let done = {
+            let env = env.clone();
+            move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
                 let Some(Ok(Response::Forges(all))) = reply else {
                     return;
                 };
-                app.set_forges(all.clone(), cx);
+                app.set_forges(&env, all.clone(), cx);
                 if let Some(forge) = all.into_iter().find(|f| f.host == host) {
-                    app.open_forge_sign_in(forge, window, cx);
+                    app.open_forge_sign_in(env, forge, window, cx);
                 }
-            },
-        );
-    }
-
-    pub(crate) fn forge_sign_out(
-        &mut self,
-        host: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let req = Request::ForgeSignOut { host };
-        self.request_in(req, window, cx, |app, reply, window, cx| match reply {
-            Some(Ok(Response::Forges(all))) => app.set_forges(all, cx),
-            Some(Err(e)) => window.push_notification(Notification::error(e), cx),
-            _ => {}
-        });
+            }
+        };
+        self.request_to(&env, Request::ListForges, window, cx, done);
     }
 }
 
@@ -157,6 +159,8 @@ enum Mode {
 
 struct SignInView {
     app: WeakEntity<BunshnApp>,
+    /// The computer that is signed in.
+    env: EnvId,
     host: String,
     kind: ForgeKind,
     mode: Mode,
@@ -169,9 +173,17 @@ struct SignInView {
 }
 
 impl SignInView {
+    fn ask(&self, req: Request, cx: &App) -> Option<async_channel::Receiver<Reply>> {
+        let send = |a: &BunshnApp, _: &App| a.env(&self.env)?.dispatch(req);
+        self.app.read_with(cx, send).ok().flatten()
+    }
+
     /// The server says we are signed in: tell the app and close.
     fn done(&mut self, all: Vec<Forge>, window: &mut Window, cx: &mut Context<Self>) {
-        self.app.update(cx, |a, cx| a.set_forges(all, cx)).ok();
+        let env = self.env.clone();
+        self.app
+            .update(cx, |a, cx| a.set_forges(&env, all, cx))
+            .ok();
         let text = format!("Signed in to {}", name(&self.host));
         window.push_notification(Notification::success(text), cx);
         window.close_dialog(cx);
@@ -184,42 +196,40 @@ impl SignInView {
 
     /// Get a code, open the host's page with the code on the clipboard, and wait.
     fn start_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy = true;
-        self.error = None;
-        cx.notify();
         let req = Request::ForgeSignIn {
             host: self.host.clone(),
         };
-        ask(
-            &self.app.clone(),
-            req,
-            window,
-            cx,
-            |v, reply, window, cx| {
-                v.busy = false;
-                match reply {
-                    Some(Ok(Response::DeviceCode(code))) => {
-                        Self::open_code_page(&code, cx);
-                        v.wait_for_code(&code, window, cx);
-                        v.mode = Mode::Code(code);
-                    }
-                    Some(Err(e)) => v.error = Some(e),
-                    _ => {}
+        let Some(rx) = self.ask(req, cx) else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        wait_for_reply(rx, window, cx, |v, reply, window, cx| {
+            v.busy = false;
+            match reply {
+                Some(Ok(Response::DeviceCode(code))) => {
+                    Self::open_code_page(&code, cx);
+                    v.wait_for_code(&code, window, cx);
+                    v.mode = Mode::Code(code);
                 }
-                cx.notify();
-            },
-        );
+                Some(Err(e)) => v.error = Some(e),
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
     }
 
     fn wait_for_code(&mut self, code: &DeviceCode, window: &mut Window, cx: &mut Context<Self>) {
         // One second over the host's minimum, so a poll is never early.
         let wait = Duration::from_secs(u64::from(code.interval) + 1);
-        let (app, host) = (self.app.clone(), self.host.clone());
+        let host = self.host.clone();
         self.poll = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(wait).await;
                 let req = Request::ForgeSignInPoll { host: host.clone() };
-                let Some(rx) = app.read_with(cx, |a, _| a.dispatch(req)).ok().flatten() else {
+                let Some(rx) = this.read_with(cx, |v, cx| v.ask(req, cx)).ok().flatten() else {
                     return;
                 };
                 let reply = rx.recv().await.ok();
@@ -253,24 +263,22 @@ impl SignInView {
             user: user.filter(|_| self.kind == ForgeKind::Bitbucket),
             token: Secret(text(&self.token, cx)),
         };
+        let Some(rx) = self.ask(req, cx) else {
+            return;
+        };
         self.busy = true;
         self.error = None;
         cx.notify();
-        ask(
-            &self.app.clone(),
-            req,
-            window,
-            cx,
-            |v, reply, window, cx| {
-                v.busy = false;
-                match reply {
-                    Some(Ok(Response::Forges(all))) => v.done(all, window, cx),
-                    Some(Err(e)) => v.error = Some(e),
-                    _ => {}
-                }
-                cx.notify();
-            },
-        );
+        wait_for_reply(rx, window, cx, |v, reply, window, cx| {
+            v.busy = false;
+            match reply {
+                Some(Ok(Response::Forges(all))) => v.done(all, window, cx),
+                Some(Err(e)) => v.error = Some(e),
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
     }
 }
 

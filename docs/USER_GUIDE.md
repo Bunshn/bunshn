@@ -326,7 +326,7 @@ Ctrl+, opens settings. Esc closes them.
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Keybindings | the shortcuts below (read-only) |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
-| Git & worktrees | the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
+| Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
 | Advanced | versions, data folder, reset desktop settings |
 
 Desktop settings are saved in `desktop.json` in the data folder.

@@ -562,10 +562,10 @@ impl BunshnApp {
             (None, Some(t)) => Some(&t.project_id),
             _ => None,
         };
-        let id = project
-            .and_then(|p| self.project_env.get(p))
-            .unwrap_or(&self.add_env);
-        self.env(id).unwrap_or(&self.envs[0])
+        match project {
+            Some(p) => self.env_of_project(p),
+            None => self.env(&self.add_env).unwrap_or(&self.envs[0]),
+        }
     }
 
     pub(crate) fn env(&self, id: &str) -> Option<&env::Env> {
@@ -576,7 +576,7 @@ impl BunshnApp {
         self.envs.iter_mut().find(|e| e.cfg.id == id)
     }
 
-    /// The environment a project lives in (Local while unknown).
+    /// The environment a project lives in (Local while unknown, and for the orchestrator's).
     pub(crate) fn env_of_project(&self, p: &ProjectId) -> &env::Env {
         self.project_env
             .get(p)
@@ -758,7 +758,20 @@ impl BunshnApp {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let Some(rx) = self.dispatch(req) else {
+        let env = self.route(&req).cfg.id.clone();
+        self.request_to(&env, req, window, cx, done);
+    }
+
+    /// Like `request_in`, to this environment, whatever thread is open.
+    pub(crate) fn request_to(
+        &self,
+        env: &str,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -1201,6 +1214,10 @@ impl BunshnApp {
                 return self.unsent_changed(u, false, window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
+            NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
+                if !remote::shown(&env_id, &p.id) => {}
+            NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t))
+                if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
                 self.project_env.insert(p.id.clone(), env_id);
                 upsert(&mut self.projects, p, |p| &p.id);

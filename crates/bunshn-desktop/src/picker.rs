@@ -187,65 +187,83 @@ impl FolderPicker {
     }
 
     fn machine_picker(&self, picker: WeakEntity<Self>, cx: &App) -> impl IntoElement {
-        let name = |cfg: &env::EnvConfig| {
-            if cfg.id == env::LOCAL {
-                SharedString::from("This computer")
-            } else {
-                SharedString::from(cfg.name.clone())
-            }
-        };
-        let app = self.app.clone();
-        let selected = self.env_id.clone();
-        let label = app
-            .read_with(cx, |app, _| app.env(&selected).map(|env| name(&env.cfg)))
+        let label = self
+            .app
+            .read_with(cx, |app, _| {
+                app.env(&self.env_id).map(|env| machine_name(&env.cfg))
+            })
             .ok()
             .flatten()
             .unwrap_or_else(|| "Unavailable".into());
-        let muted = palette(cx).muted_fg;
-        Button::new("pick-machine")
-            .text()
-            .small()
-            .font_weight(FontWeight::NORMAL)
-            .text_color(muted)
-            .label(label.clone())
-            .child(
-                icon("chevron-down")
-                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                    .text_color(muted),
-            )
-            .accessibility_label(format!("Project machine, {label}"))
-            .tooltip("Change machine")
-            .focus_ring(false)
-            .focus_visible(|style| style.underline())
-            .disabled(self.busy)
-            .dropdown_menu(move |menu, _, cx| {
-                let machines = app
-                    .read_with(cx, |app, _| {
-                        app.envs
-                            .iter()
-                            .map(|env| (env.cfg.id.clone(), name(&env.cfg), env.connected()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                machines
-                    .into_iter()
-                    .fold(menu, |menu, (env_id, name, online)| {
-                        let picker = picker.clone();
-                        menu.item(
-                            PopupMenuItem::new(name)
-                                .checked(env_id == selected)
-                                .disabled(!online)
-                                .on_click(move |_, window, cx| {
-                                    picker
-                                        .update(cx, |v, cx| {
-                                            v.switch_machine(env_id.clone(), window, cx)
-                                        })
-                                        .ok();
-                                }),
-                        )
-                    })
-            })
+        machine_button(
+            self.app.clone(),
+            self.env_id.clone(),
+            label,
+            self.busy,
+            palette(cx).muted_fg,
+            move |env_id, window, cx| {
+                picker
+                    .update(cx, |v, cx| v.switch_machine(env_id, window, cx))
+                    .ok();
+            },
+        )
     }
+}
+
+pub(crate) fn machine_name(cfg: &env::EnvConfig) -> SharedString {
+    if cfg.id == env::LOCAL {
+        "This computer".into()
+    } else {
+        cfg.name.clone().into()
+    }
+}
+
+/// Shows the `selected` machine and lists them all; `pick` gets the one chosen instead.
+pub(crate) fn machine_button(
+    app: WeakEntity<BunshnApp>,
+    selected: EnvId,
+    label: SharedString,
+    busy: bool,
+    color: Hsla,
+    pick: impl Fn(EnvId, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    Button::new("pick-machine")
+        .text()
+        .small()
+        .font_weight(FontWeight::NORMAL)
+        .text_color(color)
+        .label(label.clone())
+        .child(
+            icon("chevron-down")
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(color),
+        )
+        .accessibility_label(format!("Machine, {label}"))
+        .tooltip("Change machine")
+        .focus_ring(false)
+        .focus_visible(|style| style.underline())
+        .disabled(busy)
+        .dropdown_menu(move |menu, _, cx| {
+            let machines = app
+                .read_with(cx, |app, _| {
+                    app.envs
+                        .iter()
+                        .map(|env| (env.cfg.id.clone(), machine_name(&env.cfg), env.connected()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            machines
+                .into_iter()
+                .fold(menu, |menu, (env_id, name, online)| {
+                    let pick = pick.clone();
+                    menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(env_id == selected)
+                            .disabled(!online)
+                            .on_click(move |_, window, cx| pick(env_id.clone(), window, cx)),
+                    )
+                })
+        })
 }
 
 struct FolderPickerTitle {

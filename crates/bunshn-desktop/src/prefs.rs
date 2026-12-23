@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::env::EnvId;
 use crate::keymap::KEYMAP;
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
@@ -120,6 +121,8 @@ pub struct PrefSelects {
     forges: Vec<bunshn_protocol::Forge>,
     /// Asked since the Git page was last opened.
     git_asked: bool,
+    /// The computer the Git page is about.
+    git_env: EnvId,
 }
 
 /// A select's confirmed value, if any.
@@ -364,6 +367,7 @@ impl PrefSelects {
             git: None,
             forges: Vec::new(),
             git_asked: false,
+            git_env: crate::env::LOCAL.to_owned(),
         }
     }
 }
@@ -1063,16 +1067,61 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// The server's answer to a git settings request: show it, or say why it was refused and
-    /// put the last known values back.
+    /// Show the git settings and sign-ins of the computer `env`.
+    fn git_page_for(&mut self, env: EnvId, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.git_asked = true;
+        if self.prefs.git_env != env {
+            self.prefs.git_env.clone_from(&env);
+            self.prefs.git = None;
+            self.prefs.forges.clear();
+            for input in [&self.prefs.git_dir, &self.prefs.git_prefix] {
+                input.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+        }
+        self.git_settings_ask(Request::GetGitSettings, window, cx);
+        self.forges_ask(Request::ListForges, window, cx);
+        cx.notify();
+    }
+
+    /// Ask the page's computer for its git settings, or to change them.
+    fn git_settings_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let env = self.prefs.git_env.clone();
+        let done = {
+            let env = env.clone();
+            move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
+                app.git_settings_got(&env, reply, window, cx);
+            }
+        };
+        self.request_to(&env, req, window, cx, done);
+    }
+
+    /// Ask the page's computer for its sign-ins, or to change them.
+    fn forges_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::notification::Notification;
+        let env = self.prefs.git_env.clone();
+        let done = {
+            let env = env.clone();
+            move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| match reply {
+                Some(Ok(Response::Forges(all))) => app.set_forges(&env, all, cx),
+                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                _ => {}
+            }
+        };
+        self.request_to(&env, req, window, cx, done);
+    }
+
+    /// The answer of the computer `env` to a git settings request: show it, or say why it was
+    /// refused and put the last known values back.
     fn git_settings_got(
         &mut self,
+        env: &EnvId,
         reply: Option<crate::net::Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let on_page = self.prefs.git_env == *env;
         match reply {
-            Some(Ok(Response::GitSettings(s))) => self.prefs.git = Some(s),
+            Some(Ok(Response::GitSettings(s))) if on_page => self.prefs.git = Some(s),
             Some(Err(e)) => {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e),
@@ -1080,6 +1129,9 @@ impl BunshnApp {
                 );
             }
             _ => {}
+        }
+        if !on_page {
+            return;
         }
         if let Some(s) = self.prefs.git.clone() {
             self.prefs
@@ -1092,9 +1144,17 @@ impl BunshnApp {
         cx.notify();
     }
 
-    pub(crate) fn set_forges(&mut self, all: Vec<bunshn_protocol::Forge>, cx: &mut Context<Self>) {
-        self.prefs.forges = all;
-        cx.notify();
+    /// The sign-ins of the computer `env`; kept when the Git page is about that one.
+    pub(crate) fn set_forges(
+        &mut self,
+        env: &EnvId,
+        all: Vec<bunshn_protocol::Forge>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prefs.git_env == *env {
+            self.prefs.forges = all;
+            cx.notify();
+        }
     }
 
     /// One row per git host: who is signed in, or one button to sign in.
@@ -1128,7 +1188,8 @@ impl BunshnApp {
                                     .label("Sign out")
                                     .small()
                                     .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.forge_sign_out(host.clone(), window, cx)
+                                        let host = host.clone();
+                                        app.forges_ask(Request::ForgeSignOut { host }, window, cx)
                                     })),
                             )
                     }
@@ -1140,7 +1201,8 @@ impl BunshnApp {
                                 .label("Sign in")
                                 .small()
                                 .on_click(cx.listener(move |app, _, window, cx| {
-                                    app.open_forge_sign_in(forge.clone(), window, cx)
+                                    let env = app.prefs.git_env.clone();
+                                    app.open_forge_sign_in(env, forge.clone(), window, cx)
                                 })),
                         )
                     }
@@ -1162,14 +1224,13 @@ impl BunshnApp {
         if worktree_dir.is_none() && branch_prefix.is_none() {
             return;
         }
-        self.request_in(
+        self.git_settings_ask(
             Request::SetGitSettings {
                 worktree_dir,
                 branch_prefix,
             },
             window,
             cx,
-            Self::git_settings_got,
         );
     }
 
@@ -1180,13 +1241,8 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !self.prefs.git_asked {
-            self.prefs.git_asked = true;
-            self.request_in(Request::GetGitSettings, window, cx, Self::git_settings_got);
-            self.request_in(Request::ListForges, window, cx, |app, reply, _, cx| {
-                if let Some(Ok(Response::Forges(all))) = reply {
-                    app.set_forges(all, cx);
-                }
-            });
+            let env = self.current_env().cfg.id.clone();
+            self.git_page_for(env, window, cx);
         }
         let mono = |t: String| {
             div()
@@ -1214,7 +1270,26 @@ impl BunshnApp {
             cx,
             |app, on, _, _| app.settings.delete_branch = on,
         );
+        let machine = self
+            .env(&self.prefs.git_env)
+            .filter(|_| self.envs.len() > 1);
+        let machine = machine.map(|e| {
+            let app = cx.entity().downgrade();
+            crate::picker::machine_button(
+                app.clone(),
+                e.cfg.id.clone(),
+                crate::picker::machine_name(&e.cfg),
+                false,
+                pal.muted_fg,
+                move |env, window, cx| {
+                    app.update(cx, |a, cx| a.git_page_for(env, window, cx)).ok();
+                },
+            )
+        });
         div()
+            .when_some(machine, |d, m| {
+                d.child(card(pal, vec![row(pal, "Computer", None, m)]))
+            })
             .child(card(
                 pal,
                 vec![

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use bunshn_protocol::{Project, Thread};
+use bunshn_protocol::{ORCHESTRATOR_PROJECT, Project, ProjectId, Thread};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
@@ -19,15 +19,23 @@ use crate::env::{self, EnvConfig, Kind};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
+/// Every server has an orchestrator, all under one project id. Only Local's is shown: another
+/// server's would get what is typed for ours.
+pub(crate) fn shown(env_id: &str, project: &ProjectId) -> bool {
+    env_id == env::LOCAL || project.0 != ORCHESTRATOR_PROJECT
+}
+
 impl BunshnApp {
     /// Swap in an environment's snapshot, leaving the other environments' state alone.
     /// Projects stay grouped in environment order.
     pub(crate) fn replace_env_state(
         &mut self,
         env_id: &str,
-        projects: Vec<Project>,
-        threads: Vec<Thread>,
+        mut projects: Vec<Project>,
+        mut threads: Vec<Thread>,
     ) {
+        projects.retain(|p| shown(env_id, &p.id));
+        threads.retain(|t| shown(env_id, &t.project_id));
         let old: HashSet<_> = self
             .project_env
             .iter()
@@ -879,6 +887,13 @@ impl Render for AddEnvView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn another_servers_orchestrator_is_not_shown() {
+        let orchestrator = ProjectId(ORCHESTRATOR_PROJECT.into());
+        assert!(shown(env::LOCAL, &orchestrator) && !shown("box", &orchestrator));
+        assert!(shown("box", &ProjectId("p".into())));
+    }
 
     #[core::prelude::v1::test]
     fn ssh_config_hosts_skip_patterns() {
