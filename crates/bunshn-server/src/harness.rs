@@ -19,11 +19,10 @@ async fn detect(provider: Provider, bin: OsString) -> HarnessInfo {
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let version = match tokio::time::timeout(VERSION_TIMEOUT, cmd.output()).await {
+    let version = match tokio::time::timeout(VERSION_TIMEOUT, crate::job::output(cmd)).await {
         Ok(Ok(o)) if o.status.success() => {
             Some(parse_version(&String::from_utf8_lossy(&o.stdout)).unwrap_or_else(|| "?".into()))
         }

@@ -92,10 +92,37 @@ async fn run() -> Result<()> {
     };
     tokio::select! {
         r = tokio::signal::ctrl_c() => r?,
+        r = told_to_end() => r?,
         () = owner_gone => println!("owner closed; shutting down"),
     }
     server.shutdown().await;
     Ok(())
+}
+
+/// Off Windows: the system ends this program, or its terminal closes. Its agents would run on.
+async fn told_to_end() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        // SAFETY: only reads how the signal is handled; `now` outlives the call.
+        let nohup = unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now);
+            now.sa_sigaction == libc::SIG_IGN
+        };
+        let mut term = signal(SignalKind::terminate())?;
+        if nohup {
+            term.recv().await;
+            return Ok(());
+        }
+        let mut hup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            _ = term.recv() => Ok(()),
+            _ = hup.recv() => Ok(()),
+        }
+    }
+    #[cfg(windows)]
+    std::future::pending().await
 }
 
 /// The address this machine has on its network: the source address the OS would pick for an

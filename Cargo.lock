@@ -966,6 +966,7 @@ dependencies = [
  "bunshn-speak",
  "chrono",
  "futures-lite",
+ "libc",
  "portable-pty",
  "postcard",
  "qrcode",

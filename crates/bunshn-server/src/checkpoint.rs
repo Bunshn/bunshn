@@ -266,10 +266,6 @@ fn spawn_collect(
     });
     let Some((status, stdout, stderr)) = done else {
         tree.kill();
-        #[cfg(unix)]
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .status();
         let _ = child.kill();
         let _ = child.wait();
         bail!("command timed out after {}s", timeout.as_secs());

@@ -43,6 +43,10 @@ tree-sitter-java = "0.23.5"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security"] }
 
+# Ending a process group (job.rs). Already in the tree via tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Test double for `claude`: replays tests/fixtures/claude. Used through `Config::claude_bin`.
 [[bin]]
 name = "fake-claude"

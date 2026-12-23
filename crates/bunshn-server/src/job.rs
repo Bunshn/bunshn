@@ -2,13 +2,18 @@
 //! harnesses are `.cmd` files run through `cmd.exe`: killing the child alone ends only
 //! `cmd.exe` and leaves node (and its tools) running. The tree is a Job Object that kills its
 //! processes when it is closed, so dropping a `Tree` (or the server dying) ends them too.
-//! Elsewhere it does nothing; the child's own kill is used.
+//! Elsewhere it is the child's process group (`prepare`), which goes with the `Tree` as well. A
+//! command that a harness gives a group of its own is not in it.
 
 use crate::store::now_ms;
 
 pub struct Tree {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    group: Option<u32>,
+    #[cfg(unix)]
+    keep: bool,
     /// When its child started, in Unix milliseconds.
     pub since: i64,
 }
@@ -17,15 +22,32 @@ pub struct Tree {
 unsafe impl Send for Tree {}
 unsafe impl Sync for Tree {}
 
+/// Let `cmd` start without a window, ready for [`contain`].
+pub fn prepare(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
 /// Put `child` (and so everything it starts after this) in a new tree.
 pub fn contain(child: &tokio::process::Child) -> Tree {
     #[cfg(windows)]
     return new(child.raw_handle(), false);
-    #[cfg(not(windows))]
-    {
-        let _ = child;
-        Tree { since: now_ms() }
+    #[cfg(unix)]
+    Tree {
+        group: child.id(),
+        keep: false,
+        since: now_ms(),
     }
+}
+
+/// Run `cmd` to its end. Nothing it started runs on, also when this is given up.
+pub async fn output(mut cmd: tokio::process::Command) -> std::io::Result<std::process::Output> {
+    prepare(&mut cmd);
+    let child = cmd.spawn()?;
+    let _tree = contain(&child);
+    child.wait_with_output().await
 }
 
 /// [`contain`] for a `std` child. With `keep`, what it leaves running outlives the tree: only
@@ -36,10 +58,11 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
         Some(std::os::windows::io::AsRawHandle::as_raw_handle(child)),
         keep,
     );
-    #[cfg(not(windows))]
-    {
-        let _ = (child, keep);
-        Tree { since: now_ms() }
+    #[cfg(unix)]
+    Tree {
+        group: Some(child.id()),
+        keep,
+        since: now_ms(),
     }
 }
 
@@ -84,6 +107,11 @@ impl Tree {
             // SAFETY: a job handle we own.
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
         }
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // SAFETY: only sends a signal. Without such a group it does nothing.
+            unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+        }
     }
 
     /// Whether something still runs that a command left behind at `first` (Unix ms) or later,
@@ -107,10 +135,39 @@ impl Tree {
         })
     }
 
-    /// Off Windows the tree is not killed with the agent, so nothing is lost.
-    #[cfg(not(windows))]
-    pub fn left_running(&self, _first: i64, _shells: bool) -> bool {
-        false
+    /// The same for the child's process group.
+    #[cfg(unix)]
+    pub fn left_running(&self, first: i64, shells: bool) -> bool {
+        const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
+        let fields = ["pid=", "ppid=", "pgid=", "etime=", "comm="];
+        let list = std::process::Command::new("ps")
+            .arg("-A")
+            .args(fields.iter().flat_map(|f| ["-o", f]))
+            .output();
+        let (Ok(list), Some(group)) = (list, self.group) else {
+            // Better a kept agent than a lost server.
+            return true;
+        };
+        let list = String::from_utf8_lossy(&list.stdout);
+        let ours: Vec<_> = list
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let mut id = || f.next()?.parse::<u32>().ok();
+                let (id, parent, of) = (id()?, id()?, id()?);
+                let age = f.next()?;
+                let name = f.next()?.rsplit('/').next()?;
+                (of == group).then_some((id, parent, age, name))
+            })
+            .collect();
+        let server = std::process::id();
+        // `ps` counts whole seconds.
+        let first = first - 2000;
+        ours.iter().any(|(_, parent, age, name)| {
+            (shells && SHELLS.contains(name)
+                || (*parent != server && !ours.iter().any(|p| p.0 == *parent)))
+                && age_ms(age).is_none_or(|age| now_ms() - age >= first)
+        })
     }
 
     #[cfg(windows)]
@@ -143,6 +200,16 @@ impl Tree {
         let ids = list.ids.iter().take(list.listed as usize);
         ids.map(|id| *id as u32).collect()
     }
+}
+
+/// `ps`' `[[days-]hours:]minutes:seconds` in milliseconds.
+#[cfg(unix)]
+fn age_ms(age: &str) -> Option<i64> {
+    let (days, clock) = age.split_once('-').unwrap_or(("0", age));
+    let secs = clock
+        .split(':')
+        .try_fold(0, |secs, part| Some(secs * 60 + part.parse::<i64>().ok()?))?;
+    Some((days.parse::<i64>().ok()? * 86_400 + secs) * 1000)
 }
 
 /// Every process on this machine: its id, its parent's id and its file name.
@@ -204,6 +271,74 @@ impl Drop for Tree {
             // SAFETY: closing our own handle; with KILL_ON_JOB_CLOSE this ends the tree.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
         }
+        #[cfg(unix)]
+        if !self.keep {
+            self.kill();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    use crate::store::now_ms;
+
+    /// Runs `script`, which prints the id of the process it is about.
+    async fn start(script: &str) -> (super::Tree, tokio::process::Child, i32) {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        super::prepare(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let tree = super::contain(&child);
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let id = lines.next_line().await.unwrap().unwrap();
+        (tree, child, id.parse().unwrap())
+    }
+
+    /// Whether the process still runs a second from now at the latest.
+    async fn runs(id: i32) -> bool {
+        for _ in 0..20 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(id, 0) } != 0 {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_started_ends_with_it() {
+        let (tree, mut child, id) = start("sleep 60 >/dev/null & echo $!; wait").await;
+        tree.kill();
+        child.wait().await.unwrap();
+        assert!(!runs(id).await);
+        // The agent ended by itself, and only its tree is dropped.
+        let (tree, mut child, id) = start("sleep 60 >/dev/null & echo $!").await;
+        child.wait().await.unwrap();
+        assert!(runs(id).await);
+        drop(tree);
+        assert!(!runs(id).await);
+    }
+
+    #[tokio::test]
+    async fn sees_what_a_command_left_running() {
+        let before = now_ms();
+        let (helper, _a, _) = start("sleep 60 >/dev/null & echo $!; wait").await;
+        let (left, _b, _) = start("(sleep 60 >/dev/null & echo $!); sleep 60").await;
+        assert!(left.left_running(before, false) && !left.left_running(now_ms() + 5000, false));
+        assert!(!helper.left_running(before, false) && helper.left_running(before, true));
+    }
+
+    #[test]
+    fn reads_the_age_of_a_process() {
+        let age = |s| super::age_ms(s).map(|ms| ms / 1000);
+        assert_eq!((age("05"), age("01:05")), (Some(5), Some(65)));
+        assert_eq!(age("2-03:00:01"), Some(2 * 86_400 + 3 * 3600 + 1));
+        assert_eq!(age("?"), None);
     }
 }
 

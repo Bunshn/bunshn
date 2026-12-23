@@ -48,8 +48,7 @@ pub(crate) fn command(bin: &OsString) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    crate::job::prepare(&mut cmd);
     cmd
 }
 
@@ -131,7 +130,7 @@ fn parse_claude(init: &Value, settings: &Value) -> Default {
 pub async fn grok(bin: &OsString) -> anyhow::Result<Default> {
     let mut cmd = command(bin);
     cmd.arg("models");
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await??;
+    let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
     let Some(id) = parse_grok(&String::from_utf8_lossy(&out.stdout)) else {
         return Ok((None, None));
     };

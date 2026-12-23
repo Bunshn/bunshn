@@ -64,7 +64,7 @@ pub async fn run(config: Config) -> Result<()> {
         return refuse(&mut stdout, why).await;
     }
 
-    let (mut tx, mut rx, _own) = upstream(&config).await?;
+    let (mut tx, mut rx, own) = upstream(&config).await?;
     let pairing = bunshn_client::load_pairing(&config.data_dir)?;
     tx.write_raw(&encode(&ClientMsg::Hello {
         protocol_version,
@@ -105,6 +105,10 @@ pub async fn run(config: Config) -> Result<()> {
     if !sent && let Some(why) = tx.close_reason() {
         return refuse(&mut stdout, why).await;
     }
+    // Its agents end with it.
+    if let Some(server) = own {
+        server.shutdown().await;
+    }
     res
 }
 
@@ -124,7 +128,7 @@ async fn refuse(stdout: &mut tokio::io::Stdout, why: String) -> Result<()> {
     Ok(())
 }
 
-/// A stream to the running local server, or to one started here (returned to keep it alive).
+/// A stream to the running local server, or to one started here.
 async fn upstream(config: &Config) -> Result<(ClientTx, ClientRx, Option<Server>)> {
     if let Some((tx, rx)) = dial(&config.data_dir).await {
         return Ok((tx, rx, None));
