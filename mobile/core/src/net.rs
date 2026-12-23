@@ -1,6 +1,7 @@
 //! The connection to the server: one thread running smol. It connects, forwards requests from
 //! the UI, posts everything the server says back to the UI as `NetMsg` actions, and
-//! reconnects when the link drops (replaying missed events through `last_seq`).
+//! reconnects when the link drops (replaying missed events through `last_seq`), more and more
+//! rarely while that fails.
 
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
     ServerMsg, Snapshot, Unsent,
 };
-use smol::channel::{Receiver, Sender, unbounded};
+use smol::channel::{Receiver, RecvError, Sender, bounded, unbounded};
 
 use crate::Link;
 
@@ -35,20 +36,28 @@ const PAIR_ID: u64 = 0;
 /// Handle to the network thread. Dropping it ends the thread.
 pub struct Net {
     tx: Sender<(u64, Request)>,
+    wake: Sender<()>,
     next_id: u64,
 }
 
 impl Net {
     pub fn start(pairing: Pairing, sink: impl Fn(NetMsg) + Send + 'static) -> Self {
-        let (net, rx) = Self::queue();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx, &sink)));
+        let (net, rx, woken) = Self::queue();
+        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &sink)));
         net
     }
 
-    /// The handle, and where its requests come out.
-    pub fn queue() -> (Self, Receiver<(u64, Request)>) {
+    /// The handle, and where its requests and its wake-ups come out.
+    pub fn queue() -> (Self, Receiver<(u64, Request)>, Receiver<()>) {
         let (tx, rx) = unbounded();
-        (Net { tx, next_id: 1 }, rx)
+        let (wake, woken) = bounded(1);
+        let next_id = 1;
+        (Net { tx, wake, next_id }, rx, woken)
+    }
+
+    /// Do not wait any longer with the next attempt to connect.
+    pub fn wake(&self) {
+        let _ = self.wake.try_send(());
     }
 
     /// Queue a request; the answer arrives as `NetMsg::Response` with the returned id.
@@ -60,11 +69,19 @@ impl Net {
     }
 }
 
-async fn run(mut pairing: Pairing, requests: Receiver<(u64, Request)>, sink: &dyn Fn(NetMsg)) {
+async fn run(
+    mut pairing: Pairing,
+    requests: Receiver<(u64, Request)>,
+    woken: Receiver<()>,
+    sink: &dyn Fn(NetMsg),
+) {
     let mut last_seq = None;
+    // In a row, without a connection.
+    let mut tries = 0;
     loop {
-        let link = match session(&mut pairing, &requests, &mut last_seq, sink).await {
-            // The UI dropped its handle.
+        let link = match session(&mut pairing, &requests, &mut last_seq, &mut tries, sink).await {
+            // The UI dropped its handle, maybe for that of another computer: say no more.
+            _ if requests.is_closed() => return,
             Ok(()) => return,
             Err(e) => lost(&e),
         };
@@ -73,15 +90,35 @@ async fn run(mut pairing: Pairing, requests: Receiver<(u64, Request)>, sink: &dy
             return sink(NetMsg::PairFailed(link));
         }
         // A refusal stays until the user has done something about it.
-        let refused = !matches!(link, Link::Offline { .. });
+        let least = if matches!(link, Link::Offline { .. }) {
+            0
+        } else {
+            30
+        };
         sink(NetMsg::Offline(link));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
-        smol::Timer::after(Duration::from_secs(if refused { 30 } else { 2 })).await;
-        if requests.is_closed() {
-            return;
+        match rest(back_off(tries).max(least), &woken).await {
+            Ok(true) => tries = 0,
+            Ok(false) => tries += 1,
+            // The UI dropped its handle.
+            Err(_) => return,
         }
     }
+}
+
+/// Wait before the next attempt. True if the user came back to the app meanwhile.
+async fn rest(secs: u64, woken: &Receiver<()>) -> Result<bool, RecvError> {
+    let over = async {
+        smol::Timer::after(Duration::from_secs(secs)).await;
+        Ok(false)
+    };
+    smol::future::or(async { woken.recv().await.map(|()| true) }, over).await
+}
+
+/// The seconds to wait after so many failed `tries`: longer each time, up to a minute.
+fn back_off(tries: u32) -> u64 {
+    (2 << tries.min(5)).min(60)
 }
 
 /// What the end of a connection means for the user.
@@ -101,9 +138,14 @@ async fn session(
     pairing: &mut Pairing,
     requests: &Receiver<(u64, Request)>,
     last_seq: &mut Option<u64>,
+    tries: &mut u32,
     sink: &dyn Fn(NetMsg),
 ) -> anyhow::Result<()> {
     let (mut tx, mut rx, welcome) = connect(pairing, *last_seq).await?;
+    if requests.is_closed() {
+        return Ok(());
+    }
+    *tries = 0;
     *last_seq = Some(welcome.seq);
     sink(NetMsg::Online(welcome.snapshot, welcome.unsent));
     // Tokens expire and the server swaps them while they are in use: ask at every connect,
@@ -159,5 +201,30 @@ mod tests {
         assert_eq!(lost(&OtherServer.into()), Link::Unknown);
         let why = "timed out".to_owned();
         assert_eq!(lost(&anyhow::anyhow!("timed out")), Link::Offline { why });
+    }
+
+    #[test]
+    fn each_wait_is_longer_up_to_a_minute() {
+        let waits: Vec<_> = (0..8).map(back_off).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_user_or_the_handle_says_so() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pairing = Pairing {
+            addr: "no address".into(),
+            cert_sha256: "ab".repeat(32),
+            token: "t".into(),
+        };
+        let net = Net::start(pairing, move |msg| tx.send(msg).unwrap());
+        let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
+        assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
+        // The next attempt is two seconds away.
+        net.wake();
+        assert!(matches!(next(1), Ok(NetMsg::Offline(_))));
+        drop(net);
+        let ended = next(1).unwrap_err();
+        assert_eq!(ended, std::sync::mpsc::RecvTimeoutError::Disconnected);
     }
 }

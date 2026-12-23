@@ -845,6 +845,13 @@ impl Core {
         true
     }
 
+    /// The user looks at the app again: connect now, if that has to wait.
+    pub fn wake(&self) {
+        if let Some(net) = &lock(&self.inner).net {
+            net.wake();
+        }
+    }
+
     /// Where the computer is, "" if the phone is not paired.
     pub fn address(&self) -> String {
         lock(&self.inner).address.clone()
@@ -1333,7 +1340,7 @@ mod tests {
                 listener: Arc::new(Quiet),
                 dir: PathBuf::new(),
             };
-            let (net, requests) = Net::queue();
+            let (net, requests, _) = Net::queue();
             lock(&core.inner).net = Some(net);
             let phone = Phone { core, requests };
             let snapshot = Snapshot {

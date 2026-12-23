@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         app.visible = true
+        app.core.wake()
     }
 
     override fun onStop() {
