@@ -65,7 +65,7 @@ jobs:
           $toml = Get-Content -Raw Cargo.toml
           $new = $toml.Replace('version = "0.0.0-dev"', "version = `"$env:VERSION`"")
           if ($new -eq $toml) { throw 'Cargo.toml has no version 0.0.0-dev to replace' }
-          Set-Content -NoNewline Cargo.toml $new
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $new)
           cargo update --workspace
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "DIR=bunshn-$env:VERSION-$("$env:RUNNER_OS".ToLower())-x86_64" >> $env:GITHUB_ENV

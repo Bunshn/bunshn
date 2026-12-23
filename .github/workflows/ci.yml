@@ -51,7 +51,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # Licences and sources (deny.toml). The git hook checks them too, but not on a Dependabot PR.
   deps:
