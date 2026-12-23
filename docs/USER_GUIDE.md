@@ -92,13 +92,17 @@ deleted. A paired server needs its token again to come back.
 ## Projects and threads
 
 A **project** is a folder on one environment. A **thread** is one conversation with one agent
-in that project.
+in that project, or in none.
 
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
   are marked). Works for remote environments too.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
   Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
   text and the row goes.
+- **No project:** the first choice in the project menu of a new thread, for a question, a plan or a
+  lesson that belongs to no folder. The agent works in an empty folder of its own and shows you
+  things on the [scratchpad](#scratchpad). When you start Bunshn for the first time, **Start
+  without one** does the same.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
   whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
 - **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
@@ -137,7 +141,7 @@ flowchart TD
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
-| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
 | Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches. An agent keeps its own copy of a

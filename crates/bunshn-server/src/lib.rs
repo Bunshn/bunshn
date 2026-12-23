@@ -626,13 +626,15 @@ impl Core {
     }
 
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
-    /// branches), then their rows and checkpoints. The project folder itself is never touched.
+    /// branches) and, with no project, their folder, then their rows and checkpoints. The project
+    /// folder itself is never touched.
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         for id in &doomed.ids {
             self.terminals.close(id);
             self.end_session(id).await;
         }
-        for (_, path, _) in &doomed.worktrees {
+        let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
+        for path in worktrees.chain(&doomed.folders) {
             self.lsp.close_root(std::path::Path::new(path)).await;
         }
         let store = self.store.clone();
@@ -647,7 +649,9 @@ impl Core {
                 )
             };
             let roots = [data_dir.join("worktrees"), root.clone()];
-            if let Err(e) = remove_worktrees(&doomed, &roots, &prefix) {
+            let removed = remove_worktrees(&doomed, &roots, &prefix)
+                .and_then(|()| remove_folders(&doomed.folders, &data_dir.join("threads")));
+            if let Err(e) = removed {
                 lock(&store).release_doomed(&doomed);
                 return Err(bad(format!("{e:#}")));
             }
@@ -737,6 +741,31 @@ fn remove_worktrees(
                 }
             }
             Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Delete the folders of threads with no project, only ever straight in `root`, where Bunshn makes
+/// them. Tried again for a while: on Windows a file stays open for a moment after the agent or
+/// shell that used it has ended.
+fn remove_folders(folders: &[String], root: &std::path::Path) -> Result<()> {
+    let root = root.canonicalize()?;
+    for path in folders {
+        let real = std::path::Path::new(path).canonicalize();
+        if real.is_ok_and(|p| p.parent() != Some(&root)) {
+            eprintln!("delete: left {path} on disk");
+            continue;
+        }
+        let mut tries = 0;
+        while let Err(e) = std::fs::remove_dir_all(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tries += 1;
+            if tries == 10 {
+                anyhow::bail!("cannot delete {path}: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
     Ok(())
@@ -1273,6 +1302,23 @@ mod tests {
         assert!(local("127.0.0.1", "127.0.0.1") && local("::1", ""));
         assert!(local("192.168.1.5", "192.168.1.5") && local("::ffff:192.168.1.5", "192.168.1.5"));
         assert!(!local("192.168.1.6", "192.168.1.5") && !local("192.168.1.5", ""));
+    }
+
+    /// Whatever the database says, only a thread's own folder goes.
+    #[test]
+    fn only_folders_made_for_threads_are_deleted() {
+        let dir = temp::temp_dir("folders");
+        let root = dir.join("threads");
+        let (own, gone, other) = (root.join("t"), root.join("gone"), dir.join("project"));
+        let kept = [root.clone(), other.clone(), root.join("u/deep")];
+        for d in kept.iter().chain([&own]) {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let up = root.join("t/../../project");
+        let all = kept.iter().chain([&up, &gone, &own]);
+        let all: Vec<String> = all.map(|p| p.to_string_lossy().into_owned()).collect();
+        remove_folders(&all, &root).unwrap();
+        assert!(kept.iter().all(|d| d.exists()) && !own.exists());
     }
 
     #[test]

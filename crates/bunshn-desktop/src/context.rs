@@ -40,10 +40,10 @@ impl BunshnApp {
                 .truncate()
                 .child(text)
         };
-        let project = self.projects.iter().find(|p| p.id == t.project_id);
-        let path = project.map_or_else(String::new, |p| {
-            ellipsize_middle(&crate::palette::short_path(&p.path), 30)
-        });
+        let path = match self.project(&t.project_id) {
+            Some(p) => ellipsize_middle(&crate::palette::short_path(&p.path), 30),
+            None => "No project".to_owned(),
+        };
         let worktree = matches!(t.workspace, Workspace::Worktree { .. });
         let git = self.git.get(&t.id);
         let branch_el = self.branch_of(t).map(|b| {

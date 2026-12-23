@@ -58,6 +58,8 @@ enum ServerMsg {
    - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
 
    Both carry `unsent`: the text of every message box that has some typed but not sent. Changes to it are not in the log, so a replay cannot bring them.
+
+   The last project of every server is "No project", for threads without one. It is always there, no event tells of it, and its `default_thread_id` is empty (`Project::main_thread` is `None`). Each of its threads works in a folder of its own (`Workspace::Folder`, `<data>/threads/<thread>`), which its sub-threads share and which is deleted with it.
 4. After that, frames flow both ways until either side closes. A second `Hello` closes with `BAD_HELLO` (`unexpected hello`).
 
 Over `--stdio` there are no close codes. A version mismatch, or an upstream server that closed before its `Welcome`, is answered with one frame in place of the `Welcome`: `ServerMsg::Response { id: 0, result: Err(BadRequest, reason) }`. Every protocol version decodes it. The refusal itself writes nothing to stderr, which the desktop would show in its place.
@@ -160,7 +162,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 |---|---|---|
 | `ListProjects` | `Projects` | none |
 | `AddProject{path}` | `Project` | `ProjectAdded`, `ThreadCreated` (its default thread) |
-| `RemoveProject{project_id}` | `Ok` | `ThreadDeleted` per thread, `AutomationDeleted` per automation, `ProjectRemoved`. Never touches the folder. Refused for the orchestrator's project |
+| `RemoveProject{project_id}` | `Ok` | `ThreadDeleted` per thread, `AutomationDeleted` per automation, `ProjectRemoved`. Never touches the folder. Refused for the orchestrator's project and "No project" |
 | `CreateThread{project_id, title, provider, model, permission_mode}` | `Thread` | `ThreadCreated` |
 | `SpawnThread{parent_id, title, worktree, base}` | `Thread` | `ThreadCreated`, `MessageAppended` (System note); with `worktree`, then `ThreadUpdated`, `GitStatusChanged` |
 | `ForkThread{thread_id, before_user_message, title}` | `Thread` | `ThreadCreated`, `MessageAppended` (System note) |

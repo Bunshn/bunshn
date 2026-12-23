@@ -158,7 +158,7 @@ fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) 
 
 impl BunshnApp {
     /// The thread git questions are about: the selected one, for a child draft its parent (its
-    /// worktree starts there), else for a draft the default thread of its project.
+    /// worktree starts there), else for a draft the main thread of its project, if it has one.
     pub(crate) fn git_ctx_thread(&self) -> Option<ThreadId> {
         if let Some(id) = &self.selected {
             return Some(id.clone());
@@ -170,7 +170,7 @@ impl BunshnApp {
         self.projects
             .iter()
             .find(|p| p.id == d.project_id)
-            .map(|p| p.default_thread_id.clone())
+            .and_then(|p| p.main_thread().cloned())
     }
 
     pub(crate) fn current_git(&self) -> Option<&GitStatus> {
@@ -228,14 +228,16 @@ impl BunshnApp {
     }
 
     /// The composer can still move this thread to a new worktree: a draft, or an idle thread
-    /// in the main checkout with no messages.
+    /// in the main checkout with no messages; both of a project.
     pub(crate) fn can_new_worktree(&self) -> bool {
         match self.cview() {
             Some(v) => {
                 let main = self
                     .selected_thread()
                     .is_none_or(|t| t.workspace == Workspace::Main);
-                main && !v.started && v.status == bunshn_protocol::ThreadStatus::Idle
+                main && self.project(&v.project_id).is_some()
+                    && !v.started
+                    && v.status == bunshn_protocol::ThreadStatus::Idle
             }
             None => false,
         }
@@ -306,10 +308,10 @@ impl BunshnApp {
                 }
             }
             GitCmd::RemoveWorktree => {
-                if thread.workspace == Workspace::Main {
-                    notify_err(window, cx, "This thread has no worktree.");
-                } else {
+                if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);
+                } else {
+                    notify_err(window, cx, "This thread has no worktree.");
                 }
             }
         }

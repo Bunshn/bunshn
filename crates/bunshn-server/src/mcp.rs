@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Event, ProjectId, ProtoError, Provider,
     Request, Response, Role, ScratchPage, ServerMsg, Thread, ThreadId, ThreadStatus, Trigger,
-    page_title,
+    Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -359,12 +359,21 @@ pub(crate) const MAIN_THREAD: &str = " This thread is its project's one main thr
 here: for each piece of work call spawn_thread with a clear prompt, call wait_thread for the \
 result, then tell the user what was done. Answer questions and plan here.";
 
+/// Added for a thread with no project.
+const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
+deleted with the thread. Put what the user should see on the scratchpad rather than in files.";
+
 fn instructions(core: &Core, caller: &ThreadId) -> String {
-    if lock(&core.store).single_main(caller) {
-        format!("{INSTRUCTIONS}{MAIN_THREAD}")
+    let store = lock(&core.store);
+    let workspace = store.ctx(caller).map(|c| c.thread.workspace);
+    let more = if store.single_main(caller) {
+        MAIN_THREAD
+    } else if matches!(workspace, Ok(Workspace::Folder { .. })) {
+        NO_PROJECT
     } else {
-        INSTRUCTIONS.to_owned()
-    }
+        ""
+    };
+    format!("{INSTRUCTIONS}{more}")
 }
 
 // ---- tools -----------------------------------------------------------------------------------
@@ -406,7 +415,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "title": {"type": "string"},
                 "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Default: yours."},
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
-                "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder. Default: your workspace."},
+                "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
             }, "required": ["prompt"]},
         }),
@@ -1075,7 +1084,10 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let projects = lock(&core.store).projects().map_err(|e| e.message)?;
             let list: Vec<Value> = projects
                 .iter()
-                .map(|p| json!({"id": p.id.0, "name": p.name, "path": p.path}))
+                .map(|p| {
+                    let path = p.main_thread().map(|_| &p.path);
+                    json!({"id": p.id.0, "name": p.name, "path": path})
+                })
                 .collect();
             Ok(json!({"projects": list}))
         }

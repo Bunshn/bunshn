@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use bunshn_client::words::deleted_with;
-use bunshn_protocol::{ProjectId, Request, ThreadId, Workspace};
+use bunshn_protocol::{ProjectId, Request, ThreadId};
 use gpui_kit::component::{WindowExt as _, button::ButtonVariant};
 use gpui_kit::{Context, Window};
 
@@ -16,23 +16,6 @@ fn count(n: usize, noun: &str) -> String {
 }
 
 impl BunshnApp {
-    /// The thread and all its descendants.
-    fn subtree(&self, id: &ThreadId) -> Vec<ThreadId> {
-        let mut out = vec![id.clone()];
-        let mut i = 0;
-        while i < out.len() {
-            let parent = out[i].clone();
-            out.extend(
-                self.threads
-                    .iter()
-                    .filter(|t| t.parent_id.as_ref() == Some(&parent))
-                    .map(|t| t.id.clone()),
-            );
-            i += 1;
-        }
-        out
-    }
-
     pub(crate) fn confirm_delete_thread(
         &mut self,
         id: ThreadId,
@@ -42,13 +25,8 @@ impl BunshnApp {
         let Some(t) = self.threads.iter().find(|t| t.id == id) else {
             return;
         };
-        let (title, top) = (t.title.clone(), t.parent_id.is_none());
-        let ids = self.subtree(&id);
-        let worktree = self
-            .threads
-            .iter()
-            .any(|t| ids.contains(&t.id) && matches!(t.workspace, Workspace::Worktree { .. }));
-        let description = deleted_with(top, ids.len() - 1, worktree);
+        let title = t.title.clone();
+        let description = deleted_with(&self.threads, &id);
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, id) = (app.clone(), id.clone());
@@ -106,8 +84,7 @@ impl BunshnApp {
         });
     }
 
-    /// Forget a deleted thread; if it was open, or a new one from it, show its project's default
-    /// thread.
+    /// Forget a deleted thread; if it was open, or a new one from it, show another of its project.
     pub(crate) fn thread_deleted(
         &mut self,
         id: &ThreadId,
@@ -166,7 +143,8 @@ impl BunshnApp {
         self.forget_gone_pads();
     }
 
-    /// Select `project`'s default thread, else the first project's, else nothing.
+    /// Select the leading thread of `project`, else of the first project that has one, else
+    /// nothing.
     fn select_fallback(
         &mut self,
         project: Option<ProjectId>,
@@ -176,8 +154,8 @@ impl BunshnApp {
         self.drop_dictation();
         let next = project
             .and_then(|p| self.projects.iter().find(|x| x.id == p))
-            .or(self.projects.first())
-            .map(|p| p.default_thread_id.clone());
+            .and_then(|p| self.leading_thread(p))
+            .or_else(|| self.first_thread());
         match next {
             Some(t) => self.select(t, window, cx),
             None => (self.selected, self.draft) = (None, None),

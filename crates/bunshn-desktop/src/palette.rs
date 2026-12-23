@@ -361,19 +361,20 @@ impl BunshnApp {
                 threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
                 let mut shown = 0;
                 for t in threads {
-                    let project = self.projects.iter().find(|p| p.id == t.project_id);
+                    let project = self.project(&t.project_id);
                     let pname = project.map(|p| p.name.as_str()).unwrap_or_default();
-                    let is_default = project.is_some_and(|p| p.default_thread_id == t.id);
-                    let sub = if is_default {
-                        format!("{pname} · default")
-                    } else {
-                        pname.to_owned()
-                    };
+                    let sub = project.map(|p| {
+                        if p.default_thread_id == t.id {
+                            format!("{pname} · default")
+                        } else {
+                            pname.to_owned()
+                        }
+                    });
                     let mut item = self.score(
                         query,
                         &t.title,
                         "message-square",
-                        Some(sub),
+                        sub,
                         Right::Text(rel_time(t.updated_at)),
                         Act::Thread(t.id.clone()),
                     );
@@ -451,12 +452,15 @@ impl BunshnApp {
                             );
                         }
                     }
-                    if let Some(t) = self.selected_thread().filter(|t| !t.projectless()) {
+                    if let Some(p) = self
+                        .selected_thread()
+                        .and_then(|t| self.project(&t.project_id))
+                    {
                         cmd(
                             "Remove project…",
                             "trash",
                             Right::None,
-                            Act::RemoveProject(t.project_id.clone()),
+                            Act::RemoveProject(p.id.clone()),
                         );
                     }
                 }
@@ -593,7 +597,7 @@ impl BunshnApp {
                             query,
                             &p.name,
                             "folder-git-2",
-                            Some(short_path(&p.path)),
+                            p.main_thread().map(|_| short_path(&p.path)),
                             Right::None,
                             Act::Project(p.id.clone()),
                         ),
@@ -800,13 +804,11 @@ impl BunshnApp {
         match act {
             Act::Thread(id) => self.open_thread(id, window, cx),
             Act::Project(id) => {
-                if let Some(t) = self
-                    .projects
-                    .iter()
-                    .find(|p| p.id == id)
-                    .map(|p| p.default_thread_id.clone())
-                {
-                    self.open_thread(t, window, cx);
+                let main = self.projects.iter().find(|p| p.id == id);
+                match main.map(|p| p.main_thread().cloned()) {
+                    Some(Some(t)) => self.open_thread(t, window, cx),
+                    Some(None) => self.new_thread(id, window, cx),
+                    None => {}
                 }
             }
             Act::Run(cmd) => self.run(cmd, window, cx),
@@ -831,9 +833,34 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Act, Mode, fuzzy};
 
-    #[core::prelude::v1::test]
+    #[gpui_kit::test]
+    fn no_project_opens_a_new_thread_and_cannot_be_removed(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            for (id, main) in [("p", "t1"), ("none", "")] {
+                app.put_project(env.clone(), crate::drawn::project(id, main));
+            }
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.threads[1].project_id.0 = "none".into();
+            let mut offered = |thread: usize| {
+                app.selected = Some(app.threads[thread].id.clone());
+                let rows = app.rows(Mode::Root, "").into_iter().flat_map(|(_, r)| r);
+                let removable = rows.filter(|(act, _)| matches!(act, Act::RemoveProject(_)));
+                removable.count()
+            };
+            assert_eq!([offered(0), offered(1)], [1, 0]);
+
+            app.exec(Act::Project(app.projects[0].id.clone()), window, cx);
+            assert_eq!(app.selected.as_ref().unwrap().0, "t1");
+            app.exec(Act::Project(app.projects[1].id.clone()), window, cx);
+            assert_eq!(app.draft.as_ref().unwrap().project_id.0, "none");
+        });
+    }
+
+    #[test]
     fn fuzzy_matches_subsequences_and_ranks_tight_runs() {
         assert!(fuzzy("zzz", "Fix WS reconnect race").is_none());
         let (_, hits) = fuzzy("rec", "Fix WS reconnect race").unwrap();

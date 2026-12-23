@@ -66,26 +66,22 @@ fn exit_code(output: &str) -> Option<i32> {
 }
 
 impl BunshnApp {
-    pub(crate) fn project_root(&self) -> String {
-        let pid = self
-            .selected_thread()
-            .map(|t| &t.project_id)
-            .or(self.draft.as_ref().map(|d| &d.project_id));
-        pid.and_then(|id| self.projects.iter().find(|p| &p.id == id))
-            .map(|p| p.path.clone())
+    /// The folder the open thread's agent works in: its own, else the project's.
+    pub(crate) fn thread_root(&self) -> String {
+        self.selected_thread()
+            .map(|t| self.thread_dir(t))
             .unwrap_or_default()
     }
 
-    /// The folder a thread's agent works in: its own worktree, else the project's.
+    /// The folder a thread's agent works in: its own, else the project's.
     pub(crate) fn thread_dir(&self, t: &Thread) -> String {
-        if let Workspace::Worktree { path, .. } = &t.workspace {
-            return path.clone();
+        match &t.workspace {
+            Workspace::Worktree { path, .. } | Workspace::Folder { path } => path.clone(),
+            Workspace::Main => self
+                .project(&t.project_id)
+                .map(|p| p.path.clone())
+                .unwrap_or_default(),
         }
-        self.projects
-            .iter()
-            .find(|p| p.id == t.project_id)
-            .map(|p| p.path.clone())
-            .unwrap_or_default()
     }
 
     /// A "Thinking… Ns" row (`i` in `tl.thinking`) that opens to the streamed reasoning.
@@ -377,7 +373,7 @@ impl BunshnApp {
         }
         let shown = t.shown.get_or_init(|| {
             let thread = |id: &str| self.thread_label(id);
-            Box::new(Ask::step(t, &self.project_root(), &thread))
+            Box::new(Ask::step(t, &self.thread_root(), &thread))
         });
         div()
             .flex()

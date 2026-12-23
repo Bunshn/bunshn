@@ -487,7 +487,7 @@ impl BunshnApp {
     /// then the same totals and cards for the picked turn, with its steps.
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let root = self.project_root();
+        let root = self.thread_root();
         let now = now_ms();
         let turns = turns_of(&self.tl.items, self.tl.users_before);
         if turns.is_empty() {

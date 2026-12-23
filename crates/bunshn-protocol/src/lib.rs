@@ -59,10 +59,20 @@ pub struct Project {
     pub id: ProjectId,
     pub path: String,
     pub name: String,
-    /// The project's always-present default thread (PLAN §9).
+    /// The project's always-present default thread (PLAN §9); empty only for "No project"
+    /// (see [`Self::main_thread`]).
     pub default_thread_id: ThreadId,
     /// The project keeps one main thread (its default thread); work runs in sub-threads of it.
     pub single_thread: bool,
+}
+
+impl Project {
+    /// The project's default thread. Only "No project" has none: the last entry of every server's
+    /// list, for threads without a project. Each of those has a folder of its own
+    /// ([`Workspace::Folder`]).
+    pub fn main_thread(&self) -> Option<&ThreadId> {
+        Some(&self.default_thread_id).filter(|id| !id.0.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +365,9 @@ pub enum Workspace {
     Main,
     /// A git worktree owned by the server (`<data>/worktrees/<project>/<thread>`).
     Worktree { path: String, branch: String },
+    /// The own folder of a thread with no project (`<data>/threads/<thread>`), which its
+    /// sub-threads share. It is deleted with the thread.
+    Folder { path: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

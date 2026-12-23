@@ -6,7 +6,7 @@ use bunshn_protocol::{
     EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
     PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
     Response, Role, ScratchPage, ServerMsg, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
-    Unsent,
+    Unsent, Workspace,
 };
 use bunshn_server::{Config, Server};
 
@@ -105,11 +105,11 @@ async fn end_to_end() {
     let pairing = server.pairing().clone();
     assert_eq!(load_pairing(&data).unwrap(), pairing);
 
-    // Fresh server: Welcome carries an empty snapshot.
+    // Fresh server: the snapshot has only "No project".
     let (mut tx, mut rx, w) = welcome(&pairing, None).await;
     assert_eq!(w.seq, 0);
     let snap = w.snapshot.expect("snapshot on first connect");
-    assert!(snap.projects.is_empty() && snap.threads.is_empty());
+    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 0));
 
     let (resp, events) = call(
         &mut tx,
@@ -249,7 +249,7 @@ async fn end_to_end() {
     // Unknown seq (ahead of the log) falls back to a snapshot.
     let (_t, _r, w) = welcome(&pairing, Some(999)).await;
     let snap = w.snapshot.expect("snapshot");
-    assert_eq!((snap.projects.len(), snap.threads.len()), (1, 3));
+    assert_eq!((snap.projects.len(), snap.threads.len()), (2, 3));
 
     // State and the certificate survive a restart; the local token lasts one run.
     drop((tx, rx, _tx2, rx2));
@@ -4809,7 +4809,7 @@ async fn stdio_proxies_to_the_running_server() {
     // The project went to the running server.
     let (mut tx, mut rx, w) = welcome(server.pairing(), None).await;
     let _ = (&mut tx, &mut rx);
-    assert_eq!(w.snapshot.unwrap().projects.len(), 1);
+    assert_eq!(w.snapshot.unwrap().projects.len(), 2);
     server.shutdown().await;
 }
 
@@ -7056,6 +7056,122 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .iter()
             .all(|m| !m.text.contains("one main thread"))
     );
+    server.shutdown().await;
+}
+
+/// Every server lists "No project", last. A thread there works in a folder of its own, which its
+/// sub-threads share and which goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_with_no_project_has_a_folder_of_its_own() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    let listed = w.snapshot.unwrap().projects;
+    let none = listed[1].clone();
+    assert_eq!(listed, [rig.project.clone(), none.clone()]);
+    assert!(rig.project.main_thread().is_some() && none.main_thread().is_none());
+
+    rig.project = none.clone();
+    let (a, b) = (rig.new_thread("A").await, rig.new_thread("B").await);
+    let spawn = |worktree| Request::SpawnThread {
+        parent_id: a.clone(),
+        title: "Child".into(),
+        worktree,
+        base: None,
+    };
+    let Response::Thread(child) = rig.call(spawn(false)).await else {
+        panic!("expected thread")
+    };
+    // An agent that may reach everything can start one there too.
+    let Response::Thread(orchestrator) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    let home = data.join("orchestrator");
+    turn_in(&mut rig, &orchestrator.id, &home, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &orchestrator.id));
+    let args = json!({"prompt": "[text]", "project": "no project"});
+    let c = mcp.tool("spawn_thread", args).await.unwrap();
+    let c = ThreadId(c["thread_id"].as_str().unwrap().into());
+    let ends =
+        |e: &Event| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == c);
+    rig.wait_event(ends).await;
+    let mut folder = async |t: &ThreadId| {
+        let t = rig.snapshot_thread(t).await;
+        let Workspace::Folder { path } = t.workspace else {
+            panic!("no folder: {t:?}")
+        };
+        PathBuf::from(path)
+    };
+    let (in_a, in_b, in_c) = (folder(&a).await, folder(&b).await, folder(&c).await);
+    assert_eq!(folder(&child.id).await, in_a);
+    let all = data.join("threads");
+    let folders = || {
+        let names = std::fs::read_dir(&all).unwrap();
+        names.map(|f| f.unwrap().path()).collect::<Vec<_>>()
+    };
+    assert_eq!(folders().len(), 3, "{:?}", folders());
+    assert!([&in_a, &in_b, &in_c].iter().all(|f| folders().contains(f)));
+
+    // The agent works there, is told so, and what it changes can be shown and undone.
+    let turn = turn_in(&mut rig, &a, &in_a, "[fs write out.txt=1] [text]").await;
+    assert!(in_a.join("out.txt").exists());
+    assert!(turn.has_checkpoint && turn.files_changed > 0, "{turn:?}");
+    let told = async |t: &ThreadId| {
+        let mut mcp = Mcp::start(&data, &mcp_token(&data, t));
+        let hello = mcp.rpc("initialize", json!({})).await;
+        let told = hello["result"]["instructions"].as_str().unwrap();
+        told.contains("no project")
+    };
+    assert!(told(&a).await && !told(&orchestrator.id).await);
+
+    // No git there, so no worktree, and nothing of the try is left.
+    assert!(rig.try_call(spawn(true)).await.is_err());
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::New(none.id.clone()),
+        text: "[text]".into(),
+        setup: Some(ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+            effort: None,
+            worktree: true,
+            base: None,
+        }),
+    });
+    let refused = rig.try_call(start).await.unwrap_err();
+    assert!(refused.message.contains("not a git repository"));
+    assert_eq!(folders().len(), 3, "{:?}", folders());
+
+    // The folder goes with its last thread, read-only files as well.
+    let locked = in_a.join("locked.txt");
+    std::fs::write(&locked, "x").unwrap();
+    let mut access = std::fs::metadata(&locked).unwrap().permissions();
+    access.set_readonly(true);
+    std::fs::set_permissions(&locked, access).unwrap();
+    let delete = |t: &ThreadId| Request::DeleteThread {
+        thread_id: t.clone(),
+    };
+    rig.call(delete(&child.id)).await;
+    assert!(locked.exists());
+    rig.call(delete(&a)).await;
+    assert!(!in_a.exists() && in_b.exists() && in_c.exists());
+
+    // "No project" itself stays as it is, also after a restart.
+    let remove = Request::RemoveProject {
+        project_id: none.id.clone(),
+    };
+    let single = Request::SetProjectSingleThread {
+        project_id: none.id.clone(),
+        on: true,
+    };
+    assert!(rig.try_call(remove).await.is_err());
+    assert!(rig.try_call(single).await.is_err());
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects, listed);
     server.shutdown().await;
 }
 

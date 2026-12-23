@@ -483,6 +483,7 @@ impl BunshnApp {
         self.projects
             .iter()
             .rev()
+            .filter(|p| p.main_thread().is_some())
             .find(|p| self.project_env.get(&p.id).is_some_and(|id| id == env_id))
             .and_then(|p| {
                 let t = p.path.trim_end_matches(['/', '\\']);
@@ -525,8 +526,7 @@ impl BunshnApp {
     ) {
         let thread = p.default_thread_id.clone();
         self.add_env = env_id.clone();
-        self.project_env.insert(p.id.clone(), env_id);
-        crate::upsert(&mut self.projects, p, |p| &p.id);
+        self.put_project(env_id, p);
         self.select(thread, window, cx);
         cx.notify();
     }

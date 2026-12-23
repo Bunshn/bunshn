@@ -744,7 +744,8 @@ impl BunshnApp {
             return None;
         }
         match &thread.workspace {
-            bunshn_protocol::Workspace::Worktree { path, .. } => Some(PathBuf::from(path)),
+            bunshn_protocol::Workspace::Worktree { path, .. }
+            | bunshn_protocol::Workspace::Folder { path } => Some(PathBuf::from(path)),
             bunshn_protocol::Workspace::Main => self
                 .projects
                 .iter()

@@ -22,7 +22,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | Tool | Does |
 |---|---|
 | `list_threads`, `read_thread` | List and read the threads the caller can see |
-| `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace |
+| `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
@@ -41,6 +41,8 @@ Language servers (`lsp.rs`): one per (workspace, language), started on first use
 | `code_symbols`, `code_references` | Definitions matching a name across the workspace; where a name is used |
 
 Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScript, TypeScript/TSX, C, C++ and Java, over `git ls-files` (or a walk skipping `target`, `node_modules` and the like). Per workspace, cached by mtime and size, parsed in parallel; no language server needed. The desktop uses the same index: the **Code** tab (map with importance bars and expandable definitions, symbol search; a click opens the Files tab at the line) and the Files viewer's **Outline** toggle. Problem rows in the viewer jump to their line too.
+
+The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
 Approvals follow the thread's permission mode. The read-only and scratchpad tools never ask.
 

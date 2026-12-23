@@ -1725,7 +1725,7 @@ impl BunshnApp {
             cur = p.parent_id.as_ref();
         }
         // A project's default thread carries the project's name: do not say it twice.
-        if let Some(p) = self.projects.iter().find(|p| p.id == t.project_id)
+        if let Some(p) = self.project(&t.project_id)
             && p.name != t.title
         {
             crumbs.push(p.name.clone());

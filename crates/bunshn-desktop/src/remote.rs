@@ -53,19 +53,25 @@ impl BunshnApp {
         }
         self.projects.extend(projects);
         self.threads.extend(threads);
-        let order = |p: &Project| {
+        self.sort_projects();
+    }
+
+    /// List a new or changed project.
+    pub(crate) fn put_project(&mut self, env_id: env::EnvId, p: Project) {
+        self.project_env.insert(p.id.clone(), env_id);
+        crate::upsert(&mut self.projects, p, |p| &p.id);
+        self.sort_projects();
+    }
+
+    /// By environment, "No project" last in each.
+    fn sort_projects(&mut self) {
+        let mut projects = std::mem::take(&mut self.projects);
+        projects.sort_by_cached_key(|p| {
             let id = self.project_env.get(&p.id);
-            self.envs
-                .iter()
-                .position(|e| Some(&e.cfg.id) == id)
-                .unwrap_or(usize::MAX)
-        };
-        let mut keyed: Vec<(usize, Project)> = std::mem::take(&mut self.projects)
-            .into_iter()
-            .map(|p| (order(&p), p))
-            .collect();
-        keyed.sort_by_key(|(k, _)| *k);
-        self.projects = keyed.into_iter().map(|(_, p)| p).collect();
+            let env = self.envs.iter().position(|e| Some(&e.cfg.id) == id);
+            (env.unwrap_or(usize::MAX), p.main_thread().is_none())
+        });
+        self.projects = projects;
     }
 
     /// Add and connect a remote environment, and remember it.
@@ -101,7 +107,7 @@ impl BunshnApp {
         }
         if self.selected_thread().is_none() {
             self.drop_dictation();
-            self.selected = self.projects.first().map(|p| p.default_thread_id.clone());
+            self.selected = self.first_thread();
             if let Some(id) = self.selected.clone() {
                 self.select(id, window, cx);
             }
@@ -342,6 +348,15 @@ impl BunshnApp {
                                             app.add_env = e.cfg.id.clone();
                                         }
                                         app.open_add_project(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("onb-none")
+                                    .ghost()
+                                    .label("Start without one")
+                                    .disabled(!any_up)
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.new_draft_here(window, cx)
                                     })),
                             ),
                     )

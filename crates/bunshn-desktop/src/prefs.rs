@@ -470,16 +470,14 @@ impl BunshnApp {
 
     /// Fill the "New thread opens" project list and select its first project.
     pub(crate) fn sync_prefs_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let names = opts(self.projects.iter().map(|p| p.name.as_str()));
-        let cur = self
-            .opens_project
-            .clone()
-            .filter(|id| self.projects.iter().any(|p| &p.id == id))
-            .or_else(|| self.projects.first().map(|p| p.id.clone()));
-        self.opens_project = cur.clone();
-        let name = cur
-            .and_then(|id| self.projects.iter().find(|p| p.id == id))
-            .map(|p| SharedString::from(p.name.clone()));
+        let real = |p: &&bunshn_protocol::Project| p.main_thread().is_some();
+        let real = || self.projects.iter().filter(real);
+        let names = opts(real().map(|p| p.name.as_str()));
+        let cur = real()
+            .find(|p| Some(&p.id) == self.opens_project.as_ref())
+            .or_else(|| real().next());
+        let name = cur.map(|p| SharedString::from(p.name.clone()));
+        self.opens_project = cur.map(|p| p.id.clone());
         self.prefs.opens_project.update(cx, |s, cx| {
             s.set_items(
                 gpui_kit::component::searchable_list::SearchableVec::new(names),
@@ -1729,7 +1727,7 @@ impl BunshnApp {
                 a.ensure_orchestrator(cx);
             },
         );
-        let has_projects = !self.projects.is_empty();
+        let has_projects = self.projects.iter().any(|p| p.main_thread().is_some());
         let mut sidebar_rows = vec![
             row(
                 pal,

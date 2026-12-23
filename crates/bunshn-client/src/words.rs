@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use bunshn_protocol::{Thread, ThreadId, Workspace};
 use serde_json::{Map, Value};
 
 /// `38s` under a minute, then `2m 5s`.
@@ -83,24 +84,55 @@ pub struct Described {
     pub removed: usize,
 }
 
-/// What goes with a thread that is deleted, for the user to read before they say yes. The
-/// scratchpad is the `top` thread's; a sub-thread leaves it to the others.
-pub fn deleted_with(top: bool, sub_threads: usize, worktree: bool) -> String {
-    let pad = if top { "scratchpad, " } else { "" };
-    let what = match sub_threads {
-        0 => format!("Its conversation, {pad}checkpoints and history are deleted"),
+/// What goes with the thread `id` of `threads` when it is deleted, for the user to read before
+/// they say yes. A sub-thread leaves the scratchpad to the others, and any thread the worktree or
+/// folder that others still work in.
+pub fn deleted_with(threads: &[Thread], id: &ThreadId) -> String {
+    let mut gone = vec![id];
+    let mut i = 0;
+    while i < gone.len() {
+        let below = threads
+            .iter()
+            .filter(|t| t.parent_id.as_ref() == Some(gone[i]));
+        let below: Vec<_> = below.map(|t| &t.id).collect();
+        gone.extend(below);
+        i += 1;
+    }
+    let (its, others): (Vec<_>, Vec<_>) = threads.iter().partition(|t| gone.contains(&&t.id));
+    let goes = |t: &&&Thread| !others.iter().any(|o| o.workspace == t.workspace);
+    let going = |kind: fn(&Workspace) -> bool| its.iter().filter(goes).any(|t| kind(&t.workspace));
+    let top = its.iter().any(|t| t.id == *id && t.parent_id.is_none());
+    let more = format!(
+        "{}{}",
+        if going(|w| matches!(w, Workspace::Folder { .. })) {
+            "files, "
+        } else {
+            ""
+        },
+        if top { "scratchpad, " } else { "" }
+    );
+    let what = match gone.len() - 1 {
+        0 => format!("Its conversation, {more}checkpoints and history are deleted"),
         n => format!(
-            "It and its {n} sub-thread{} are deleted with their conversations, {pad}checkpoints \
+            "It and its {n} sub-thread{} are deleted with their conversations, {more}checkpoints \
              and history",
             if n == 1 { "" } else { "s" }
         ),
     };
-    let tree = if worktree {
+    let tree = if going(|w| matches!(w, Workspace::Worktree { .. })) {
         ", and its worktree and branch are removed"
     } else {
         ""
     };
-    format!("{what}{tree}. This cannot be undone. Files in the project folder are untouched.")
+    let kept = if its
+        .iter()
+        .all(|t| matches!(t.workspace, Workspace::Folder { .. }))
+    {
+        ""
+    } else {
+        " Files in the project folder are untouched."
+    };
+    format!("{what}{tree}. This cannot be undone.{kept}")
 }
 
 /// The first of `keys` that `v` has as a text.
@@ -910,10 +942,58 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_sub_thread_does_not_threaten_the_scratchpad() {
-        assert!(deleted_with(true, 0, false).contains("scratchpad"));
-        assert!(deleted_with(true, 2, true).contains("scratchpad"));
-        assert!(!deleted_with(false, 1, true).contains("scratchpad"));
+    fn the_delete_question_names_only_what_goes() {
+        let thread = |id: &str, parent: Option<&str>, workspace: &Workspace| Thread {
+            id: ThreadId(id.into()),
+            project_id: bunshn_protocol::ProjectId("p".into()),
+            title: id.into(),
+            created_at: 0,
+            updated_at: 0,
+            status: bunshn_protocol::ThreadStatus::Idle,
+            provider: bunshn_protocol::Provider::ClaudeCode,
+            model: None,
+            permission_mode: Default::default(),
+            parent_id: parent.map(|p| ThreadId(p.into())),
+            origin: None,
+            workspace: workspace.clone(),
+            branch: None,
+            pr: None,
+            agent: None,
+            agent_access: None,
+            auto_continue: false,
+            archived: false,
+            settled_at: None,
+            effort: None,
+            pinned_at: None,
+        };
+        let tree = |path: &str| Workspace::Worktree {
+            path: path.into(),
+            branch: "b".into(),
+        };
+        let folder = Workspace::Folder { path: "f".into() };
+        let threads = [
+            thread("main", None, &Workspace::Main),
+            thread("work", None, &tree("w")),
+            thread("beside", Some("work"), &tree("w")),
+            thread("own", Some("beside"), &tree("o")),
+            thread("loose", None, &folder),
+            thread("helper", Some("loose"), &folder),
+        ];
+        let says = |id: &str, words: [bool; 4]| {
+            let text = deleted_with(&threads, &ThreadId(id.into()));
+            let looked = ["scratchpad", "worktree", "files, ", "project folder"];
+            assert_eq!(looked.map(|w| text.contains(w)), words, "{id}: {text}");
+            text
+        };
+        says("main", [true, false, false, true]);
+        let all = says("work", [true, true, false, true]);
+        assert!(all.starts_with("It and its 2 sub-threads are deleted"));
+        // Its own sub-thread's worktree goes, the one it shares with its parent stays.
+        says("beside", [false, true, false, true]);
+        let last = threads[..3].to_vec();
+        assert!(!deleted_with(&last, &last[2].id).contains("worktree"));
+        says("loose", [true, false, true, false]);
+        says("helper", [false, false, false, false]);
     }
 
     #[test]

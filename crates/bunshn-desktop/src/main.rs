@@ -602,6 +602,37 @@ impl BunshnApp {
             .unwrap_or(&self.envs[0])
     }
 
+    /// The project with this id. `None` for "No project": nothing names it beside a thread.
+    pub(crate) fn project(&self, id: &ProjectId) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|p| &p.id == id && p.main_thread().is_some())
+    }
+
+    /// The projects a new thread in `env` can be for, "No project" first.
+    pub(crate) fn projects_on(&self, env: &env::EnvId) -> Vec<&Project> {
+        let its = |p: &&Project| self.project_env.get(&p.id) == Some(env);
+        let mut list: Vec<_> = self.projects.iter().filter(its).collect();
+        list.sort_by_key(|p| p.main_thread().is_some());
+        list
+    }
+
+    /// The main thread of a project, for "No project" the newest one.
+    pub(crate) fn leading_thread(&self, p: &Project) -> Option<ThreadId> {
+        let newest = || {
+            let its = self.threads.iter().filter(|t| t.project_id == p.id);
+            its.filter(|t| t.parent_id.is_none() && !t.archived)
+                .max_by_key(|t| t.updated_at)
+                .map(|t| &t.id)
+        };
+        p.main_thread().or_else(newest).cloned()
+    }
+
+    /// The thread to open when none is asked for.
+    pub(crate) fn first_thread(&self) -> Option<ThreadId> {
+        self.projects.iter().find_map(|p| self.leading_thread(p))
+    }
+
     pub(crate) fn status(&self) -> &Status {
         &self.current_env().status
     }
@@ -838,12 +869,7 @@ impl BunshnApp {
             .map(|p| SharedString::from(p.name.clone()));
         // Only the projects of the thread's environment.
         let env = self.env_of_project(&v.project_id).cfg.id.clone();
-        let names = opts(
-            self.projects
-                .iter()
-                .filter(|p| self.project_env.get(&p.id) == Some(&env))
-                .map(|p| p.name.as_str()),
-        );
+        let names = opts(self.projects_on(&env).iter().map(|p| p.name.as_str()));
         self.project_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
             if let Some(p) = &project {
@@ -1219,9 +1245,8 @@ impl BunshnApp {
                 self.automations.extend(automations);
                 if self.selected.is_none()
                     && self.draft.is_none()
-                    && let Some(p) = self.projects.first()
+                    && let Some(id) = self.first_thread()
                 {
-                    let id = p.default_thread_id.clone();
                     self.write_to(MessageTo::Thread(id.clone()), window, cx);
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
@@ -1244,8 +1269,7 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t))
                 if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
-                self.project_env.insert(p.id.clone(), env_id);
-                upsert(&mut self.projects, p, |p| &p.id);
+                self.put_project(env_id, p);
                 self.sync_selects(window, cx);
                 self.sync_prefs_projects(window, cx);
             }
