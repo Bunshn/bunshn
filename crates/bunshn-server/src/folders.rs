@@ -115,8 +115,7 @@ mod tests {
 
     #[test]
     fn lists_visible_subfolders_with_git_marks() {
-        let d = std::env::temp_dir().join(format!("bunshn-folders-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = crate::temp::temp_dir("folders");
         for p in ["b-proj/.git", "A-docs", ".hidden"] {
             std::fs::create_dir_all(d.join(p)).unwrap();
         }
@@ -128,6 +127,5 @@ mod tests {
         assert!(!l.path.starts_with(r"\\?\"));
         assert!(browse(Some(d.join("file.txt").to_str().unwrap())).is_err());
         assert!(browse(Some(d.join("missing").to_str().unwrap())).is_err());
-        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -9,11 +9,9 @@ use bunshn_protocol::{
 };
 use bunshn_server::{Config, Server};
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bunshn-test-{label}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+#[path = "support/temp.rs"]
+mod temp;
+use temp::temp_dir;
 
 /// No harnesses (each is looked up on `PATH`), the test MCP shim and the fake language server.
 fn config(data_dir: &Path) -> Config {

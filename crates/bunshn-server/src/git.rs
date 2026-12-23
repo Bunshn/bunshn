@@ -837,7 +837,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     #[test]
     fn a_worktree_with_an_open_file_is_removed_once_it_closes() {
         use std::os::windows::fs::OpenOptionsExt as _;
-        let dir = std::env::temp_dir().join(format!("bunshn-test-git-{}", uuid::Uuid::new_v4()));
+        let dir = crate::temp::temp_dir("git");
         let (repo, tree) = (dir.join("repo"), dir.join("tree"));
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();

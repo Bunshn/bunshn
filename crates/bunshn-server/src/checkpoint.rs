@@ -942,12 +942,7 @@ fn finish_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmp(label: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bunshn-cp-{label}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::temp::temp_dir as tmp;
 
     fn snap(cp: &Checkpoints, t: &Target, which: &str) -> String {
         cp.snapshot(t, &ThreadId("th".into()), &TurnId(which.into()), which)
@@ -1089,8 +1084,6 @@ mod tests {
         assert_eq!(r.old_path.as_deref(), Some("old name.txt"));
         let bin = by("img.bin");
         assert!(bin.binary && bin.hunks.is_empty());
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -1203,8 +1196,6 @@ mod tests {
         let a = snap(&cp, &t, "a");
         let files = cp.repo(&t).unwrap().ok(&["ls-tree", "--name-only", &a]);
         assert_eq!(files.unwrap(), "a.txt");
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1225,8 +1216,6 @@ mod tests {
         cp.forget_project("p").unwrap();
         cp.maintain("p");
         assert!(!data.join("checkpoints/p.git").exists());
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1255,8 +1244,6 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "tracked\n");
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1339,8 +1326,6 @@ mod tests {
         let alt = std::fs::read_to_string(data.join("checkpoints/p.git/objects/info/alternates"))
             .unwrap();
         assert!(alt.contains(".git/objects"));
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1450,8 +1435,6 @@ mod tests {
             "ignored
 "
         );
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1474,8 +1457,6 @@ mod tests {
         let read = |p: &str| std::fs::read_to_string(proj.join(p)).unwrap();
         assert_eq!(read("[id].tsx"), "old\n");
         assert_eq!(read("i.tsx"), "mine\n");
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 
     #[test]
@@ -1500,7 +1481,5 @@ mod tests {
             f.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
             MAX_FILE_LINES
         );
-        std::fs::remove_dir_all(data).ok();
-        std::fs::remove_dir_all(proj).ok();
     }
 }

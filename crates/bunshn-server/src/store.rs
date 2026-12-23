@@ -3368,8 +3368,7 @@ mod tests {
 
     #[test]
     fn old_events_are_pruned_and_far_behind_clients_get_a_snapshot() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let tx = s.db.transaction().unwrap();
         for _ in 0..KEEP_EVENTS + 10 {
@@ -3382,13 +3381,11 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn unsent_text_always_fits_in_a_welcome() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let path = dir.to_string_lossy().into_owned();
         let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
@@ -3411,13 +3408,11 @@ mod tests {
         let kept = s.attach(None).unwrap().unsent;
         assert_eq!(kept.len(), full);
         assert!(kept.iter().map(|u| u.text.len()).sum::<usize>() < MAX_FRAME / 2);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn a_turn_the_agent_begins_leaves_the_rewind_note_for_the_prompt() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let path = dir.to_string_lossy().into_owned();
         let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
@@ -3430,13 +3425,11 @@ mod tests {
         s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
         let (ctx, _) = s.begin_turn(&t, "go").unwrap();
         assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn recent_messages_are_the_last_n_in_order() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3464,13 +3457,11 @@ mod tests {
         assert_eq!(texts(2), ["b", "c"]);
         assert_eq!(texts(9), ["a", "b", "c"]);
         assert_eq!(s.turn_count(&t).unwrap(), 0);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn no_turn_starts_in_a_held_checkout() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3507,8 +3498,7 @@ mod tests {
 
     #[test]
     fn nothing_is_created_under_a_doomed_thread_or_project() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3544,14 +3534,12 @@ mod tests {
         assert!(s.handle(create.clone()).is_err());
         s.release_doomed(&doomed);
         assert!(s.handle(create).is_ok());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The agent of a thread deleted while it started counts as unused, so it is ended.
     #[test]
     fn a_thread_that_is_gone_is_quiet() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3578,14 +3566,12 @@ mod tests {
         let doomed = s.doom_thread(&t.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert_eq!(s.quiet(&t.id, 0, 0), Some(i64::MAX));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// What was said in a deleted thread is in no table any more, nor in the file.
     #[test]
     fn a_deleted_threads_texts_are_gone() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let file = dir.join("t.db");
         let mut s = Store::open(&file).unwrap();
         let path = dir.to_string_lossy().into_owned();
@@ -3637,13 +3623,11 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         let has = |text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(has("about ") && !has("a secret text") && !has("secret title"));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn mcp_tokens_go_with_their_thread() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3685,13 +3669,11 @@ mod tests {
         let doomed = s.doom_thread(&t.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert_eq!(s.mcp_thread("live"), None);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn timeline_carries_plan_and_call_times() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3766,13 +3748,11 @@ mod tests {
         };
         assert_eq!(tl.plan, None);
         assert_eq!(tl.tool_calls.len(), 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn timeline_pages_back_from_the_newest() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3856,13 +3836,11 @@ mod tests {
                 0
             )
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn overview_lists_turns_and_approval_waits() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3911,13 +3889,11 @@ mod tests {
         let v = overview(&mut s, 0);
         assert!(v[0].waits.iter().all(|w| w.ended_at.is_some()));
         assert!(overview(&mut s, now_ms() + 60_000).is_empty());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn rename_thread_updates_title_and_broadcasts() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -3946,12 +3922,11 @@ mod tests {
             title: "x".into(),
         });
         assert!(missing.is_err());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn orchestrator_is_projectless_and_reaches_everything() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
+        let dir = crate::temp::temp_dir("store");
         std::fs::create_dir_all(dir.join("work")).unwrap();
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
@@ -3980,13 +3955,11 @@ mod tests {
             .unwrap();
         assert_eq!(child.project_id, p.id);
         assert_eq!(s.ctx(&child.id).unwrap().cwd, p.path);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn archive_hides_a_tree_but_not_default_threads() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -4031,13 +4004,11 @@ mod tests {
         assert!(s.ctx(&c.id).unwrap().thread.archived);
         archive(&mut s, &t.id, false).unwrap();
         assert!(!s.ctx(&c.id).unwrap().thread.archived);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn settle_reopens_on_a_new_turn_and_archives_later() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         let Response::Project(p) = s
             .handle(Request::AddProject {
@@ -4146,13 +4117,11 @@ mod tests {
         assert_eq!(s.auto_archive(t2 + 100 * day).unwrap(), 1);
         s.begin_turn(&t.id, "again").unwrap();
         assert!(!s.ctx(&t.id).unwrap().thread.archived);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn prompt_queue_and_auto_turns_survive_a_reopen() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let (a, b) = (ThreadId("a".into()), ThreadId("b".into()));
         {
             let mut s = Store::open(&dir.join("t.db")).unwrap();
@@ -4193,13 +4162,11 @@ mod tests {
         assert_eq!(s.auto_turns(&a).unwrap(), Some(2));
         s.user_wrote(&a).unwrap();
         assert_eq!(s.auto_turns(&a).unwrap(), None);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn a_chain_of_new_threads_spends_one_budget() {
-        let dir = std::env::temp_dir().join(format!("bunshn-store-{}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::temp_dir("store");
         let s = Store::open(&dir.join("t.db")).unwrap();
         let mut from = ThreadId("start".into());
         let mut sent = 0;
@@ -4213,6 +4180,5 @@ mod tests {
             from = next;
         }
         assert_eq!(sent, MAX_AUTO_TURNS);
-        std::fs::remove_dir_all(dir).ok();
     }
 }

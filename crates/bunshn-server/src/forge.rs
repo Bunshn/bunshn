@@ -762,8 +762,7 @@ mod tests {
     /// Each change is made to what the file holds now, and none when it cannot be read.
     #[test]
     fn sign_ins_are_not_lost() {
-        let data = std::env::temp_dir().join(format!("bunshn-forge-{}", std::process::id()));
-        std::fs::create_dir_all(&data).unwrap();
+        let data = crate::temp::temp_dir("forge");
         let add = |host: String| {
             let acct = Account {
                 kind: ForgeKind::GitHub,
@@ -793,7 +792,6 @@ mod tests {
             drop(held.unwrap());
             assert_eq!(load(&data).len(), 16);
         }
-        std::fs::remove_dir_all(data).ok();
     }
 
     #[test]

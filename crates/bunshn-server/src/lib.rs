@@ -28,6 +28,9 @@ mod provider;
 mod speak;
 pub mod stdio;
 mod store;
+#[cfg(test)]
+#[path = "../tests/support/temp.rs"]
+mod temp;
 mod terminal;
 mod transcribe;
 mod workspace;

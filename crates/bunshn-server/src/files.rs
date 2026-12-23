@@ -194,11 +194,10 @@ mod tests {
             let e = read_image(&d, path).unwrap_err().to_string();
             assert!(e.starts_with("not a file on this computer"), "{e}");
         }
-        std::fs::remove_dir_all(d).ok();
     }
 
     fn tmp() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bunshn-files-{}", uuid::Uuid::new_v4()));
+        let d = crate::temp::temp_dir("files");
         std::fs::create_dir_all(d.join("src/deep")).unwrap();
         std::fs::create_dir_all(d.join(".git")).unwrap();
         std::fs::write(d.join("src/main.rs"), "fn main() {}\n").unwrap();

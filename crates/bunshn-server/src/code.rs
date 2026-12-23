@@ -729,8 +729,7 @@ mod tests {
 
     #[test]
     fn a_map_is_cut_to_size_and_its_index_forgotten() {
-        let root = std::env::temp_dir().join(format!("bunshn-code-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::temp::temp_dir("code");
         for name in ["a", "b", "c"] {
             let src = format!("fn {name}1() {{}}\nfn {name}2() {{}}\n");
             std::fs::write(root.join(format!("{name}.rs")), src).unwrap();
@@ -744,7 +743,6 @@ mod tests {
         assert_eq!(lock(&idx.spaces).len(), 1);
         idx.drop_unused(Duration::ZERO);
         assert!(lock(&idx.spaces).is_empty());
-        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
