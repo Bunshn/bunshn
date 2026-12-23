@@ -281,7 +281,7 @@ sidebar badge follows their state.
 ## Terminal
 
 Ctrl+J or Ctrl+` opens a shell drawer under the chat, one shell per thread, started in the
-thread's workspace.
+thread's workspace. With the drawer open, another thread's shell starts on a click or Enter.
 
 - Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
 - Drag to select (Shift+drag when a program uses the mouse). Ctrl+Shift+C, or Ctrl+C with a

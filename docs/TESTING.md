@@ -99,7 +99,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Drag to select, Ctrl+Shift+C copies (paste elsewhere); Ctrl+C with a selection copies, without one interrupts.
 - [ ] `less` a long file: the wheel scrolls it; `vim` with `:set mouse=a`: clicks move the cursor.
 - [ ] Drag the drawer's top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
-- [ ] Two threads: each has its own shell.
+- [ ] Two threads: each has its own shell. With the drawer open, the second one starts on a click or Enter.
 
 ### 5. A second machine over the network (QUIC)
 

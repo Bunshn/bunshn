@@ -57,6 +57,8 @@ All notable changes to Bunshn are listed here. The format follows
 - **Long threads load in pages.** The chat opens on the newest 200 messages; scrolling to the
   top loads older ones and keeps your place. The chat list is virtualised, so only visible rows
   are built.
+- **Paired devices** (Settings › Environments) lists every phone and computer that may use this
+  one, also while it is away. Remove cuts it off at once.
 - Crash logs: the desktop appends panics to `desktop.log` in the data folder.
 
 ### Changed
@@ -71,7 +73,15 @@ All notable changes to Bunshn are listed here. The format follows
 - Switching a thread to another harness says first that it will not know what was said so far.
 - Generated commit messages use the thread's own harness, model and effort.
 - One-shot harness calls (commit messages, dictation rewrites) run with every tool disabled.
-- Esc denies an approval only when the chat or composer has focus.
+- Esc denies an approval only when the chat or composer has focus, and a key answers an approval
+  only once it has been in view for 0.7 seconds.
+- An agent whose thread has been idle for 30 minutes stops, which frees hundreds of MB; the next
+  message resumes it. It stays while a command it started still runs.
+- With the terminal drawer open, looking at another thread no longer starts a shell there: a click
+  or Enter does.
+- Reverting a file is refused while another thread works in the same folder. What it overwrites or
+  deletes is kept in the snapshots first.
+- With more than one computer, Settings › Git & worktrees has a Computer choice.
 - `server.log` is kept as `server.log.1` when the desktop starts a new server.
 - Palettes, fonts and the logo come from the shared `bunshn-brand` crate.
 
@@ -92,6 +102,35 @@ All notable changes to Bunshn are listed here. The format follows
 - Restoring a thread that was archived by itself lasts; it was archived again within seconds. New
   work in an archived thread restores it, and is no longer stopped when another one is archived.
 - The Windows release starts on a PC without the Visual C++ runtime.
+- Closing a terminal ends the programs that run in it, and a worktree with an open terminal can be
+  removed.
+- Closing the window to the tray ends a dictation (its words go in the message box) and an HTML
+  preview.
+- Opening an HTML preview while other cards are drawn no longer ends the app, nor do three cases in
+  the Overview.
+- A slow push, sign-in or prompt holds up only its own thread, and Stop works while an agent starts.
+- A git command past its time limit ends with everything it started. An SSH connection ends with its
+  server.
+- A settings or sign-in file that is locked by another program is no longer replaced with an empty
+  one.
+- Pictures in a chat leave the graphics memory with their thread; each visit to a thread with big
+  diagrams used to keep 64 MB more.
+- The code map also works for very big workspaces.
+
+### Security
+
+- A drawing in a chat cannot open files or connect to other computers, and HTML in a chat cannot
+  reach the network.
+- A link in a chat opens a web page or a file of the project, never a program. Its tooltip shows
+  where it leads.
+- An approval shows everything it allows: the whole command or edit, the folder it runs in, and
+  hidden characters written out.
+- "Always allow" covers one exact command in PowerShell too, as it does in Bash. Where OpenCode or
+  Grok keep a wider rule, the card says so.
+- Deleting a thread also removes its files from the snapshots and its texts from the event log.
+- A git sign-in goes to the computer named in the dialog, never to the one of the open thread.
+- Hidden control characters in pasted text are left out: they could run a command in the terminal.
+- A client without a token can no longer fill the server's memory.
 
 ## [0.3.0] - 2026-12-09
 
