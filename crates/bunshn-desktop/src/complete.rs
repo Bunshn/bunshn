@@ -24,6 +24,15 @@ pub struct Complete {
     pub sel: usize,
 }
 
+impl Complete {
+    /// The prompt still has the word where it was typed: sending, or opening another thread,
+    /// changes the prompt without a key press.
+    fn fits(&self, prompt: &str) -> bool {
+        let word = prompt.get(self.start..self.end);
+        word.and_then(|w| w.strip_prefix(self.sigil)) == Some(&self.query)
+    }
+}
+
 /// The `/`, `$` or `@` word ending at `cursor` (a byte offset), if one is being typed. `/` only
 /// counts as the first word of the prompt.
 pub fn word_at(text: &str, cursor: usize) -> Option<(usize, char, &str)> {
@@ -69,8 +78,9 @@ fn cache_key(app: &BunshnApp) -> Option<(bunshn_protocol::ProjectId, &'static st
 }
 
 impl BunshnApp {
-    fn complete_items(&self) -> Option<(Vec<&CommandInfo>, bool)> {
-        let c = self.complete.as_ref()?;
+    fn complete_items(&self, cx: &App) -> Option<(Vec<&CommandInfo>, bool)> {
+        let prompt = self.input.read(cx).value();
+        let c = self.complete.as_ref().filter(|c| c.fits(&prompt))?;
         let key = cache_key(self)?;
         match self.cmds.get(&key) {
             Some(list) => Some((matches(list, c.sigil, &c.query), false)),
@@ -92,7 +102,7 @@ impl BunshnApp {
             sel: 0,
         });
         let same_word = matches!((&self.complete, &next),
-            (Some(a), Some(b)) if a.start == b.start && a.query == b.query);
+            (Some(a), Some(b)) if (a.start, a.sigil, &a.query) == (b.start, b.sigil, &b.query));
         // Opening the popup re-asks (the server answers from its cache and refreshes old lists).
         let opened = self.complete.is_none() && next.is_some();
         if !same_word {
@@ -142,7 +152,7 @@ impl BunshnApp {
     /// Replace the word with the picked item and a space.
     fn complete_accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = self
-            .complete_items()
+            .complete_items(cx)
             .and_then(|(l, _)| l.get(index).map(|i| format!("{} ", i.text)))
         else {
             return;
@@ -162,7 +172,7 @@ impl BunshnApp {
 
     /// Popup keys; anything else goes on to the textarea.
     fn complete_key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.complete_items().map_or(0, |(l, _)| l.len());
+        let n = self.complete_items(cx).map_or(0, |(l, _)| l.len());
         let Some(c) = self.complete.as_mut().filter(|_| n > 0) else {
             return;
         };
@@ -199,7 +209,7 @@ impl BunshnApp {
 
     /// The popup above the composer card, if a word is being completed.
     pub(crate) fn render_complete(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (items, loading) = self.complete_items()?;
+        let (items, loading) = self.complete_items(cx)?;
         let sel = self.complete.as_ref()?.sel;
         if items.is_empty() && !loading {
             return None;
@@ -291,7 +301,7 @@ enum Key {
 
 #[cfg(test)]
 mod tests {
-    use super::{matches, word_at};
+    use super::{Complete, matches, word_at};
     use bunshn_protocol::{CommandInfo, CommandKind};
 
     fn info(text: &str) -> CommandInfo {
@@ -312,6 +322,28 @@ mod tests {
         assert_eq!(word_at("use $p now", 6), Some((4, '$', "p")));
         assert_eq!(word_at("a@b", 3), None);
         assert_eq!(word_at("hi ", 3), None);
+    }
+
+    #[test]
+    fn a_word_that_is_gone_completes_nothing() {
+        let c = Complete {
+            start: 4,
+            end: 7,
+            sigil: '@',
+            query: "ex".into(),
+            sel: 0,
+        };
+        assert!(c.fits("ask @ex") && c.fits("ask @ex to look"));
+        // Sent, or another thread's text, also where the old place is inside a character.
+        for prompt in [
+            "",
+            "ask",
+            "ask $ex",
+            "ask them",
+            "ab\u{e9}\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert!(!c.fits(prompt), "{prompt}");
+        }
     }
 
     #[test]
