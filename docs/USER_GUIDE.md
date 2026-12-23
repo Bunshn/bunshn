@@ -62,7 +62,7 @@ flowchart LR
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Sidebar** (Ctrl+B): threads, grouped by Inbox, Projects, Environment or None. Filter chips:
+- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): threads, grouped by Inbox, Projects, Environment or None. Filter chips:
   All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
   project and settings.
 - **Tool panel** (Ctrl+Shift+D): one tabbed panel on the right. Drag its edge to resize.

@@ -107,6 +107,31 @@ fn a_thread_needs_no_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
+    let mut press = |details: Option<bool>| {
+        app.update_in(cx, |app, window, cx| {
+            if let Some(open) = details {
+                app.settings.details_open = open;
+                app.settings.panel_max = false;
+                cx.notify();
+            } else {
+                app.run(crate::keymap::Cmd::ToggleSidebar, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| (app.sidebar_shown, app.settings.details_open))
+    };
+    assert_eq!(press(Some(false)), (true, false));
+    assert_eq!(press(None), (false, false));
+    assert_eq!(press(None), (true, false));
+    // No room for both: the panel hides the sidebar, and the button brings it back instead.
+    assert_eq!(press(Some(true)), (false, true));
+    assert_eq!(press(None), (true, false));
+}
+
+#[gpui_kit::test]
 fn a_long_diff_line_wraps_until_turned_off(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     let line = |text: String| DiffLine {

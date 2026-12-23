@@ -597,8 +597,25 @@ impl BunshnApp {
         }
     }
 
+    /// Hides or shows the sidebar. It sits at the window's top-left in both states: in the
+    /// sidebar, or in the leftmost header while the sidebar is hidden.
+    pub(crate) fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Button {
+        let verb = if self.sidebar_shown { "Hide" } else { "Show" };
+        Button::new("toggle-sidebar")
+            .icon(icon("panel-left"))
+            .ghost()
+            // Clear of the macOS traffic lights.
+            .ml(px(crate::chrome::reserved_left()))
+            .tooltip(format!(
+                "{verb} sidebar ({})",
+                hint(Cmd::ToggleSidebar).unwrap_or("")
+            ))
+            .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::ToggleSidebar, window, cx)))
+    }
+
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
+        let toggle = self.render_sidebar_toggle(cx);
         // Only the rows on screen are built (`list`); they keep their place when the count changes.
         let rows = Rc::new(self.sidebar_rows(cx));
         if self.side_list.item_count() != rows.len() {
@@ -694,12 +711,6 @@ impl BunshnApp {
                     )
                 })
         };
-        // The strip above the rows drags the window; on macOS it also clears the traffic lights.
-        let strip = if crate::chrome::reserved_left() > 0. {
-            crate::theme::layout::TOPBAR
-        } else {
-            8.
-        };
         // Search stays lit while a hidden filter still narrows the list.
         let narrowed = self.searching || self.filter != Filter::All || self.show_archived;
         let top = div()
@@ -708,7 +719,14 @@ impl BunshnApp {
             .flex_none()
             .px_2()
             .pb_2()
-            .child(crate::chrome::drag_region(div().w_full().h(px(strip))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(crate::theme::layout::TOPBAR))
+                    .child(toggle)
+                    .child(crate::chrome::drag_region(div().flex_1().h_full())),
+            )
             .child(
                 nav(
                     "new-thread",

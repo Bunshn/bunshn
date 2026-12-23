@@ -1,18 +1,12 @@
 //! App shell pieces around the timeline: chat header, details dock and status bar.
 
 use bunshn_protocol::{Thread, ThreadOrigin};
-use gpui_kit::component::{
-    Sizable as _, Size,
-    button::{Button, ButtonVariants as _},
-    input::Input,
-    status_bar::StatusBar,
-};
+use gpui_kit::component::{Sizable as _, Size, input::Input, status_bar::StatusBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::chrome;
-use crate::keymap::{Cmd, hint};
 use crate::net::Status;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
@@ -141,19 +135,8 @@ impl BunshnApp {
             .px_4()
             .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
             .text_size(px(crate::theme::text::LG))
-            .when(!self.settings.sidebar_open, |d| {
-                d.child(
-                    Button::new("show-sidebar")
-                        .icon(icon("panel-left"))
-                        .ghost()
-                        .tooltip(format!(
-                            "Show sidebar ({})",
-                            hint(Cmd::ToggleSidebar).unwrap_or("")
-                        ))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.run(Cmd::ToggleSidebar, window, cx)
-                        })),
-                )
+            .when(!self.sidebar_shown, |d| {
+                d.pl_2().child(self.render_sidebar_toggle(cx))
             })
             .child(named)
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
