@@ -1183,7 +1183,7 @@ mod tests {
             ok: Some(true),
             output: None,
             expanded: false,
-            show_all: false,
+            shown: Default::default(),
             started_at: at,
             finished_at: Some(at + 1),
         })

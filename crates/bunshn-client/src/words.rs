@@ -405,7 +405,7 @@ impl Permit {
 
 /// `text` with the characters that do not show, or that change the order others show in, written
 /// out.
-fn visible(text: &str) -> String {
+pub fn visible(text: &str) -> String {
     let hides = |c: char| {
         c.is_control() && c != '\n' && c != '\t'
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{3164}'

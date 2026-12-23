@@ -37,8 +37,8 @@ pub struct ToolItem {
     pub ok: Option<bool>,
     pub output: Option<String>,
     pub expanded: bool,
-    /// Show the whole output excerpt instead of its first lines.
-    pub show_all: bool,
+    /// What it ran and gave back, laid out when it is first opened.
+    pub(crate) shown: OnceCell<Box<Ask>>,
     /// Unix milliseconds (server clock for history, local clock for live events).
     pub started_at: i64,
     pub finished_at: Option<i64>,
@@ -324,7 +324,7 @@ fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) 
                 ok: c.ok,
                 output: c.output_excerpt.clone(),
                 expanded: false,
-                show_all: false,
+                shown: OnceCell::new(),
                 started_at: c.started_at,
                 finished_at: c.finished_at,
             }));
@@ -524,7 +524,7 @@ impl TimelineState {
                 ok: None,
                 output: None,
                 expanded: false,
-                show_all: false,
+                shown: OnceCell::new(),
                 started_at: now_ms(),
                 finished_at: None,
             })),
@@ -541,6 +541,7 @@ impl TimelineState {
                         t.ok = Some(ok);
                         t.finished_at = Some(now_ms());
                         t.output = Some(output_excerpt);
+                        t.shown = OnceCell::new();
                         break;
                     }
                 }

