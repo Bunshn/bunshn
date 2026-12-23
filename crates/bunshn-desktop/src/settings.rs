@@ -1,4 +1,5 @@
-//! Small local settings file (`desktop.json` in the data dir). Missing or invalid files give defaults.
+//! Small local settings file (`desktop.json` in the data dir). A missing or invalid
+//! file gives the defaults; one that cannot be read is never saved over.
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -417,6 +418,10 @@ pub struct Settings {
     /// This load reset the look settings (see [`Settings::load`]); shown once, never saved.
     #[serde(skip)]
     pub look_reset: bool,
+    /// Why the file could not be read, though it is there. It is then never saved over: it may
+    /// hold pairing tokens.
+    #[serde(skip)]
+    pub unread: Option<String>,
 }
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
@@ -471,6 +476,21 @@ impl Default for Settings {
             delete_branch: false,
             version: SETTINGS_VERSION,
             look_reset: false,
+            unread: None,
+        }
+    }
+}
+
+/// Read `path`, trying for a second: a virus scanner or a backup may hold it for a moment.
+fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
         }
     }
 }
@@ -490,14 +510,21 @@ impl Settings {
 
     pub fn load(dir: &std::path::Path) -> Self {
         let path = Self::path(dir);
-        let mut s: Self = match std::fs::read(&path) {
+        let unread = |e: std::io::Error| Self {
+            unread: Some(e.to_string()),
+            ..Self::default()
+        };
+        let mut s: Self = match read(&path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 // Keep it (it may hold remote pairing tokens) rather than overwrite it on save.
                 eprintln!("desktop.json unreadable ({e}); kept as desktop.json.bad");
-                let _ = std::fs::rename(&path, dir.join("desktop.json.bad"));
-                Self::default()
+                match std::fs::rename(&path, dir.join("desktop.json.bad")) {
+                    Ok(()) => Self::default(),
+                    Err(e) => unread(e),
+                }
             }),
-            Err(_) => Self::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => unread(e),
         };
         // 0 -> 1: the look moves to the new defaults; everything else is kept.
         if s.version < 1 {
@@ -520,6 +547,9 @@ impl Settings {
     }
 
     pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if let Some(e) = &self.unread {
+            return Err(std::io::Error::other(e.clone()));
+        }
         std::fs::create_dir_all(dir)?;
         let b = serde_json::to_vec_pretty(self)?;
         // Write a temporary file and rename it over: a crash mid-write never leaves a
@@ -607,6 +637,36 @@ mod tests {
             std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
             "{\"theme\":"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file another program holds is waited for, and never taken for no file.
+    #[cfg(windows)]
+    #[core::prelude::v1::test]
+    fn a_held_file_is_not_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("bunshn-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = Settings {
+            zoom: 1.5,
+            ..Settings::default()
+        };
+        kept.save(&dir).unwrap();
+        // The holder lets others write and replace the file, but not read it.
+        let hold = || {
+            let mut opts = std::fs::OpenOptions::new();
+            let held = opts.read(true).share_mode(6);
+            held.open(dir.join("desktop.json")).unwrap()
+        };
+        let held = hold();
+        let s = Settings::load(&dir);
+        assert!(s.unread.is_some() && s.save(&dir).is_err());
+        let soon = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(held);
+        });
+        assert_eq!(Settings::load(&dir), kept);
+        soon.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

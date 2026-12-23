@@ -4,9 +4,15 @@
 //! Tokens live in `<data>/forges.json`, an owner-only file beside the server's other secrets.
 //! They are sent to `curl` on stdin, so they never show in a process list, and never logged.
 
-use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    process::Command,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use bunshn_protocol::{DeviceCode, Forge, ForgeKind, PrState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,31 +91,34 @@ struct Stored {
     kinds: BTreeMap<String, ForgeKind>,
 }
 
-fn read(data: &Path) -> Stored {
-    std::fs::read(data.join(FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn read(data: &Path) -> Result<Stored> {
+    match std::fs::read(data.join(FILE)) {
+        Ok(b) => Ok(serde_json::from_slice(&b).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
+        Err(e) => Err(e).context(FILE),
+    }
 }
 
-fn write(data: &Path, stored: &Stored) -> Result<()> {
-    crate::identity::write_private(&data.join(FILE), &serde_json::to_vec_pretty(stored)?)
+/// Change the accounts file: one change at a time, each to what the file holds now, and none
+/// when it is there but cannot be read.
+fn edit(data: &Path, change: impl FnOnce(&mut Stored)) -> Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut stored = read(data)?;
+    change(&mut stored);
+    let tmp = data.join(format!("{FILE}.tmp"));
+    crate::identity::write_private(&tmp, &serde_json::to_vec_pretty(&stored)?)?;
+    std::fs::rename(&tmp, data.join(FILE)).context(FILE)
 }
 
 pub fn load(data: &Path) -> BTreeMap<String, Account> {
-    read(data).accounts
-}
-
-fn save(data: &Path, accounts: &BTreeMap<String, Account>) -> Result<()> {
-    let mut stored = read(data);
-    stored.accounts = accounts.clone();
-    write(data, &stored)
+    read(data).unwrap_or_default().accounts
 }
 
 /// What `host` runs: known from its account, its name or its sign-in app, else asked of the
 /// host itself. Each product answers its own API path with JSON, signed in or not.
 pub fn kind_of(data: &Path, host: &str, clients: &[Client]) -> Option<ForgeKind> {
-    let mut stored = read(data);
+    let stored = read(data).unwrap_or_default();
     if let Some(kind) = stored
         .accounts
         .get(host)
@@ -136,17 +145,19 @@ pub fn kind_of(data: &Path, host: &str, clients: &[Client]) -> Option<ForgeKind>
     } else {
         return None;
     };
-    stored.kinds.insert(host.to_owned(), kind);
-    if let Err(e) = write(data, &stored) {
+    let remember = |f: &mut Stored| {
+        f.kinds.insert(host.to_owned(), kind);
+    };
+    if let Err(e) = edit(data, remember) {
         eprintln!("forge: could not remember what {host} runs: {e:#}");
     }
     Some(kind)
 }
 
 pub fn sign_out(data: &Path, host: &str) -> Result<()> {
-    let mut all = load(data);
-    all.remove(host);
-    save(data, &all)
+    edit(data, |f| {
+        f.accounts.remove(host);
+    })
 }
 
 /// Hosts for settings: those of the projects' remotes, then every other host with an account.
@@ -424,9 +435,9 @@ pub fn set_token(
         expires_at: None,
     };
     acct.user = whoami(data, &host, &acct)?.or(user);
-    let mut all = load(data);
-    all.insert(host, acct);
-    save(data, &all)
+    edit(data, |f| {
+        f.accounts.insert(host, acct);
+    })
 }
 
 fn now() -> i64 {
@@ -437,8 +448,7 @@ fn now() -> i64 {
 
 /// The account for `host`, with an expired token renewed first.
 pub fn account(data: &Path, host: &str, clients: &[Client]) -> Option<Account> {
-    let mut all = load(data);
-    let acct = all.get(host)?.clone();
+    let acct = load(data).remove(host)?;
     let stale = acct.expires_at.is_some_and(|t| t - 60 < now());
     let (true, Some(refresh), Some(client)) = (
         stale,
@@ -454,11 +464,17 @@ pub fn account(data: &Path, host: &str, clients: &[Client]) -> Option<Account> {
     ];
     let (code, v) = http(data, &token_url(client), None, Body::Form(&form))?;
     if code != 200 {
-        return Some(acct);
+        // Another request may have renewed it first.
+        return load(data).remove(host);
     }
-    let fresh = with_token(acct, &v)?;
-    all.insert(host.to_owned(), fresh.clone());
-    if let Err(e) = save(data, &all) {
+    let fresh = with_token(acct.clone(), &v)?;
+    let renew = |f: &mut Stored| {
+        // Signed out, or in again, meanwhile: that stands.
+        if let Some(a) = f.accounts.get_mut(host).filter(|a| a.token == acct.token) {
+            a.clone_from(&fresh);
+        }
+    };
+    if let Err(e) = edit(data, renew) {
         eprintln!("forge: could not store the renewed token: {e:#}");
     }
     Some(fresh)
@@ -551,9 +567,10 @@ pub fn device_poll(data: &Path, c: &Client, device_code: &str) -> Poll {
         };
     };
     acct.user = whoami(data, &c.host, &acct).ok().flatten();
-    let mut all = load(data);
-    all.insert(c.host.clone(), acct);
-    match save(data, &all) {
+    let store = |f: &mut Stored| {
+        f.accounts.insert(c.host.clone(), acct);
+    };
+    match edit(data, store) {
         Ok(()) => Poll::Done,
         Err(e) => Poll::Failed(format!("could not store the token: {e:#}")),
     }
@@ -740,6 +757,43 @@ mod tests {
             "{cfg}"
         );
         assert!(!cfg.contains("Bearer"));
+    }
+
+    /// Each change is made to what the file holds now, and none when it cannot be read.
+    #[test]
+    fn sign_ins_are_not_lost() {
+        let data = std::env::temp_dir().join(format!("bunshn-forge-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let add = |host: String| {
+            let acct = Account {
+                kind: ForgeKind::GitHub,
+                token: "t".into(),
+                user: None,
+                basic: None,
+                refresh: None,
+                expires_at: None,
+            };
+            edit(&data, |f| {
+                f.accounts.insert(host, acct);
+            })
+        };
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                s.spawn(move || add(format!("host{i}")).unwrap());
+            }
+        });
+        assert_eq!(load(&data).len(), 16);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // The holder lets others write and replace the file, but not read it.
+            let mut opts = std::fs::OpenOptions::new();
+            let held = opts.read(true).share_mode(6).open(data.join(FILE));
+            assert!(add("one more".into()).is_err());
+            drop(held.unwrap());
+            assert_eq!(load(&data).len(), 16);
+        }
+        std::fs::remove_dir_all(data).ok();
     }
 
     #[test]

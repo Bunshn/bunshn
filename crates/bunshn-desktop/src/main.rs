@@ -162,7 +162,8 @@ struct BunshnApp {
     last_model: Option<String>,
     settings: Settings,
     data_dir: PathBuf,
-    /// A failed `desktop.json` write waiting to be shown, and whether this failure run was shown.
+    /// A failed `desktop.json` read or write waiting to be shown, and whether this failure run
+    /// was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
     /// OS notifications waiting out the coalescing gap.
@@ -474,10 +475,15 @@ impl BunshnApp {
             term_drawn: std::time::Instant::now(),
             term_redraw_pending: false,
             dictation: Default::default(),
+            settings_err_shown: settings.unread.is_some().into(),
+            settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
+                format!(
+                    "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
+                     it uses the defaults and saves no changes."
+                )
+            })),
             settings,
             data_dir,
-            settings_err: Default::default(),
-            settings_err_shown: Default::default(),
             notes: Default::default(),
             pair_phone: Default::default(),
             collapsed: HashSet::new(),
@@ -1416,9 +1422,7 @@ impl Render for BunshnApp {
         if let Some(e) = self.settings_err.take() {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
-                    gpui_kit::component::notification::Notification::error(format!(
-                        "Could not save settings (desktop.json): {e}"
-                    )),
+                    gpui_kit::component::notification::Notification::error(e).autohide(false),
                     cx,
                 );
             });
@@ -1682,9 +1686,9 @@ impl BunshnApp {
         match self.settings.save(&self.data_dir) {
             Ok(()) => self.settings_err_shown.set(false),
             // Shown once per run of failures (next render), not on every save.
-            Err(e) if !self.settings_err_shown.replace(true) => {
-                self.settings_err.set(Some(e.to_string()))
-            }
+            Err(e) if !self.settings_err_shown.replace(true) => self
+                .settings_err
+                .set(Some(format!("Could not save settings (desktop.json): {e}"))),
             Err(_) => {}
         }
     }
