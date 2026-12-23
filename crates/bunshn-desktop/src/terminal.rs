@@ -1,5 +1,6 @@
-//! The terminal drawer: the server runs the shell on a pseudo-terminal; here
-//! `alacritty_terminal` parses its output into a grid, drawn as styled text runs.
+//! The terminal drawer: the server runs the shell, and the commands of agents (`runs.rs`), on
+//! pseudo-terminals; here `alacritty_terminal` parses their output into a grid, drawn as styled
+//! text runs.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use alacritty_terminal::{
     term::{Config, Term, TermMode, cell::Flags, test::TermSize},
     vte::ansi::{Color, NamedColor, Processor, Rgb},
 };
-use bunshn_protocol::{EphemeralEvent, Request, Response, Thread, ThreadId};
+use bunshn_protocol::{EphemeralEvent, Request, Response, RunOp, Thread, ThreadId};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, ThemeMode,
     button::{Button, ButtonVariants as _},
@@ -46,7 +47,10 @@ impl Replies {
     }
 }
 
-/// One thread's terminal as this client sees it.
+/// A thread's own shell (0), or the command of its agent with this number.
+pub(crate) type TermId = (ThreadId, u64);
+
+/// A terminal as this client sees it.
 pub struct TermView {
     term: Term<Replies>,
     parser: Processor,
@@ -153,13 +157,18 @@ impl TermView {
         self.term.selection_to_string().filter(|s| !s.is_empty())
     }
 
-    /// The visible screen as lines of styled runs.
-    pub fn lines(&self, pal: &TermPalette, font: &Font) -> Vec<(SharedString, Vec<TextRun>)> {
+    /// The visible screen as lines of styled runs. Once its program is `over`, it has no cursor.
+    pub fn lines(
+        &self,
+        pal: &TermPalette,
+        font: &Font,
+        over: bool,
+    ) -> Vec<(SharedString, Vec<TextRun>)> {
         let content = self.term.renderable_content();
         let rows = self.term.screen_lines();
         let offset = content.display_offset as i32;
         let cursor = content.cursor.point;
-        let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0;
+        let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0 && !over;
         let selection = content.selection;
         let mut out: Vec<(String, Vec<TextRun>)> = vec![(String::new(), Vec::new()); rows];
         for ix in content.display_iter {
@@ -470,17 +479,65 @@ const DRAWER_MIN: f32 = 120.;
 
 impl BunshnApp {
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone().filter(|_| self.draft.is_none()) else {
+        let Some((id, front)) = self.term_at().filter(|_| self.draft.is_none()) else {
             return;
         };
-        self.term_open = !self.term_open;
-        if self.term_open {
-            self.open_terminal(id, cx);
-            window.focus(&self.term_focus, cx);
-        } else {
-            window.focus(&self.focus, cx);
+        if !self.term_open {
+            return self.pick_terminal(front, window, cx);
         }
+        self.term_open = false;
+        self.offers.term_by_agent = false;
+        if front != 0 {
+            self.offers.quiet.insert(id);
+        }
+        window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// The terminal that is in front in the open thread.
+    pub(crate) fn term_at(&self) -> Option<TermId> {
+        let id = self.selected.clone()?;
+        let front = self.term_front.get(&id).copied();
+        let front = front.filter(|run| self.run_here(*run).is_some());
+        Some((id, front.unwrap_or(0)))
+    }
+
+    /// Bring one of the open thread's terminals to the front, but not the keyboard to it.
+    pub(crate) fn show_terminal(&mut self, front: u64, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.term_front.insert(id, front);
+        self.term_open = true;
+        self.offers.term_by_agent = false;
+        self.offers.run.take_if(|run| *run == front);
+        let ix = self.runs_here().iter().position(|r| r.id == front);
+        // The user's own is the first tab.
+        self.term_tabs.scroll_to_item(ix.map_or(0, |ix| ix + 1));
+        cx.notify();
+    }
+
+    /// The user turns to a terminal, to type in it.
+    pub(crate) fn pick_terminal(
+        &mut self,
+        front: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_terminal(front, cx);
+        if let Some(id) = self.selected.clone().filter(|_| front == 0) {
+            self.open_terminal(id, cx);
+        }
+        window.focus(&self.term_focus, cx);
+    }
+
+    /// Whether the program in the terminal in front has ended, and with which code.
+    fn term_over(&self) -> Option<Option<i32>> {
+        let at = self.term_at()?;
+        match self.run_here(at.1) {
+            Some(run) => run.ended_at.map(|_| run.code),
+            None => self.terms.get(&at)?.exited,
+        }
     }
 
     /// Size in cells for the drawer as last laid out (a guess before the first layout).
@@ -499,12 +556,13 @@ impl BunshnApp {
         }
     }
 
-    /// Attach to a thread's terminal, or start one, unless there is a live view of it already.
+    /// Attach to a thread's own shell, or start one, unless there is a live view of it already.
     /// Only when the user asks for one: every shell takes some 100 MB, so looking at a thread
     /// starts none.
     pub(crate) fn open_terminal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        if self.terms.get(&id).is_none_or(|v| v.exited.is_some()) {
-            self.attach_terminal(id, cx);
+        let at = (id, 0);
+        if self.terms.get(&at).is_none_or(|v| v.exited.is_some()) {
+            self.attach_terminal(at, cx);
         }
     }
 
@@ -513,18 +571,20 @@ impl BunshnApp {
     pub(crate) fn terminals_back(&mut self, env: &EnvId, cx: &mut Context<Self>) {
         let its = |t: &&Thread| self.project_env.get(&t.project_id) == Some(env);
         let its: HashSet<_> = self.threads.iter().filter(its).map(|t| &t.id).collect();
-        let shown = self.selected.clone().filter(|_| self.term_open);
-        self.terms
-            .retain(|id, v| v.exited.is_some() || !its.contains(id) || shown.as_ref() == Some(id));
-        if let Some(id) = shown.filter(|id| its.contains(id))
-            && self.terms.get(&id).is_some_and(|v| v.exited.is_none())
+        let shown = self.term_at().filter(|at| self.term_open && at.1 == 0);
+        self.terms.retain(|at, v| {
+            let ended = v.exited.is_some();
+            ended || !its.contains(&at.0) || shown.as_ref() == Some(at)
+        });
+        if let Some(at) = shown.filter(|at| its.contains(&at.0))
+            && self.terms.get(&at).is_some_and(|v| v.exited.is_none())
         {
-            self.attach_terminal(id, cx);
+            self.attach_terminal(at, cx);
         }
     }
 
-    fn attach_terminal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let was = self.terms.get(&id);
+    fn attach_terminal(&mut self, at: TermId, cx: &mut Context<Self>) {
+        let was = self.terms.get(&at);
         let (cols, rows) = was
             .map(|v| (v.cols, v.rows))
             .unwrap_or((self.term_cols_guess(), 15));
@@ -535,44 +595,73 @@ impl BunshnApp {
             end: u64::MAX,
             ..TermView::new(cols, rows)
         };
-        self.terms.insert(id.clone(), waiting);
-        self.request(
-            Request::OpenTerminal {
-                thread_id: id.clone(),
+        self.terms.insert(at.clone(), waiting);
+        let thread_id = at.0.clone();
+        let req = match at.1 {
+            0 => Request::OpenTerminal {
+                thread_id,
                 cols,
                 rows,
             },
-            cx,
-            move |app, reply, cx| {
-                app.terms.remove(&id);
-                match reply {
-                    Some(Ok(Response::Terminal {
-                        scrollback,
-                        end,
-                        fresh,
-                    })) => {
-                        let seen = if fresh { 0 } else { seen };
-                        let (v, answer) = TermView::replay(cols, rows, &scrollback, end, seen);
-                        app.terms.insert(id.clone(), v);
-                        app.term_send(id, answer, cx);
-                    }
-                    Some(Err(e)) => app.error = Some(format!("Terminal: {e}")),
-                    _ => {}
-                }
-                cx.notify();
+            id => Request::Run {
+                thread_id,
+                id,
+                op: RunOp::Open { cols, rows },
             },
-        );
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            app.terms.remove(&at);
+            match reply {
+                Some(Ok(Response::Terminal {
+                    scrollback,
+                    end,
+                    fresh,
+                })) => {
+                    let seen = if fresh { 0 } else { seen };
+                    let (v, answer) = TermView::replay(cols, rows, &scrollback, end, seen);
+                    app.terms.insert(at.clone(), v);
+                    app.term_send(at, answer, cx);
+                }
+                Some(Ok(Response::RunOpened {
+                    scrollback,
+                    end,
+                    cols: c,
+                    rows: r,
+                })) => {
+                    let (mut v, _) = TermView::replay(c, r, &scrollback, end, u64::MAX);
+                    v.resize(cols, rows);
+                    app.terms.insert(at, v);
+                }
+                Some(Err(e)) if at.1 == 0 || app.run_here(at.1).is_some() => {
+                    app.error = Some(format!("Terminal: {e}"));
+                    if at.1 != 0 {
+                        // With no view of it, it would be asked for again at once.
+                        app.terms.insert(at, TermView::new(cols, rows));
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
     }
 
     fn term_cols_guess(&self) -> u16 {
         ((self.chat_w - 24.) / (FONT_SIZE * 0.6)).floor().max(20.) as u16
     }
 
-    fn term_send(&self, thread_id: ThreadId, data: Vec<u8>, cx: &mut Context<Self>) {
+    fn term_send(&self, (thread_id, run): TermId, data: Vec<u8>, cx: &mut Context<Self>) {
         if data.is_empty() {
             return;
         }
-        self.request(Request::TerminalInput { thread_id, data }, cx, |_, _, _| {});
+        let req = match run {
+            0 => Request::TerminalInput { thread_id, data },
+            id => Request::Run {
+                thread_id,
+                id,
+                op: RunOp::Input(data),
+            },
+        };
+        self.request(req, cx, |_, _, _| {});
     }
 
     /// Redraw for new output at most once per `TERM_FRAME`: a flood otherwise re-renders
@@ -599,30 +688,40 @@ impl BunshnApp {
         .detach();
     }
 
+    fn term_output(&mut self, at: TermId, offset: u64, data: &[u8], cx: &mut Context<Self>) {
+        let Some(v) = self.terms.get_mut(&at) else {
+            return;
+        };
+        // A gap means live output was dropped (this client fell behind): attach
+        // again, which replays the scrollback, rather than draw a corrupt screen.
+        if offset > v.end {
+            return self.attach_terminal(at, cx);
+        }
+        let answer = v.feed(offset, data);
+        // To a command, the server gives the answers.
+        if at.1 == 0 {
+            self.term_send(at.clone(), answer, cx);
+        }
+        if self.term_open && self.term_at() == Some(at) {
+            self.term_redraw(cx);
+        }
+    }
+
     pub(crate) fn apply_terminal_event(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
         match ev {
             EphemeralEvent::TerminalOutput {
                 thread_id,
                 offset,
                 data,
-            } => {
-                let Some(v) = self.terms.get_mut(&thread_id) else {
-                    return;
-                };
-                // A gap means live output was dropped (this client fell behind): attach
-                // again, which replays the scrollback, rather than draw a corrupt screen.
-                if offset > v.end {
-                    return self.attach_terminal(thread_id, cx);
-                }
-                let answer = v.feed(offset, &data);
-                self.term_send(thread_id.clone(), answer, cx);
-                if self.term_open && self.selected.as_ref() == Some(&thread_id) {
-                    self.term_redraw(cx);
-                }
-                return;
-            }
+            } => return self.term_output((thread_id, 0), offset, &data, cx),
+            EphemeralEvent::RunOutput {
+                thread_id,
+                id,
+                offset,
+                data,
+            } => return self.term_output((thread_id, id), offset, &data, cx),
             EphemeralEvent::TerminalExited { thread_id, code } => {
-                if let Some(v) = self.terms.get_mut(&thread_id) {
+                if let Some(v) = self.terms.get_mut(&(thread_id, 0)) {
                     v.exited = Some(code);
                 }
             }
@@ -631,7 +730,9 @@ impl BunshnApp {
             | EphemeralEvent::UnsentChanged(_)
             | EphemeralEvent::ScratchChanged { .. }
             | EphemeralEvent::ScratchDeleted { .. }
-            | EphemeralEvent::Shown { .. } => return,
+            | EphemeralEvent::Shown { .. }
+            | EphemeralEvent::RunChanged { .. }
+            | EphemeralEvent::RunRemoved { .. } => return,
         }
         cx.notify();
     }
@@ -649,14 +750,15 @@ impl BunshnApp {
         let Some((c, r)) = self.term_cell_at(pos, window) else {
             return;
         };
-        let Some(id) = self.selected.clone() else {
+        let Some(at) = self.term_at() else {
             return;
         };
-        let Some(v) = self.terms.get_mut(&id) else {
+        let over = self.term_over().is_some();
+        let Some(v) = self.terms.get_mut(&at) else {
             return;
         };
         let mode = v.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !shift {
+        if mode.intersects(TermMode::MOUSE_MODE) && !shift && !over {
             let report = match act {
                 MouseAct::Down => mouse_report(mode, 0, c, r, true),
                 // Motion with the button held, once per cell.
@@ -672,7 +774,7 @@ impl BunshnApp {
                 MouseAct::Up => mouse_report(mode, 0, c, r, false),
             };
             if let Some(b) = report {
-                self.term_send(id, b, cx);
+                self.term_send(at, b, cx);
             }
             return;
         }
@@ -699,14 +801,15 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let cell = self.term_cell_at(pos, window).unwrap_or((0, 0));
-        let Some(id) = self.selected.clone() else {
+        let Some(at) = self.term_at() else {
             return;
         };
-        let Some(v) = self.terms.get_mut(&id) else {
+        let over = self.term_over().is_some();
+        let Some(v) = self.terms.get_mut(&at) else {
             return;
         };
-        match wheel_bytes(v.mode(), lines, cell.0, cell.1) {
-            Some(b) => self.term_send(id, b, cx),
+        match wheel_bytes(v.mode(), lines, cell.0, cell.1).filter(|_| !over) {
+            Some(b) => self.term_send(at, b, cx),
             None => {
                 v.scroll(lines);
                 cx.notify();
@@ -725,60 +828,78 @@ impl BunshnApp {
         ))
     }
 
-    /// Match the shell's size to the drawer, once its layout is known.
+    /// Match the terminal in front to the drawer, once its layout is known. A command that is not
+    /// open here yet is asked for.
     fn sync_term_size(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
+        let Some(at) = self.term_at() else {
             return;
         };
+        let (cols, rows) = self.term_grid(window);
+        if at.1 != 0 && !self.terms.contains_key(&at) {
+            self.terms.insert(at.clone(), TermView::new(cols, rows));
+            return self.attach_terminal(at, cx);
+        }
         if self.term_bounds.get().is_none() {
             return;
         }
-        let (cols, rows) = self.term_grid(window);
-        let Some(v) = self.terms.get_mut(&id) else {
+        // The last line then says that the program has ended.
+        let over = self.term_over().is_some();
+        let rows = if over { rows.max(2) - 1 } else { rows };
+        let Some(v) = self.terms.get_mut(&at) else {
             return;
         };
-        if (v.cols, v.rows) == (cols, rows) || v.exited.is_some() {
+        if (v.cols, v.rows) == (cols, rows) {
             return;
         }
         v.resize(cols, rows);
-        self.request(
-            Request::ResizeTerminal {
-                thread_id: id,
+        if over {
+            return;
+        }
+        let (thread_id, run) = at;
+        let req = match run {
+            0 => Request::ResizeTerminal {
+                thread_id,
                 cols,
                 rows,
             },
-            cx,
-            |_, _, _| {},
-        );
+            id => Request::Run {
+                thread_id,
+                id,
+                op: RunOp::Resize { cols, rows },
+            },
+        };
+        self.request(req, cx, |_, _, _| {});
     }
 
     fn term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
+        let Some(at) = self.term_at() else {
             return;
         };
-        let Some(v) = self.terms.get(&id).filter(|v| v.exited.is_none()) else {
-            if ev.keystroke.key == "enter" {
-                self.open_terminal(id, cx);
-            }
-            cx.stop_propagation();
-            return;
-        };
+        let over = self.term_over().is_some();
         let ks = &ev.keystroke;
-        let mode = v.mode();
         let copy_keys = ks.modifiers.control && ks.key == "c";
-        if copy_keys && (ks.modifiers.shift || v.selected_text().is_some()) {
+        if copy_keys
+            && let Some(v) = self.terms.get_mut(&at)
+            && (ks.modifiers.shift || v.selected_text().is_some())
+        {
             // Ctrl+Shift+C always copies; plain Ctrl+C copies only with a selection, as
             // Windows Terminal does, and otherwise interrupts.
             if let Some(text) = v.selected_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
-            if let Some(v) = self.terms.get_mut(&id) {
-                v.clear_selection();
-            }
+            v.clear_selection();
             cx.stop_propagation();
             cx.notify();
             return;
         }
+        let Some(v) = self.terms.get(&at).filter(|_| !over) else {
+            if ks.key == "enter" && at.1 == 0 {
+                self.open_terminal(at.0, cx);
+            }
+            cx.stop_propagation();
+            return;
+        };
+        let mode = v.mode();
         let bytes = if ks.modifiers.control && ks.modifiers.shift && ks.key == "v" {
             cx.read_from_clipboard()
                 .and_then(|c| c.text())
@@ -789,11 +910,11 @@ impl BunshnApp {
         if let Some(b) = bytes {
             cx.stop_propagation();
             // Typing returns to the live screen and drops the selection.
-            if let Some(v) = self.terms.get_mut(&id) {
+            if let Some(v) = self.terms.get_mut(&at) {
                 v.term.scroll_display(Scroll::Bottom);
                 v.clear_selection();
             }
-            self.term_send(id, b, cx);
+            self.term_send(at, b, cx);
             cx.notify();
         }
     }
@@ -803,7 +924,8 @@ impl BunshnApp {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let alive = self.terms.get(&id).is_some_and(|v| v.exited.is_none());
+        let at = (id.clone(), 0);
+        let alive = self.terms.get(&at).is_some_and(|v| v.exited.is_none());
         if !alive {
             return self.open_terminal(id, cx);
         }
@@ -819,7 +941,7 @@ impl BunshnApp {
                         .timer(std::time::Duration::from_millis(300))
                         .await;
                     this.update(cx, |app, cx| {
-                        app.terms.remove(&id);
+                        app.terms.remove(&at);
                         app.open_terminal(id, cx);
                     })
                     .ok();
@@ -842,14 +964,17 @@ impl BunshnApp {
             ..TermPalette::catppuccin(dark, pal.foreground, pal.background)
         };
         let mono = font(theme::mono());
-        let id = self.selected.clone();
-        let view = id.as_ref().and_then(|i| self.terms.get(i));
+        let at = self.term_at();
+        let view = at.as_ref().and_then(|at| self.terms.get(at));
+        let front = at.as_ref().map_or(0, |(_, run)| *run);
+        let run = self.run_here(front);
         let cwd = self
             .selected_thread()
             .map(|t| self.thread_dir(t))
             .unwrap_or_default();
+        let over = self.term_over();
         let lines: Vec<AnyElement> = view
-            .map(|v| v.lines(&tpal, &mono))
+            .map(|v| v.lines(&tpal, &mono, over.is_some()))
             .unwrap_or_default()
             .into_iter()
             .map(|(text, runs)| {
@@ -861,9 +986,35 @@ impl BunshnApp {
                     .into_any_element()
             })
             .collect();
-        let exited = view.and_then(|v| v.exited);
-        let none = view.is_none();
+        let none = view.is_none() && front == 0;
         let bounds = self.term_bounds.clone();
+        // What this terminal is: where the shell runs, or the tabs once there is a choice.
+        let what = if self.runs_here().is_empty() {
+            let path = crate::palette::short_path(&cwd);
+            let mark = icon("terminal")
+                .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD)));
+            let path = div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme::mono())
+                .child(path);
+            let what = div().flex().flex_1().min_w_0().items_center().gap(px(8.));
+            what.child(mark).child(path).into_any_element()
+        } else {
+            self.render_term_tabs(front, cx)
+        };
+        let act = match run {
+            None => Some(
+                Button::new("term-restart")
+                    .icon(icon("rotate-ccw"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Restart shell")
+                    .on_click(cx.listener(|app, _, _, cx| app.restart_terminal(cx))),
+            ),
+            Some(run) if over.is_none() => Some(self.stop_run_button(run, cx).label("Stop")),
+            Some(_) => None,
+        };
         let header = div()
             .flex()
             .items_center()
@@ -874,26 +1025,8 @@ impl BunshnApp {
             .border_color(pal.border)
             .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
-            .child(
-                icon("terminal")
-                    .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD))),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme::mono())
-                    .child(crate::palette::short_path(&cwd)),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("term-restart")
-                    .icon(icon("rotate-ccw"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Restart shell")
-                    .on_click(cx.listener(|app, _, _, cx| app.restart_terminal(cx))),
-            )
+            .child(what)
+            .children(act)
             .child(
                 Button::new("term-hide")
                     .icon(icon("chevron-down"))
@@ -922,6 +1055,7 @@ impl BunshnApp {
                 MouseButton::Left,
                 cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
                     window.focus(&app.term_focus, cx);
+                    app.offers.term_by_agent = false;
                     if none && let Some(id) = app.selected.clone() {
                         app.open_terminal(id, cx);
                         return cx.notify();
@@ -958,10 +1092,14 @@ impl BunshnApp {
                 let hint = "[Click or press Enter to start a shell]";
                 d.child(div().text_color(pal.muted_fg).child(hint))
             })
-            .when_some(exited, |d, code| {
-                d.child(div().text_color(pal.muted_fg).child(match code {
-                    Some(c) => format!("[shell exited with code {c} · Enter starts a new one]"),
-                    None => "[shell ended · Enter starts a new one]".to_owned(),
+            .when_some(over, |d, code| {
+                d.child(div().text_color(pal.muted_fg).child(match (front, code) {
+                    (0, Some(c)) => {
+                        format!("[shell exited with code {c} · Enter starts a new one]")
+                    }
+                    (0, None) => "[shell ended · Enter starts a new one]".to_owned(),
+                    (_, Some(c)) if c != 0 => format!("[ended with code {c}]"),
+                    _ => "[ended]".to_owned(),
                 }))
             });
         let max_h = (window.viewport_size().height.as_f32() * 0.6).max(DRAWER_MIN);
@@ -1068,8 +1206,10 @@ mod tests {
         v.feed(3, b"lo world");
         assert_eq!(v.end, 11);
         let pal = TermPalette::catppuccin(true, hex(0xffffff), hex(0));
-        let first = v.lines(&pal, &font("mono"))[0].0.to_string();
-        assert_eq!(first.trim_end(), "hello world");
+        let first = v.lines(&pal, &font("mono"), false)[0].clone();
+        assert_eq!(first.0.trim_end(), "hello world");
+        let cursor = |line: &[TextRun]| line.iter().any(|r| r.background_color.is_some());
+        assert!(cursor(&first.1) && !cursor(&v.lines(&pal, &font("mono"), true)[0].1));
         // A cursor position query gets an answer to send back.
         let reply = v.feed(11, b"\x1b[6n");
         assert_eq!(reply, b"\x1b[1;12R");
@@ -1085,7 +1225,8 @@ mod tests {
         assert!(replay(u64::MAX).1.is_empty());
         let v = replay(90).0;
         let pal = TermPalette::catppuccin(true, hex(0xffffff), hex(0));
-        assert_eq!(v.lines(&pal, &font("mono"))[0].0.trim_end(), "hello world");
+        let first = &v.lines(&pal, &font("mono"), false)[0].0;
+        assert_eq!(first.trim_end(), "hello world");
         assert_eq!(v.end, 100);
     }
 

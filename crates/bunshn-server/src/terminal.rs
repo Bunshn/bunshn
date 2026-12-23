@@ -1,4 +1,5 @@
-//! One terminal per thread: a shell on a pseudo-terminal in the thread's workspace.
+//! One terminal per thread: a shell on a pseudo-terminal in the thread's workspace. What agents
+//! run on terminals of their own is in `runs.rs`.
 //!
 //! Output is broadcast as `TerminalOutput` (live only) and the last `SCROLLBACK` bytes are
 //! kept, so a client that (re)attaches replays them first. Every output chunk carries its
@@ -6,6 +7,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsString,
     io::{Read, Write},
     sync::{
         Arc, Mutex,
@@ -16,9 +18,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use bunshn_protocol::{EphemeralEvent, ThreadId};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::store::{Store, lock};
+use crate::{
+    runs::Runs,
+    store::{Store, lock},
+};
 
 /// Output kept for re-attaching clients.
 const SCROLLBACK: usize = 256 * 1024;
@@ -47,18 +52,99 @@ fn gather(rx: &Receiver<Vec<u8>>) -> Option<Vec<u8>> {
     Some(data)
 }
 
-struct Scroll {
+#[derive(Default)]
+pub struct Scroll {
     buf: VecDeque<u8>,
     /// Bytes printed since the start.
-    end: u64,
+    pub end: u64,
+}
+
+impl Scroll {
+    /// Add output, and return where it starts.
+    pub fn push(&mut self, data: &[u8]) -> u64 {
+        let offset = self.end;
+        self.end += data.len() as u64;
+        self.buf.extend(data);
+        let extra = self.buf.len().saturating_sub(SCROLLBACK);
+        self.buf.drain(..extra);
+        offset
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.buf.iter().copied().collect()
+    }
 }
 
 /// On Windows the programs in a terminal, and the threads that read it, end only when `master`
-/// is dropped: once the shell has gone, nothing may keep a `Term`.
-struct Term {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+/// is dropped: once the shell has gone, nothing may keep a `Pty`.
+pub struct Pty {
+    master: Box<dyn MasterPty + Send>,
     /// To the thread that writes: it waits while no program reads.
-    typed: Sender<Vec<u8>>,
+    pub typed: Sender<Vec<u8>>,
+}
+
+impl Pty {
+    pub fn resize(&self, size: PtySize) -> Result<()> {
+        self.master.resize(size)
+    }
+}
+
+/// Run `cmd` on a new pseudo-terminal. `on_output` gets what it writes, in order; the receiver
+/// closes after the last of it, once the `Pty` is dropped.
+pub fn start(
+    mut cmd: CommandBuilder,
+    cols: u16,
+    rows: u16,
+    mut on_output: impl FnMut(Vec<u8>) + Send + 'static,
+) -> Result<(Pty, Box<dyn Child + Send + Sync>, Receiver<()>)> {
+    let pair = native_pty_system()
+        .openpty(size(cols, rows))
+        .context("opening a pseudo-terminal")?;
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .context("starting the shell")?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader()?;
+    let mut writer = pair.master.take_writer()?;
+    let (typed, keys) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        while let Ok(data) = keys.recv()
+            && writer.write_all(&data).is_ok()
+            && writer.flush().is_ok()
+        {}
+    });
+    // Reader: until the pty closes. ConPTY hands over output about a line at a time, so a
+    // second thread gathers reads into fewer, larger events (see `gather`).
+    let (chunks, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if chunks.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let (open, written) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        while let Some(data) = gather(&rx) {
+            on_output(data);
+        }
+        drop(open);
+    });
+    let master = pair.master;
+    Ok((Pty { master, typed }, child, written))
+}
+
+struct Term {
+    pty: Mutex<Pty>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     out: Arc<Mutex<Scroll>>,
 }
@@ -67,9 +153,10 @@ struct Term {
 pub struct Terminals {
     store: Arc<Mutex<Store>>,
     map: Arc<Mutex<HashMap<ThreadId, Arc<Term>>>>,
+    pub runs: Runs,
 }
 
-fn size(cols: u16, rows: u16) -> PtySize {
+pub fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows: rows.clamp(1, 300),
         cols: cols.clamp(2, 500),
@@ -80,24 +167,23 @@ fn size(cols: u16, rows: u16) -> PtySize {
 
 /// The shell to run: `BUNSHN_SHELL`, else PowerShell (pwsh if installed) on Windows and
 /// `$SHELL` (or `/bin/sh`) elsewhere.
-fn shell() -> CommandBuilder {
+pub fn shell() -> OsString {
     if let Some(s) = std::env::var_os("BUNSHN_SHELL") {
-        return CommandBuilder::new(s);
+        return s;
     }
     if cfg!(windows) {
         let pwsh = std::env::var_os("PATH")
             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file()));
-        let mut c = CommandBuilder::new(if pwsh { "pwsh.exe" } else { "powershell.exe" });
-        c.arg("-NoLogo");
-        c
+        if pwsh { "pwsh.exe" } else { "powershell.exe" }.into()
     } else {
-        CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()))
+        std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())
     }
 }
 
 impl Terminals {
     pub fn new(store: Arc<Mutex<Store>>) -> Self {
         Self {
+            runs: Runs::new(store.clone()),
             store,
             map: Default::default(),
         }
@@ -114,77 +200,34 @@ impl Terminals {
     ) -> Result<(Vec<u8>, u64, bool)> {
         let mut map = lock(&self.map);
         if let Some(t) = map.get(thread_id) {
-            let _ = lock(&t.master).resize(size(cols, rows));
+            let _ = lock(&t.pty).resize(size(cols, rows));
             let out = lock(&t.out);
-            return Ok((out.buf.iter().copied().collect(), out.end, false));
+            return Ok((out.bytes(), out.end, false));
         }
-        let pair = native_pty_system()
-            .openpty(size(cols, rows))
-            .context("opening a pseudo-terminal")?;
-        let mut cmd = shell();
+        let mut cmd = CommandBuilder::new(shell());
+        if cfg!(windows) && std::env::var_os("BUNSHN_SHELL").is_none() {
+            cmd.arg("-NoLogo");
+        }
         cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .context("starting the shell")?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
-        let (typed, keys) = std::sync::mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            while let Ok(data) = keys.recv()
-                && writer.write_all(&data).is_ok()
-                && writer.flush().is_ok()
-            {}
-        });
+        let out = Arc::new(Mutex::new(Scroll::default()));
+        let (store, scroll, id) = (self.store.clone(), out.clone(), thread_id.clone());
+        let (pty, mut child, _) = start(cmd, cols, rows, move |data| {
+            // Offsets and broadcast order stay in step under the lock.
+            let mut scroll = lock(&scroll);
+            let offset = scroll.push(&data);
+            lock(&store).ephemeral(EphemeralEvent::TerminalOutput {
+                thread_id: id.clone(),
+                offset,
+                data,
+            });
+        })?;
         let term = Arc::new(Term {
-            typed,
-            master: Mutex::new(pair.master),
+            pty: Mutex::new(pty),
             killer: Mutex::new(child.clone_killer()),
-            out: Arc::new(Mutex::new(Scroll {
-                buf: VecDeque::new(),
-                end: 0,
-            })),
+            out,
         });
         map.insert(thread_id.clone(), term.clone());
         drop(map);
-
-        // Reader: until the pty closes. ConPTY hands over output about a line at a time, so a
-        // second thread gathers reads into fewer, larger events (see `gather`).
-        let (chunks, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; CHUNK];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if chunks.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        let (store, out, id) = (self.store.clone(), term.out.clone(), thread_id.clone());
-        std::thread::spawn(move || {
-            while let Some(data) = gather(&rx) {
-                let n = data.len();
-                // Offsets and broadcast order stay in step under the lock.
-                let mut out = lock(&out);
-                let offset = out.end;
-                out.end += n as u64;
-                out.buf.extend(&data);
-                let extra = out.buf.len().saturating_sub(SCROLLBACK);
-                out.buf.drain(..extra);
-                lock(&store).ephemeral(EphemeralEvent::TerminalOutput {
-                    thread_id: id.clone(),
-                    offset,
-                    data,
-                });
-            }
-        });
 
         // Waiter: when the shell ends, drop the terminal (closing the pty ends the reader;
         // ConPTY needs this) and say so.
@@ -216,18 +259,24 @@ impl Terminals {
 
     /// Write input, once the programs have read what came before it.
     pub fn input(&self, thread_id: &ThreadId, data: Vec<u8>) -> Result<()> {
-        let sent = self.get(thread_id)?.typed.send(data);
+        let term = self.get(thread_id)?;
+        let sent = lock(&term.pty).typed.send(data);
         sent.ok().context("the terminal has closed")
     }
 
     pub fn resize(&self, thread_id: &ThreadId, cols: u16, rows: u16) -> Result<()> {
         let t = self.get(thread_id)?;
-        lock(&t.master).resize(size(cols, rows))?;
-        Ok(())
+        lock(&t.pty).resize(size(cols, rows))
+    }
+
+    /// End everything the thread has on terminals.
+    pub fn close(&self, thread_id: &ThreadId) {
+        self.close_shell(thread_id);
+        self.runs.close(thread_id);
     }
 
     /// Kill the thread's shell, if any. `TerminalExited` follows.
-    pub fn close(&self, thread_id: &ThreadId) {
+    pub fn close_shell(&self, thread_id: &ThreadId) {
         // Out of the map at once, so an open right after starts a fresh shell.
         let t = lock(&self.map).remove(thread_id);
         if let Some(t) = t {
@@ -236,6 +285,7 @@ impl Terminals {
     }
 
     pub fn close_all(&self) {
+        self.runs.close_all();
         let all: Vec<_> = lock(&self.map).values().cloned().collect();
         for t in all {
             let _ = lock(&t.killer).kill();

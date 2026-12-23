@@ -38,6 +38,7 @@ mod prefs;
 mod preview;
 mod providers;
 mod remote;
+mod runs;
 mod scratchpad;
 mod settings;
 mod shell;
@@ -60,7 +61,7 @@ use async_channel::Sender;
 use bunshn_client::choices::{MODES, mode_label};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
-    Project, ProjectId, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Thread, ThreadId,
     ThreadStatus, TurnInfo, Unsent, Usage,
 };
 use gpui_kit::component::{
@@ -248,8 +249,13 @@ struct BunshnApp {
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
-    /// Terminals seen this session, by thread.
-    terms: HashMap<ThreadId, terminal::TermView>,
+    /// Terminals seen this session.
+    terms: HashMap<terminal::TermId, terminal::TermView>,
+    /// The commands that agents run, by thread.
+    runs: HashMap<ThreadId, Vec<Run>>,
+    /// The one of a thread's terminals that is in front, if it is not the user's own.
+    term_front: HashMap<ThreadId, u64>,
+    term_tabs: ScrollHandle,
     /// The terminal drawer is shown (for whichever thread is selected).
     term_open: bool,
     term_focus: FocusHandle,
@@ -420,10 +426,15 @@ impl BunshnApp {
                     if app
                         .cview()
                         .is_some_and(|v| v.status == ThreadStatus::Working)
-                        // The Overview's "now" and running bars move slowly: every 10 s.
-                        || (app.view == View::Overview
-                            && tick.is_multiple_of(10)
-                            && (busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)))
+                        // The Overview's "now" and running bars move slowly: every 10 s. So do
+                        // the minutes of a command.
+                        || (tick.is_multiple_of(10)
+                            && match app.view {
+                                View::Overview => {
+                                    busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)
+                                }
+                                _ => app.runs_here().iter().any(|r| r.ended_at.is_none()),
+                            })
                     {
                         cx.notify();
                     }
@@ -483,6 +494,9 @@ impl BunshnApp {
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
+            runs: HashMap::new(),
+            term_front: HashMap::new(),
+            term_tabs: ScrollHandle::new(),
             term_open: false,
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
@@ -854,6 +868,7 @@ impl BunshnApp {
         self.files_sync(window, cx);
         self.code_sync(cx);
         self.pad_sync(window, cx);
+        self.runs_sync(cx);
         cx.notify();
     }
 
@@ -1219,6 +1234,7 @@ impl BunshnApp {
                     self.files_sync(window, cx);
                     self.code_sync(cx);
                     self.pad_sync(window, cx);
+                    self.runs_sync(cx);
                     self.sync_agents(window, cx);
                     self.sync_models(window, cx);
                 }
@@ -1265,6 +1281,12 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::Shown { thread_id, place }) => {
                 return self.agent_shows(&thread_id, place, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
+                return self.run_changed(thread_id, run, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
+                return self.run_removed(thread_id, id, window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))

@@ -25,6 +25,7 @@ mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
+mod runs;
 mod speak;
 pub mod stdio;
 mod store;
@@ -282,6 +283,12 @@ impl Core {
             } => {
                 let deny = decision == bunshn_protocol::ApprovalDecision::Deny;
                 let message = message.filter(|m| deny && !m.trim().is_empty());
+                let runs = self.terminals.runs.clone();
+                let (id, why) = (approval_id.clone(), message.clone());
+                let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
+                if let Some(told) = own.await.map_err(internal)? {
+                    return told.map(|()| Response::Ok);
+                }
                 let left = if self.opencode.has_approval(&approval_id) {
                     self.opencode
                         .answer_approval(&approval_id, decision, message)
@@ -486,9 +493,13 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::CloseTerminal { thread_id } => {
-                self.terminals.close(&thread_id);
+                self.terminals.close_shell(&thread_id);
                 Ok(Response::Ok)
             }
+            Request::GetRuns { thread_id } => {
+                Ok(Response::Runs(self.terminals.runs.list(&thread_id)))
+            }
+            Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
                 self.delete(doomed).await

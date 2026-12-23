@@ -99,6 +99,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Drag to select, Ctrl+Shift+C copies (paste elsewhere); Ctrl+C with a selection copies, without one interrupts.
 - [ ] `less` a long file: the wheel scrolls it; `vim` with `:set mouse=a`: clicks move the cursor.
 - [ ] Drag the drawer's top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
+- [ ] Ask an agent to start a development server with `run_command`: a card asks with the whole command. Allow it: a chip with a green dot in the chat, a tab in the drawer, a line under **Running** in the Session tab. Type in it. **Stop** ends it, and no process of it is left in the task manager.
 - [ ] Two threads: each has its own shell. With the drawer open, the second one starts on a click or Enter.
 
 ### 5. A second machine over the network (QUIC)

@@ -128,7 +128,9 @@ impl BunshnApp {
     fn forget_gone_threads(&mut self) {
         let live: HashSet<&ThreadId> = self.threads.iter().map(|t| &t.id).collect();
         let live = |id: &ThreadId| live.contains(id);
-        self.terms.retain(|id, _| live(id));
+        self.terms.retain(|(id, _), _| live(id));
+        self.term_front.retain(|id, _| live(id));
+        self.runs.retain(|id, _| live(id));
         self.git.retain(|id, _| live(id));
         self.usage.retain(|id, _| live(id));
         self.usage_sum.retain(|id, _| live(id));

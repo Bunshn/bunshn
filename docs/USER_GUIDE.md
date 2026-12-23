@@ -240,7 +240,7 @@ any tab. The maximise button lets the panel take the chat's place.
 
 | Tab | Shows |
 |---|---|
-| Session | tasks, sub-threads, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
+| Session | tasks, sub-threads, running commands, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
 | Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
@@ -254,8 +254,8 @@ The "+" menu also toggles the terminal and has a Git submenu.
 
 ### What an agent shows you
 
-An agent can show you the place it talks about: a file at a line, what it changed in its turn, or
-a scratchpad page.
+An agent can show you the place it talks about: a file at a line, what it changed in its turn, a
+scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs).
 
 - **Ask for it:** "show me where that happens".
 - The chat has a button for each place, so you can go back to it.
@@ -329,6 +329,22 @@ thread's workspace. With the drawer open, another thread's shell starts on a cli
   selection, copies. Ctrl+Shift+V pastes.
 - Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
   one.
+
+### Commands an agent runs
+
+An agent can run something that goes on for longer, such as a development server or a long build,
+on a terminal that you both see.
+
+- **Ask for it:** "start the dev server and keep it running".
+- **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
+  this thread, until the server restarts. In the Bypass mode it runs at once, in Plan not at all.
+- **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
+  has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
+  answer a question.
+- **Stop it** with the Stop button. That ends everything it started as well.
+
+A command goes on after the agent's turn. It ends when you archive or delete the thread, or when
+the server stops.
 
 ## Overview
 

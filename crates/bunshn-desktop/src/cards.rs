@@ -2,8 +2,8 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, scratch_page, shorten,
-    shown_place, visible,
+    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, own_tool, permit, scratch_page,
+    shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, ShownPlace, Thread,
@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::{ops::Range, rc::Rc};
 
 use crate::BunshnApp;
+use crate::runs::{run_label, run_mark, run_time};
 use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
@@ -145,7 +146,8 @@ impl BunshnApp {
     }
 
     /// The places that the steps at `range` of the chat lead to, with their names: the pages they
-    /// wrote on, and what they showed the user in the workspace at `root`.
+    /// wrote on, the commands they began, and what they showed the user in the workspace at
+    /// `root`.
     pub(crate) fn places(&self, range: &Range<usize>, root: &str) -> Vec<(ShownPlace, String)> {
         let pages = self.pages_written(range).into_iter();
         let mut places: Vec<_> = pages
@@ -159,7 +161,11 @@ impl BunshnApp {
         let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
         for item in &items[range.clone()] {
             let Item::Tool(t) = item else { continue };
-            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id));
+            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id))
+                .or_else(|| match self.step_run(t)? {
+                    (run, true) => Some(ShownPlace::Run(run.id)),
+                    _ => None,
+                });
             let Some(place) = place.filter(|_| t.ok != Some(false)) else {
                 continue;
             };
@@ -173,6 +179,7 @@ impl BunshnApp {
                     Some(path.as_deref().map_or("Changes".into(), file))
                 }
                 ShownPlace::Page(id) => self.scratch_title(*id),
+                ShownPlace::Run(id) => self.run_here(*id).map(|run| run_label(run, root)),
             };
             if let Some(name) = name
                 && !places.iter().any(|(p, _)| *p == place)
@@ -181,6 +188,16 @@ impl BunshnApp {
             }
         }
         places
+    }
+
+    /// The command that a step is about, and whether the step began it.
+    fn step_run(&self, t: &ToolItem) -> Option<(&bunshn_protocol::Run, bool)> {
+        step_run(
+            &t.name,
+            &t.input_json,
+            t.output.as_deref(),
+            self.runs_here(),
+        )
     }
 
     /// One "N steps" row over the tool calls at `range` of the item list.
@@ -240,12 +257,21 @@ impl BunshnApp {
             .children(took.map(fmt_secs));
         let places = self.places(&range, root).into_iter().enumerate();
         let chips = places.map(|(ix, (place, name))| {
+            let run = match &place {
+                ShownPlace::Run(id) => self.run_here(*id),
+                _ => None,
+            };
             let (mark, full) = match &place {
                 ShownPlace::File { path, .. } => ("file-code", Some(path)),
                 ShownPlace::Diff { path, .. } => ("diff", path.as_ref()),
                 ShownPlace::Page(_) => ("notebook-pen", None),
+                ShownPlace::Run(_) => ("terminal", run.map(|run| &run.command)),
             };
-            let full = full.filter(|path| path.contains('/')).cloned();
+            let full = full.filter(|full| **full != name && (run.is_some() || full.contains('/')));
+            let mark = match run {
+                Some(run) => run_mark(run, &pal),
+                None => glyph(mark, theme::glyph::MD, pal.muted_fg).into_any_element(),
+            };
             div()
                 .id(SharedString::from(format!("place-{}-{ix}", range.start)))
                 .flex()
@@ -260,15 +286,24 @@ impl BunshnApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.accent.opacity(0.5)))
                 .text_size(px(theme::text::MD))
-                .when_some(full, |d, path| d.tooltip(crate::panel::tip(path)))
-                .child(glyph(mark, theme::glyph::MD, pal.muted_fg))
+                .when_some(full.cloned(), |d, full| d.tooltip(crate::panel::tip(full)))
+                .child(mark)
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
+                        .when(run.is_some(), |d| {
+                            d.font_family(theme::mono()).text_size(px(theme::text::SM))
+                        })
                         .child(name),
                 )
+                .children(run.and_then(run_time).map(|time| {
+                    div()
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(time)
+                }))
                 .child(glyph("arrow-up-right", theme::glyph::SM, pal.muted_fg))
                 .on_click(
                     cx.listener(move |app, _, window, cx| app.go_to(place.clone(), window, cx)),
@@ -315,6 +350,9 @@ impl BunshnApp {
         let page = scratch_page(&t.name, &t.input_json, t.output.as_deref());
         if let Some(title) = page.and_then(|(id, _)| self.scratch_title(id)) {
             d.target = title;
+        }
+        if let Some((run, false)) = self.step_run(t) {
+            d.target = run_label(run, root);
         }
         let failed = t.ok == Some(false);
         let dur = t
@@ -480,7 +518,7 @@ impl BunshnApp {
                 .child(glyph(name, 14., color))
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child("\u{b7}")
-                .child(match &bunshn {
+                .child(match bunshn.filter(|c| c.glyph != "terminal") {
                     Some(c) => div()
                         .min_w_0()
                         .truncate()
@@ -603,11 +641,15 @@ impl BunshnApp {
             }));
         // Claude's rule is kept in server memory, Codex's per session. OpenCode and Grok say
         // what theirs covers, and the card shows it.
+        let until = match own_tool(&a.tool_name) {
+            Some("run_command") => "This command, in this thread, until the server restarts",
+            _ => "Until this thread's harness session ends or the server restarts",
+        };
         let always = Button::new("always")
             .outline()
             .label("Always allow")
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
-                b.tooltip("Until this thread's harness session ends or the server restarts")
+                b.tooltip(until)
             })
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)

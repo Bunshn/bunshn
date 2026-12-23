@@ -546,6 +546,7 @@ pub async fn run(core: Arc<Core>) {
                     let core = core.clone();
                     match e {
                         Event::TurnCompleted { thread_id, ok, error, .. } => {
+                            core.terminals.runs.withdraw(&thread_id);
                             tokio::spawn(async move { core.turn_ended(&thread_id, ok, error).await });
                         }
                         Event::ApprovalRequested { thread_id, .. } => {

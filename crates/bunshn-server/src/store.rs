@@ -601,7 +601,8 @@ impl Store {
         .map_err(|e| anyhow::anyhow!(e.message))
     }
 
-    fn head(&self) -> Result<u64> {
+    /// The number of the last event. It only grows, also across restarts.
+    pub fn head(&self) -> Result<u64> {
         let head: Option<i64> = self
             .db
             .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
@@ -913,6 +914,24 @@ impl Store {
         let _ = self.eph.send(event);
     }
 
+    /// The same for one that no client may miss.
+    pub fn kept(&self, event: EphemeralEvent) {
+        let _ = self.kept_bus.send(event);
+    }
+
+    /// The thread's latest call of Bunshn's tool `tool` that has not returned yet. Each harness
+    /// puts its own prefix before the name.
+    pub fn open_call(&self, thread: &ThreadId, tool: &str) -> Option<String> {
+        let call = self.db.query_row(
+            "SELECT call_id FROM tool_calls
+             WHERE thread_id = ?1 AND ok IS NULL AND substr(name, -length(?2)) = ?2
+             ORDER BY rowid DESC LIMIT 1",
+            [&thread.0, tool],
+            |r| r.get(0),
+        );
+        call.optional().ok().flatten()
+    }
+
     pub fn handle(&mut self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::ListProjects => Ok(Response::Projects(self.projects()?)),
@@ -1059,7 +1078,9 @@ impl Store {
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
-            | Request::RemoveProject { .. } => Err(bad("request needs the server core")),
+            | Request::RemoveProject { .. }
+            | Request::GetRuns { .. }
+            | Request::Run { .. } => Err(bad("request needs the server core")),
         }
     }
 
@@ -3367,6 +3388,18 @@ fn set_status(
     id: &ThreadId,
     status: ThreadStatus,
 ) -> Result<(), ProtoError> {
+    // The server's own question (`runs.rs`) and those of the harness do not know of each other.
+    let asks = "SELECT EXISTS(SELECT 1 FROM approvals WHERE thread_id = ?1)";
+    let status = match status {
+        ThreadStatus::Working
+            if tx
+                .query_row(asks, [&id.0], |r| r.get(0))
+                .map_err(internal)? =>
+        {
+            ThreadStatus::NeedsYou
+        }
+        s => s,
+    };
     tx.execute(
         "UPDATE threads SET status = ?2 WHERE id = ?1",
         params![id.0, status_to_i(status)],

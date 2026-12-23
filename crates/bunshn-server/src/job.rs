@@ -69,6 +69,20 @@ pub fn contain_std(child: &std::process::Child, keep: bool) -> Tree {
     }
 }
 
+/// [`contain`] for a program on a pseudo-terminal. What it leaves running when it ends stays, as
+/// in any terminal.
+pub fn contain_pty(child: &(dyn portable_pty::Child + Send + Sync)) -> Tree {
+    #[cfg(windows)]
+    return new(child.as_raw_handle(), true);
+    #[cfg(unix)]
+    Tree {
+        // It leads a session of its own, and so a group.
+        group: child.process_id(),
+        keep: true,
+        since: now_ms(),
+    }
+}
+
 #[cfg(windows)]
 fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
     {

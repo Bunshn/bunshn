@@ -257,6 +257,10 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `TerminalInput{thread_id, data}` | `Ok` | `TerminalOutput` (the shell's echo) |
 | `ResizeTerminal{thread_id, cols, rows}` | `Ok` | none |
 | `CloseTerminal{thread_id}` | `Ok` | `TerminalExited` |
+| `GetRuns{thread_id}` | `Runs` | then `RunChanged`, `RunRemoved` |
+| `Run{thread_id, id, op}` | `RunOpened{scrollback, end, cols, rows}` to `Open{cols, rows}`, else `Ok` | `Open`: then `RunOutput` from byte `end`. `Input(bytes)`, `Resize{cols, rows}`. `Stop`: `RunChanged` once it has ended. `Remove`, only of one that has ended: `RunRemoved` |
+
+A `Run` is a command that the thread's agent runs on a terminal of its own ([agent-tools.md](agent-tools.md#commands)). It differs from the thread's shell in two ways. Its output comes with the size it was written for: replay it at that size, then resize. And the server answers what the program asks its terminal, so a client must not.
 
 ### Automations and MCP
 
@@ -325,4 +329,7 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `UnsentChanged(Unsent)` | A message box's unsent text changed. The client that changed it gets this too, so all clients see the changes in one order and end with the same text. Not logged: the log would hold text the user has since deleted. |
 | `ScratchChanged{thread_id, page}` | A scratchpad page was added or changed; `page.by` is the thread whose agent did it, or none for the user. `thread_id` is the top thread of the tree. Sent to the client that changed it too, and not logged, as above. |
 | `ScratchDeleted{thread_id, id}` | A scratchpad page was deleted. |
-| `Shown{thread_id, place}` | The agent of `thread_id` shows the user a `ShownPlace`: `File{path, line}` in the thread's workspace (lines from 1), `Diff{turn_id, path}` for what a turn changed, which can still be running (`path` is the file to go to), or a scratchpad `Page(id)`. Nothing is stored: the tool call in the timeline names the same place (`bunshn_client::words::shown_place`). |
+| `Shown{thread_id, place}` | The agent of `thread_id` shows the user a `ShownPlace`: `File{path, line}` in the thread's workspace (lines from 1), `Diff{turn_id, path}` for what a turn changed, which can still be running (`path` is the file to go to), a scratchpad `Page(id)`, or the terminal of a command (`Run(id)`). Nothing is stored: the tool call in the timeline names the same place (`bunshn_client::words::shown_place`). |
+| `RunChanged{thread_id, run}` | A command of the thread's agent started, wrote a new last line (at most one event a second) or ended. |
+| `RunRemoved{thread_id, id}` | It is off the list: a user removed it, newer ones took its place, or its thread was closed. |
+| `RunOutput{thread_id, id, offset, data}` | As `TerminalOutput`, for a command that somebody has opened since it started. |

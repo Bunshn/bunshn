@@ -5338,6 +5338,14 @@ impl Mcp {
         v
     }
 
+    /// What a tool answers in words, also when it fails.
+    async fn say(&mut self, name: &str, args: serde_json::Value) -> String {
+        let call = serde_json::json!({"name": name, "arguments": args});
+        let v = self.rpc("tools/call", call).await;
+        let text = v["result"]["content"][0]["text"].as_str();
+        text.unwrap_or_default().to_owned()
+    }
+
     /// Call a tool: `Ok(structured result)` or `Err(error text)`.
     async fn tool(
         &mut self,
@@ -7172,6 +7180,357 @@ async fn a_thread_with_no_project_has_a_folder_of_its_own() {
     let server = start_fake(&data).await;
     let (_tx, _rx, w) = welcome(server.pairing(), None).await;
     assert_eq!(w.snapshot.unwrap().projects, listed);
+    server.shutdown().await;
+}
+
+fn asks_to_run(e: &Event) -> bool {
+    matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "bunshn__run_command")
+}
+
+/// The number in "Command 12 runs, ...".
+fn run_id(said: &str) -> u64 {
+    let id = said.split(' ').nth(1).and_then(|n| n.parse().ok());
+    id.unwrap_or_else(|| panic!("{said}"))
+}
+
+/// What an agent wants to run on a terminal runs only as the user or the thread's permission mode
+/// allows it. The server asks, whatever the harness thinks of the tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_runs_only_as_the_user_allows_it() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let run = |command: &str| {
+        let secs = if command.contains("sleep") { 2 } else { 20 };
+        json!({"command": command, "wait_seconds": secs})
+    };
+
+    // Beside a question of the harness: once that is answered, the thread still needs the user.
+    rig.prompt("[allow]").await;
+    let any = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let harness = approval_id(&rig.wait_event(any).await);
+    let resolved = |e: &Event, id: &bunshn_protocol::ApprovalId| matches!(e, Event::ApprovalResolved { approval_id, .. } if approval_id == id);
+    let (said, input) = tokio::join!(mcp.say("run_command", run("echo one > ran.txt")), async {
+        let own = rig.wait_event(asks_to_run).await;
+        rig.answer(&harness, ApprovalDecision::AllowOnce, None)
+            .await;
+        let id = approval_id(&own);
+        rig.wait_event(|e| resolved(e, &id)).await;
+        let Event::ApprovalRequested { input_json, .. } = own else {
+            panic!()
+        };
+        input_json
+    });
+    assert_eq!(input, r#"{"command":"echo one > ran.txt"}"#);
+    // Nobody can answer it after the turn.
+    assert!(said.contains("did not run: your turn ended"), "{said}");
+    let mut after = rig
+        .events
+        .iter()
+        .skip_while(|(_, e)| !resolved(e, &harness));
+    let status = after.find_map(|(_, e)| match e {
+        Event::ThreadUpdated(t) => Some(t.status),
+        _ => None,
+    });
+    assert_eq!(status, Some(ThreadStatus::NeedsYou));
+
+    // "No" reaches the agent in the user's words.
+    rig.prompt("[slow]").await;
+    let mut ask =
+        async |rig: &mut Rig, command, answer: Option<(ApprovalDecision, Option<&str>)>| {
+            rig.events.clear();
+            let thread_id = rig.thread.clone();
+            let asked = async {
+                let approval_id = approval_id(&rig.wait_event(asks_to_run).await);
+                let list = Request::GetRuns {
+                    thread_id: thread_id.clone(),
+                };
+                let Response::Runs(runs) = rig.call(list).await else {
+                    panic!()
+                };
+                assert!(!runs.iter().any(|r| r.command == command));
+                let Some((decision, why)) = answer else {
+                    rig.call(Request::Interrupt { thread_id }).await;
+                    return;
+                };
+                rig.answer(&approval_id, decision, why).await;
+                let again = Request::AnswerApproval {
+                    approval_id,
+                    decision: ApprovalDecision::AllowOnce,
+                    message: None,
+                };
+                assert!(rig.try_call(again).await.is_err());
+            };
+            tokio::join!(mcp.say("run_command", run(command)), asked).0
+        };
+    let no = Some((ApprovalDecision::Deny, Some("use bun")));
+    let said = ask(&mut rig, "echo two; sleep 60", no).await;
+    assert!(
+        said.contains("did not run: the user said no: use bun"),
+        "{said}"
+    );
+    // "Always" is for this command as it is, and for no other.
+    let always = Some((ApprovalDecision::AllowAlways, None));
+    let seen = rig.events.last().unwrap().0;
+    let said = ask(&mut rig, "echo two; sleep 60", always).await;
+    // No number comes back after a restart of the server: steps in old chats name them.
+    assert!(run_id(&said) >= seen);
+    assert!(
+        said.contains(" runs, since ") && said.ends_with("\n\ntwo"),
+        "{said}"
+    );
+    let other = ask(&mut rig, "echo two; sleep 61", None).await;
+    assert!(other.contains("did not run: your turn ended"), "{other}");
+    rig.wait_idle_after_turn().await;
+
+    // No question from here on. One that runs already is not started twice.
+    rig.events.clear();
+    let first = run_id(&said);
+    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    assert_eq!(run_id(&again), first);
+    let said = mcp.say("stop_command", json!({"id": first})).await;
+    assert!(said.contains(" ended after "), "{said}");
+    let again = mcp.say("run_command", run("echo two; sleep 60")).await;
+    assert!(
+        run_id(&again) > first && again.contains(" runs, "),
+        "{again}"
+    );
+    let mut mode = async |permission_mode| {
+        let options = Request::SetThreadOptions {
+            thread_id: me.clone(),
+            model: None,
+            permission_mode,
+        };
+        rig.call(options).await;
+    };
+    mode(PermissionMode::Plan).await;
+    let said = mcp.say("run_command", run("echo three")).await;
+    assert!(said.contains("plan mode"), "{said}");
+    mode(PermissionMode::BypassPermissions).await;
+    let said = mcp.say("run_command", run("echo three")).await;
+    assert!(
+        said.contains("exit code 0") && said.ends_with("\n\nthree"),
+        "{said}"
+    );
+    let fails = if cfg!(windows) {
+        "cmd /c exit 3"
+    } else {
+        "sh -c 'exit 3'"
+    };
+    for (command, code) in [(fails, "exit code 3:"), ("cat nowhere # x", "exit code 1:")] {
+        let said = mcp.say("run_command", run(command)).await;
+        assert!(said.contains(code), "{said}");
+    }
+    let said = mcp.say("show", json!({"command": 1})).await;
+    assert!(said.contains("no such command"), "{said}");
+
+    // Of those that have ended, only the last few stay. So many run at once, and no more.
+    let list = mcp.say("read_command", json!({})).await;
+    assert_eq!(list.lines().filter(|l| l.contains(" runs, ")).count(), 1);
+    assert_eq!(list.lines().count(), 7, "{list}");
+    for n in 0..7 {
+        let long = json!({"command": format!("sleep 7{n}"), "wait_seconds": 0});
+        mcp.say("run_command", long).await;
+    }
+    let said = mcp.say("run_command", run("echo four")).await;
+    assert!(said.contains("stop one with stop_command"), "{said}");
+    assert!(!rig.events.iter().any(|(_, e)| asks_to_run(e)));
+    assert!(!dir.join("ran.txt").exists());
+    server.shutdown().await;
+}
+
+/// The user sees what an agent runs, types in it and stops it, and the agent is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_types_in_an_agents_command_and_stops_it() {
+    use bunshn_protocol::{Run, RunOp};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let free = Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(free).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let mut next = async |want: &dyn Fn(&EphemeralEvent) -> bool| loop {
+        let next = tokio::time::timeout(Duration::from_secs(20), rx.recv());
+        if let ServerMsg::Ephemeral(e) = next.await.expect("not told").unwrap()
+            && want(&e)
+        {
+            return e;
+        }
+    };
+
+    let command = if cfg!(windows) {
+        "echo ready; $x = Read-Host; echo \"got $x\"; sleep 60"
+    } else {
+        "echo ready; read x; echo \"got $x\"; sleep 60"
+    };
+    let said = mcp
+        .say(
+            "run_command",
+            json!({"command": command, "wait_seconds": 2}),
+        )
+        .await;
+    let id = run_id(&said);
+    let get = Request::GetRuns {
+        thread_id: me.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get.clone()).await else {
+        panic!()
+    };
+    let [run] = &runs[..] else { panic!("{runs:?}") };
+    assert_eq!(
+        (run.id, run.command.as_str(), run.ended_at),
+        (id, command, None)
+    );
+    let op = |op| Request::Run {
+        thread_id: me.clone(),
+        id,
+        op,
+    };
+    // A client gets the output with the size it was written for.
+    let open = op(RunOp::Open { cols: 90, rows: 20 });
+    let Response::RunOpened {
+        scrollback,
+        cols: 120,
+        rows: 30,
+        ..
+    } = rig.call(open.clone()).await
+    else {
+        panic!()
+    };
+    assert!(String::from_utf8_lossy(&scrollback).contains("ready"));
+
+    rig.call(op(RunOp::Input(b"hi\r".to_vec()))).await;
+    let output = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunOutput { id: i, data, .. } if *i == id && String::from_utf8_lossy(data).contains("got hi"));
+    next(&output).await;
+    let line = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunChanged { run: Run { last_line, .. }, .. } if last_line == "got hi");
+    next(&line).await;
+    let said = mcp.say("read_command", json!({"id": id, "lines": 1})).await;
+    assert!(said.ends_with("\n\ngot hi"), "{said}");
+
+    assert!(rig.try_call(op(RunOp::Remove)).await.is_err(), "it runs");
+    rig.call(op(RunOp::Stop)).await;
+    // Stopped, it has no exit code that means anything.
+    let ended = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunChanged { run, .. } if run.ended_at.is_some() && run.code.is_none());
+    next(&ended).await;
+    let again = rig.call(open).await;
+    assert!(
+        matches!(
+            again,
+            Response::RunOpened {
+                cols: 90,
+                rows: 20,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+    let said = mcp.say("read_command", json!({"id": id})).await;
+    assert!(
+        said.contains("the user stopped it") && said.contains("got hi"),
+        "{said}"
+    );
+    assert!(rig.try_call(op(RunOp::Input(vec![13]))).await.is_err());
+    rig.call(op(RunOp::Remove)).await;
+    next(&|e| matches!(e, EphemeralEvent::RunRemoved { id: i, .. } if *i == id)).await;
+    assert_eq!(rig.call(get).await, Response::Runs(Vec::new()));
+    let said = mcp.say("read_command", json!({"id": id})).await;
+    assert!(said.contains("no command"), "{said}");
+    server.shutdown().await;
+}
+
+/// A command that does not mind Ctrl+C is stopped all the same, with what it started, and so are
+/// all of a thread that is put away. Windows keeps a file that a program has open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_command_leaves_nothing_running() {
+    use bunshn_protocol::RunOp;
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.new_thread("Server").await;
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let free = Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    rig.call(free).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let started = async |mcp: &mut Mcp, out: &str| {
+        let command = if cfg!(windows) {
+            format!(
+                "[Console]::TreatControlCAsInput = $true; \
+                 Start-Process -WindowStyle Hidden cmd '/c pause > {out}'; sleep 60"
+            )
+        } else {
+            format!("trap '' INT; (echo 1 > {out}; sleep 60) & sleep 60; sleep 60")
+        };
+        let run = json!({"command": command, "wait_seconds": 1});
+        let id = run_id(&mcp.say("run_command", run).await);
+        let out = dir.join(out);
+        let there = async {
+            while !std::fs::metadata(&out).is_ok_and(|m| m.len() > 0) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, there).await.expect("it runs");
+        assert_eq!(std::fs::remove_file(&out).is_err(), cfg!(windows));
+        (id, out)
+    };
+    let gone = async |out: PathBuf| {
+        let gone = async {
+            while cfg!(windows) && std::fs::remove_file(&out).is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(15);
+        tokio::time::timeout(limit, gone).await.expect("it ended");
+    };
+
+    let (id, out) = started(&mut mcp, "one.txt").await;
+    let stop = Request::Run {
+        thread_id: me.clone(),
+        id,
+        op: RunOp::Stop,
+    };
+    rig.call(stop).await;
+    let read = json!({"id": id, "wait_seconds": 20});
+    let said = mcp.say("read_command", read).await;
+    assert!(said.contains(" ended after "), "{said}");
+    gone(out).await;
+
+    let (_, out) = started(&mut mcp, "two.txt").await;
+    let archive = Request::ArchiveThread {
+        thread_id: me.clone(),
+        archived: true,
+    };
+    rig.call(archive).await;
+    gone(out).await;
+    let mut left = 2;
+    while left > 0 {
+        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv());
+        if let ServerMsg::Ephemeral(EphemeralEvent::RunRemoved { .. }) =
+            next.await.expect("still listed").unwrap()
+        {
+            left -= 1;
+        }
+    }
+    let get = Request::GetRuns { thread_id: me };
+    assert_eq!(rig.call(get).await, Response::Runs(Vec::new()));
     server.shutdown().await;
 }
 

@@ -464,6 +464,45 @@ pub enum ShownPlace {
     },
     /// A page of the thread's scratchpad.
     Page(i64),
+    /// The terminal of a command the agent runs (`Run::id`).
+    Run(u64),
+}
+
+/// A command that a thread's agent runs in the thread's workspace, on a terminal of its own that
+/// the user can watch, type in and end. It outlives the agent's turn, but not the thread or the
+/// server. No number is used twice, also after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: u64,
+    pub command: String,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    /// `None` while it runs.
+    pub ended_at: Option<i64>,
+    /// Its exit code, once it has ended by itself.
+    pub code: Option<i32>,
+    /// The last line it has written that is not blank.
+    pub last_line: String,
+}
+
+/// What a user does with a `Run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunOp {
+    /// Its output so far, as `Response::RunOpened`. From then on clients get what it writes
+    /// (`EphemeralEvent::RunOutput`). The terminal gets this size.
+    Open {
+        cols: u16,
+        rows: u16,
+    },
+    Input(Vec<u8>),
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    /// Interrupt it, as Ctrl+C does. What still runs a moment later is killed.
+    Stop,
+    /// Take one that has ended off the list.
+    Remove,
 }
 
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
@@ -1076,6 +1115,17 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// The commands the thread's agent runs, and the last few that have ended, oldest first.
+    /// Responds `Runs`; changes come as `EphemeralEvent::RunChanged` and `RunRemoved`.
+    GetRuns {
+        thread_id: ThreadId,
+    },
+    /// Responds `RunOpened` to `RunOp::Open` and otherwise `Ok`.
+    Run {
+        thread_id: ThreadId,
+        id: u64,
+        op: RunOp,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1254,7 +1304,9 @@ impl Request {
             | Request::PinThread { thread_id, .. }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
-            | Request::DeleteScratch { thread_id, .. } => Some(thread_id),
+            | Request::DeleteScratch { thread_id, .. }
+            | Request::GetRuns { thread_id }
+            | Request::Run { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::ListProjects
@@ -1372,6 +1424,16 @@ pub enum Response {
     Forges(Vec<Forge>),
     DeviceCode(DeviceCode),
     Scratch(Vec<ScratchPage>),
+    Runs(Vec<Run>),
+    /// `scrollback` and `end` as in `Terminal`. This output was written for a terminal of `cols`
+    /// by `rows`, so replay it at that size. The server answers what the program asks its
+    /// terminal; a client must not.
+    RunOpened {
+        scrollback: Vec<u8>,
+        end: u64,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 /// Server-wide git settings, with the git identity the server found.
@@ -1576,6 +1638,23 @@ pub enum EphemeralEvent {
     Shown {
         thread_id: ThreadId,
         place: ShownPlace,
+    },
+    /// A command of the thread's agent started, wrote a new last line (told at most once a
+    /// second) or ended. A client that was away asks again (`GetRuns`).
+    RunChanged {
+        thread_id: ThreadId,
+        run: Run,
+    },
+    RunRemoved {
+        thread_id: ThreadId,
+        id: u64,
+    },
+    /// Bytes from a run's terminal, as `TerminalOutput`; only of one that somebody has opened.
+    RunOutput {
+        thread_id: ThreadId,
+        id: u64,
+        offset: u64,
+        data: Vec<u8>,
     },
 }
 

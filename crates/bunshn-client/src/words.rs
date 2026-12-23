@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use bunshn_protocol::{ShownPlace, Thread, ThreadId, TurnId, Workspace};
+use bunshn_protocol::{Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
 /// `38s` under a minute, then `2m 5s`.
@@ -198,6 +198,37 @@ pub fn scratch_page(name: &str, input_json: &str, output: Option<&str>) -> Optio
     }
 }
 
+/// The one of the thread's `runs` that a step is about, and whether the step began it. The number
+/// of a new one is in what the tool returned; until then its text tells.
+pub fn step_run<'a>(
+    name: &str,
+    input_json: &str,
+    output: Option<&str>,
+    runs: &'a [Run],
+) -> Option<(&'a Run, bool)> {
+    let tool = own_tool(name).filter(|_| !runs.is_empty())?;
+    let given = || serde_json::from_str::<Value>(input_json).ok();
+    let by_id = |id: u64| runs.iter().find(|r| r.id == id);
+    match (tool, output) {
+        ("run_command", Some(out)) => {
+            let (_, rest) = out.split_once("Command ")?;
+            let id = rest.split(' ').next()?.parse().ok()?;
+            Some((by_id(id)?, true))
+        }
+        ("run_command", None) => {
+            let v = given()?;
+            let command = field(&v, &["command"])?;
+            let mut going = runs.iter().filter(|r| r.ended_at.is_none());
+            Some((going.find(|r| r.command == command)?, true))
+        }
+        ("read_command" | "stop_command", _) => {
+            let id = number_arg(&given()?, "id")?.try_into().ok()?;
+            Some((by_id(id)?, false))
+        }
+        _ => None,
+    }
+}
+
 /// The place a step shows the user, in the workspace at `root`. Changes are those of `turn`, the
 /// one the step is in.
 pub fn shown_place(
@@ -212,11 +243,15 @@ pub fn shown_place(
         let path = shorten(f, root).replace('\\', "/");
         path.trim_start_matches("./").to_owned()
     });
+    let page = number_arg(&v, "page");
+    if let (None, None, Some(run)) = (&path, page, number_arg(&v, "command")) {
+        return Some(ShownPlace::Run(run.try_into().ok()?));
+    }
     if v["diff"].as_bool() == Some(true) {
         let turn_id = turn?.clone();
         return Some(ShownPlace::Diff { turn_id, path });
     }
-    if let Some(page) = number_arg(&v, "page") {
+    if let Some(page) = page {
         return Some(ShownPlace::Page(page));
     }
     let line = number_arg(&v, "line").and_then(|n| u32::try_from(n).ok());
@@ -248,10 +283,12 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             .filter(|id| !id.is_empty())
             .map(|id| thread(&id))
     };
-    let page = || {
-        let page = number_arg(v, "page")?;
-        said.borrow_mut().push("page");
-        Some(format!("page {page}"))
+    let numbered = |what: &str, k: &'static str| {
+        let Some(n) = number_arg(v, k) else {
+            return String::new();
+        };
+        said.borrow_mut().push(k);
+        format!("{what} {n}")
     };
     let first_line = |t: String| t.lines().next().unwrap_or_default().to_owned();
     let mut fields: Vec<(String, String)> = Vec::new();
@@ -385,7 +422,7 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Read the scratchpad?",
             "Read scratchpad",
             "Reading scratchpad",
-            page().unwrap_or_default(),
+            numbered("page", "page"),
         ),
         "scratchpad_write" => {
             let text = s("text");
@@ -410,15 +447,46 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 "Change the scratchpad?",
                 "Changed scratchpad",
                 "Changing scratchpad",
-                page().unwrap_or_default(),
+                numbered("page", "page"),
             )
         }
+        "run_command" => ("terminal", "Run command?", "Ran", "Running", s("command")),
+        "read_command" if number_arg(v, "id").is_none() => (
+            "list-tree",
+            "List commands?",
+            "Listed commands",
+            "Listing commands",
+            String::new(),
+        ),
+        "read_command" if number_arg(v, "wait_seconds").is_some_and(|n| n > 0) => (
+            "hourglass",
+            "Wait on a command?",
+            "Waited on",
+            "Waiting on",
+            numbered("command", "id"),
+        ),
+        "read_command" => (
+            "book-open",
+            "Read a command's output?",
+            "Read output of",
+            "Reading output of",
+            numbered("command", "id"),
+        ),
+        "stop_command" => (
+            "square",
+            "Stop a command?",
+            "Stopped",
+            "Stopping",
+            numbered("command", "id"),
+        ),
         "show" => {
-            let target = match (flag("diff"), page(), s("file")) {
-                (Some(true), _, file) if file.is_empty() => "changes".to_owned(),
-                (Some(true), _, file) => format!("changes in {file}"),
-                (_, Some(page), _) => page,
-                (_, None, file) => match number_arg(v, "line") {
+            let page = numbered("page", "page");
+            let target = match (flag("diff"), s("file")) {
+                (Some(true), file) if file.is_empty() => "changes".to_owned(),
+                (Some(true), file) => format!("changes in {file}"),
+                _ if !page.is_empty() => page,
+                (_, file) if file.is_empty() => numbered("command", "command"),
+                (_, file) => match number_arg(v, "line") {
                     Some(line) => {
                         said.borrow_mut().push("line");
                         format!("{file}:{line}")
@@ -601,8 +669,11 @@ pub fn permit(
         title: format!("Use {}?", visible(name)),
         ..Permit::default()
     };
-    match name.to_ascii_lowercase().as_str() {
-        _ if own_tool(name).is_some() => {
+    // A command is one, whichever tool runs it.
+    let own = own_tool(name).filter(|tool| *tool != "run_command");
+    let tool = name.to_ascii_lowercase();
+    match own_tool(&tool).unwrap_or(&tool) {
+        _ if own.is_some() => {
             if let Some(c) = bunshn_call(name, &v, thread) {
                 (p.glyph, p.title, p.target) = (c.glyph, c.ask.to_owned(), visible(&c.target));
                 for (name, value) in c.fields {
@@ -626,7 +697,7 @@ pub fn permit(
             plan.push(' ', &take(&mut rest, &["plan"]).unwrap_or_default());
             p.texts.push(plan);
         }
-        "bash" | "shell" | "execute" | "run" | "powershell" => {
+        "bash" | "shell" | "execute" | "run" | "powershell" | "run_command" => {
             let command = take(&mut rest, &["command", "cmd"]);
             let what = if rest.contains_key("code") {
                 "code"
@@ -759,7 +830,11 @@ pub fn describe(
             icon: c.glyph,
             verb: c.verb,
             verb_run: c.verb_run,
-            target: shorten(&c.target, root),
+            target: if c.glyph == "terminal" {
+                shorten_cmd(&c.target, root)
+            } else {
+                shorten(&c.target, root)
+            },
             scope: None,
             added: 0,
             removed: 0,
@@ -1009,6 +1084,7 @@ mod tests {
         assert_eq!(place(r#"{"diff":true}"#), diff(None));
         let changed = r#"{"diff":true,"file":"src/a.rs"}"#;
         assert_eq!(place(changed), diff(Some("src/a.rs")));
+        assert_eq!(place(r#"{"command":"7"}"#), Some(ShownPlace::Run(7)));
         assert_eq!(shown_place("bunshn_show", changed, "", None), None);
         assert_eq!(place("{}"), None);
         assert_eq!(shown_place("show", r#"{"page":2}"#, "", None), None);
@@ -1020,6 +1096,56 @@ mod tests {
         assert_eq!(said(full), "Showed src\\a.rs:13");
         assert_eq!(said(changed), "Showed changes in src/a.rs");
         assert_eq!(said(r#"{"page":2}"#), "Showed page 2");
+        assert_eq!(said(r#"{"command":7}"#), "Showed command 7");
+    }
+
+    #[test]
+    fn a_step_finds_the_command_it_is_about() {
+        let run = |id: u64, command: &str, ended_at| Run {
+            id,
+            command: command.into(),
+            started_at: 0,
+            ended_at,
+            code: None,
+            last_line: String::new(),
+        };
+        let runs = [
+            run(4, "npm test", Some(1)),
+            run(7, "npm run dev", None),
+            run(9, "npm test", None),
+        ];
+        let about = |tool: &str, input: &str, output| {
+            step_run(tool, input, output, &runs).map(|(run, began)| (run.id, began))
+        };
+        let (start, dev) = ("bunshn_run_command", r#"{"command":"npm run dev"}"#);
+        // The number is in the answer, also when that is JSON.
+        let said = "Command 7 runs, since 10 s: npm run dev\n\nCommand 4 of 9";
+        assert_eq!(about(start, dev, Some(said)), Some((7, true)));
+        let inside = r#"[{"text":"Command 7 runs, since 10 s: npm run dev"}]"#;
+        assert_eq!(about(start, dev, Some(inside)), Some((7, true)));
+        let gone = "Command 5 did not run: the user said no: npm run dev";
+        assert_eq!(about(start, dev, Some(gone)), None);
+        // While the agent still waits for the answer, the user can watch it.
+        let test = r#"{"command":"npm test"}"#;
+        assert_eq!(about(start, test, None), Some((9, true)));
+        assert_eq!(about(start, r#"{"command":"npm"}"#, None), None);
+        let read = "mcp__bunshn__read_command";
+        assert_eq!(about(read, r#"{"id":"4"}"#, None), Some((4, false)));
+        assert_eq!(about(read, "{}", Some(said)), None);
+        assert_eq!(about("Bash", dev, Some(said)), None);
+
+        let said = |tool: &str, input: &str| {
+            let d = describe(tool, "", input, "C:/w/p", &str::to_owned);
+            format!("{} {}", d.verb, d.target)
+        };
+        let there = r#"{"command":"cd C:/w/p && npm test"}"#;
+        assert_eq!(said(start, there), "Ran npm test");
+        assert_eq!(said(read, r#"{"id":4}"#), "Read output of command 4");
+        let wait = r#"{"id":4,"wait_seconds":60}"#;
+        assert_eq!(said(read, wait), "Waited on command 4");
+        assert_eq!(said(read, "{}"), "Listed commands ");
+        let stop = "bunshn__stop_command";
+        assert_eq!(said(stop, r#"{"id":4}"#), "Stopped command 4");
     }
 
     #[test]
@@ -1124,6 +1250,10 @@ mod tests {
                 serde_json::json!({"command": "pwsh -c ls", "cwd": "/other", "reason": "May I?"}),
             ),
             (
+                "bunshn__run_command",
+                serde_json::json!({"command": "ls\nrm b", "why": "Clean"}),
+            ),
+            (
                 "Edit",
                 serde_json::json!({"file_path": "/etc/a", "old_string": "one", "new_string": "2"}),
             ),
@@ -1186,6 +1316,11 @@ mod tests {
                 );
             }
         }
+        // The same question, whichever tool runs the command.
+        let command = serde_json::json!({"command": "rm b"});
+        let ask = card("bunshn__run_command", &command);
+        assert!(ask.contains("Run command?") && ask.contains("$rm b"));
+        assert_eq!(ask, card("Bash", &command));
         let flag = serde_json::json!({"dry_run": false});
         assert!(card("mcp__other__run", &flag).contains("dry run: false"));
         // Code that only names a Bunshn tool is not that tool.

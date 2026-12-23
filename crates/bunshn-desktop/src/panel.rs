@@ -129,12 +129,16 @@ pub(crate) struct Offers {
     pub at_end: Option<ShownPlace>,
     /// An agent opened the panel, and the user has not used it since.
     pub by_agent: bool,
-    /// Threads in which the user closed the panel: there it stays closed.
+    /// The same for the terminal drawer.
+    pub term_by_agent: bool,
+    /// The command that an agent wants to show while another terminal is in front.
+    pub run: Option<u64>,
+    /// Threads in which the user closed the panel, or an agent's terminal: there both stay closed.
     pub quiet: HashSet<ThreadId>,
 }
 
 /// Something new is behind this.
-fn dot(pal: &Palette) -> Div {
+pub(crate) fn dot(pal: &Palette) -> Div {
     div()
         .flex_none()
         .size(px(6.))
@@ -230,6 +234,7 @@ impl BunshnApp {
         let tab = match &place {
             ShownPlace::File { .. } => PanelTab::Files,
             ShownPlace::Page(_) => PanelTab::Scratch,
+            ShownPlace::Run(id) => return self.offer_run(*id, cx),
             ShownPlace::Diff { turn_id, .. } => {
                 let turn = self.turns.iter().find(|t| t.turn_id == *turn_id);
                 match turn.filter(|t| t.has_checkpoint) {
@@ -257,6 +262,7 @@ impl BunshnApp {
                 self.diff.go_to = path;
             }
             ShownPlace::Page(id) => self.open_scratch(id, window, cx),
+            ShownPlace::Run(id) => self.show_terminal(id, cx),
         }
     }
 
@@ -311,14 +317,20 @@ impl BunshnApp {
         false
     }
 
-    /// Another thread comes on screen. A panel that an agent opened and nobody used goes with
-    /// the old one.
+    /// Another thread comes on screen. A panel or a terminal that an agent opened and nobody used
+    /// goes with the old one.
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
             self.offers.at_end = None;
             self.diff.go_to = None;
+            self.offers.run = None;
+            if std::mem::take(&mut self.offers.term_by_agent) {
+                self.term_open = false;
+            }
+            // What a command wrote is asked for again when it is on show.
+            self.terms.retain(|(_, run), _| *run == 0);
         }
         let [from, to] = [self.selected.as_ref(), to].map(|id| id.map(|id| self.top_of(id)));
         if from != to {
@@ -696,7 +708,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{
-        FileDiff, FileStatus, Request, Response, Role, ShownPlace, ThreadId, TurnId, TurnInfo,
+        FileDiff, FileStatus, Request, Response, Role, Run, ShownPlace, ThreadId, TurnId, TurnInfo,
     };
     use gpui_kit::{TestAppContext, VisualTestContext};
 
@@ -788,23 +800,35 @@ mod tests {
     #[gpui_kit::test]
     fn the_chat_has_a_button_for_each_place_shown(cx: &mut TestAppContext) {
         let (app, cx) = drawn::app(cx);
-        let show = |input: &str, ok| {
+        let step = |tool: &str, input: &str, ok, output: Option<&str>| {
             Item::Tool(ToolItem {
                 call_id: input.into(),
-                name: "mcp__bunshn__show".into(),
+                name: format!("mcp__bunshn__{tool}"),
                 summary: String::new(),
                 input_json: input.into(),
                 ok,
-                output: None,
+                output: output.map(str::to_owned),
                 expanded: false,
                 shown: Default::default(),
                 started_at: 0,
                 finished_at: None,
             })
         };
+        let show = |input: &str, ok| step("show", input, ok, None);
         let asked = || Item::message(Role::User, "Hello".into(), 0);
         app.update(cx, |app, _| {
             app.turns = vec![turn(1, Some(2)), turn(2, Some(0))];
+            app.threads = vec![drawn::working(1)];
+            app.selected = Some(app.threads[0].id.clone());
+            let run = Run {
+                id: 7,
+                command: "npm run dev\nnpm test".into(),
+                started_at: 0,
+                ended_at: None,
+                code: None,
+                last_line: String::new(),
+            };
+            app.runs.insert(app.threads[0].id.clone(), vec![run]);
             app.tl.items = vec![
                 asked(),
                 show(r#"{"file":"src/a.rs","line":13}"#, Some(true)),
@@ -815,6 +839,15 @@ mod tests {
                 asked(),
                 show(r#"{"diff":true}"#, Some(true)),
                 show(r#"{"page":9}"#, Some(true)),
+                step(
+                    "run_command",
+                    r#"{"command":"npm run dev\nnpm test"}"#,
+                    Some(true),
+                    Some("Command 7 runs, since 9 s: npm run dev"),
+                ),
+                step("read_command", r#"{"id":7}"#, Some(true), None),
+                show(r#"{"command":7}"#, Some(true)),
+                show(r#"{"command":4}"#, Some(true)),
             ];
             let names = |range| {
                 let places = app.places(&range, "/w/p").into_iter();
@@ -823,6 +856,8 @@ mod tests {
             assert_eq!(names(1..6), "a.rs:13, a.rs, Changes");
             // This turn changed nothing, and the page is gone.
             assert_eq!(names(7..9), "");
+            // A command has one button, as long as it is on the list.
+            assert_eq!(names(7..13), "npm run dev …");
         });
     }
 }

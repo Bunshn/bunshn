@@ -1,11 +1,13 @@
 //! Bunshn's MCP tools: let a thread's agent list, read, spawn, message, interrupt and wait on
-//! other threads, manage automations, and write on the thread's scratchpad.
+//! other threads, manage automations, write on the thread's scratchpad, and run commands that the
+//! user can watch.
 //!
 //! Harnesses start `bunshn-server mcp` as a stdio MCP server with a per-thread token in
 //! `BUNSHN_MCP_TOKEN`. The shim (`shim`) connects to the local server like a desktop and
 //! forwards each JSON-RPC line as `Request::Mcp`; everything else happens here, on the server,
 //! where the token maps to the calling thread and its `AgentAccess` decides what it may touch.
-//! Approvals follow the harness: each tool call goes through the thread's permission mode.
+//! Approvals follow the harness: each tool call goes through the thread's permission mode. Only
+//! `run_command` asks by itself (`runs.rs`).
 
 use std::{
     collections::HashMap,
@@ -27,8 +29,9 @@ use crate::{Core, store::lock};
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
-/// Tools that never ask the user: they only read, write on the scratchpad, or show something.
-pub const FREE_TOOLS: [&str; 18] = [
+/// Tools that no harness asks the user about: they only read, write on the scratchpad, show
+/// something or end the thread's own commands. Before `run_command` runs one, the server asks.
+pub const FREE_TOOLS: [&str; 21] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -47,6 +50,9 @@ pub const FREE_TOOLS: [&str; 18] = [
     "scratchpad_write",
     "scratchpad_edit",
     "show",
+    "run_command",
+    "read_command",
+    "stop_command",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -353,7 +359,9 @@ start with code_map; code_symbols and code_outline find definitions without a la
 The scratchpad_* tools write pages that stay open beside the chat: use them for what the user \
 should keep in view or work out with you, such as a plan, notes, a comparison or a diagram. The \
 user writes on the same pages, so read a page again before you rely on it. When you talk about \
-one place, such as the line with a bug, call show and the user sees it beside the chat.";
+one place, such as the line with a bug, call show and the user sees it beside the chat. Start \
+what goes on for longer, such as a development server or a long build, with run_command: the user \
+can watch it, type in it and stop it, and it does not end with your turn.";
 
 /// Added for the main thread of a project in one-main-thread mode, to the instructions and to
 /// each prompt (`Core::send_prompt`).
@@ -746,11 +754,14 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
 }
 
 /// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
-/// access level, and the place it shows.
+/// access level, the place it shows, and its commands.
 fn panel_tools() -> Vec<Value> {
     let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
-    // Codex asks the user about every other kind of tool.
+    // Codex asks the user about every other kind of tool. About a command the server asks.
     let own = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
+    let id = json!({"type": "integer", "description": "Its number (from run_command)."});
+    let lines = json!({"type": "integer", "description": "How many of the last lines on its terminal to return (default 50, max 1000)."});
+    let (_, shell) = crate::runs::shell();
     vec![
         json!({
             "name": "scratchpad_read",
@@ -786,10 +797,98 @@ fn panel_tools() -> Vec<Value> {
                 "line": {"type": "integer", "description": "With file: the line to show, from 1."},
                 "diff": {"type": "boolean", "description": "Show what you changed in this turn, at file if given. It opens when the turn ends."},
                 "page": {"type": "integer", "description": "A scratchpad page, instead of a file."},
+                "command": {"type": "integer", "description": "The terminal of a command you started with run_command, by its number: when the user should watch it or type in it."},
             }},
             "annotations": own,
         }),
+        json!({
+            "name": "run_command",
+            "description": format!("Run a command on a terminal of its own that the user can watch, type in and stop. It goes on after your turn. For what runs for longer or needs the user: a development server, a watcher, a long build, a sign-in. For anything quick use your own shell. It runs in {shell}, in your working directory; the user may be asked first. Returns its number, and how it is after wait_seconds."),
+            "inputSchema": {"type": "object", "properties": {
+                "command": {"type": "string"},
+                "wait_seconds": {"type": "integer", "description": "How long to wait for it to end (default 10, max 600)."},
+                "lines": lines,
+            }, "required": ["command"]},
+            "annotations": own,
+        }),
+        json!({
+            "name": "read_command",
+            "description": "How a command from run_command is, and the last lines on its terminal. Without id: the list of your commands.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": id,
+                "wait_seconds": {"type": "integer", "description": "Wait this long for it to end (default 0, max 600)."},
+                "lines": lines,
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "stop_command",
+            "description": "Stop a command from run_command, as Ctrl+C does. It is killed if it does not end by itself.",
+            "inputSchema": {"type": "object", "properties": {"id": id}, "required": ["id"]},
+            "annotations": own,
+        }),
     ]
+}
+
+/// Commands on a terminal the user has too.
+async fn call_run(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
+    let runs = core.terminals.runs.clone();
+    let number = |key, default: u64, max| {
+        let n = arg_number(args, key)?.map_or(default, |n| n.max(0) as u64);
+        Ok::<_, String>(n.min(max))
+    };
+    let lines = number("lines", 50, 1000)? as usize;
+    let wait = |default| number("wait_seconds", default, WAIT_MAX).map(Duration::from_secs);
+    let find = || {
+        let id = arg_number(args, "id")?.ok_or("missing id")?;
+        let entry = runs.find(caller, id.try_into().unwrap_or_default());
+        entry.ok_or_else(|| format!("no command {id}; read_command without id lists them"))
+    };
+    let entry = match name {
+        "read_command" if args["id"].is_null() => {
+            let list: Vec<String> = runs.of(caller).iter().map(|e| e.state()).collect();
+            let none = || "No commands.".to_owned();
+            return Ok(Value::String(
+                list.is_empty()
+                    .then(none)
+                    .unwrap_or_else(|| list.join("\n")),
+            ));
+        }
+        "run_command" => {
+            let (runs, caller) = (runs.clone(), caller.clone());
+            let command = arg_str(args, "command")?.to_owned();
+            let begun = tokio::task::spawn_blocking(move || runs.begin(&caller, &command));
+            let entry = begun.await.map_err(|e| e.to_string())??;
+            // Codex gives up on a call a minute after this. A harness that does so earlier and
+            // calls again gets the same question.
+            entry.wait(Duration::from_secs(WAIT_MAX), wait(10)?).await;
+            entry
+        }
+        "read_command" => {
+            let entry = find()?;
+            entry.wait(wait(0)?, wait(0)?).await;
+            entry
+        }
+        "stop_command" => {
+            let entry = find()?;
+            runs.stop(&entry, None);
+            entry
+                .wait(Duration::ZERO, 2 * crate::runs::STOP_GRACE)
+                .await;
+            entry
+        }
+        other => return Err(format!("unknown tool {other}")),
+    };
+    let mut text = entry.state();
+    if entry.phase() == crate::runs::Phase::Asks {
+        text += "\n\nCall read_command with wait_seconds to wait on. The question goes away when \
+                 your turn ends.";
+    }
+    let tail = entry.tail(lines);
+    if !tail.is_empty() {
+        text += &format!("\n\n{tail}");
+    }
+    Ok(Value::String(text))
 }
 
 /// A number among the arguments. Some models write it as text.
@@ -817,6 +916,7 @@ fn arg_file(cwd: &Path, file: &str, gone: bool) -> Result<String, String> {
 }
 
 fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
+    let runs = core.terminals.runs.list(caller);
     let st = lock(&core.store);
     let diff = args["diff"].as_bool() == Some(true);
     let cwd = PathBuf::from(st.ctx(caller).map_err(|e| e.message)?.cwd);
@@ -824,6 +924,12 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
     let path = file.map(|f| arg_file(&cwd, f, diff)).transpose()?;
     let line = arg_number(args, "line")?.and_then(|n| u32::try_from(n).ok());
     let place = match (arg_number(args, "page")?, path) {
+        (None, None) if !args["command"].is_null() => {
+            let n = arg_number(args, "command")?.and_then(|n| u64::try_from(n).ok());
+            let there = n.filter(|n| runs.iter().any(|r| r.id == *n));
+            let none = "no such command; read_command lists them";
+            ShownPlace::Run(there.ok_or(none)?)
+        }
         (None, path) if diff => {
             let turn = st.turns(caller).map_err(|e| e.message)?.pop();
             let turn_id = turn.ok_or("nothing has changed yet")?.turn_id;
@@ -840,8 +946,8 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
             }
             ShownPlace::Page(n)
         }
-        (None, None) => return Err("missing file, diff or page".into()),
-        _ => return Err("show one place at a time: a file, or a page".into()),
+        (None, None) => return Err("missing file, diff, page or command".into()),
+        _ => return Err("show one place at a time".into()),
     };
     let shown = EphemeralEvent::Shown {
         thread_id: caller.clone(),
@@ -1070,6 +1176,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     }
     if name == "show" {
         return call_show(core, caller, args);
+    }
+    if name.ends_with("_command") {
+        return call_run(core, caller, name, args).await;
     }
     match name {
         "list_threads" => {
