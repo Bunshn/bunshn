@@ -10,6 +10,9 @@ use crate::store::now_ms;
 pub struct Tree {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
+    /// The child's process id.
+    #[cfg(windows)]
+    root: u32,
     #[cfg(unix)]
     group: Option<u32>,
     #[cfg(unix)]
@@ -77,9 +80,12 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
         let since = now_ms();
         // SAFETY: plain Win32 calls on handles we own; `info` outlives the call.
         unsafe {
+            let root = child.map_or(0, |h| {
+                windows_sys::Win32::System::Threading::GetProcessId(h)
+            });
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                return Tree { job, since };
+                return Tree { job, root, since };
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             if !keep {
@@ -94,7 +100,7 @@ fn new(child: Option<std::os::windows::io::RawHandle>, keep: bool) -> Tree {
             if let Some(h) = child {
                 AssignProcessToJobObject(job, h);
             }
-            Tree { job, since }
+            Tree { job, root, since }
         }
     }
 }
@@ -104,8 +110,13 @@ impl Tree {
     pub fn kill(&self) {
         #[cfg(windows)]
         if !self.job.is_null() {
+            let ours = self.pids().into_iter();
+            let mut ours: Vec<_> = ours.filter_map(|id| Some((id, started(id)?))).collect();
             // SAFETY: a job handle we own.
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
+            // The child may be gone already.
+            ours.push((self.root, self.since));
+            end_below(ours);
         }
         #[cfg(unix)]
         if let Some(group) = self.group {
@@ -239,6 +250,33 @@ fn processes() -> Vec<(u32, u32, String)> {
         CloseHandle(list);
     }
     out
+}
+
+/// End the programs that `parents` (each a process id and when it started) have started, and what
+/// those have. Most were in the job and are gone; what a program from the Microsoft Store starts is
+/// not in it, and PowerShell can be one.
+#[cfg(windows)]
+fn end_below(mut parents: Vec<(u32, i64)>) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let all = processes();
+    while let Some((parent, since)) = parents.pop() {
+        for (id, ..) in all.iter().filter(|p| p.1 == parent) {
+            // An older one had another parent, whose number was given out again.
+            let Some(at) = started(*id).filter(|at| *at >= since) else {
+                continue;
+            };
+            parents.push((*id, at));
+            // SAFETY: plain Win32 calls on a handle we own.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, *id);
+                if !process.is_null() {
+                    TerminateProcess(process, 1);
+                    CloseHandle(process);
+                }
+            }
+        }
+    }
 }
 
 /// When the process `id` started, in Unix milliseconds.
@@ -378,6 +416,37 @@ mod tests {
         assert!(!shell.left_running(before, false) && alone.left_running(before, false));
         let later = now_ms() + 5000;
         assert!(!shell.left_running(later, true) && !alone.left_running(later, true));
+    }
+
+    /// What a program from the Microsoft Store starts is not in the job. Neither is what a shell
+    /// had started before it was put in one.
+    #[tokio::test]
+    async fn killing_the_tree_ends_what_is_outside_its_job() {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/c", "cmd /c pause >nul"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let shell = child.id().unwrap();
+        let below = || {
+            let is = |p: &(u32, u32, String)| p.1 == shell && p.2.eq_ignore_ascii_case("cmd.exe");
+            super::processes().into_iter().find(is).map(|p| p.0)
+        };
+        let soon = async |done: &dyn Fn() -> bool| {
+            for _ in 0..50 {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        };
+        assert!(soon(&|| below().is_some()).await);
+        let below = below().unwrap();
+        let tree = super::contain(&child);
+        assert_eq!(tree.pids(), [shell]);
+        tree.kill();
+        assert!(soon(&|| super::started(below).is_none()).await);
     }
 
     /// A grandchild started through `cmd.exe` dies with the tree.
