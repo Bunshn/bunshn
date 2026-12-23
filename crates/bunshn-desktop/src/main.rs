@@ -132,7 +132,7 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
-    auto_form: Option<automations::AutoForm>,
+    auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
@@ -503,7 +503,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
-            auto_form: None,
+            auto_forms: HashMap::new(),
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),

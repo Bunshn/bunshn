@@ -240,6 +240,13 @@ impl BunshnApp {
         }
     }
 
+    /// The viewed file while it is still this one: other threads have files with the same path.
+    fn viewing(&mut self, id: &ThreadId, path: &str) -> Option<&mut Viewing> {
+        let same = self.files.thread.as_ref() == Some(id);
+        let view = self.files.view.as_mut();
+        view.filter(|v| same && v.path == path)
+    }
+
     pub(crate) fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.files.thread.clone() else {
             return;
@@ -284,7 +291,7 @@ impl BunshnApp {
                     })
                     .cmds
                     .clone();
-                let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
+                let Some(v) = app.viewing(&id, &path) else {
                     return;
                 };
                 match reply {
@@ -352,11 +359,11 @@ impl BunshnApp {
             v.checking = true;
         }
         let req = Request::LspDiagnostics {
-            thread_id: id,
+            thread_id: id.clone(),
             path: path.clone(),
         };
         self.request_in(req, window, cx, move |app, reply, _, cx| {
-            let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
+            let Some(v) = app.viewing(&id, &path) else {
                 return;
             };
             v.checking = false;
@@ -389,11 +396,11 @@ impl BunshnApp {
     /// The viewed file's definitions, for the outline.
     fn outline_fetch(&mut self, id: ThreadId, path: String, cx: &mut Context<Self>) {
         let req = Request::CodeOutline {
-            thread_id: id,
+            thread_id: id.clone(),
             path: path.clone(),
         };
         self.request(req, cx, move |app, reply, cx| {
-            let Some(v) = app.files.view.as_mut().filter(|v| v.path == path) else {
+            let Some(v) = app.viewing(&id, &path) else {
                 return;
             };
             v.symbols = match reply {

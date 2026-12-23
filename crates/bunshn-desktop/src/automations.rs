@@ -22,7 +22,7 @@ use crate::panel::{section, toolbar};
 use crate::sidebar::icon;
 use crate::theme::palette;
 
-/// The new-automation form.
+/// A thread's new-automation form.
 pub(crate) struct AutoForm {
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
@@ -230,8 +230,8 @@ impl BunshnApp {
         .into_any_element()
     }
 
-    fn open_auto_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.auto_form = Some(AutoForm {
+    fn open_auto_form(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let form = AutoForm {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
             prompt: cx.new(|cx| {
                 TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
@@ -242,15 +242,13 @@ impl BunshnApp {
             kind: Kind::Every,
             target: Target::This,
             error: None,
-        });
+        };
+        self.auto_forms.insert(id, form);
         cx.notify();
     }
 
-    fn submit_auto_form(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = self.selected_thread().cloned() else {
-            return;
-        };
-        let Some(f) = self.auto_form.as_mut() else {
+    fn submit_auto_form(&mut self, t: &Thread, cx: &mut Context<Self>) {
+        let Some(f) = self.auto_forms.get_mut(&t.id) else {
             return;
         };
         let name = f.name.read(cx).value().trim().to_owned();
@@ -309,14 +307,16 @@ impl BunshnApp {
             next_run: None,
             last_error: None,
         };
-        self.request(Request::SaveAutomation(Box::new(a)), cx, |app, r, cx| {
+        let id = t.id.clone();
+        let req = Request::SaveAutomation(Box::new(a));
+        self.request(req, cx, move |app, r, cx| {
             match r {
                 Some(Ok(Response::Automation(a))) => {
                     app.apply_automation(a);
-                    app.auto_form = None;
+                    app.auto_forms.remove(&id);
                 }
                 Some(Err(e)) => {
-                    if let Some(f) = app.auto_form.as_mut() {
+                    if let Some(f) = app.auto_forms.get_mut(&id) {
                         f.error = Some(e);
                     }
                 }
@@ -326,8 +326,9 @@ impl BunshnApp {
         });
     }
 
-    fn render_auto_form(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let f = self.auto_form.as_ref()?;
+    fn render_auto_form(&self, t: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let f = self.auto_forms.get(&t.id)?;
+        let (thread, id) = (t.clone(), t.id.clone());
         let pal = palette(cx);
         let kind = f.kind;
         let target = f.target;
@@ -336,15 +337,15 @@ impl BunshnApp {
             .outline()
             .label(kind.label())
             .dropdown_menu({
-                let app = cx.entity();
+                let (app, id) = (cx.entity(), id.clone());
                 move |mut menu, _, _| {
                     for k in Kind::ALL {
-                        let app = app.clone();
+                        let (app, id) = (app.clone(), id.clone());
                         menu =
                             menu.item(PopupMenuItem::new(k.label()).checked(k == kind).on_click(
                                 move |_, _, cx| {
                                     app.update(cx, |app, cx| {
-                                        if let Some(f) = app.auto_form.as_mut() {
+                                        if let Some(f) = app.auto_forms.get_mut(&id) {
                                             f.kind = k;
                                         }
                                         cx.notify();
@@ -360,15 +361,15 @@ impl BunshnApp {
             .outline()
             .label(target.label())
             .dropdown_menu({
-                let app = cx.entity();
+                let (app, id) = (cx.entity(), id.clone());
                 move |mut menu, _, _| {
                     for t in Target::ALL {
-                        let app = app.clone();
+                        let (app, id) = (app.clone(), id.clone());
                         menu =
                             menu.item(PopupMenuItem::new(t.label()).checked(t == target).on_click(
                                 move |_, _, cx| {
                                     app.update(cx, |app, cx| {
-                                        if let Some(f) = app.auto_form.as_mut() {
+                                        if let Some(f) = app.auto_forms.get_mut(&id) {
                                             f.target = t;
                                         }
                                         cx.notify();
@@ -420,8 +421,8 @@ impl BunshnApp {
                                 .small()
                                 .ghost()
                                 .label("Cancel")
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.auto_form = None;
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.auto_forms.remove(&id);
                                     cx.notify();
                                 })),
                         )
@@ -430,7 +431,9 @@ impl BunshnApp {
                                 .small()
                                 .primary()
                                 .label("Create")
-                                .on_click(cx.listener(|app, _, _, cx| app.submit_auto_form(cx))),
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.submit_auto_form(&thread, cx)
+                                })),
                         ),
                 )
                 .into_any_element(),
@@ -453,7 +456,8 @@ impl BunshnApp {
             }
             AutomationTarget::NewThread => "Starts a new thread".into(),
         };
-        let form = self.render_auto_form(cx);
+        let form = self.render_auto_form(t, cx);
+        let id = t.id.clone();
         let rows = list.iter().enumerate().map(|(i, a)| {
             let when = [
                 a.next_run
@@ -565,7 +569,7 @@ impl BunshnApp {
                     )
                 })
         });
-        let empty = list.is_empty() && self.auto_form.is_none();
+        let empty = list.is_empty() && form.is_none();
         div()
             .flex()
             .flex_col()
@@ -577,8 +581,10 @@ impl BunshnApp {
                         .ghost()
                         .icon(icon("plus"))
                         .label("New automation")
-                        .disabled(self.auto_form.is_some())
-                        .on_click(cx.listener(|app, _, window, cx| app.open_auto_form(window, cx))),
+                        .disabled(form.is_some())
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_auto_form(id.clone(), window, cx)
+                        })),
                 ),
             )
             .child(

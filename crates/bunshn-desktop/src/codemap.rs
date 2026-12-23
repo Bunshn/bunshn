@@ -106,6 +106,7 @@ impl BunshnApp {
             self.code.expanded.clear();
             self.code.shown = PAGE;
             self.code.loading = false;
+            self.code_search(cx);
         }
         if self.code.map.is_none() && !self.code.loading {
             self.code_fetch(cx);
@@ -196,12 +197,12 @@ impl BunshnApp {
             return;
         }
         let req = Request::CodeSearch {
-            thread_id: id,
+            thread_id: id.clone(),
             query: query.clone(),
         };
         self.request(req, cx, move |app, reply, cx| {
-            // A newer query may have been answered first.
-            if app.code.query.read(cx).value().trim() != query {
+            // A newer query may have been answered first, or another thread opened.
+            if app.code.thread != Some(id) || app.code.query.read(cx).value().trim() != query {
                 return;
             }
             match reply {
