@@ -3,7 +3,7 @@ resolver = "3"
 members = ["core", "tools/uniffi-bindgen"]
 
 [workspace.package]
-version = "0.2.0-dev.13"
+version = "0.2.0-dev.14"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
