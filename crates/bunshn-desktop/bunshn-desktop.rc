@@ -1,1 +1,21 @@
 1 ICON "assets/icon/bunshn.ico"
+
+1 VERSIONINFO
+FILEVERSION NUMBERS
+PRODUCTVERSION NUMBERS
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "080904B0"
+        {
+            VALUE "FileDescription", "Bunshn"
+            VALUE "FileVersion", VERSION
+            VALUE "ProductName", "Bunshn"
+            VALUE "ProductVersion", VERSION
+        }
+    }
+    BLOCK "VarFileInfo"
+    {
+        VALUE "Translation", 0x0809, 0x04B0
+    }
+}

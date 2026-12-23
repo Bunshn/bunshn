@@ -33,6 +33,11 @@ pub fn reserved_left() -> f32 {
 
 pub fn window_options() -> WindowOptions {
     WindowOptions {
+        // Not drawn: Alt+Tab, the taskbar and screen readers read it.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Bunshn".into()),
+            ..TitleBar::title_bar_options()
+        }),
         window_min_size: Some(size(px(720.), px(480.))),
         ..TitleBar::window_options()
     }

@@ -133,6 +133,8 @@ All notable changes to Bunshn are listed here. The format follows
 - Terminals work again after the server restarts.
 - The first screen says what is wrong when Bunshn was started from inside the zip, or when its server
   does not start.
+- Alt+Tab, the taskbar and screen readers name the window, and Windows shows the version of the
+  program.
 - A changed line is coloured across the whole Diff tab.
 
 ### Security
