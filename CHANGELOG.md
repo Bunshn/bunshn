@@ -6,24 +6,30 @@ All notable changes to Bunshn are listed here. The format follows
 
 ## [Unreleased]
 
-### Changed
+## [0.4.0] - 2026-12-23
 
-- **Breaking: protocol v6.** Every token now expires, and remote clients pair with a one-time
-  code, then ask for their own device token. Threads carry a pin, projects a one-main-thread
-  setting, and the server keeps unsent text, which older apps cannot read. Update every desktop
-  and phone app together with the server, also servers on remote machines: the handshake refuses
-  any other version.
+The first release with a ready-made download, for 64-bit Windows.
 
 ### Added
 
 - **Calmer look.** No sidebar header, one-line thread rows, a flat list by default and the new
   Ai palette, indigo ink with a vermilion accent (Sumi replaces Neutral; Catppuccin stays in
   Settings › Appearance). Palette, grouping and density are reset once, with a notice.
+- **Sub-threads in the parent's chat.** Each sub-thread has a card where it was started. The card
+  says what it is doing, shows its last reply, and asks you there when it needs an approval or an
+  answer. A click opens the sub-thread's chat beside the parent.
+- **Session and Activity tabs.** Session shows a thread's tasks, sub-threads, changes, cost and
+  context use. Activity lists the turns; pick one to see its steps, where the time went and what
+  it cost.
+- **Pull requests without `gh`.** Sign in to GitHub, GitLab or Bitbucket, also self-hosted, under
+  Settings › Git & worktrees. A dialog leads you through it.
+- **Ready for the phone app**, which is not public yet. Settings › Environments shows a QR code to
+  pair it. This computer turns its speech into text and reads replies aloud.
 - **Unsent text is kept.** Each thread keeps what you typed but did not send, also after a
   restart, and shows it on your other devices. A new thread you have not sent yet has a row
   with a pencil in the sidebar and keeps its model, mode and worktree too.
 - **Dictation holds its thread.** You cannot open another thread until your words are in.
-- **Sub-thread views.** Folded (default), Always nested, or Tabs in the chat.
+- **Sub-thread views.** Folded (default), Always nested, Tabs in the chat, or Chat only.
 - **Pin threads** to the top of the sidebar. A project's default thread can no longer be
   settled, archived or deleted.
 - **One main thread per project** (Settings › Appearance › Sidebar): the project keeps a single
@@ -66,10 +72,14 @@ All notable changes to Bunshn are listed here. The format follows
 
 ### Changed
 
+- **Breaking: protocol v6.** Every token now expires, and remote clients pair with a one-time
+  code, then ask for their own device token. Threads carry a pin, projects a one-main-thread
+  setting, and the server keeps unsent text, which older apps cannot read. Update every desktop
+  and phone app together with the server, also servers on remote machines: the handshake refuses
+  any other version.
 - **PlantUML diagrams removed.** ```` ```plantuml ```` blocks show as code. The renderer embedded
   a GPL-3+ theme and needed an EPL-2.0 layout engine, which Bunshn's permissive-only licence rule
   does not allow. Mermaid diagrams are unchanged.
-
 - **A version mismatch is explained.** It now says "Server speaks protocol X, this app Y:
   update …" instead of failing silently, the version is checked before the token (so you are
   told to update, not to re-pair), and the desktop retries every 60 s.
@@ -252,7 +262,8 @@ All notable changes to Bunshn are listed here. The format follows
   approvals, checkpoints with diff and rewind, worktrees with commit, push and pull requests,
   remote environments over QUIC or SSH, a terminal, child threads, agent tools and automations.
 
-[Unreleased]: https://github.com/Bunshn/bunshn/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Bunshn/bunshn/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Bunshn/bunshn/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Bunshn/bunshn/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Bunshn/bunshn/compare/v0.1.11...v0.2.0
 [0.1.11]: https://github.com/Bunshn/bunshn/compare/v0.1.10...v0.1.11
