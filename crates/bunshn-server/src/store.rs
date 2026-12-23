@@ -2034,7 +2034,9 @@ impl Store {
         })
     }
 
-    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change.
+    /// Record the thread's current branch; broadcasts `ThreadUpdated` only on a change. Not a
+    /// change to the thread itself: this runs when it is opened, which must not move it up the
+    /// list.
     pub fn set_branch(
         &mut self,
         thread_id: &ThreadId,
@@ -2050,7 +2052,8 @@ impl Store {
                 params![thread_id.0, branch],
             )
             .map_err(internal)?;
-            touch(tx, events, thread_id)
+            let thread = thread_by_id(tx, thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))
         })
     }
 
@@ -3563,6 +3566,15 @@ mod tests {
         };
         assert_eq!(s.quiet(&t.id, t.updated_at - 1, 0), None, "used since");
         assert_eq!(s.quiet(&t.id, t.updated_at, 0), Some(i64::MAX));
+        // Opening it reads its branch, which is no use.
+        s.db.execute("UPDATE threads SET updated_at = 1", [])
+            .unwrap();
+        s.set_branch(&t.id, Some("main")).unwrap();
+        let opened = s.ctx(&t.id).unwrap().thread;
+        assert_eq!(
+            (opened.updated_at, opened.branch.as_deref()),
+            (1, Some("main"))
+        );
         let doomed = s.doom_thread(&t.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert_eq!(s.quiet(&t.id, 0, 0), Some(i64::MAX));
