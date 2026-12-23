@@ -23,7 +23,7 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 
 ## Install and run
 
-[Download and unpack Bunshn](../README.md#install), then start `bunshn-desktop`.
+[Install Bunshn](../README.md#install), then start it.
 
 Bunshn has two programs: `bunshn-desktop` (the window) and `bunshn-server` (runs the agents and
 holds all state). Keep them in the same folder. You only start the desktop.
