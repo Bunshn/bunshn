@@ -1186,7 +1186,10 @@ impl Core {
         let req = Request::ReadImage { thread_id, path };
         match self.ask(req).await? {
             Response::Image(bytes) if svg => {
-                diagram::render(DiagramKind::Svg, &String::from_utf8_lossy(&bytes)).map_err(failed)
+                // The app polls this on its UI thread.
+                let draw =
+                    move || diagram::render(DiagramKind::Svg, &String::from_utf8_lossy(&bytes));
+                smol::unblock(draw).await.map_err(failed)
             }
             Response::Image(bytes) => Ok(bytes),
             _ => Err(failed("Unexpected answer")),

@@ -73,6 +73,11 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 fn png(svg: &str) -> Result<Vec<u8>, String> {
     let opt = usvg::Options {
         fontdb: fonts(),
+        // Anybody can have written it: it may show no file and reach no other computer.
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let tree = usvg::Tree::from_str(svg, &opt).map_err(|e| e.to_string())?;
@@ -104,5 +109,34 @@ mod tests {
         assert!(m.starts_with(PNG));
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
         assert!(render(DiagramKind::Svg, svg).unwrap().starts_with(PNG));
+    }
+
+    #[test]
+    fn a_drawing_shows_no_files() {
+        let mut red = tiny_skia::Pixmap::new(9, 9).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let file = std::env::temp_dir().join(format!("bunshn-red-{}.png", std::process::id()));
+        std::fs::write(&file, red.encode_png().unwrap()).unwrap();
+        let svg = |body: &str| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{body}</svg>")
+        };
+        let draw = |body: &str| render(DiagramKind::Svg, &svg(body)).unwrap();
+        // A drawing in a drawing.
+        let with = |body: &str| {
+            let data = svg(body).replace('<', "&lt;");
+            format!("<image width='9' height='9' href=\"data:image/svg+xml;utf8,{data}\"/>")
+        };
+        let path = file.display();
+        let image = format!("<image href='{path}' width='9' height='9'/>");
+        let filter = format!(
+            "<filter id='f'><feImage href='{path}'/></filter>\
+             <rect width='9' height='9' filter='url(#f)'/>"
+        );
+        let drawn = [&image, &filter, &with(&image)].map(|body| draw(body));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(drawn, [draw(""), draw(""), draw("")]);
+        // A picture it brings along is shown.
+        let own = with("<rect width='9' height='9'/>");
+        assert_ne!(draw(&own), draw(""));
     }
 }
