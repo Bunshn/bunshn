@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +40,8 @@ class App : Application(), Listener {
 
     override fun onCreate() {
         super.onCreate()
+        // The process of a page (Page.kt) gets nothing of the app.
+        if (Build.VERSION.SDK_INT >= 30 && getProcessName() != packageName) return
         val notes = getSystemService(NotificationManager::class.java)
         notes.createNotificationChannel(
             NotificationChannel(ATTENTION, "Agents", NotificationManager.IMPORTANCE_HIGH)

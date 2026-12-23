@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -285,14 +286,9 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
             Attached(app, item.images, item.files)
         }
 
-        is Item.Html -> Frame(Modifier.fillMaxWidth(), onClick = { Peek.html = item.src }) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("HTML page")
-                Text("Open", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
-            }
+        is Item.Html -> {
+            val context = LocalContext.current
+            Offer("HTML page", "Open") { openPage(context, item.src) }
         }
 
         is Item.Diagram -> Frame(Modifier.fillMaxWidth()) {

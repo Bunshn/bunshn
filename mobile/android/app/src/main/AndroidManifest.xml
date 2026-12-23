@@ -32,6 +32,18 @@
                 <data android:scheme="bunshn" android:host="pair" />
             </intent-filter>
         </activity>
+        <!-- Shows a page an agent wrote. It keeps the page when the phone turns. -->
+        <activity
+            android:name=".PageActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|uiMode|keyboard|keyboardHidden"
+            android:exported="false"
+            android:process=":page" />
+        <processes>
+            <process android:process="${applicationId}" />
+            <process android:process=":page">
+                <deny-permission android:name="android.permission.INTERNET" />
+            </process>
+        </processes>
         <!-- Keeps the connection while the app is closed, so approvals reach the user. -->
         <service
             android:name=".LinkService"

@@ -1,15 +1,11 @@
 package dev.bunshn.mobile
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -25,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -40,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,25 +51,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import java.io.ByteArrayOutputStream
 import java.net.URL
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.CoreException
 
-/** What a reply points to, opened over the chat: an image, a file or a page. */
+/** What a reply points to, opened over the chat: an image or a file. */
 object Peek {
     /** The open thread: image paths are relative to its workspace. */
     var thread = ""
     var image by mutableStateOf<String?>(null)
     var file by mutableStateOf<String?>(null)
-    var html by mutableStateOf<String?>(null)
 }
 
 private val IMAGE = Regex("\\.(png|jpe?g|gif|webp|bmp|svg)$", RegexOption.IGNORE_CASE)
@@ -113,11 +111,7 @@ fun Links(content: @Composable () -> Unit) {
 private suspend fun load(app: App, src: String): Bitmap {
     val key = "${Peek.thread}\n$src"
     bitmaps.get(key)?.let { return it }
-    val bytes = if (isWeb(src)) {
-        withContext(Dispatchers.IO) { URL(src).openStream().use { it.readBytes() } }
-    } else {
-        app.core.image(src)
-    }
+    val bytes = if (isWeb(src)) withContext(Dispatchers.IO) { download(src) } else app.core.image(src)
     val bitmap = withContext(Dispatchers.Default) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -130,6 +124,25 @@ private suspend fun load(app: App, src: String): Bitmap {
     } ?: error("Not an image the phone can draw")
     bitmaps.put(key, bitmap)
     return bitmap
+}
+
+/** A picture from the web, 20 MB at most. */
+private fun download(src: String): ByteArray {
+    val connection = URL(src).openConnection().apply {
+        connectTimeout = 15_000
+        readTimeout = 15_000
+    }
+    return connection.getInputStream().use { input ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 shl 10)
+        var n = input.read(buffer)
+        while (n >= 0) {
+            out.write(buffer, 0, n)
+            if (out.size() > 20 shl 20) error("Larger than 20 MB")
+            n = input.read(buffer)
+        }
+        out.toByteArray()
+    }
 }
 
 /** The image of `src` (null while loading) and why it failed. */
@@ -171,23 +184,44 @@ fun FrameNote(text: String) {
     )
 }
 
-/** The images and files a reply names: images drawn (tap to zoom), files as chips. */
+/** Something a reply points to that waits for a tap. */
+@Composable
+fun Offer(what: String, action: String, onClick: () -> Unit) = Frame(Modifier.fillMaxWidth(), onClick) {
+    Row(
+        Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(what, Modifier.weight(1f))
+        Text(action, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+    }
+}
+
+/** An image in the chat; a tap zooms it. */
+@Composable
+private fun Drawn(app: App, src: String) {
+    val (bitmap, error) = image(app, src)
+    Frame(Modifier.fillMaxWidth(), onClick = if (bitmap != null) ({ Peek.image = src }) else null) {
+        when {
+            bitmap != null -> Image(
+                bitmap.asImageBitmap(), name(src), Modifier.fillMaxWidth(),
+                contentScale = ContentScale.FillWidth,
+            )
+
+            error != null -> FrameNote("${name(src)}: $error")
+            else -> FrameNote("Loading ${name(src)}…")
+        }
+    }
+}
+
+/** The images and files a reply names: images drawn, files as chips. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Attached(app: App, images: List<String>, files: List<String>) {
     images.forEach { src ->
-        val (bitmap, error) = image(app, src)
-        Frame(Modifier.fillMaxWidth(), onClick = if (bitmap != null) ({ Peek.image = src }) else null) {
-            when {
-                bitmap != null -> Image(
-                    bitmap.asImageBitmap(), name(src), Modifier.fillMaxWidth(),
-                    contentScale = ContentScale.FillWidth,
-                )
-
-                error != null -> FrameNote("${name(src)}: $error")
-                else -> FrameNote("Loading ${name(src)}…")
-            }
-        }
+        // The address can carry what the agent knows, and the site hears it: the user decides.
+        var wanted by rememberSaveable(src) { mutableStateOf(!isWeb(src)) }
+        if (wanted) Drawn(app, src)
+        else Offer("Picture from ${runCatching { URL(src).host }.getOrDefault(src)}", "Show") { wanted = true }
     }
     if (files.isNotEmpty()) {
         val code = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
@@ -201,28 +235,31 @@ fun Attached(app: App, images: List<String>, files: List<String>) {
     }
 }
 
-/** The open image, file or page, each over the whole screen. */
+/** The open image or file, each over the whole screen. */
 @Composable
 fun Peeks(app: App) {
     Peek.image?.let { src -> Full(name(src), { Peek.image = null }) { Zoom(app, src) } }
     Peek.file?.let { path -> Full(name(path).substringBefore(':'), { Peek.file = null }) { FileText(app, path) } }
-    Peek.html?.let { src -> Full("HTML page", { Peek.html = null }) { Page(src) } }
 }
 
 @Composable
 private fun Full(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
-    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize()) {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClose) { Icon(painterResource(R.drawable.x), "Close") }
-                    Text(
-                        title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                }
-                content()
+    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) { Titled(title, onClose, content) }
+}
+
+/** `content` over the whole window, under its title. */
+@Composable
+fun Titled(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.systemBarsPadding()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClose) { Icon(painterResource(R.drawable.x), "Close") }
+                Text(
+                    title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                )
             }
+            content()
         }
     }
 }
@@ -282,28 +319,4 @@ private fun FileText(app: App, path: String) {
         }
         if (note.isNotEmpty()) item { Text(note, Modifier.padding(top = 8.dp), color = muted) }
     }
-}
-
-// Nothing but what the page itself holds: inline styles and scripts, `data:` images and fonts.
-private const val CSP = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " +
-    "style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:\">"
-
-/** A page an agent wrote. Untrusted: no network, no files, no way out of the page. */
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun Page(src: String) {
-    AndroidView({ context ->
-        WebView(context).apply {
-            settings.javaScriptEnabled = true
-            settings.blockNetworkLoads = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
-            }
-            val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(src)
-            val page = head?.let { src.replaceRange(it.range, it.value + CSP) } ?: (CSP + src)
-            loadDataWithBaseURL(null, page, "text/html", "utf-8", null)
-        }
-    }, Modifier.fillMaxSize())
 }

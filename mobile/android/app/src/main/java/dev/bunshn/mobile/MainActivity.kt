@@ -47,16 +47,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Not again after a turn of the phone.
         if (savedInstanceState == null) handle(intent)
-        setContent {
-            // The bars' icons follow the app's theme, not the phone's.
-            val dark = app.prefs.isDark()
-            LaunchedEffect(dark) {
-                val clear = android.graphics.Color.TRANSPARENT
-                val style = if (dark) SystemBarStyle.dark(clear) else SystemBarStyle.light(clear, clear)
-                enableEdgeToEdge(style, style)
-            }
-            BunshnTheme(app.prefs) { Root(app) }
-        }
+        show(app.prefs) { Root(app) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -84,6 +75,18 @@ class MainActivity : ComponentActivity() {
         }
         super.onStop()
     }
+}
+
+/** Fills the window with `content` in the look the user picked. */
+fun ComponentActivity.show(prefs: Prefs, content: @Composable () -> Unit) = setContent {
+    // The bars' icons follow the app's theme, not the phone's.
+    val dark = prefs.isDark()
+    LaunchedEffect(dark) {
+        val clear = android.graphics.Color.TRANSPARENT
+        val style = if (dark) SystemBarStyle.dark(clear) else SystemBarStyle.light(clear, clear)
+        enableEdgeToEdge(style, style)
+    }
+    BunshnTheme(prefs, content)
 }
 
 private fun pair(app: App, text: String) {
