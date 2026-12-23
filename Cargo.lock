@@ -938,7 +938,7 @@ source = "git+https://github.com/Bunshn/brand?tag=v0.2.0#c3716ddb410f17fd5e3ecd7
 
 [[package]]
 name = "bunshn-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bunshn-protocol",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-dictate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-lite",
  "postcard",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bunshn-client",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-speak"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "candle-core",
  "candle-nn",
