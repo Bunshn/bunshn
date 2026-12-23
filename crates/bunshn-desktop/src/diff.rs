@@ -2,6 +2,7 @@
 //! and the details panel show about a turn's changes.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use bunshn_protocol::{
     DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId, ThreadStatus,
@@ -758,65 +759,72 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// Only the rows on screen are built: a turn can change thousands of files.
     fn render_file_list(&self, pal: &theme::Palette, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.diff.files.iter().enumerate().map(|(i, f)| {
-            let selected = i == self.diff.selected;
-            div()
-                .id(("diff-file", i))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .flex_none()
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(crate::theme::text::SM))
-                .when(selected, |d| d.bg(pal.accent.opacity(0.7)))
-                .hover(|s| s.bg(pal.accent.opacity(0.5)))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.diff.selected = i;
-                    // Open the section if it was collapsed, then bring it into view.
-                    if let Some(f) = app.diff.files.get(i)
-                        && app.diff.collapsed.remove(&f.path)
-                    {
-                        app.diff.layout(app.settings.diff_split);
-                    }
-                    app.diff.scroll_to_file(i);
-                    cx.notify();
-                }))
-                .child(
-                    icon("file-diff")
-                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                        .text_color(pal.muted_fg),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::mono())
-                        .child(shown_path(f)),
-                )
-                .when(self.diff.reverted.contains(&f.path), |d| {
-                    d.child(reverted_tag(pal))
-                })
-                .child(counts(pal, f.additions, f.deletions, 12.))
-                .child(badge(pal, f.status))
-        });
-        div()
-            .id("diff-files")
+        uniform_list(
+            "diff-files",
+            self.diff.files.len(),
+            cx.processor(|app: &mut Self, range: Range<usize>, _, cx| {
+                range.map(|i| app.render_file_row(i, cx)).collect()
+            }),
+        )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .flex_none()
+        .max_h(px(160.))
+        .p(px(8.))
+        .border_b_1()
+        .border_color(pal.border)
+        .into_any_element()
+    }
+
+    fn render_file_row(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let pal = palette(cx);
+        let Some(f) = self.diff.files.get(i) else {
+            return div();
+        };
+        let selected = i == self.diff.selected;
+        let row = div()
+            .id(("diff-file", i))
             .flex()
-            .flex_col()
-            .flex_none()
-            .max_h(px(160.))
-            .overflow_y_scroll()
-            .p(px(8.))
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(pal.border)
-            .children(rows)
-            .into_any_element()
+            .items_center()
+            .gap(px(8.))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(crate::theme::text::SM))
+            .when(selected, |d| d.bg(pal.accent.opacity(0.7)))
+            .hover(|s| s.bg(pal.accent.opacity(0.5)))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.diff.selected = i;
+                // Open the section if it was collapsed, then bring it into view.
+                if let Some(f) = app.diff.files.get(i)
+                    && app.diff.collapsed.remove(&f.path)
+                {
+                    app.diff.layout(app.settings.diff_split);
+                }
+                app.diff.scroll_to_file(i);
+                cx.notify();
+            }))
+            .child(
+                icon("file-diff")
+                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                    .text_color(pal.muted_fg),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::mono())
+                    .child(shown_path(f)),
+            )
+            .when(self.diff.reverted.contains(&f.path), |d| {
+                d.child(reverted_tag(&pal))
+            })
+            .child(counts(&pal, f.additions, f.deletions, 12.))
+            .child(badge(&pal, f.status));
+        div().w_full().pb(px(2.)).child(row)
     }
 
     fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1106,6 +1114,15 @@ impl BunshnApp {
     }
 }
 
+/// A line as it is drawn. No screen is this wide, and a line of a minified file can be megabytes.
+fn drawn(text: &str) -> String {
+    let end = text.char_indices().nth(2000).map_or(text.len(), |(i, _)| i);
+    if end == 0 {
+        return " ".into();
+    }
+    text[..end].replace('\t', "    ")
+}
+
 /// One unified-view line: both line numbers, the mark, the text.
 fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
     let gutter = |n: Option<u32>, bg: Option<Hsla>| {
@@ -1123,7 +1140,6 @@ fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
         DiffLineKind::Del => (Some(pal.error), "\u{2212}", pal.error_fg),
         DiffLineKind::Context => (None, " ", pal.muted_fg),
     };
-    let text = l.text.replace('\t', "    ");
     div()
         .flex()
         .h(px(20.))
@@ -1142,11 +1158,7 @@ fn render_line(l: &bunshn_protocol::DiffLine, pal: &theme::Palette) -> Div {
                 .text_color(mark_color)
                 .child(mark),
         )
-        .child(
-            div()
-                .whitespace_nowrap()
-                .child(if text.is_empty() { " ".into() } else { text }),
-        )
+        .child(div().whitespace_nowrap().child(drawn(&l.text)))
 }
 
 /// One split-view row: old on the left, new on the right.
@@ -1168,7 +1180,6 @@ fn render_split_line(
             // Nothing on this side: a hatched-looking muted cell.
             None => (None, None),
         };
-        let text = l.map(|l| l.text.replace('\t', "    ")).unwrap_or_default();
         div()
             .flex()
             .flex_1()
@@ -1192,11 +1203,7 @@ fn render_split_line(
                 div()
                     .pl(px(6.))
                     .whitespace_nowrap()
-                    .child(if text.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        text
-                    }),
+                    .child(drawn(l.map_or("", |l| &l.text))),
             )
     };
     div()
@@ -1303,5 +1310,12 @@ mod tests {
         let m = file("src/b.rs", None, FileStatus::Modified);
         assert_eq!(shown_path(&m), "src/b.rs");
         assert_eq!(basename("a/b/c.rs"), "c.rs");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_long_line_is_cut_between_characters() {
+        assert_eq!(drawn("\té"), "    é");
+        assert_eq!(drawn(""), " ");
+        assert_eq!(drawn(&"é".repeat(1 << 20)), "é".repeat(2000));
     }
 }
