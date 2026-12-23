@@ -1962,7 +1962,8 @@ mod tests {
         let here = ["a", "kid", "b"].map(|id| phone.core.on_screen(id.into()));
         assert_eq!(here, [true, true, false]);
         let ask = phone.ask();
-        assert_eq!((&*ask.title, &*ask.detail), ("", "$ cargo bench"));
+        let lines: Vec<_> = ask.lines.iter().map(|l| &*l.text).collect();
+        assert_eq!(lines, ["/Shop", "$ cd /Shop && cargo bench"]);
         // Without a connection an answer would be lost: nothing happens.
         phone.hear(gone());
         phone.core.answer("ap".into(), Answer::Always);
@@ -2000,7 +2001,8 @@ mod tests {
             },
         ]);
         let ask = phone.ask();
-        assert_eq!((&*ask.title, ask.questions.len()), ("", 3));
+        assert_eq!((&*ask.title, ask.lines.len()), ("", 0));
+        assert_eq!(ask.questions.len(), 3);
         let picked = vec![vec!["1".into()], vec!["1".into()], vec!["1".into()]];
         let typed = [" 2 ", "2", " "].map(str::to_owned).to_vec();
         phone.core.reply("ap".into(), picked, typed);

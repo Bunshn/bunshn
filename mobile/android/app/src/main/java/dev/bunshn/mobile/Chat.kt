@@ -22,10 +22,9 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,9 +84,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
+import uniffi.bunshn_mobile_core.AskLine
 import uniffi.bunshn_mobile_core.Card
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.LineKind
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Picture
 import uniffi.bunshn_mobile_core.Status
@@ -383,20 +384,7 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
-            if (ask.detail.isNotEmpty()) {
-                Surface(
-                    Modifier.fillMaxWidth(), RoundedCornerShape(8.dp), colours.surfaceContainerLowest,
-                    border = BorderStroke(1.dp, colours.outlineVariant),
-                ) {
-                    Text(
-                        // All of it can be read: it is what the user allows.
-                        ask.detail, Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        fontFamily = if (ask.code) LocalCodeFont.current else null,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
+            if (ask.lines.isNotEmpty()) Allows(ask.lines)
             if (ask.questions.isNotEmpty()) Questions(app, ask, online) else Actions {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
                 FilledTonalButton(
@@ -405,6 +393,32 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
                 ) { Text("Always allow") }
                 Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
             }
+        }
+    }
+}
+
+/** What a permission allows. All of it can be read, and an arrow shows while there is more. */
+@Composable
+private fun Allows(lines: List<AskLine>) {
+    val colours = MaterialTheme.colorScheme
+    val list = rememberLazyListState()
+    Surface(
+        Modifier.fillMaxWidth(), RoundedCornerShape(8.dp), colours.surfaceContainerLowest,
+        border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        Box {
+            LazyColumn(Modifier.heightIn(max = 260.dp), list, PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                items(lines) {
+                    Text(
+                        it.text, color = if (it.kind == LineKind.NAME) colours.onSurfaceVariant else Color.Unspecified,
+                        fontFamily = if (it.kind == LineKind.CODE) LocalCodeFont.current else null,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            if (list.canScrollForward) Surface(
+                Modifier.align(Alignment.BottomEnd).padding(6.dp), CircleShape, colours.surfaceContainerHighest,
+            ) { Icon(painterResource(R.drawable.chevron_down), "More below", Modifier.padding(4.dp).size(16.dp)) }
         }
     }
 }

@@ -1,10 +1,7 @@
 //! What the chat screen draws.
 
-use bunshn_client::words::{
-    bunshn_call, describe, edit_texts, error_text, field, fmt_secs, shorten, shorten_cmd,
-};
+use bunshn_client::words::{Permit, Text, TextKind, error_text, fmt_secs, permit, shorten};
 use bunshn_protocol::{Approval, MessageTo, PlanStatus, QueuedPrompt, ThreadId, Workspace};
-use serde_json::Value;
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
@@ -71,13 +68,27 @@ pub struct Card {
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct Ask {
     pub id: String,
-    /// "" where `detail` or `questions` say it.
+    /// "" where `questions` say it.
     pub title: String,
-    /// What the permission is for: a command, the lines an edit changes, a prompt.
-    pub detail: String,
-    /// `detail` is code.
-    pub code: bool,
+    /// All that the permission allows: the user says yes to every line.
+    /// shortcut: read again with each change of the chat, about 50 ms for the longest one (1 MB); a
+    /// call of its own once such long ones are common.
+    pub lines: Vec<AskLine>,
     pub questions: Vec<Question>,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct AskLine {
+    pub text: String,
+    pub kind: LineKind,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum LineKind {
+    /// Says what the lines below it are: a file, an argument, the folder of a command.
+    Name,
+    Prose,
+    Code,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -341,45 +352,12 @@ impl State {
 
 impl Ask {
     fn new(a: &Approval, at: &Place) -> Self {
-        let v: Value = serde_json::from_str(&a.input_json).unwrap_or_default();
-        let (root, label) = (at.root(), |id: &str| at.label(id));
-        let (mut title, mut detail, mut code) = Default::default();
-        if !a.questions.is_empty() {
+        let label = |id: &str| at.label(id);
+        let permit = match a.questions.is_empty() {
+            true => permit(&a.tool_name, &a.input_summary, &a.input_json, &label),
             // They say what they ask.
-        } else if let Some(c) = bunshn_call(&a.tool_name, &v, &label) {
-            title = c.ask.to_owned();
-            code = c.fields.iter().any(|(name, _)| *name == "Code");
-            // A prompt without a title gives its first line as one.
-            let twice = c.fields.iter().any(|(_, text)| text.starts_with(&c.target));
-            let target = Some(c.target).filter(|t| !t.is_empty() && !twice);
-            let fields = c.fields.into_iter().map(|(name, text)| match name {
-                "Prompt" | "Message" | "Code" => text,
-                _ => format!("{name}: {text}"),
-            });
-            detail = target
-                .into_iter()
-                .chain(fields)
-                .collect::<Vec<_>>()
-                .join("\n");
-        } else {
-            let d = describe(&a.tool_name, &a.input_summary, &a.input_json, root, &label);
-            code = true;
-            match d.icon {
-                "terminal" => {
-                    let command = field(&v, &["command", "cmd"]).unwrap_or(&a.input_summary);
-                    detail = format!("$ {}", shorten_cmd(command, root));
-                }
-                "file-pen" => {
-                    title = format!("Edit {}?", d.target);
-                    let (old, new) = edit_texts(&v);
-                    detail = changes(&old, &new);
-                }
-                _ => {
-                    title = format!("Use {}?", a.tool_name);
-                    detail = shorten(&a.input_summary, root);
-                }
-            }
-        }
+            false => Permit::default(),
+        };
         let question = |q: &bunshn_protocol::Question| Question {
             text: q.question.clone(),
             options: q.options.iter().map(choice).collect(),
@@ -388,9 +366,8 @@ impl Ask {
         };
         Ask {
             id: a.approval_id.0.clone(),
-            title,
-            detail,
-            code,
+            lines: lines(&permit, at.root()),
+            title: permit.title,
             questions: a.questions.iter().map(question).collect(),
         }
     }
@@ -403,16 +380,52 @@ fn choice(o: &bunshn_protocol::QuestionOption) -> Choice {
     }
 }
 
-/// The lines an edit takes out and puts in, the first ones of each.
-fn changes(old: &str, new: &str) -> String {
-    const MOST: usize = 12;
+/// What a permission allows, line by line. What is short comes first, so that no long text
+/// pushes it out of sight.
+fn lines(p: &Permit, root: &str) -> Vec<AskLine> {
+    /// Characters in a line: a longer one goes on in the next, so that none is slow to draw.
+    const MOST: usize = 2000;
     let mut out = Vec::new();
-    for (mark, text) in [("-", old), ("+", new)] {
-        out.extend(text.lines().take(MOST).map(|l| format!("{mark} {l}")));
-        let more = text.lines().skip(MOST).count();
-        out.extend((more > 0).then(|| format!("\u{2026} {more} more lines")));
+    let mut add = |kind, text: &str| {
+        let mut rest = text;
+        while let Some((end, _)) = rest.char_indices().nth(MOST) {
+            let text = rest[..end].to_owned();
+            out.push(AskLine { text, kind });
+            rest = &rest[end..];
+        }
+        let text = rest.to_owned();
+        out.push(AskLine { text, kind });
+    };
+    // A prompt without a title gives its first line as one.
+    let same = |t: &Text| t.lines.first().is_some_and(|(_, l)| *l == p.target);
+    if !p.target.is_empty() && !p.texts.iter().any(same) {
+        add(LineKind::Prose, &p.target);
     }
-    out.join("\n")
+    for (name, value) in &p.short {
+        add(LineKind::Prose, &format!("{name}: {value}"));
+    }
+    let folder = p.cwd.as_deref().unwrap_or(root);
+    if p.glyph == "terminal" && !folder.is_empty() {
+        add(LineKind::Name, folder);
+    }
+    for t in &p.texts {
+        let (name, kind) = match t.kind {
+            TextKind::Prose => (t.name.clone(), LineKind::Prose),
+            TextKind::Code => (t.name.clone(), LineKind::Code),
+            TextKind::File => (shorten(&t.name, root), LineKind::Code),
+        };
+        if !name.is_empty() {
+            add(LineKind::Name, &name);
+        }
+        let marked = t.lines.iter().any(|(mark, _)| *mark != ' ');
+        for (mark, line) in &t.lines {
+            match marked {
+                true => add(kind, &format!("{mark} {line}")),
+                false => add(kind, line),
+            }
+        }
+    }
+    out
 }
 
 /// The answers to an agent's questions: for each what was picked, and the text typed instead of a
@@ -436,8 +449,9 @@ mod tests {
     use super::*;
     use crate::model::tests::{project, thread, tid};
     use bunshn_protocol::ApprovalId;
+    use serde_json::{Value, json};
 
-    fn ask(tool: &str, summary: &str, input: Value) -> (String, String) {
+    fn ask(tool: &str, summary: &str, input: Value) -> Ask {
         let a = Approval {
             approval_id: ApprovalId("ap".into()),
             thread_id: tid("t"),
@@ -452,38 +466,62 @@ mod tests {
             projects: &[project("p", "shop")],
             threads: &[thread("t", "p", 0)],
         };
-        let ask = Ask::new(&a, &at);
-        (ask.title, ask.detail)
+        Ask::new(&a, &at)
+    }
+
+    /// The title and the lines, names in brackets.
+    fn said(ask: Ask) -> Vec<String> {
+        let line = |l: AskLine| match l.kind {
+            LineKind::Name => format!("[{}]", l.text),
+            _ => l.text,
+        };
+        let lines = ask.lines.into_iter().map(line);
+        std::iter::once(ask.title).chain(lines).collect()
     }
 
     #[test]
     fn a_permission_says_all_that_it_allows() {
-        let two = |a: &str, b: &str| (a.to_owned(), b.to_owned());
-        let command = "cd /shop && make\nrm -r out";
-        assert_eq!(
-            ask(
-                "Bash",
-                "cd /shop …",
-                serde_json::json!({"command": command})
-            ),
-            two("", "$ make\nrm -r out")
-        );
-        let edit = serde_json::json!({
-            "file_path": "/shop/src/a.rs", "old_string": "a", "new_string": "b\nc",
+        // A command as it runs, with its folder and what does not show.
+        let command = json!({"command": "cd /shop && make\n\nrm -r /shop-old \u{202e}x"});
+        let shown = [
+            "Run command?",
+            "[/shop]",
+            "$ cd /shop && make",
+            "  ",
+            "  rm -r /shop-old \\u{202e}x",
+        ];
+        assert_eq!(said(ask("Bash", "cd /shop …", command)), shown);
+        let there = json!({"command": "ls", "cwd": "/tmp", "description": "Look"});
+        let shown = ["Run command?", "description: Look", "[/tmp]", "$ ls"];
+        assert_eq!(said(ask("Bash", "ls", there)), shown);
+        let edit = json!({
+            "file_path": "/shop/src/a.rs", "old_string": "a", "new_string": "b\n++ c",
         });
-        assert_eq!(
-            ask("Edit", "/shop/src/a.rs", edit),
-            two("Edit src/a.rs?", "- a\n+ b\n+ c")
-        );
-        // A long one says how much more there is.
-        let long = "x\n".repeat(20);
-        let (_, detail) = ask("Write", "", serde_json::json!({"content": long}));
-        assert_eq!(detail.lines().last(), Some("\u{2026} 8 more lines"));
-        let spawn = serde_json::json!({"prompt": "Do it\nnow", "harness": "codex"});
-        assert_eq!(
-            ask("bunshn__spawn_thread", "", spawn),
-            two("Start a sub-thread?", "Do it\nnow\nHarness: codex")
-        );
-        assert_eq!(ask("Zoom", "in", Value::Null), two("Use Zoom?", "in"));
+        let shown = ["Edit file?", "[src/a.rs]", "- a", "+ b", "+ ++ c"];
+        assert_eq!(said(ask("Edit", "/shop/src/a.rs", edit)), shown);
+        let spawn = json!({"prompt": "Do it\nnow", "harness": "codex"});
+        let shown = [
+            "Start a sub-thread?",
+            "Harness: codex",
+            "[Prompt]",
+            "Do it",
+            "now",
+        ];
+        assert_eq!(said(ask("bunshn__spawn_thread", "", spawn)), shown);
+        assert_eq!(said(ask("Zoom", "in", Value::Null)), ["Use Zoom?", "in"]);
+    }
+
+    #[test]
+    fn a_long_permission_is_not_cut() {
+        let many = "x\n".repeat(5000);
+        let lines = ask("Write", "", json!({"content": many})).lines;
+        assert_eq!(lines.len(), 5000);
+        // One long line goes on in the next ones.
+        let wide = "é".repeat(4000) + "end";
+        let lines = ask("Zoom", "", json!({"level": wide})).lines;
+        let (name, parts) = lines.split_first().unwrap();
+        assert_eq!((&*name.text, parts.len()), ("level", 3));
+        let parts: String = parts.iter().map(|l| &*l.text).collect();
+        assert_eq!(parts, wide);
     }
 }
