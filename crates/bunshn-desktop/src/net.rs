@@ -171,7 +171,11 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
                 // Nothing answers: start the bundled server, then wait for it to come up.
                 let started = std::time::SystemTime::now();
                 if !start_local_server(data_dir)? {
-                    return Err(first);
+                    // Often started from inside the zip, where Windows unpacks one file alone.
+                    return Err(anyhow!(
+                        "bunshn-server is missing. Unpack the whole download, then start \
+                         bunshn-desktop from that folder."
+                    ));
                 }
                 // The server rewrites `pairing.json` once it listens; dialling the old one
                 // before that would only wait out the handshake timeout. (A server we started
@@ -192,7 +196,11 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
                         Err(e) => last = e,
                     }
                 }
-                Err(last)
+                let log = data_dir.join("server.log");
+                Err(last.context(format!(
+                    "bunshn-server did not start, see {}",
+                    log.display()
+                )))
             }
         },
         Kind::Quic {

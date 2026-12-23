@@ -198,14 +198,7 @@ impl BunshnApp {
                     },
                 ),
                 crate::net::Status::Connecting => (pal.warning_fg, "Connecting…".to_owned()),
-                crate::net::Status::Disconnected(r) => (
-                    pal.error,
-                    if e.cfg.kind == Kind::Local {
-                        "Not running · start bunshn-server on this computer".to_owned()
-                    } else {
-                        r.clone()
-                    },
-                ),
+                crate::net::Status::Disconnected(r) => (pal.error, r.clone()),
             };
             div()
                 .w_full()
@@ -250,11 +243,18 @@ impl BunshnApp {
                         .child(
                             div()
                                 .flex()
-                                .items_center()
                                 .gap(px(6.))
                                 .text_size(px(crate::theme::text::SM))
-                                .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
-                                .child(div().truncate().font_family(theme::mono()).child(state)),
+                                // Beside the first line of a long reason.
+                                .child(
+                                    div()
+                                        .mt(px(7.))
+                                        .size(px(6.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(dot),
+                                )
+                                .child(div().min_w_0().font_family(theme::mono()).child(state)),
                         ),
                 )
         });

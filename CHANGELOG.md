@@ -131,6 +131,8 @@ All notable changes to Bunshn are listed here. The format follows
 - An automation form, a code search and an opened file stay with the thread they belong to.
 - The list of commands closes when the word it completes is gone.
 - Terminals work again after the server restarts.
+- The first screen says what is wrong when Bunshn was started from inside the zip, or when its server
+  does not start.
 - A changed line is coloured across the whole Diff tab.
 
 ### Security
