@@ -57,8 +57,8 @@ GitHub builds each zip from this repository. To check yours, run
 
 ## Platforms
 
-Windows comes first: it is the only platform built and tested in CI. The code also targets
-macOS and Linux, but there these features are missing: dictation (microphone capture), HTML
+Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
+these features are missing: dictation (microphone capture), HTML
 snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
 window zoom.
 

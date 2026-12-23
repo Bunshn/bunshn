@@ -30,7 +30,7 @@ cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
 cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
-cargo release minor --execute                      # release; needs cargo-release (docs/RELEASING.md)
+gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
 ```
 
 Headless end to end: `cargo run -p bunshn-client --example drive --features smol -- --data-dir DIR --path PROJECT_DIR [--prompt T]` against a running server.
@@ -54,7 +54,19 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 1. `cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` are clean.
 2. Tests pass for the crates you touched; new risky logic has a test that fails without it.
 3. A shipped feature gets one line in `docs/STATUS.md`.
-4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`).
+4. Commits use Conventional Commits (`fix:`, `feat:`, `perf:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`).
+
+## Branches and releases
+
+Commit types publish software (`docs/RELEASING.md`), so choose them by what a user notices.
+
+- Branch from `dev`, and push or open PRs to `dev`. Each push there with a `feat:`, `fix:` or `perf:` publishes a test build.
+- `main` is what users download: a merge there publishes at once, with no draft. Push or merge to `main` only when the user asks for a release. "Commit and push" means `dev`.
+- Merge `dev` into `main` with a merge commit, never a squash: semantic-release needs the single commits.
+- `feat:` and `fix:` only for what a user of Bunshn notices; pipelines, tooling and tests are `ci:`, `chore:`, `test:`. The first line becomes the release note, so write it for users.
+- Mark a breaking change (`PROTOCOL_VERSION` bump, dropped data or settings) with `!`, as in `feat!:`.
+- Never set a version, make a `v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a `main` release.
 
 ## Where to look
 
@@ -66,4 +78,4 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 | `docs/agent-tools.md` | MCP tools agents get, automations |
 | `docs/TESTING.md` | hands-on test script, measured RAM and CPU |
 | `docs/PLAN.md` | product plan and milestones |
-| `docs/RELEASING.md` | cutting a release (`cargo release`) |
+| `docs/RELEASING.md` | how pushes become releases (semantic-release) |

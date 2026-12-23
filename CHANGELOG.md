@@ -4,7 +4,7 @@ All notable changes to Bunshn are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Bunshn uses
 [Semantic Versioning](https://semver.org) (see `docs/RELEASING.md`).
 
-## [Unreleased]
+Newer versions are described on the [releases page](https://github.com/Bunshn/bunshn/releases).
 
 ## [0.4.0] - 2026-12-23
 
@@ -262,7 +262,6 @@ The first release with a ready-made download, for 64-bit Windows.
   approvals, checkpoints with diff and rewind, worktrees with commit, push and pull requests,
   remote environments over QUIC or SSH, a terminal, child threads, agent tools and automations.
 
-[Unreleased]: https://github.com/Bunshn/bunshn/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/Bunshn/bunshn/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Bunshn/bunshn/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Bunshn/bunshn/compare/v0.1.11...v0.2.0
