@@ -102,7 +102,7 @@ pub struct Server {
     pairing: Pairing,
     core: Arc<Core>,
     /// Held while the server runs (`SERVER_LOCK`).
-    _lock: std::fs::File,
+    dir_lock: std::fs::File,
 }
 
 /// Shared state behind every connection: the store and the provider adapters.
@@ -863,7 +863,7 @@ impl Server {
             endpoint,
             pairing,
             core,
-            _lock: dir_lock,
+            dir_lock,
         })
     }
 
@@ -893,6 +893,8 @@ impl Server {
         self.core.lsp.close_all().await;
         self.endpoint.close(0u32.into(), b"shutdown");
         self.endpoint.wait_idle().await;
+        // Closing the file is not enough on Unix: a process that is just starting has a copy of it.
+        let _ = self.dir_lock.unlock();
     }
 }
 

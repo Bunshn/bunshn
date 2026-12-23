@@ -25,8 +25,7 @@ allow = [
 ]
 confidence-threshold = 0.9
 exceptions = [
-    # MPL-2.0. Build-only on Windows (via the rust-embed-impl proc-macro). Linked on Linux and
-    # macOS through zed-font-kit and wry (dirs > dirs-sys): fix before those ports ship.
+    # MPL-2.0. Build-only, via the rust-embed-impl proc-macro. vendor/dirs keeps it out of the programs.
     { allow = ["MPL-2.0"], crate = "option-ext" },
     # MPL-2.0, never built: zed-font-kit wants it only on Windows, where GPUI does not use font-kit.
     # cargo-deny merges the targets, so it sees the pair.

@@ -2,9 +2,9 @@
 resolver = "3"
 members = ["crates/*"]
 
-# One version for every crate and the release (docs/RELEASING.md).
+# One version for every crate. release.yml puts the real one in (docs/RELEASING.md).
 [workspace.package]
-version = "0.4.0"
+version = "0.0.0-dev"
 license = "MIT OR Apache-2.0"
 
 # Disk: line tables keep file:line in backtraces at a fraction of full debug info;
@@ -38,3 +38,5 @@ opt-level = 3
 # scale. See vendor/README.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# The `dirs` that GPUI's font loader uses on Linux and macOS, without option-ext (MPL-2.0).
+dirs = { path = "vendor/dirs" }

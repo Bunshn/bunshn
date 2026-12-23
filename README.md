@@ -52,13 +52,23 @@ blocks every unsigned program it does not know, so Bunshn cannot run there yet.
 To update, quit Bunshn from its tray icon, then unpack and start the new version. Your threads and
 settings are kept; they are in `%APPDATA%\bunshn`.
 
-GitHub builds each zip from this repository. To check yours, run
+### Linux
+
+For 64-bit Intel or AMD, on Ubuntu 22.04 or another system with glibc 2.35 or newer, and a Vulkan
+driver. This build is new: it passes the automatic tests, but has not been tried by hand yet; see
+[Platforms](#platforms) for what is missing. Install git and an agent as above, unpack the
+`.tar.gz` of the latest release and start `bunshn-desktop` in the unpacked folder. Your threads and
+settings are kept outside that folder, so an update only replaces it.
+
+### Check a download
+
+GitHub builds each file from this repository. To check yours, run
 `gh attestation verify FILE -R Bunshn/bunshn`.
 
 ## Platforms
 
-Windows comes first: it is the only platform built and tested in CI. The code also targets
-macOS and Linux, but there these features are missing: dictation (microphone capture), HTML
+Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
+these features are missing: dictation (microphone capture), HTML
 snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
 window zoom.
 

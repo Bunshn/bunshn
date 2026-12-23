@@ -380,8 +380,8 @@ In context:
 
 ## Platform support
 
-Windows is the primary platform: it is the only one built and tested in CI. The code is
-written to build on macOS and Linux too, but these features are Windows-only today:
+Windows is the primary platform. Linux is built and tested too, and the code is written to
+build on macOS, but these features are Windows-only today:
 
 | Feature | Off Windows |
 |---|---|

@@ -11,15 +11,19 @@
 //! `data:` images or fonts load), scripts are off, navigation and new windows are refused, and the
 //! profile is in-memory (incognito).
 
+#[cfg(windows)]
 use std::time::Duration;
 
 use gpui_kit::*;
 
 /// How long the webview stays open after its last snapshot.
+#[cfg(windows)]
 pub const IDLE: Duration = Duration::from_secs(60);
 /// A snapshot that has not finished by then is abandoned and the webview restarted.
+#[cfg(windows)]
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// Tallest page captured, in CSS px.
+#[cfg(windows)]
 const MAX_HEIGHT: f32 = 4000.;
 
 /// A captured page: PNG bytes and its size in CSS px.
