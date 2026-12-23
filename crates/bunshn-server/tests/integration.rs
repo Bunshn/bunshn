@@ -7413,9 +7413,15 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
 
     rig.call(op(RunOp::Input(b"hi\r".to_vec()))).await;
     let output = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunOutput { id: i, data, .. } if *i == id && String::from_utf8_lossy(data).contains("got hi"));
-    next(&output).await;
     let line = |e: &EphemeralEvent| matches!(e, EphemeralEvent::RunChanged { run: Run { last_line, .. }, .. } if last_line == "got hi");
-    next(&line).await;
+    // They come over two channels, so in either order.
+    let seen = std::cell::Cell::new((false, false));
+    next(&|e| {
+        let (o, l) = seen.get();
+        seen.set((o || output(e), l || line(e)));
+        seen.get() == (true, true)
+    })
+    .await;
     let said = mcp.say("read_command", json!({"id": id, "lines": 1})).await;
     assert!(said.ends_with("\n\ngot hi"), "{said}");
 
