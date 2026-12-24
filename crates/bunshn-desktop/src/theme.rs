@@ -401,6 +401,31 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
     .expect("valid theme config")
 }
 
+macro_rules! tool_marks {
+    ($($name:literal),* $(,)?) => {
+        /// Marks of the well-known tools (assets/tools/NOTICE.txt), by asset path.
+        const TOOL_MARKS: &[(&str, &[u8])] = &[$((
+            concat!("icons/tool-", $name, ".svg"),
+            include_bytes!(concat!("../assets/tools/", $name, ".svg")),
+        )),*];
+    };
+}
+tool_marks!(
+    "airtable",
+    "atlassian",
+    "clickup",
+    "cloudflare",
+    "digitalocean",
+    "github",
+    "gitlab",
+    "linear",
+    "notion",
+    "sentry",
+    "stripe",
+    "supabase",
+    "vercel",
+);
+
 /// gpui-kit's assets, plus the bundled Inter and JetBrains Mono under the two paths GPUI's SVG
 /// renderer loads its fonts from. That renderer has its own font database (system fonts and
 /// those two files), so without this diagrams fall back to Arial or Segoe UI.
@@ -426,7 +451,10 @@ impl AssetSource for Assets {
             "icons/harness-opencode.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/harness/opencode.svg"
             )))),
-            _ => assets::AllAssets.load(path),
+            _ => match TOOL_MARKS.iter().find(|(p, _)| *p == path) {
+                Some((_, svg)) => Ok(Some(Cow::Borrowed(*svg))),
+                None => assets::AllAssets.load(path),
+            },
         }
     }
 

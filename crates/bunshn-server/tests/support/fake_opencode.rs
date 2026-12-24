@@ -261,6 +261,19 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 {"id": "explorer", "name": "explorer", "mode": "subagent", "hidden": false}]});
             respond(&mut s, 200, &agents).await
         }
+        ("GET", ["mcp"]) => {
+            let list = json!({"data": [
+                {"name": "bad", "status": {"status": "failed", "error": "Connection closed"}},
+                {"name": "good", "status": {"status": "connected"}}]});
+            respond(&mut s, 200, &list).await
+        }
+        ("POST", ["session", id, "compact"]) => {
+            log(&format!("compact {id} {body}"));
+            respond(&mut s, 200, &json!({"data": {"id": "msg_c"}})).await;
+            let about = json!({"sessionID": id, "reason": "manual", "text": "Summary"});
+            fake.emit("session.compaction.started", about.clone());
+            fake.emit("session.compaction.ended", about);
+        }
         ("GET", ["model"]) => {
             let models = json!({"data": [{"id": "glm-5.3-flash", "providerID": "opencode-go",
                 "name": "GLM-5.3 Flash", "limit": {"context": 1048576},

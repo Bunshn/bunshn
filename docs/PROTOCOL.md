@@ -114,9 +114,9 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `Push`, `CreatePullRequest`, `GetGitStatus`;
-  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `DeleteThread`;
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -206,6 +206,11 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `GetDiff{thread_id, scope}` | `Diff` | none |
 | `RevertFile{thread_id, scope, path}` | `Ok` | `FilesReverted` |
 | `RewindToTurn{thread_id, turn_id}` | `Ok` | `ThreadRewound`. Refused while Working |
+| `ClearContext{thread_id}` | `Ok` | `MessageAppended` (System, the text `CONTEXT_CLEARED`), `ThreadUpdated`. The messages stay; the agent's next turn starts a new session. Idle threads only |
+| `RestartAgent{thread_id}` | `Ok` | none. Ends the agent's process; the next turn starts it again in the same session, with its MCP servers. Idle threads only |
+| `ListToolServers{thread_id, start}` | `ToolServers`: each MCP server with its `state`, number of tools and `error` | none. Empty when no agent runs, unless `start` starts one. Waits up to 15 seconds for servers that are still starting. Always empty for Grok |
+
+`SendPrompt` and `QueuePrompt` also take three texts that never reach the agent as a prompt: `/compact` (`COMPACT`; a turn of its own that ends with the System note `COMPACTED`; refused for Grok), `/clear` (as `ClearContext`, and it waits in the queue; see below) and `/mcp` (`RestartAgent`).
 
 A prompt whose trimmed text is exactly `/clear` (from either request) reaches no harness: the thread's agent ends, its session is forgotten, and `MessageAppended` (System, "Context cleared") and `ThreadUpdated` follow. No turn starts; queued prompts behind it are sent at once. `SendPrompt` still refuses it while a turn runs.
 
@@ -273,6 +278,16 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
 | `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |
 | `SetAutoContinue{thread_id, on}` | `Ok` | `ThreadUpdated` |
+| `ListSharedTools` | `SharedTools`: the MCP servers that Bunshn runs for every agent, without their keys | none |
+| `CheckSharedTool(ToolSource)` | `ToolCheck{id, name, host, needs, tools, error, keys}` (`keys`: names of the keys the user still has to give): starts it once and says whether it works (`Nothing`), wants a browser sign-in (`SignIn`) or a `Key`, or `Failed`. Keeps nothing; the server forgets the `id` after an hour | none. `New(NewSharedTool{name, source, keys})`: `source` is a command line or a web address, `keys` are environment variables or headers. `Found` is one of `FindSharedTools`, `Shared` one that needs a new key or sign-in |
+| `KeySharedTool{id, keys}` | `ToolCheck`, with these keys | none |
+| `SignInSharedTool{id, redirect}` | `ToolSignIn{url}`: the page to open in the user's browser, which then goes to `redirect`, a `http://127.0.0.1:PORT/` address where the client listens | none |
+| `SignedInSharedTool{id, state, code, issuer}` | `ToolCheck`. The values are `state`, `code` and `iss` from the address the browser came back to | none |
+| `AddSharedTool{id, name}` | `SharedTools`. Only for a check that found it works | none |
+| `SetSharedTool{name, on, per_thread}` | `SharedTools`, likewise. `on: true` also tries again one that did not start | none |
+| `RemoveSharedTool{name}` | `SharedTools` | none |
+| `AllowWithKeys{approval_id, keys}` | `Ok`. Allows once a question of `add_mcp_server` or `set_mcp_server` whose input has `keys` (a list of names), and gives their values. No event has them. A plain `AnswerApproval` also works: the server then waits in Settings > Tools for its keys | `ApprovalResolved` |
+| `FindSharedTools` | `FoundTools`: those in the user's Claude Code and Codex settings that are not shared | none |
 | `Mcp{token, message}` | `Mcp` (JSON-RPC reply; empty for a notification) | whatever the tool does. Sent by the `bunshn-server mcp` shim; `token` names the calling thread |
 
 ### Harnesses and misc

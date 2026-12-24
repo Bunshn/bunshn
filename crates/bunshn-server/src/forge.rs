@@ -283,7 +283,7 @@ enum Body<'a> {
     Form(&'a [(&'a str, &'a str)]),
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

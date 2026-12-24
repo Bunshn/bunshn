@@ -1032,6 +1032,7 @@ impl Store {
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
             | Request::AnswerQuestion { .. }
+            | Request::AllowWithKeys { .. }
             | Request::GetDiff { .. }
             | Request::RevertFile { .. }
             | Request::RewindToTurn { .. }
@@ -1080,6 +1081,18 @@ impl Store {
             | Request::DeleteThread { .. }
             | Request::RemoveProject { .. }
             | Request::GetRuns { .. }
+            | Request::ClearContext { .. }
+            | Request::RestartAgent { .. }
+            | Request::ListToolServers { .. }
+            | Request::ListSharedTools
+            | Request::CheckSharedTool(_)
+            | Request::KeySharedTool { .. }
+            | Request::SignInSharedTool { .. }
+            | Request::SignedInSharedTool { .. }
+            | Request::AddSharedTool { .. }
+            | Request::SetSharedTool { .. }
+            | Request::RemoveSharedTool { .. }
+            | Request::FindSharedTools
             | Request::Run { .. } => Err(bad("request needs the server core")),
         }
     }
@@ -1270,7 +1283,13 @@ impl Store {
             let who = match m.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
-                Role::System => continue,
+                Role::System => {
+                    // The agent of this thread does not know what came before either.
+                    if m.text == CONTEXT_CLEARED {
+                        lines.clear();
+                    }
+                    continue;
+                }
             };
             lines.push(format!("{who}: {}", clip(&m.text, FORK_MESSAGE_MAX)));
         }

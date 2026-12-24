@@ -15,7 +15,8 @@ are trademarks of their owners and are used only to credit them.
 Bunshn is licensed under either of [Apache-2.0](../LICENSE-APACHE) or [MIT](../LICENSE-MIT), at
 your option. Bundled fonts (Inter, JetBrains Mono) are under the SIL Open Font License
 (`fonts/*-OFL.txt` in [Bunshn/brand](https://github.com/Bunshn/brand)); harness marks are from Lobe Icons (MIT,
-`crates/bunshn-desktop/assets/harness/NOTICE.txt`); `vendor/gpui-pre-windows` is Apache-2.0,
+`crates/bunshn-desktop/assets/harness/NOTICE.txt`); tool marks are from Simple Icons (CC0,
+`crates/bunshn-desktop/assets/tools/NOTICE.txt`); `vendor/gpui-pre-windows` is Apache-2.0,
 patched as described in `vendor/README.md`. Dictation downloads NVIDIA's Parakeet TDT 0.6B v3
 weights (CC-BY-4.0) on first use.
 

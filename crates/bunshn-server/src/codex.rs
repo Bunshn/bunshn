@@ -16,7 +16,8 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, ModelInfo, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer,
+    ToolServerState, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -27,7 +28,7 @@ use crate::{
         CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
         changes_input, input_json, resolve_program, truncate,
     },
-    provider::ProviderAdapter,
+    provider::{ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -89,6 +90,8 @@ struct Run {
     waiting: Option<(ApprovalId, Vec<Question>)>,
     usage: Option<Usage>,
     error: Option<String>,
+    /// The turn compacts the conversation; Codex names it only in `turn/started`.
+    compacting: bool,
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
     abandoned: HashSet<String>,
     /// Commands that went on when their turn ended, such as a development server.
@@ -224,6 +227,37 @@ impl CodexAdapter {
         Ok(crate::defaults::parse_codex(&config, &list))
     }
 
+    /// The MCP servers of the thread's Codex thread (see `Request::ListToolServers`).
+    pub async fn tool_servers(
+        &self,
+        ctx: &ThreadCtx,
+        start: bool,
+    ) -> anyhow::Result<Vec<ToolServer>> {
+        let thread_id = &ctx.thread.id;
+        let open = lock(&self.0.runs)
+            .get(thread_id)
+            .and_then(|r| r.codex_thread.clone());
+        let codex_thread = match open {
+            Some(id) => id,
+            None if start => {
+                let proc = self.ensure_proc().await?;
+                // Codex keeps its settings for all threads; an old one cannot read them again.
+                let _ = self.ask("config/mcpServer/reload", json!({})).await;
+                let id = self.open_thread(&proc, ctx).await?;
+                lock(&self.0.by_codex).insert(id.clone(), thread_id.clone());
+                self.run(thread_id, |r| {
+                    r.generation = proc.generation;
+                    r.codex_thread = Some(id.clone());
+                });
+                id
+            }
+            None => return Ok(Vec::new()),
+        };
+        let p = json!({"threadId": codex_thread, "detail": "toolsAndAuthOnly"});
+        let list = self.ask("mcpServerStatus/list", p).await?;
+        Ok(parse_tool_servers(&list))
+    }
+
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
         let (approval, sandbox, _) = policy(ctx.thread.permission_mode);
@@ -233,8 +267,22 @@ impl CodexAdapter {
             "approvalsReviewer": "user",
             "sandbox": sandbox,
         });
-        if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
+        let spec = lock(&self.0.store).mcp_server(&ctx.thread);
+        if let Some(spec) = spec {
             p["config"] = spec.codex_config();
+            if !spec.shared.is_empty() {
+                // Codex refuses to start a thread that switches off a server it does not know.
+                let read = json!({"cwd": ctx.cwd});
+                let known = proc
+                    .rpc
+                    .request("config/read", read)
+                    .await
+                    .unwrap_or_default();
+                let known = &known["config"]["mcp_servers"];
+                for own in spec.shared.iter().filter(|s| known.get(s).is_some()) {
+                    p["config"]["mcp_servers"][own] = json!({"enabled": false});
+                }
+            }
         }
         if let Some(m) = &ctx.thread.model {
             p["model"] = json!(m);
@@ -308,6 +356,7 @@ impl CodexAdapter {
             r.codex_turn = None;
             r.usage = None;
             r.error = None;
+            r.compacting = is_compact(&text);
             r.interrupting = std::mem::take(&mut r.interrupt_requested);
             r.interrupting
         });
@@ -316,6 +365,13 @@ impl CodexAdapter {
             return;
         }
 
+        if is_compact(&text) {
+            let p = json!({"threadId": codex_thread});
+            if let Err(e) = proc.rpc.request("thread/compact/start", p).await {
+                self.finish_turn(&thread_id, Some(&turn_id), "failed", Some(e.message));
+            }
+            return;
+        }
         let (approval, _, sandbox) = policy(ctx.thread.permission_mode);
         let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
@@ -620,6 +676,16 @@ impl CodexAdapter {
         let mut events = Vec::new();
         let mut delta = None;
         match method {
+            "turn/started" if r.compacting && r.codex_turn.is_none() => {
+                r.codex_turn = p["turn"]["id"].as_str().map(str::to_owned);
+            }
+            "item/completed" if p["item"]["type"] == "contextCompaction" => {
+                // The last count is of the call that read what is gone now.
+                if let Some(u) = &mut r.usage {
+                    u.context_used = None;
+                }
+                events.push(compacted(thread_id));
+            }
             "item/agentMessage/delta" => {
                 let (id, text) = (
                     p["itemId"].as_str().unwrap_or_default(),
@@ -1092,6 +1158,29 @@ fn file_diff(change: &Value) -> String {
     };
     text.lines()
         .fold(head, |out, l| out + &format!("{mark}{l}\n"))
+}
+
+/// `mcpServerStatus/list`. `runtimeStatus` is often null; then the rest tells how a server is.
+fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
+    let list = v["data"].as_array().into_iter().flatten();
+    list.map(|s| {
+        let error = s["toolsError"].as_str().map(str::to_owned);
+        let state = match s["runtimeStatus"].as_str() {
+            _ if s["authStatus"] == "notLoggedIn" => ToolServerState::SignIn,
+            Some(word) => tool_state(word),
+            None if error.is_some() => ToolServerState::Failed,
+            None if s["serverInfo"].is_object() => ToolServerState::Ready,
+            None => ToolServerState::Starting,
+        };
+        let tools = s["tools"].as_object().map(|t| t.len() as u32);
+        ToolServer {
+            name: s["name"].as_str().unwrap_or_default().to_owned(),
+            state,
+            tools: tools.filter(|_| state == ToolServerState::Ready),
+            error,
+        }
+    })
+    .collect()
 }
 
 /// A tool card for a Codex item, or `None` for items that are not tool calls.

@@ -14,7 +14,7 @@ use std::{
 use bunshn_client::words::own_tool;
 use bunshn_protocol::{
     AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
-    PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    PermissionMode, ProtoError, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -30,7 +30,7 @@ use crate::{
         summarize, truncate,
     },
     http::{Endpoint, base64},
-    provider::{ProviderAdapter, unused},
+    provider::{ProviderAdapter, compacted, is_compact, tool_state, unused},
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -52,6 +52,8 @@ struct St {
     children: HashSet<String>,
     seen: VecDeque<String>,
     turn: Option<TurnId>,
+    /// The turn compacts the conversation.
+    compacting: bool,
     interrupting: bool,
     denied: bool,
     error: Option<String>,
@@ -177,8 +179,24 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
             "command": command,
             "environment": {"BUNSHN_MCP_TOKEN": m.token},
         }});
+        for own in &m.shared {
+            // OpenCode then does not start its own copy. Without a command it ignores this.
+            c["mcp"][own] = json!({"type": "local", "command": ["bunshn"], "enabled": false});
+        }
     }
     c
+}
+
+/// `GET /api/mcp`: `{data: [{name, status: {status, error?}}]}`.
+fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
+    let list = v["data"].as_array().into_iter().flatten();
+    list.map(|s| ToolServer {
+        name: s["name"].as_str().unwrap_or_default().to_owned(),
+        state: tool_state(s["status"]["status"].as_str().unwrap_or_default()),
+        tools: None,
+        error: s["status"]["error"].as_str().map(str::to_owned),
+    })
+    .collect()
 }
 
 /// Where and what to post for a prompt: `/name rest` naming a known command runs it, and
@@ -636,6 +654,28 @@ impl OpenCodeHttp {
         Ok((st.agents.clone(), st.agent.clone()))
     }
 
+    /// The MCP servers of the thread's OpenCode (see `Request::ListToolServers`).
+    pub async fn tool_servers(
+        &self,
+        ctx: &ThreadCtx,
+        start: bool,
+    ) -> anyhow::Result<Vec<ToolServer>> {
+        let s = match self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
+            Some(s) => s,
+            None if start => self.ensure_session(ctx).await?,
+            None => return Ok(Vec::new()),
+        };
+        // The list is empty until OpenCode has read its settings.
+        for _ in 0..20 {
+            let list = parse_tool_servers(&s.call("GET", "/api/mcp", None).await?);
+            if !list.is_empty() || !start {
+                return Ok(list);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(Vec::new())
+    }
+
     pub async fn list_models(
         &self,
         ctx: &ThreadCtx,
@@ -689,6 +729,7 @@ impl OpenCodeHttp {
         let (sid, subagent) = {
             let mut st = s.state();
             st.turn = Some(turn_id.clone());
+            st.compacting = is_compact(&text);
             st.error = None;
             let sub = st
                 .agents
@@ -699,11 +740,16 @@ impl OpenCodeHttp {
         };
         // A picked subagent gets each prompt through an agent mention, as `@name` does in the
         // TUI; the primary agent hands the work to it.
+        let compact = is_compact(&text);
         let text = match subagent {
             Some(sub) => format!("@{sub} {text}"),
             None => text,
         };
-        let (path, body) = prompt_body(&s, &sid, text).await;
+        let (path, body) = if compact {
+            (format!("/api/session/{sid}/compact"), json!({}))
+        } else {
+            prompt_body(&s, &sid, text).await
+        };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
             self.fail_turn(&thread_id, turn_id, format!("{e:#}"));
@@ -993,6 +1039,23 @@ impl OpenCodeHttp {
                 if ask {
                     status = Some(ThreadStatus::NeedsYou);
                 }
+            }
+            "session.compaction.ended" if is_root => {
+                events.push(compacted(thread_id));
+                st.context = None;
+                let done = st.compacting;
+                drop(st);
+                self.emit(thread_id, None, events);
+                if done {
+                    self.finish_turn(s, "succeeded", None);
+                }
+                return;
+            }
+            "session.compaction.failed" if is_root && st.compacting => {
+                drop(st);
+                let why = d["error"]["message"].as_str().map(str::to_owned);
+                self.finish_turn(s, "failed", why);
+                return;
             }
             "session.execution.succeeded" if is_root => {
                 drop(st);

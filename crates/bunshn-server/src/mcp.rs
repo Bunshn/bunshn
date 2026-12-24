@@ -30,8 +30,9 @@ use crate::{Core, store::lock};
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad, show
-/// something or end the thread's own commands. Before `run_command` runs one, the server asks.
-pub const FREE_TOOLS: [&str; 21] = [
+/// something or end the thread's own commands. Before `run_command` runs one or an MCP server is
+/// changed, the server asks.
+pub const FREE_TOOLS: [&str; 25] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -53,10 +54,15 @@ pub const FREE_TOOLS: [&str; 21] = [
     "run_command",
     "read_command",
     "stop_command",
+    "list_mcp_servers",
+    "add_mcp_server",
+    "set_mcp_server",
+    "remove_mcp_server",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
-    FREE_TOOLS.contains(&tool)
+    // About a shared tool (`server__tool`) the server asks too.
+    FREE_TOOLS.contains(&tool) || tool.contains("__")
 }
 
 const WAIT_DEFAULT: u64 = 50;
@@ -65,9 +71,10 @@ const WAIT_MAX: u64 = 600;
 const TEXT_MAX: usize = 8000;
 
 /// How to start the shim.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Launch {
     pub bin: OsString,
+    pub defs: crate::shared::Defs,
 }
 
 /// One thread's MCP server entry, in the shapes each harness wants.
@@ -78,6 +85,8 @@ pub struct Spec {
     pub token: String,
     /// The server's data directory.
     pub data_dir: PathBuf,
+    /// The MCP servers whose tools come with Bunshn's: the harness must not start its own copy.
+    pub shared: Vec<String>,
 }
 
 impl Launch {
@@ -91,6 +100,7 @@ impl Launch {
             ],
             token,
             data_dir: data_dir.to_path_buf(),
+            shared: crate::shared::names(&self.defs),
         }
     }
 }
@@ -298,25 +308,56 @@ pub(crate) async fn handle(
     };
     // Notifications get no answer.
     let Some(id) = msg.get("id").cloned() else {
+        if msg["method"] == "notifications/cancelled" {
+            let call = msg["params"]["requestId"].to_string();
+            core.shared.cancel(&caller, call);
+        }
         return Ok(Response::Mcp(String::new()));
     };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let result = match msg["method"].as_str().unwrap_or("") {
         "initialize" => Ok(json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {"listChanged": true}},
             "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
             "instructions": instructions(core, &caller),
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
             let access = caller_access(core, &caller);
-            Ok(json!({"tools": tools(access)}))
+            let mut tools = tools(access);
+            if access != AgentAccess::Off {
+                tools.extend(core.shared.tools());
+            }
+            Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("").to_owned();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let out = call(core, &caller, &name, &args).await;
+            let shared = name.contains("__") || crate::shared::manages(&name);
+            let out = if shared && caller_access(core, &caller) != AgentAccess::Off {
+                match core
+                    .shared
+                    .call(&caller, id.to_string(), &name, &args)
+                    .await
+                {
+                    // It goes on as the shared tool gave it.
+                    Ok(result) => {
+                        let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                        let mut reply = reply.to_string();
+                        if name.ends_with("_mcp_server") {
+                            // A second message: the harness may read the list of tools again.
+                            reply += "\n";
+                            reply +=
+                                r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+                        }
+                        return Ok(Response::Mcp(reply));
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                call(core, &caller, &name, &args).await
+            };
             Ok(match out {
                 // Only an object may be `structuredContent`.
                 Ok(Value::String(text)) => {
@@ -361,7 +402,11 @@ should keep in view or work out with you, such as a plan, notes, a comparison or
 user writes on the same pages, so read a page again before you rely on it. When you talk about \
 one place, such as the line with a bug, call show and the user sees it beside the chat. Start \
 what goes on for longer, such as a development server or a long build, with run_command: the user \
-can watch it, type in it and stop it, and it does not end with your turn.";
+can watch it, type in it and stop it, and it does not end with your turn. When the user wants \
+you to have another tool or MCP server, set it up with add_mcp_server, not in the settings of \
+your own harness: the agents of all threads then have it. Never ask for a key or a \
+password in the chat, and never write one: add_mcp_server takes its name, and the user enters it \
+where you do not see it.";
 
 /// Added for the main thread of a project in one-main-thread mode, to the instructions and to
 /// each prompt (`Core::send_prompt`).
@@ -501,6 +546,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(lsp_tools());
     out.extend(code_tools());
     out.extend(panel_tools());
+    out.extend(server_tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -755,6 +801,49 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
 
 /// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
 /// access level, the place it shows, and its commands.
+/// The MCP servers that the agents of all threads share (`shared.rs`).
+fn server_tools() -> Vec<Value> {
+    let name = json!({"type": "string", "description": "Its name in list_mcp_servers."});
+    let keys = json!({"type": "array", "items": {"type": "string"}, "description": "Names of the secrets it needs: environment variables for a command, headers for a web address (usually Authorization). Only names: the user enters the values on a card that you do not see. ${NAME} in the source puts one there."});
+    let per_thread = json!({"type": "boolean", "description": "Run a copy for each thread, in the thread's folder, instead of one for all in the user's home folder."});
+    // Codex would ask too.
+    let own = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
+    vec![
+        json!({
+            "name": "list_mcp_servers",
+            "description": "List the MCP servers that the agents of all threads share: name, on or off, whether it works, and why not. Their tools are named server__tool.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "add_mcp_server",
+            "description": "Set up an MCP server for the agents of all threads: one from the web, or one that you wrote. The user is asked first. It is started once, and kept if it works; else you get the reason. If it needs a sign-in or a key, the user finishes it in Settings > Tools.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "Short name: letters, digits, - and _."},
+                "source": {"type": "string", "description": "The command line that starts it (stdio), with absolute paths to files, or its web address (streamable HTTP)."},
+                "keys": keys,
+                "settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "What is not secret: environment variables for a command, headers for a web address."},
+                "per_thread": per_thread,
+            }, "required": ["name", "source"]},
+            "annotations": own,
+        }),
+        json!({
+            "name": "set_mcp_server",
+            "description": "Switch a shared MCP server on or off, or start it again and read its tools anew, such as after you changed its code (only the name). With keys, the user is asked for new ones. The user is asked first.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": name, "on": {"type": "boolean"}, "per_thread": per_thread, "keys": keys,
+            }, "required": ["name"]},
+            "annotations": own,
+        }),
+        json!({
+            "name": "remove_mcp_server",
+            "description": "Remove a shared MCP server with its keys and sign-in. The user is asked first.",
+            "inputSchema": {"type": "object", "properties": {"name": name}, "required": ["name"]},
+            "annotations": own,
+        }),
+    ]
+}
+
 fn panel_tools() -> Vec<Value> {
     let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
     // Codex asks the user about every other kind of tool. About a command the server asks.

@@ -98,6 +98,15 @@ impl Fake {
             if v["type"] == "control_response" {
                 log(&format!("control_response: {}", line.trim()));
             }
+            if v["request"]["subtype"] == "mcp_status" {
+                log("mcp_status");
+                // As Claude 2.1.355 answers.
+                let done = json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": v["request_id"], "response": {"mcpServers": [
+                        {"name": "good", "status": "connected", "tools": [{"name": "a"}, {"name": "b"}]},
+                        {"name": "bad", "status": "failed", "error": "Connection closed"}]}}});
+                self.emit(&[done.to_string()]);
+            }
             if v["request"]["subtype"] == "interrupt"
                 && let Some(stopped) = self.agent.take()
             {
@@ -350,6 +359,14 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            "/compact" => {
+                let mut lines = fixture("text_turn");
+                lines.retain(|l| l.contains(r#""init""#) || l.contains(r#""type":"result""#));
+                let gone = json!({"type": "system", "subtype": "compact_boundary",
+                    "compact_metadata": {"trigger": "manual", "pre_tokens": 90000, "post_tokens": 4000}});
+                lines.insert(1, gone.to_string());
+                fake.emit(&lines);
+            }
             t if t.contains("[behind]") => fake.behind(&msg["uuid"]),
             _ => fake.emit(&fixture("text_turn")),
         }

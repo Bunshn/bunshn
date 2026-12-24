@@ -6,14 +6,14 @@ use bunshn_client::words::{
     shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, ShownPlace, Thread,
+    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, Secret, ShownPlace, Thread,
     Workspace,
 };
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     radio::Radio,
     scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
 };
@@ -24,6 +24,7 @@ use std::{ops::Range, rc::Rc};
 
 use crate::BunshnApp;
 use crate::runs::{run_label, run_mark, run_time};
+use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
@@ -211,7 +212,13 @@ impl BunshnApp {
         let pal = palette(cx);
         let kids = self.kid_cards();
         let turn = self.tl.turn_start(range.start);
-        let tools: Vec<(usize, &ToolItem)> = self.tl.steps(range.clone(), turn, &kids).collect();
+        let detail = self.settings.chat_detail;
+        let only_failed = detail == ChatDetail::Failed;
+        let tools: Vec<(usize, &ToolItem)> = self
+            .tl
+            .steps(range.clone(), turn, &kids)
+            .filter(|(_, t)| !only_failed || t.ok == Some(false))
+            .collect();
         // A step that a stopped turn left open is not running.
         let working = working && turn == self.tl.turn_start(self.tl.items.len());
         let running = working && tools.iter().any(|(_, t)| t.ok.is_none());
@@ -219,7 +226,14 @@ impl BunshnApp {
             .first()
             .map(|(_, t)| t.call_id.clone())
             .unwrap_or_default();
-        let open = self.tl.group_open.get(&key).copied().unwrap_or(running);
+        let open = only_failed
+            || self
+                .tl
+                .group_open
+                .get(&key)
+                .copied()
+                .unwrap_or(running && detail == ChatDetail::Full);
+        let failed = tools.iter().filter(|(_, t)| t.ok == Some(false)).count();
         let start = tools.iter().map(|(_, t)| t.started_at).min().unwrap_or(0);
         let end = tools.iter().filter_map(|(_, t)| t.finished_at).max();
         let steps = tools.len();
@@ -254,7 +268,14 @@ impl BunshnApp {
                     .font_weight(FontWeight::MEDIUM)
                     .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })),
             )
-            .children(took.map(fmt_secs));
+            .children(took.map(fmt_secs))
+            .when(failed > 0 && !open && detail == ChatDetail::Little, |d| {
+                d.child(
+                    div()
+                        .text_color(pal.error_fg)
+                        .child(format!("{failed} failed")),
+                )
+            });
         let places = self.places(&range, root).into_iter().enumerate();
         let chips = places.map(|(ix, (place, name))| {
             let run = match &place {
@@ -314,7 +335,7 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(header)
+            .when(!only_failed, |d| d.child(header))
             .when(open, |d| {
                 d.children(
                     tools
@@ -597,6 +618,22 @@ impl BunshnApp {
                         })),
                 )
             })
+            .children(a.keys.iter().map(|(name, input)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().truncate().child(mono(name.clone(), 12.)))
+                    .child(div().flex_1().child(Input::new(input).small()))
+            }))
+            .when(!a.keys.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Goes to this tool. The agent does not see it."),
+                )
+            })
             .when(p.glyph == "terminal" && !folder.is_empty(), |d| {
                 d.child(
                     div()
@@ -636,13 +673,14 @@ impl BunshnApp {
                         d.child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg))
                     }),
             )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.answer(id.clone(), ApprovalDecision::AllowOnce, None, cx)
-            }));
+            .on_click(cx.listener(move |app, _, _, cx| app.allow(id.clone(), cx)));
         // Claude's rule is kept in server memory, Codex's per session. OpenCode and Grok say
         // what theirs covers, and the card shows it.
         let until = match own_tool(&a.tool_name) {
             Some("run_command") => "This command, in this thread, until the server restarts",
+            Some(tool) if tool.contains("__") => {
+                "This tool, in this thread, until the server restarts"
+            }
             _ => "Until this thread's harness session ends or the server restarts",
         };
         let always = Button::new("always")
@@ -704,7 +742,8 @@ impl BunshnApp {
                     .pt(px(10.))
                     .pb(px(if keys { 6. } else { 10. }))
                     .child(allow)
-                    .child(always)
+                    // A key is not for always.
+                    .children(p.keys.is_empty().then_some(always))
                     .child(div().flex_1())
                     .child(deny),
             )
@@ -990,9 +1029,50 @@ impl BunshnApp {
         }
     }
 
-    /// Give pending questions that take free text their "Other" field.
+    /// Allow once, with the keys that are typed on the card.
+    pub(crate) fn allow(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        // The fields go, so that nothing keeps the keys.
+        let keys = self.question_mut(&approval_id);
+        let keys = keys.map(|a| std::mem::take(&mut a.keys));
+        let keys: Vec<_> = keys
+            .into_iter()
+            .flatten()
+            .map(|(name, input)| (name, Secret(input.read(cx).value().trim().to_owned())))
+            .filter(|(_, key)| !key.0.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return self.answer(approval_id, ApprovalDecision::AllowOnce, None, cx);
+        }
+        self.fire(Request::AllowWithKeys { approval_id, keys }, cx);
+    }
+
+    /// Give pending questions that take free text their "Other" field, and those that ask for keys
+    /// a field for each.
     pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for i in self.chats_mut().flat_map(|tl| &mut tl.items) {
+            if let Item::Approval(a) = i
+                && a.resolved.is_none()
+                && a.keys.is_empty()
+                && a.tool_name.ends_with("_mcp_server")
+            {
+                let names = permit(&a.tool_name, "", &a.input_json, &str::to_owned).keys;
+                let id = a.id.clone();
+                a.keys = names
+                    .into_iter()
+                    .map(|name| {
+                        let input = cx
+                            .new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
+                        let id = id.clone();
+                        cx.subscribe(&input, move |app, _, ev: &InputEvent, cx| {
+                            if let InputEvent::PressEnter { .. } = ev {
+                                app.allow(id.clone(), cx);
+                            }
+                        })
+                        .detach();
+                        (name, input)
+                    })
+                    .collect();
+            }
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
                 && a.other.len() != a.questions.len()

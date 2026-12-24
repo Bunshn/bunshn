@@ -239,6 +239,43 @@ impl ChatWidth {
     }
 }
 
+/// How much of an agent's work the chat shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatDetail {
+    /// Every step; a run of steps is open while it goes on.
+    #[default]
+    Full,
+    /// One line for a run of steps.
+    Little,
+    /// Of the steps, only those that failed.
+    Failed,
+    /// Only the reply that ends a turn.
+    Minimal,
+}
+
+impl ChatDetail {
+    pub const ALL: [ChatDetail; 4] = [Self::Full, Self::Little, Self::Failed, Self::Minimal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::Little => "Little",
+            Self::Failed => "Only failed",
+            Self::Minimal => "Minimal",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Full => "Every step, as it happens",
+            Self::Little => "One line for each run of steps",
+            Self::Failed => "Only the steps that failed",
+            Self::Minimal => "Only the final reply, and what needs you",
+        }
+    }
+}
+
 /// Which Inbox sections list a thread tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -399,6 +436,7 @@ pub struct Settings {
     pub panel_max: bool,
     pub dictation: DictationSettings,
     pub chat_width: ChatWidth,
+    pub chat_detail: ChatDetail,
     /// The window's close button hides it to the tray (Windows) rather than quitting.
     pub close_to_tray: bool,
     /// UI and chat font family; empty is the bundled Inter.
@@ -476,6 +514,7 @@ impl Default for Settings {
             panel_max: false,
             dictation: DictationSettings::default(),
             chat_width: ChatWidth::default(),
+            chat_detail: ChatDetail::default(),
             close_to_tray: true,
             ui_font: String::new(),
             diagram_font: DiagramFont::default(),

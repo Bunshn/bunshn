@@ -20,6 +20,8 @@ bunshn-protocol = { path = "../bunshn-protocol" }
 # load on the first request and unload after 5 minutes idle.
 bunshn-dictate = { path = "../bunshn-dictate" }
 bunshn-speak = { path = "../bunshn-speak" }
+# Signing in to a shared tool (oauth.rs). Already in the tree via bunshn-client.
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
 portable-pty = "0.9.0"
 # The screen of a command that an agent runs, as text (runs.rs). Already in the tree via the desktop.
@@ -71,6 +73,12 @@ test = false
 [[bin]]
 name = "fake-codex"
 path = "tests/support/fake_codex.rs"
+test = false
+
+# Test double for an MCP server that the user shares (shared.rs).
+[[bin]]
+name = "fake-mcp"
+path = "tests/support/fake_mcp.rs"
 test = false
 
 # Stand-in for `ssh` (`BUNSHN_SSH_BIN`): runs the remote command locally.

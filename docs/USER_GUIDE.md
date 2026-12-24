@@ -243,7 +243,7 @@ any tab. The maximise button lets the panel take the chat's place.
 
 | Tab | Shows |
 |---|---|
-| Session | tasks, sub-threads, running commands, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
+| Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
 | Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
@@ -284,6 +284,45 @@ of the project. A thread shares its scratchpad with all its sub-threads.
 
 The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
 file.
+
+### Shared tools
+
+Settings > Tools holds MCP servers that every agent can use. Set one up once, instead of in each
+agent.
+
+- **Only in one agent** lists what you have set up in Claude Code and Codex. Press **Share** and
+  every agent can use it, with the same keys. Your settings there stay as they are.
+- **Add** lists well-known tools, such as Atlassian, GitLab and Linear: press one and sign in in your
+  browser. GitHub needs a key instead, and Bunshn opens the page where you make it.
+- **AWS** needs a user with the AWS policy `AWSMCPSignInOAuthAccessPolicy`, and asks you to sign in again
+  after at most 12 hours. Agents get the same rights as that user, so give it few.
+- For any other tool, **Add** asks where it is: a web address, or a command on your computer. You can also paste
+  the whole settings block from the tool's help page. Bunshn tries the tool and then asks only for
+  what it needs: a sign-in in your browser, a key, or nothing.
+- **Or ask an agent:** "set up the Linear MCP server", or "write an MCP server for our API and add it".
+  Bunshn asks you before anything is added, changed or removed. If it needs a key, type it on that
+  question: it goes to the tool, not to the agent. For a sign-in, press **Set up** beside the tool here.
+  Do not send keys in the chat.
+- **Sign in** or **New key** appears beside a tool whose sign-in has run out or whose key no longer
+  works.
+- **One for all threads** runs one copy for all agents. Choose **One per thread** for a tool that
+  works on the files of the thread, or that remembers things between calls.
+- Bunshn asks you before a shared tool runs, by the thread's permission mode.
+- A thread that is open already sees a change after **Refresh** in its Session tab.
+
+### Compact, clear and refresh
+
+The Session tab has these buttons. The command palette has them too, and you can type them in
+the message box. They work while the agent is idle.
+
+| Button | Type | Does |
+|---|---|---|
+| Compact | `/compact` | the agent sums up the conversation, which makes room in its context (not Grok) |
+| Clear | `/clear` | the agent forgets the conversation; the messages stay in the chat, faded |
+| Refresh | `/mcp` | starts the agent's MCP servers again; the conversation goes on |
+
+The Tools card lists the MCP servers with their number of tools. Point at one that did not
+start to see why. Grok does not report its servers.
 
 ## Diff, revert and rewind
 
@@ -381,7 +420,7 @@ Ctrl+, opens settings. Esc closes them.
 | Page | Contains |
 |---|---|
 | General | sidebar, details panel, close button and notifications (Windows), archive settled threads |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator, "New thread opens" per project |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Full, Little, Only failed, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator, "New thread opens" per project |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Keybindings | the shortcuts below (read-only) |

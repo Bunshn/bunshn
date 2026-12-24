@@ -2,6 +2,30 @@
 
 use bunshn_protocol::{Effort, ModelInfo, PermissionMode, Provider};
 
+/// Well-known MCP servers on the web, to pick by name. All let an app they do not know sign the
+/// user in, except GitHub, which needs a key. The ignored server test
+/// `real_sites_say_how_to_sign_in` checks them.
+pub const KNOWN_TOOLS: [(&str, &str); 14] = [
+    ("Atlassian", "https://mcp.atlassian.com/v1/mcp/authv2"),
+    ("GitHub", "https://api.githubcopilot.com/mcp/"),
+    ("GitLab", "https://gitlab.com/api/v4/mcp"),
+    ("Linear", "https://mcp.linear.app/mcp"),
+    ("Notion", "https://mcp.notion.com/mcp"),
+    ("Sentry", "https://mcp.sentry.dev/mcp"),
+    ("Airtable", "https://mcp.airtable.com/mcp"),
+    ("ClickUp", "https://mcp.clickup.com/mcp"),
+    ("Cloudflare", "https://mcp.cloudflare.com/mcp"),
+    // Without the ending it asks for the sign-in only when a tool runs.
+    (
+        "AWS",
+        "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+    ),
+    ("DigitalOcean", "https://mcp.digitalocean.com/mcp"),
+    ("Stripe", "https://mcp.stripe.com"),
+    ("Supabase", "https://mcp.supabase.com/mcp"),
+    ("Vercel", "https://mcp.vercel.com"),
+];
+
 /// A harness. Which ones are installed comes from each server (`Request::ListHarnesses`).
 pub struct Harness {
     pub name: &'static str,

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod activity;
+mod add_tool;
 mod ask;
 mod automations;
 mod cards;
@@ -40,6 +41,7 @@ mod providers;
 mod remote;
 mod runs;
 mod scratchpad;
+mod session;
 mod settings;
 mod shell;
 mod sidebar;
@@ -47,6 +49,8 @@ mod subthread;
 mod terminal;
 mod theme;
 mod timeline;
+mod tool_paste;
+mod tools;
 #[cfg(windows)]
 mod tray;
 mod unsent;
@@ -139,6 +143,7 @@ struct BunshnApp {
     tl: TimelineState,
     kids: subthread::Kids,
     usage: HashMap<ThreadId, Usage>,
+    tools: session::Tools,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
     error: Option<String>,
@@ -540,6 +545,7 @@ impl BunshnApp {
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
             usage: HashMap::new(),
+            tools: session::Tools::default(),
             loading: false,
             error: None,
             input,
@@ -872,6 +878,7 @@ impl BunshnApp {
         self.code_sync(cx);
         self.pad_sync(window, cx);
         self.runs_sync(cx);
+        self.tools_sync(cx);
         cx.notify();
     }
 
@@ -1057,6 +1064,9 @@ impl BunshnApp {
         self.save_unsent(cx);
         self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
+        if let (MessageTo::Thread(id), "/mcp") = (to, u.text.as_str()) {
+            return self.refresh_tools(id.clone(), cx);
+        }
         self.send_message(u, window, cx);
     }
 
@@ -1404,6 +1414,9 @@ impl BunshnApp {
                     self.overview_queue(cx);
                 }
                 if matches!(ev, Event::TurnCompleted { .. }) {
+                    if self.selected.as_ref() == Some(&thread_id) {
+                        self.fetch_tools(thread_id.clone(), false, cx);
+                    }
                     self.activity_refresh(&thread_id, cx);
                 }
                 if matches!(
