@@ -181,6 +181,35 @@ fn main() {
                 };
                 fake.play(name, &thread, &turn, &cwd);
             }
+            "thread/compact/start" => {
+                let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
+                let cwd = fake.threads.get(&thread).cloned().unwrap_or_default();
+                log(&cwd, &format!("compact {p}"));
+                fake.reply(&id, json!({}));
+                let item = json!({"type": "contextCompaction", "id": "item_c"});
+                for (method, body) in [
+                    ("turn/started", json!({"turn": {"id": "turn_c", "status": "inProgress"}})),
+                    ("item/started", json!({"turnId": "turn_c", "item": item})),
+                    ("item/completed", json!({"turnId": "turn_c", "item": item})),
+                    ("turn/completed", json!({"turn": {"id": "turn_c", "status": "completed", "error": null}})),
+                ] {
+                    let mut params = body;
+                    params["threadId"] = json!(thread);
+                    send(&json!({"method": method, "params": params}));
+                }
+            }
+            "config/read" => {
+                let known = json!({"good": {"command": "x"}});
+                fake.reply(&id, json!({"config": {"mcp_servers": known}}))
+            }
+            "config/mcpServer/reload" => fake.reply(&id, json!({})),
+            // As Codex 0.179 answers.
+            "mcpServerStatus/list" => fake.reply(&id, json!({"data": [
+                {"name": "bad", "runtimeStatus": null, "serverInfo": null, "tools": {},
+                 "toolsError": "MCP startup failed: program not found", "authStatus": "unsupported"},
+                {"name": "good", "runtimeStatus": null, "serverInfo": {"name": "good", "version": "1"},
+                 "tools": {"a": {}, "b": {}}, "toolsError": null, "authStatus": "unsupported"}],
+                "nextCursor": null})),
             "turn/interrupt" => {
                 let thread = p["threadId"].as_str().unwrap_or_default();
                 let cwd = fake.threads.get(thread).cloned().unwrap_or_default();

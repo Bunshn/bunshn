@@ -21,11 +21,13 @@ mod identity;
 mod job;
 mod lsp;
 pub mod mcp;
+mod oauth;
 mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
 mod runs;
+mod shared;
 mod speak;
 pub mod stdio;
 mod store;
@@ -34,6 +36,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
+pub mod vault;
 mod workspace;
 
 use std::{
@@ -47,9 +50,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, PROTOCOL_VERSION, Pairing, ProtoError,
-    Provider, Request, Response, ServerMsg, ThreadId, close, encode, read_frame, read_frame_within,
-    write_frame,
+    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
+    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close, encode,
+    read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -119,6 +122,7 @@ struct Core {
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
     lsp: Arc<lsp::Lsps>,
+    shared: shared::Shared,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
@@ -177,20 +181,36 @@ impl Core {
         thread_id: bunshn_protocol::ThreadId,
         text: String,
     ) -> Result<(), ProtoError> {
+        // It is for the harness, not the model: nothing may stand before it, and what the next
+        // prompt has to tell the agent waits for that one.
+        let compact = provider::is_compact(&text);
+        if compact {
+            let ctx = lock(&self.store).ctx(&thread_id)?;
+            if ctx.thread.provider == Provider::Grok {
+                return Err(crate::store::bad("Grok cannot compact from here"));
+            }
+            if ctx.session_id.is_none() {
+                return Err(crate::store::bad("there is nothing to compact yet"));
+            }
+        }
         // A prompt answers (and closes) Codex's open async question.
         self.codex.dismiss_question(&thread_id);
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (ctx, turn_id) = lock(&self.store).begin_turn(&thread_id, &text)?;
+        let (ctx, turn_id) = if compact {
+            lock(&self.store).begin_own_turn(&thread_id, &text)?
+        } else {
+            lock(&self.store).begin_turn(&thread_id, &text)?
+        };
         self.snapshot_before(&ctx, &turn_id).await;
         let text = match &ctx.rewind_note {
-            Some(note) => format!("{note}\n\n{text}"),
-            None => text,
+            Some(note) if !compact => format!("{note}\n\n{text}"),
+            _ => text,
         };
         // One-main-thread mode: every prompt carries the rule, since the tool server's
         // instructions alone did not make a real agent delegate.
-        let text = if lock(&self.store).single_main(&thread_id) {
+        let text = if !compact && lock(&self.store).single_main(&thread_id) {
             format!("[Bunshn:{}]\n\n{text}", mcp::MAIN_THREAD)
         } else {
             text
@@ -221,6 +241,29 @@ impl Core {
 
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
+            Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
+                if text.trim() == "/mcp" =>
+            {
+                self.restart_agent(&thread_id).await?;
+                lock(&self.store).sent(MessageTo::Thread(thread_id), &text);
+                Ok(Response::Ok)
+            }
+            Request::ClearContext { thread_id } => {
+                let ctx = lock(&self.store).ctx(&thread_id)?;
+                if ctx.session_id.is_none() && ctx.rewind_note.is_none() {
+                    return Err(bad("the agent already starts fresh"));
+                }
+                self.clear_context(&thread_id, "").await?;
+                self.send_queued(&thread_id).await;
+                Ok(Response::Ok)
+            }
+            Request::RestartAgent { thread_id } => {
+                self.restart_agent(&thread_id).await?;
+                Ok(Response::Ok)
+            }
+            Request::ListToolServers { thread_id, start } => {
+                self.tool_servers(&thread_id, start).await
+            }
             Request::SendPrompt { thread_id, text } => {
                 if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
                     eprintln!("automation: resetting the budget: {}", e.message);
@@ -308,6 +351,9 @@ impl Core {
                 let message = message.filter(|m| deny && !m.trim().is_empty());
                 let runs = self.terminals.runs.clone();
                 let (id, why) = (approval_id.clone(), message.clone());
+                if let Some(told) = self.shared.answer(&id, decision, why.clone(), Vec::new()) {
+                    return told.map(|()| Response::Ok);
+                }
                 let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
                 if let Some(told) = own.await.map_err(internal)? {
                     return told.map(|()| Response::Ok);
@@ -332,6 +378,17 @@ impl Core {
                 if let Some((thread_id, text)) = left {
                     self.queue_user_prompt(&thread_id, text).await?;
                 }
+                Ok(Response::Ok)
+            }
+            Request::AllowWithKeys { approval_id, keys } => {
+                let once = bunshn_protocol::ApprovalDecision::AllowOnce;
+                let told = self.shared.answer(&approval_id, once, None, keys);
+                told.unwrap_or_else(|| {
+                    Err(ProtoError {
+                        code: bunshn_protocol::ErrorCode::NotFound,
+                        message: "that question is over".into(),
+                    })
+                })?;
                 Ok(Response::Ok)
             }
             // Only Claude and Codex ask questions.
@@ -423,7 +480,9 @@ impl Core {
                     eprintln!("commands: {}", e.message);
                     Default::default()
                 });
-                Ok(Response::Commands(commands::with_clear(listed.commands)))
+                let mut list = listed.commands;
+                commands::add_own(provider, &mut list);
+                Ok(Response::Commands(list))
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
@@ -460,6 +519,48 @@ impl Core {
                 tokio::task::spawn_blocking(move || transcribe::run(&data, &pcm))
                     .await
                     .map_err(|e| internal_err(e.into()))?
+            }
+            Request::ListSharedTools => Ok(self.shared.all()),
+            Request::CheckSharedTool(source) => {
+                let codex = self.bin(Provider::Codex)?;
+                let check = self.shared.check_new(source, &codex).await?;
+                Ok(Response::ToolCheck(check))
+            }
+            Request::KeySharedTool { id, keys } => {
+                Ok(Response::ToolCheck(self.shared.key(&id, keys).await?))
+            }
+            Request::SignInSharedTool { id, redirect } => {
+                let url = self.shared.sign_in(&id, &redirect).await?;
+                Ok(Response::ToolSignIn { url })
+            }
+            Request::SignedInSharedTool {
+                id,
+                state,
+                code,
+                issuer,
+            } => {
+                let check = self.shared.signed_in(&id, &state, &code.0, issuer).await?;
+                Ok(Response::ToolCheck(check))
+            }
+            Request::AddSharedTool { id, name } => {
+                self.shared.add(&id, name.trim())?;
+                Ok(self.shared.all())
+            }
+            Request::SetSharedTool {
+                name,
+                on,
+                per_thread,
+            } => {
+                self.shared.set(&name, on, per_thread).await?;
+                Ok(self.shared.all())
+            }
+            Request::RemoveSharedTool { name } => {
+                self.shared.remove(&name)?;
+                Ok(self.shared.all())
+            }
+            Request::FindSharedTools => {
+                let codex = self.bin(Provider::Codex)?;
+                Ok(Response::FoundTools(self.shared.found(&codex).await))
             }
             // Answered per connection (`pair_token`): it depends on how the client got in.
             Request::PairToken => Err(store::bad("PairToken is answered by the connection")),
@@ -580,6 +681,7 @@ impl Core {
                 let res = self.git_request(req).await;
                 if let (Some(id), Ok(_)) = (moved, &res) {
                     self.terminals.close(&id);
+                    self.shared.close(&id);
                 }
                 res
             }
@@ -667,6 +769,7 @@ impl Core {
     async fn delete(&self, doomed: store::Doomed) -> Result<Response, ProtoError> {
         for id in &doomed.ids {
             self.terminals.close(id);
+            self.shared.close(id);
             self.end_session(id).await;
         }
         let worktrees = doomed.worktrees.iter().map(|(_, path, _)| path);
@@ -733,7 +836,70 @@ impl Core {
         let threads = lock(&self.store).threads().unwrap_or_default();
         for t in threads.iter().filter(|t| t.archived) {
             self.terminals.close(&t.id);
+            self.shared.close(&t.id);
             self.end_session(&t.id).await;
+        }
+    }
+
+    /// See `Request::RestartAgent`.
+    async fn restart_agent(&self, id: &bunshn_protocol::ThreadId) -> Result<(), ProtoError> {
+        let status = lock(&self.store).ctx(id)?.thread.status;
+        if status != ThreadStatus::Idle {
+            return Err(crate::store::bad("a turn is in progress"));
+        }
+        self.shared.close(id);
+        self.end_session(id).await;
+        Ok(())
+    }
+
+    /// The servers an agent named, with the shared ones in their own rows: to the agent their tools
+    /// are Bunshn's, and its own copies are off.
+    fn with_shared(
+        &self,
+        mut list: Vec<bunshn_protocol::ToolServer>,
+    ) -> Vec<bunshn_protocol::ToolServer> {
+        let on = self.shared.list().into_iter();
+        let on: Vec<_> = on.filter(|s| s.on && s.tools.is_some()).collect();
+        let Some(bunshn) = list.iter_mut().find(|s| s.name == mcp::NAME) else {
+            return list;
+        };
+        let theirs = on.iter().filter_map(|s| s.tools).sum();
+        bunshn.tools = bunshn.tools.map(|n| n.saturating_sub(theirs));
+        list.retain(|s| !on.iter().any(|o| o.name == s.name));
+        list.extend(on.into_iter().map(|s| bunshn_protocol::ToolServer {
+            name: s.name,
+            state: s.state,
+            tools: s.tools,
+            error: s.error,
+        }));
+        list
+    }
+
+    /// See `Request::ListToolServers`. Waits a while for servers that are starting.
+    async fn tool_servers(
+        &self,
+        id: &bunshn_protocol::ThreadId,
+        start: bool,
+    ) -> Result<Response, ProtoError> {
+        let ctx = lock(&self.store).ctx(id)?;
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = match ctx.thread.provider {
+                Provider::ClaudeCode => self.claude.tool_servers(&ctx, start).await,
+                Provider::OpenCode => self.opencode.tool_servers(&ctx, start).await,
+                Provider::Codex => self.codex.tool_servers(&ctx, start).await,
+                // Grok does not say.
+                Provider::Grok => Ok(Vec::new()),
+            }
+            .map_err(internal_err)?;
+            let list = self.with_shared(list);
+            let starting = |s: &bunshn_protocol::ToolServer| {
+                s.state == bunshn_protocol::ToolServerState::Starting
+            };
+            if !list.iter().any(starting) || tokio::time::Instant::now() > until {
+                return Ok(Response::ToolServers(list));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -751,6 +917,7 @@ impl Core {
         self.opencode.end_unused(before).await;
         self.codex.end_unused(before).await;
         self.grok.end_unused(before).await;
+        self.shared.end_unused(before);
     }
 }
 
@@ -885,6 +1052,11 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
+            shared: {
+                let data = config.data_dir.clone();
+                std::thread::spawn(move || forge::protect(&data));
+                shared::Shared::new(store.clone(), config.data_dir.clone())
+            },
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
@@ -897,7 +1069,10 @@ impl Server {
             None => std::env::current_exe().ok().map(PathBuf::into_os_string),
         };
         if let Some(bin) = mcp_bin {
-            lock(&core.store).set_mcp_launch(mcp::Launch { bin });
+            lock(&core.store).set_mcp_launch(mcp::Launch {
+                bin,
+                defs: core.shared.defs(),
+            });
         }
         tokio::spawn(automation::run(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
@@ -1296,6 +1471,14 @@ fn lane(req: &Request) -> Lane {
         | Request::Speak { .. }
         | Request::ListModels { .. }
         | Request::ListAgents { .. }
+        | Request::ListToolServers { .. }
+        | Request::CheckSharedTool(_)
+        | Request::KeySharedTool { .. }
+        | Request::SignInSharedTool { .. }
+        | Request::SignedInSharedTool { .. }
+        | Request::AddSharedTool { .. }
+        | Request::SetSharedTool { .. }
+        | Request::FindSharedTools
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
@@ -1306,7 +1489,8 @@ fn lane(req: &Request) -> Lane {
         | Request::RemoveProject { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
-        | Request::AnswerQuestion { .. } => Lane::Free,
+        | Request::AnswerQuestion { .. }
+        | Request::AllowWithKeys { .. } => Lane::Free,
         Request::Commit { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
@@ -1318,6 +1502,8 @@ fn lane(req: &Request) -> Lane {
         | Request::RemoveWorktree { .. }
         | Request::RevertFile { .. }
         | Request::RewindToTurn { .. }
+        | Request::ClearContext { .. }
+        | Request::RestartAgent { .. }
         | Request::DeleteThread { .. } => Lane::Work,
         Request::ListForges
         | Request::ForgeSignIn { .. }

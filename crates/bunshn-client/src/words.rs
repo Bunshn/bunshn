@@ -14,6 +14,42 @@ pub fn fmt_secs(s: i64) -> String {
     }
 }
 
+/// A command line as the user types it: words, with quotes around those that have spaces.
+pub fn command_words(line: &str) -> Vec<String> {
+    let (mut out, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.get_or_insert_default().push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            None if c.is_whitespace() => out.extend(word.take()),
+            None => word.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(word);
+    out
+}
+
+/// The line that `command_words` splits into these words.
+pub fn command_line(words: &[String]) -> String {
+    let one = |w: &String| {
+        let odd = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
+        match w {
+            w if !w.is_empty() && !w.contains(odd) => w.clone(),
+            // A quote ends only with its own kind.
+            w => w
+                .split('"')
+                .map(|part| format!("\"{part}\""))
+                .collect::<Vec<_>>()
+                .join("'\"'"),
+        }
+    };
+    words.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+
 /// Replace the project path with nothing (or `.`) so rows show project-relative paths. Not for a
 /// command the user is asked to allow.
 pub fn shorten(text: &str, root: &str) -> String {
@@ -472,6 +508,48 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Reading output of",
             numbered("command", "id"),
         ),
+        "list_mcp_servers" => (
+            "wrench",
+            "List tools?",
+            "Listed tools",
+            "Listing tools",
+            String::new(),
+        ),
+        "add_mcp_server" => (
+            "wrench",
+            "Add a tool for all agents?",
+            "Added tool",
+            "Adding tool",
+            s("name"),
+        ),
+        "set_mcp_server" if flag("on") == Some(false) => (
+            "wrench",
+            "Switch a tool off for all agents?",
+            "Switched off tool",
+            "Switching off tool",
+            s("name"),
+        ),
+        "set_mcp_server" if v["keys"].is_array() => (
+            "wrench",
+            "Give a tool a new key?",
+            "Gave a new key to",
+            "Giving a new key to",
+            s("name"),
+        ),
+        "set_mcp_server" => (
+            "wrench",
+            "Start a tool again for all agents?",
+            "Started tool",
+            "Starting tool",
+            s("name"),
+        ),
+        "remove_mcp_server" => (
+            "wrench",
+            "Remove a tool, with its keys?",
+            "Removed tool",
+            "Removing tool",
+            s("name"),
+        ),
         "stop_command" => (
             "square",
             "Stop a command?",
@@ -496,6 +574,14 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             };
             ("eye", "Show you a place?", "Showed", "Showing", target)
         }
+        // One of an MCP server that the user shares with every agent.
+        _ if tool.contains("__") => (
+            "wrench",
+            "Use this tool?",
+            "Used",
+            "Using",
+            tool.replacen("__", ": ", 1),
+        ),
         _ => (
             "bot",
             "Use a Bunshn tool?",
@@ -551,6 +637,8 @@ pub struct Permit {
     pub texts: Vec<Text>,
     /// The folder a command runs in, when the harness says.
     pub cwd: Option<String>,
+    /// The names of the keys that the user enters on the card (`Request::AllowWithKeys`).
+    pub keys: Vec<String>,
 }
 
 /// A text to read in full.
@@ -674,9 +762,14 @@ pub fn permit(
     let tool = name.to_ascii_lowercase();
     match own_tool(&tool).unwrap_or(&tool) {
         _ if own.is_some() => {
+            if matches!(own, Some("add_mcp_server" | "set_mcp_server")) {
+                let keys = v["keys"].as_array().into_iter().flatten();
+                p.keys = keys.filter_map(|k| k.as_str().map(visible)).collect();
+            }
             if let Some(c) = bunshn_call(name, &v, thread) {
                 (p.glyph, p.title, p.target) = (c.glyph, c.ask.to_owned(), visible(&c.target));
-                for (name, value) in c.fields {
+                let more = |(name, _): &(String, String)| p.keys.is_empty() || name != "keys";
+                for (name, value) in c.fields.into_iter().filter(more).collect::<Vec<_>>() {
                     p.add(&name, &value);
                 }
                 rest.retain(|_, _| !v.is_object());
@@ -1254,6 +1347,10 @@ mod tests {
                 serde_json::json!({"command": "ls\nrm b", "why": "Clean"}),
             ),
             (
+                "bunshn__github__delete_repo",
+                serde_json::json!({"repo": "a/b", "command": "x", "file": {"path": "c"}}),
+            ),
+            (
                 "Edit",
                 serde_json::json!({"file_path": "/etc/a", "old_string": "one", "new_string": "2"}),
             ),
@@ -1382,6 +1479,13 @@ mod tests {
             shorten(r"C:\Users\me\proj\hello.txt", "C:/Users/me/proj"),
             "hello.txt"
         );
+    }
+
+    #[test]
+    fn a_command_line_and_its_words() {
+        let all = ["npx", "", "a b", "say \"hi\"", "it's", r"C:\x"];
+        let all = all.map(str::to_owned);
+        assert_eq!(command_words(&command_line(&all)), all);
     }
 
     #[test]

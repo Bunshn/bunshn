@@ -71,6 +71,7 @@ async fn run() -> Result<()> {
         mcp_bin: None,
         lsp_bin: None,
     };
+    bunshn_server::vault::use_keychain();
     if stdio {
         return bunshn_server::stdio::run(config).await;
     }

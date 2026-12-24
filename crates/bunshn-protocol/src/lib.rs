@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 7;
 
-/// The system message the server records when `/clear` empties a thread's context.
+/// The system message the server records when `/clear` empties a thread's context: the agent knows
+/// nothing from before it.
 pub const CONTEXT_CLEARED: &str = "Context cleared";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
@@ -1129,6 +1130,74 @@ pub enum Request {
         id: u64,
         op: RunOp,
     },
+    /// Make the agent forget the conversation: its next prompt starts a new one. The messages stay,
+    /// with a `CONTEXT_CLEARED` note after them. Refused while the thread is busy. A prompt that is just
+    /// `/clear` does the same. Broadcast as `MessageAppended`; responds `Ok`.
+    ClearContext {
+        thread_id: ThreadId,
+    },
+    /// Stop the agent, so that its next start reads the MCP settings and starts the MCP servers
+    /// again; the conversation goes on. Refused while the thread is busy. Responds `Ok`.
+    RestartAgent {
+        thread_id: ThreadId,
+    },
+    /// The MCP servers the thread's agent uses, as the agent reports them. When none runs, the
+    /// answer is empty, unless `start` says to start it (no prompt is sent); that can take
+    /// seconds. Responds `ToolServers`.
+    ListToolServers {
+        thread_id: ThreadId,
+        start: bool,
+    },
+    /// The MCP servers that Bunshn runs for the agents of every harness. This and the requests
+    /// after it that change them respond `SharedTools`.
+    ListSharedTools,
+    /// Start an MCP server once, to see whether it works and what it needs first. Nothing is
+    /// kept until `AddSharedTool`. This and the three after it respond `ToolCheck`, except
+    /// `SignInSharedTool`.
+    CheckSharedTool(ToolSource),
+    /// Try a check again with other keys in place of those it had.
+    KeySharedTool {
+        id: String,
+        keys: Vec<(String, Secret)>,
+    },
+    /// Begin signing in through the user's browser, which comes back to `redirect`: a
+    /// `http://127.0.0.1:PORT/…` address where the client listens. Responds `ToolSignIn`.
+    SignInSharedTool {
+        id: String,
+        redirect: String,
+    },
+    /// What the browser came back with.
+    SignedInSharedTool {
+        id: String,
+        state: String,
+        code: Secret,
+        /// Who says so (`iss`), if the sign-in page told.
+        issuer: Option<String>,
+    },
+    /// Keep what a check found to work. `name` is unused for a tool that is shared already.
+    AddSharedTool {
+        id: String,
+        name: String,
+    },
+    /// `on: true` also tries again a server that did not start.
+    SetSharedTool {
+        name: String,
+        on: bool,
+        /// Each thread gets a copy of its own, in its folder.
+        per_thread: bool,
+    },
+    RemoveSharedTool {
+        name: String,
+    },
+    /// The MCP servers in the user's Claude Code and Codex settings that are not shared yet.
+    /// Responds `FoundTools`.
+    FindSharedTools,
+    /// Allow once a question whose `keys` name secrets (`add_mcp_server`, `set_mcp_server`), and
+    /// give them. No event and no agent gets them.
+    AllowWithKeys {
+        approval_id: ApprovalId,
+        keys: Vec<(String, Secret)>,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1309,7 +1378,10 @@ impl Request {
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }
             | Request::GetRuns { thread_id }
-            | Request::Run { thread_id, .. } => Some(thread_id),
+            | Request::Run { thread_id, .. }
+            | Request::ClearContext { thread_id }
+            | Request::RestartAgent { thread_id }
+            | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::ListProjects
@@ -1331,6 +1403,7 @@ impl Request {
             | Request::RemoveProject { .. }
             | Request::SetProjectSingleThread { .. }
             | Request::AnswerQuestion { .. }
+            | Request::AllowWithKeys { .. }
             | Request::Transcribe { .. }
             | Request::Speak { .. }
             | Request::PairToken
@@ -1342,6 +1415,15 @@ impl Request {
             | Request::ForgeSetToken { .. }
             | Request::ForgeSignOut { .. }
             | Request::RemoveDevice { .. }
+            | Request::ListSharedTools
+            | Request::CheckSharedTool(_)
+            | Request::KeySharedTool { .. }
+            | Request::SignInSharedTool { .. }
+            | Request::SignedInSharedTool { .. }
+            | Request::AddSharedTool { .. }
+            | Request::SetSharedTool { .. }
+            | Request::RemoveSharedTool { .. }
+            | Request::FindSharedTools
             | Request::ListClients => None,
         }
     }
@@ -1437,6 +1519,111 @@ pub enum Response {
         cols: u16,
         rows: u16,
     },
+    /// Empty too for a harness that does not report them.
+    ToolServers(Vec<ToolServer>),
+    SharedTools {
+        tools: Vec<SharedTool>,
+        /// Their keys are encrypted, with a key from that computer's keychain.
+        keychain: bool,
+    },
+    FoundTools(Vec<FoundTool>),
+    ToolCheck(ToolCheck),
+    /// The page to open in the user's browser.
+    ToolSignIn {
+        url: String,
+    },
+}
+
+/// An MCP server that Bunshn runs for every agent. Its keys never leave the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedTool {
+    pub name: String,
+    pub on: bool,
+    pub per_thread: bool,
+    /// How it was the last time it was started.
+    pub state: ToolServerState,
+    pub tools: Option<u32>,
+    pub error: Option<String>,
+    /// The user signed in to it through the browser, so there is no key to change.
+    pub signed_in: bool,
+}
+
+/// The MCP server that `Request::CheckSharedTool` is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolSource {
+    New(NewSharedTool),
+    /// With the keys it has there.
+    Found(FoundTool),
+    /// One that is shared already, by its name: to sign in again, or for another key.
+    Shared(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolNeeds {
+    /// It works.
+    Nothing,
+    /// The user can sign in through the browser. A key may do too.
+    SignIn,
+    Key,
+    /// It does not work: `ToolCheck::error` says why.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCheck {
+    /// For the requests that go on from here. The server forgets it after a while.
+    pub id: String,
+    /// A name for it that is free.
+    pub name: String,
+    /// The host of its web address; empty for a program.
+    pub host: String,
+    pub needs: ToolNeeds,
+    pub tools: u32,
+    pub error: Option<String>,
+    /// The names of the keys that the user still has to give, if they are known.
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSharedTool {
+    /// The name it should get, if there is one in mind.
+    pub name: String,
+    /// A command line, or a web address (`https://`).
+    pub source: String,
+    /// Environment variables for the command, or headers for the web address.
+    pub keys: Vec<(String, Secret)>,
+}
+
+/// An MCP server in the settings of a harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundTool {
+    pub name: String,
+    pub provider: Provider,
+}
+
+/// The note that the agent has summed up the conversation so far to make room.
+pub const COMPACTED: &str = "Conversation compacted";
+/// The prompt that asks the agent to do that.
+pub const COMPACT: &str = "/compact";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolServerState {
+    Starting,
+    Ready,
+    /// The user has to sign in to it, in the harness.
+    SignIn,
+    Off,
+    Failed,
+}
+
+/// An MCP server of an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolServer {
+    pub name: String,
+    pub state: ToolServerState,
+    /// How many tools it has, when the harness says so.
+    pub tools: Option<u32>,
+    pub error: Option<String>,
 }
 
 /// Server-wide git settings, with the git identity the server found.

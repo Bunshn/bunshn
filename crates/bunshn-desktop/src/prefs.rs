@@ -19,8 +19,8 @@ use crate::keymap::KEYMAP;
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
-    ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight, NewOpens,
-    PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
+    ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight,
+    NewOpens, PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -34,6 +34,7 @@ pub enum Page {
     General,
     Appearance,
     Providers,
+    Tools,
     Dictation,
     Keybindings,
     Environments,
@@ -42,10 +43,11 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 8] = [
+    const ALL: [Page; 9] = [
         Page::General,
         Page::Appearance,
         Page::Providers,
+        Page::Tools,
         Page::Dictation,
         Page::Keybindings,
         Page::Environments,
@@ -58,6 +60,7 @@ impl Page {
             Page::General => "General",
             Page::Appearance => "Appearance",
             Page::Providers => "Providers",
+            Page::Tools => "Tools",
             Page::Dictation => "Dictation",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
@@ -71,6 +74,7 @@ impl Page {
             Page::General => "settings",
             Page::Appearance => "palette",
             Page::Providers => "plug",
+            Page::Tools => "wrench",
             Page::Dictation => "mic",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
@@ -123,6 +127,7 @@ pub struct PrefSelects {
     git_asked: bool,
     /// The computer the Git page is about.
     git_env: EnvId,
+    pub(crate) tools: crate::tools::ToolsPage,
 }
 
 /// A select's confirmed value, if any.
@@ -368,13 +373,14 @@ impl PrefSelects {
             forges: Vec::new(),
             git_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
+            tools: Default::default(),
         }
     }
 }
 
 type BunshnSettings = crate::settings::Settings;
 
-fn card(pal: &Palette, rows: Vec<AnyElement>) -> Div {
+pub(crate) fn card(pal: &Palette, rows: Vec<AnyElement>) -> Div {
     let mut d = div()
         .flex()
         .flex_col()
@@ -393,7 +399,7 @@ fn card(pal: &Palette, rows: Vec<AnyElement>) -> Div {
     d
 }
 
-fn heading(text: &str, pal: &Palette) -> Div {
+pub(crate) fn heading(text: &str, pal: &Palette) -> Div {
     div()
         .mt(px(22.))
         .mb(px(8.))
@@ -453,6 +459,7 @@ impl BunshnApp {
         self.view = crate::View::Settings;
         self.page = page;
         self.prefs.git_asked = false;
+        self.prefs.tools.asked = false;
         cx.notify();
     }
 
@@ -596,6 +603,7 @@ impl BunshnApp {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
+            Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
             Page::Keybindings => self.page_keys(&pal),
             Page::Environments => self.page_environments(&pal, cx),
@@ -1657,6 +1665,18 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
+        let chat_detail = RadioGroup::horizontal("chat-detail")
+            .children(ChatDetail::ALL.map(|d| Radio::new(d.label()).label(d.label())))
+            .selected_index(
+                ChatDetail::ALL
+                    .iter()
+                    .position(|d| *d == self.settings.chat_detail),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.chat_detail = ChatDetail::ALL[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
         let diagram_font = RadioGroup::horizontal("diagram-font")
             .child(Radio::new("df-ui").label("UI font"))
             .child(Radio::new("df-code").label("Code font"))
@@ -1840,6 +1860,12 @@ impl BunshnApp {
             .child(card(
                 pal,
                 vec![
+                    row(
+                        pal,
+                        "Agent's work",
+                        Some(self.settings.chat_detail.describe()),
+                        chat_detail,
+                    ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
                     row(pal, "Chat font size", None, chat_size),
                     row(pal, "Line height", None, line_height),

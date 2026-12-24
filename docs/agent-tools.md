@@ -34,6 +34,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `run_command` | Runs a command on a terminal that the user can watch, type in and stop ([Commands](#commands)). Returns its number and, after `wait_seconds` (default 10, at most 600), how it is and its last lines |
 | `read_command` | How a command is and its last lines, at once or after `wait_seconds`; without `id`, the list |
 | `stop_command` | Ends a command and all that it started |
+| `list_mcp_servers`, `add_mcp_server`, `set_mcp_server`, `remove_mcp_server` | See to the MCP servers that all agents share ([Agents set them up too](#agents-set-them-up-too)) |
 | `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
 | `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
@@ -48,7 +49,7 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
-Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, `show`, `read_command` and `stop_command` never ask.
+Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
 
 ### Commands
 
@@ -59,6 +60,32 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 - **It outlives the turn,** but not the thread (archived, deleted, its worktree removed) or the server. Stop sends Ctrl+C, and three seconds later kills what is left, with everything it started (`job.rs` `Tree::kill`).
 - **Limits:** 8 at once per thread. The last 5 that have ended stay on the list. The same command is not started twice.
 - The server keeps the screen of each (`alacritty_terminal`, 1000 lines), so agents read plain text without colours and progress bars.
+
+### Shared tools
+
+MCP servers that the user sets up once, in Settings > Tools, for the agents of every harness (`shared.rs`).
+
+- Their tools are in the list of Bunshn's own MCP server, as `server__tool`. A thread whose access is `Off` has none.
+- **The server asks, not the harness,** with a normal approval (`bunshn__server__tool`), also about a tool that says it only reads. Bypass runs it at once; Plan asks about tools that say they only read and refuses the rest. "Always allow" covers this tool in this thread until the server stops. A question goes away when the turn ends or the harness gives up on the call, and the tool then does not run.
+- **A server starts at the first call.** Until then agents get the list of tools from the last time it ran. It ends after half an hour unused. One copy serves all threads and runs in the user's home folder; with "One per thread" each thread has its own, in its folder.
+- **Keys** are in `<data>/tools.json`, an owner-only file, encrypted (`vault.rs`). The key to them is in the system's keychain: Credential Manager, macOS Keychain or Secret Service. The same goes for the Git sign-ins in `forges.json`. Where the server cannot reach a keychain (often on a Linux server, or when it was started over SSH), new keys stay plain in that file, and Settings > Tools says so. Keys that it cannot decrypt stay in the file, and the tool asks for them again. `BUNSHN_KEYCHAIN=off` leaves the keychain alone. A key that you wrote into a command or an address yourself is not encrypted. Agents and clients do not get them. A web server gets them through `curl`'s stdin, and over plain `http` only on this machine.
+- **Signing in through the browser** (`oauth.rs`): the server finds out who signs users in, registers Bunshn there, and gives the client a page to open. The client waits on `127.0.0.1` for the browser and passes the code on; the server turns it into tokens, which stay in `tools.json` and are renewed before they run out or when they are refused. It checks that the tokens are for the tool's own address. A site that takes only apps it knows already, such as GitHub, needs a key.
+- **No second copy:** once a shared server has started, a harness is told to leave its own server of the same name off: Claude Code with `--settings {"deniedMcpServers": …}`, Codex with `enabled: false` (only for a server in its `config/read`, else it refuses the thread), OpenCode with a whole `mcp` entry that is off. Grok is not told, so it may have both.
+- An agent that runs already sees a change after Refresh in the Session tab.
+- Not supported: SSE-only servers, and MCP resources and prompts.
+
+#### Agents set them up too
+
+`add_mcp_server` takes a command line or a web address, for a server from the web or one that the agent wrote. `set_mcp_server` switches one on or off, or starts it again after its code has changed.
+
+- **The user is always asked first**, also in Bypass, because the agents of all threads get the server. Plan refuses. "Always allow" covers exactly the same call in this thread.
+- **It is kept only if it works.** Else the agent gets the reason and can try again.
+- **Secrets never pass through the agent.** It gives only their names (`keys`). The question then has a hidden field for each, and what the user types goes to the server alone (`Request::AllowWithKeys`): it is in no event, no log and no answer. `${NAME}` in the command or the address puts one there. A field left empty can be filled later with **Set up** in Settings > Tools, and a sign-in in the browser goes that way too.
+- **A secret that an agent writes itself is refused**, before anything is kept: by its name (`--api-key x`, `?token=x`, `API_KEY` in `settings`) or its first letters (`ghp_`, `sk-`). The agent is told that the key is exposed and should be replaced. `${NAME}` works only for names in `keys`, so Bunshn's own environment cannot be sent out.
+- **What comes back is searched for the keys.** In every answer and error of a shared server that goes to an agent, its keys and tokens are replaced by `[secret]` (from 6 characters on). This does not find a key that the server has changed, such as in base64.
+- **Another key:** `set_mcp_server` with `keys` asks for it on the same kind of card, which says where the key goes. The old one stays if the new one does not work.
+- **The limit:** agents run as the same user as Bunshn. One that may read any file gets nothing from `tools.json` where there is a keychain, but one that runs programs can ask the keychain itself ([Guardrails](#guardrails)).
+- After a change the harness is told that the list of tools is another one (`notifications/tools/list_changed`). One that does not read it again needs Refresh in the Session tab.
 
 ## Guardrails
 

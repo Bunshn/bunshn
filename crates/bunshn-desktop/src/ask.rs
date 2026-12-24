@@ -117,7 +117,7 @@ impl BunshnApp {
         };
         match (typed.text.trim().is_empty(), question) {
             (true, true) => self.submit_question(id, cx),
-            (true, false) => self.answer(id, ApprovalDecision::AllowOnce, None, cx),
+            (true, false) => self.allow(id, cx),
             (false, _) => self.deny_with(id, typed, window, cx),
         }
     }
@@ -155,7 +155,67 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::{Duration, Instant};
+
+    use bunshn_protocol::{ApprovalId, Request};
+
+    use super::{note, seen};
+    use crate::timeline::ApprovalItem;
+
+    /// A key typed on the card goes to the server alone, and the card keeps nothing of it.
+    #[gpui_kit::test]
+    fn a_key_leaves_the_card_once(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{drawn, timeline::Item};
+        let (app, cx) = drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        let id = ApprovalId("a".into());
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![drawn::working(1)];
+            app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
+            app.tl.items.push(Item::Approval(ApprovalItem::new(
+                id.clone(),
+                None,
+                "bunshn__add_mcp_server".into(),
+                String::new(),
+                r#"{"name":"x","source":"npx x","keys":["API_KEY","OTHER"]}"#.into(),
+            )));
+            app.ensure_question_inputs(window, cx);
+        });
+        let field = |ix: usize, cx: &mut gpui_kit::VisualTestContext| {
+            app.read_with(cx, |app, _| match app.tl.items.last() {
+                Some(Item::Approval(a)) => a.keys.get(ix).map(|(_, input)| input.clone()),
+                _ => None,
+            })
+        };
+        let first = field(0, cx).expect("a field for the key");
+        assert!(field(1, cx).is_some());
+        while asked.try_recv().is_ok() {}
+        first.update_in(cx, |input, window, cx| {
+            input.set_value(" s3cret ", window, cx)
+        });
+        app.update(cx, |app, cx| app.allow(id.clone(), cx));
+        cx.run_until_parked();
+        let sent = std::iter::from_fn(|| asked.try_recv().ok()).map(|c| c.req);
+        let sent: Vec<_> = sent
+            .filter(|r| {
+                matches!(
+                    r,
+                    Request::AllowWithKeys { .. } | Request::AnswerApproval { .. }
+                )
+            })
+            .collect();
+        let keys = vec![(
+            "API_KEY".to_owned(),
+            bunshn_protocol::Secret("s3cret".into()),
+        )];
+        let approval_id = id;
+        assert_eq!(sent, [Request::AllowWithKeys { approval_id, keys }]);
+        assert!(!format!("{sent:?}").contains("s3cret"));
+        // New fields, for if the server did not get it.
+        let left = field(0, cx).map(|i| i.read_with(cx, |i, _| i.value().to_string()));
+        assert_eq!(left.unwrap_or_default(), "");
+    }
 
     #[core::prelude::v1::test]
     fn a_key_answers_only_a_card_that_was_seen() {

@@ -239,6 +239,9 @@ impl BunshnApp {
 
     /// Tokens in the model's context after the last turn, and the size of its window.
     pub(crate) fn context_use(&self, thread: &bunshn_protocol::ThreadId) -> Option<(u64, u64)> {
+        if self.selected.as_ref() == Some(thread) && self.tl.cleared() {
+            return None;
+        }
         // Live usage, else the last stored turn's (after a restart).
         let u = self.usage.get(thread).or_else(|| {
             (self.selected.as_ref() == Some(thread))
@@ -248,7 +251,7 @@ impl BunshnApp {
         Some((u.context_used?, u.context_window.filter(|w| *w > 0)?))
     }
 
-    /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
+    /// How full the model's context is after the last turn: a bar and "48.2k of 200k".
     pub(crate) fn render_context_bar(
         &self,
         thread: &bunshn_protocol::ThreadId,
@@ -283,7 +286,7 @@ impl BunshnApp {
                         .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
                         .child(format!(
-                            "Context {} / {}",
+                            "{} of {}",
                             crate::tokens(used),
                             crate::tokens(window)
                         )),

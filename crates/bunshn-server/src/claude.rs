@@ -10,20 +10,20 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, PlanEntry, PlanStatus,
-    ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 use crate::{
     acp_adapter::{
         CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
     },
-    provider::{ProviderAdapter, unused},
+    provider::{ProviderAdapter, compacted, is_compact, note, tool_state, unused},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -32,6 +32,8 @@ use crate::{
 pub fn resolve_bin() -> OsString {
     crate::acp_adapter::resolve_program("BUNSHN_CLAUDE_BIN", "claude")
 }
+
+const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Pending {
     request_id: String,
@@ -74,6 +76,10 @@ struct SessionState {
     agent_calls: HashSet<String>,
     /// Why Claude goes on by itself.
     woke: Option<String>,
+    /// The conversation was compacted in this turn, to so many tokens if Claude said.
+    compacted: Option<Option<u64>>,
+    /// Our control requests that wait for their answer.
+    asks: HashMap<String, oneshot::Sender<Value>>,
 }
 
 impl SessionState {
@@ -83,6 +89,7 @@ impl SessionState {
         self.behind = false;
         self.usage = None;
         self.woke = None;
+        self.compacted = None;
     }
 
     /// Whether the open turn has its reply and only waits for background agents.
@@ -214,6 +221,12 @@ impl ClaudeAdapter {
             match written {
                 Ok(()) => {
                     cmd.arg("--mcp-config").arg(&file);
+                    if !spec.shared.is_empty() {
+                        // Claude then does not start its own copy.
+                        let own = spec.shared.iter().map(|s| json!({"serverName": s}));
+                        let own = json!({"deniedMcpServers": own.collect::<Vec<_>>()});
+                        cmd.arg("--settings").arg(own.to_string());
+                    }
                     cmd.arg("--allowedTools").arg(
                         crate::mcp::FREE_TOOLS
                             .map(|t| format!("mcp__{}__{t}", crate::mcp::NAME))
@@ -303,6 +316,34 @@ impl ClaudeAdapter {
         Ok(session)
     }
 
+    /// The MCP servers of the thread's Claude (see `Request::ListToolServers`).
+    pub async fn tool_servers(
+        &self,
+        ctx: &ThreadCtx,
+        start: bool,
+    ) -> anyhow::Result<Vec<ToolServer>> {
+        let (tx, answer) = oneshot::channel();
+        {
+            let mut threads = lock(&self.0.threads);
+            let t = threads.entry(ctx.thread.id.clone()).or_default();
+            if t.session.is_none() && start {
+                t.session = Some(self.spawn(ctx)?);
+            }
+            let Some(s) = &t.session else {
+                return Ok(Vec::new());
+            };
+            let id = format!("bunshn-tools-{}", uuid::Uuid::new_v4());
+            s.state().asks.insert(id.clone(), tx);
+            s.send(json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": "mcp_status"}}));
+        }
+        let answer = tokio::time::timeout(ASK_TIMEOUT, answer)
+            .await
+            .map_err(|_| anyhow::anyhow!("Claude did not say which tools it has"))?
+            .map_err(|_| anyhow::anyhow!("Claude stopped"))?;
+        Ok(parse_tool_servers(&answer["response"]))
+    }
+
     fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
         if let Err(e) = crate::checkpoint::emit(&self.0.store, thread_id, status, events) {
             eprintln!("claude: failed to record events: {}", e.message);
@@ -336,6 +377,7 @@ impl ClaudeAdapter {
             }
         }
         let mut st = s.state();
+        st.asks.clear();
         // Claude no longer has the session (its store was wiped or moved): start a new one and
         // send the turn again, as the other adapters do when a resume fails.
         if s.resumed
@@ -543,6 +585,18 @@ impl ClaudeAdapter {
             }
         }
         match v["type"].as_str() {
+            Some("control_response") => {
+                let r = &v["response"];
+                let id = r["request_id"].as_str().unwrap_or_default();
+                if let Some(tx) = s.state().asks.remove(id) {
+                    let _ = tx.send(r.clone());
+                }
+            }
+            Some("system") if v["subtype"] == "compact_boundary" => {
+                let left = v["compact_metadata"]["post_tokens"].as_u64();
+                s.state().compacted = Some(left);
+                self.emit(thread_id, None, vec![compacted(thread_id)]);
+            }
             Some("system") if v["subtype"] == "background_tasks_changed" => {
                 self.background_changed(s, &v["tasks"]);
             }
@@ -749,7 +803,8 @@ impl ClaudeAdapter {
             .get(&s.thread_id)
             .is_some_and(|t| t.always.contains(&always_key(&tool_name, &input)));
         // A question always waits for the user, even if its tool was once allowed for good.
-        if always && tool_name != ASK_USER {
+        let free = bunshn_client::words::own_tool(&tool_name).is_some_and(crate::mcp::is_free_tool);
+        if (always || free) && tool_name != ASK_USER {
             s.send(allow_response(&request_id, &input));
             return;
         }
@@ -883,6 +938,7 @@ impl ClaudeAdapter {
         if st.turn.is_none() {
             return;
         }
+        let compact = st.prompt.as_deref().is_some_and(is_compact);
         let usage = &v["usage"];
         let total = v["total_cost_usd"].as_f64().unwrap_or(0.0);
         let cost = (total - st.cost_base).max(0.0);
@@ -899,6 +955,12 @@ impl ClaudeAdapter {
                     + m("cache_creation_input_tokens")
                     + m("output_tokens")
             });
+        // Of a turn that compacts, that call read what is gone now.
+        let context_used = if compact {
+            st.compacted.flatten()
+        } else {
+            context_used
+        };
         let context_window = v["modelUsage"]
             .as_object()
             .and_then(|m| m.values().filter_map(|x| x["contextWindow"].as_u64()).max());
@@ -924,6 +986,14 @@ impl ClaudeAdapter {
             return;
         }
         let ok = v["subtype"] == "success" && !v["is_error"].as_bool().unwrap_or(false);
+        // Why it did not compact, such as too little to sum up, stands in the result alone.
+        if ok
+            && compact
+            && st.compacted.is_none()
+            && let Some(why) = v["result"].as_str().filter(|r| !r.is_empty())
+        {
+            self.emit(&s.thread_id, None, vec![note(&s.thread_id, why)]);
+        }
         // The turn goes on with its agents, unless a prompt waits for it to end.
         if ok && st.agents && !(st.only_waits() && lock(&self.0.store).has_queued(&s.thread_id)) {
             return;
@@ -949,10 +1019,15 @@ impl ClaudeAdapter {
     fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
         match self.spawn(ctx) {
             Ok(s) => {
-                lock(&self.0.threads)
+                let before = lock(&self.0.threads)
                     .entry(ctx.thread.id.clone())
                     .or_default()
-                    .session = Some(s.clone());
+                    .session
+                    .replace(s.clone());
+                // One that was started meanwhile to ask for its tools.
+                if let Some(before) = before {
+                    before.kill();
+                }
                 begin(&s, turn_id, text);
             }
             Err(e) => self.fail_turn(
@@ -1115,6 +1190,18 @@ fn always_key(tool_name: &str, input: &Value) -> String {
     };
     args.retain(|name, _| name != "description" && name != "timeout");
     format!("{tool_name}\0{call}")
+}
+
+/// The answer to `mcp_status`: `{mcpServers: [{name, status, error?, tools?: [..]}]}`.
+fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
+    let list = v["mcpServers"].as_array().into_iter().flatten();
+    list.map(|s| ToolServer {
+        name: s["name"].as_str().unwrap_or_default().to_owned(),
+        state: tool_state(s["status"].as_str().unwrap_or_default()),
+        tools: s["tools"].as_array().map(|t| t.len() as u32),
+        error: s["error"].as_str().map(str::to_owned),
+    })
+    .collect()
 }
 
 fn allow_response(request_id: &str, input: &Value) -> Value {

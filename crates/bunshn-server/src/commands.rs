@@ -39,6 +39,30 @@ impl From<Vec<CommandInfo>> for Listing {
     }
 }
 
+/// What Bunshn itself does with a prompt that is just this.
+pub fn add_own(p: Provider, list: &mut Vec<CommandInfo>) {
+    // Bunshn's, not the harness's.
+    list.retain(|c| c.text != CLEAR);
+    let own = [
+        ("compact", "Sum up the conversation to make room"),
+        ("clear", "Start again with an empty context"),
+        ("mcp", "Start the agent's MCP servers again"),
+    ];
+    for (name, about) in own {
+        let text = format!("/{name}");
+        // Grok cannot compact from here.
+        if (p == Provider::Grok && name == "compact") || list.iter().any(|c| c.text == text) {
+            continue;
+        }
+        list.push(CommandInfo {
+            name: name.to_owned(),
+            description: Some(about.to_owned()),
+            kind: CommandKind::Command,
+            text,
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct Commands(
     Mutex<Cache>,
@@ -81,14 +105,6 @@ const CLEAR: &str = "/clear";
 
 pub fn is_clear(prompt: &str) -> bool {
     prompt.trim() == CLEAR
-}
-
-/// `listed` with Bunshn's `/clear` in place of the harness's own.
-pub fn with_clear(mut listed: Vec<CommandInfo>) -> Vec<CommandInfo> {
-    listed.retain(|c| c.text != CLEAR);
-    let about = "Start again with an empty context";
-    listed.push(item(CommandKind::Command, "/", "clear", Some(about)));
-    listed
 }
 
 /// Ask the harness for its list in `dir`.
@@ -359,11 +375,13 @@ mod tests {
     #[test]
     fn lists_clear_once() {
         let own = item(CommandKind::Command, "/", "clear", Some("The harness's"));
-        let list = with_clear(vec![own]);
-        assert_eq!(list.len(), 1);
-        let about = list[0].description.as_deref();
-        assert_eq!(about, Some("Start again with an empty context"));
-        assert_eq!(with_clear(Vec::new()).len(), 1);
+        for mut list in [vec![own], Vec::new()] {
+            add_own(Provider::ClaudeCode, &mut list);
+            let clear: Vec<_> = list.iter().filter(|c| c.text == CLEAR).collect();
+            assert_eq!(clear.len(), 1);
+            let about = clear[0].description.as_deref();
+            assert_eq!(about, Some("Start again with an empty context"));
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Event, PlanEntry, Question, Role, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, PlanEntry, Question, Role, Timeline,
+    TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -19,6 +20,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
+use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 use crate::unsent::message;
@@ -57,6 +59,8 @@ pub struct ApprovalItem {
     pub picks: Vec<Vec<String>>,
     /// "Other" text field per question that allows one; made on first render.
     pub other: Vec<Option<Entity<InputState>>>,
+    /// The keys it asks for, each with its field; made on first render.
+    pub keys: Vec<(String, Entity<InputState>)>,
     /// What it allows, laid out on first render.
     pub(crate) shown: OnceCell<Box<Ask>>,
 }
@@ -79,6 +83,7 @@ impl ApprovalItem {
             questions: Vec::new(),
             picks: Vec::new(),
             other: Vec::new(),
+            keys: Vec::new(),
             shown: OnceCell::new(),
         }
     }
@@ -270,6 +275,52 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     out
 }
 
+/// `rows` without what `detail` leaves out. `leads(first, last)` says whether that run of steps
+/// has links to show. What waits for the user always stays.
+fn pared(
+    rows: Vec<TlRow>,
+    tl: &TimelineState,
+    detail: ChatDetail,
+    working: bool,
+    leads: impl Fn(usize, usize) -> bool,
+) -> Vec<TlRow> {
+    let minimal = match detail {
+        ChatDetail::Full | ChatDetail::Little => return rows,
+        ChatDetail::Failed => false,
+        ChatDetail::Minimal => true,
+    };
+    // From the end up: whether the next reply above is one to keep. It ends its turn, or comes
+    // right before a question, which may be about it.
+    let mut reply = !working;
+    let mut keep = |r: &TlRow| match r.row {
+        Row::Work(a, b) => {
+            let failed = |i: &Item| matches!(i, Item::Tool(t) if t.ok == Some(false));
+            !minimal && (tl.items[a.ix..=b.ix].iter().any(failed) || leads(a.ix, b.ix))
+        }
+        Row::Thinking(_) | Row::Plan | Row::Live => !minimal,
+        Row::User(..) => {
+            reply = true;
+            true
+        }
+        Row::Item(a) => match &tl.items[a.ix] {
+            Item::Approval(ask) if ask.resolved.is_none() => {
+                reply = true;
+                true
+            }
+            Item::Approval(_) => !minimal && !tl.allowed(a.ix),
+            Item::Msg {
+                role: Role::Assistant,
+                ..
+            } => !minimal || std::mem::take(&mut reply),
+            _ => true,
+        },
+        _ => true,
+    };
+    let mut out: Vec<TlRow> = rows.into_iter().rev().filter(|r| keep(r)).collect();
+    out.reverse();
+    out
+}
+
 /// A streaming assistant message that its final `MessageAppended` will replace.
 pub struct Live {
     pub message_id: String,
@@ -310,6 +361,10 @@ pub struct TimelineState {
     pub fetching: bool,
     /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
+}
+
+fn is_cleared(i: &Item) -> bool {
+    matches!(i, Item::Msg { role: Role::System, text, .. } if text == CONTEXT_CLEARED)
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -625,6 +680,8 @@ impl TimelineState {
         if self.more {
             rows.push(Row::LoadEarlier);
         }
+        // Rows before this one are from before the agent forgot the conversation.
+        let mut forgotten = 0;
         // Reasoning stretches are in item order, so one cursor walks them.
         let mut th = 0;
         let mut ix = 0;
@@ -661,7 +718,12 @@ impl TimelineState {
                     rows.push(Row::User(at(ix), user_n));
                     user_n += 1;
                 }
-                _ => rows.push(Row::Item(at(ix))),
+                item => {
+                    if is_cleared(item) {
+                        forgotten = rows.len();
+                    }
+                    rows.push(Row::Item(at(ix)));
+                }
             }
             ix += 1;
         }
@@ -686,9 +748,16 @@ impl TimelineState {
             .enumerate()
             .map(|(i, row)| TlRow {
                 row,
-                muted: muted.get(i).copied().unwrap_or(false),
+                muted: i < forgotten || muted.get(i).copied().unwrap_or(false),
             })
             .collect()
+    }
+
+    /// The agent knows of no conversation: nothing was said since it was cleared.
+    pub fn cleared(&self) -> bool {
+        let told =
+            |i: &&Item| is_cleared(i) || matches!(i, Item::Msg { role, .. } if *role == Role::User);
+        self.items.iter().rev().find(told).is_some_and(is_cleared)
     }
 
     /// Where the turn holding item `ix` starts: at its user message.
@@ -880,6 +949,17 @@ impl BunshnApp {
             &self.tl,
             &self.kid_cards(),
         );
+        let root = self.thread_root();
+        let rows = pared(
+            rows,
+            &self.tl,
+            self.settings.chat_detail,
+            working,
+            |a, b| {
+                let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
+                self.tl.items[a..=b].iter().any(own) && !self.places(&(a..b + 1), &root).is_empty()
+            },
+        );
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             self.tl_list.splice(range, count);
         }
@@ -995,6 +1075,19 @@ impl BunshnApp {
                         self.rich_text(format!("note{}", a.key), message.markdown(body), &pal, cx)
                     })
                     .into_any_element(),
+                Some(item) if is_cleared(item) => {
+                    let line = || div().flex_1().h(px(1.)).bg(pal.border);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(line())
+                        .child(CONTEXT_CLEARED)
+                        .child(line())
+                        .into_any_element()
+                }
                 Some(Item::Msg {
                     role: Role::System,
                     text,
@@ -1485,6 +1578,94 @@ mod tests {
                 "working",
                 "error"
             ]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn what_the_agent_forgot_is_muted() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                user(1),
+                msg(2),
+                Message {
+                    role: Role::System,
+                    text: CONTEXT_CLEARED.into(),
+                    ..msg(3)
+                },
+            ],
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        });
+        assert!(st.cleared());
+        assert_eq!(shape(&st.rows(&[], false)), ["~user0#0", "~item1", "item2"]);
+        st.items.push(Item::message(Role::User, "more".into(), 4));
+        assert!(!st.cleared());
+        assert_eq!(
+            shape(&st.rows(&[], false)),
+            ["~user0#0", "~item1", "item2", "user3#1"]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn less_detail_keeps_failures_final_replies_and_questions() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2), msg(3), user(4), msg(5), msg(6)],
+            tool_calls: vec![call("a", 2), call("b", 3), call("c", 5)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        });
+        // Items: u0 m1 a2 m3 b4 u5 m6 c7 m8.
+        let Item::Tool(a) = &mut st.items[2] else {
+            panic!("a step")
+        };
+        a.ok = Some(false);
+        st.live = Some(Live {
+            message_id: "9".into(),
+            text: "and".into(),
+        });
+        let pared = |st: &TimelineState, detail, working, leads: usize| {
+            shape(&super::pared(
+                st.rows(&[], working),
+                st,
+                detail,
+                working,
+                |a, _| a == leads,
+            ))
+        };
+        use ChatDetail::*;
+        assert_eq!(pared(&st, Little, true, 0), shape(&st.rows(&[], true)));
+        // The failed step stays, and one that leads somewhere.
+        assert_eq!(
+            pared(&st, Failed, true, 7),
+            [
+                "user0#0", "item1", "work2-2", "item3", "user5#1", "item6", "work7-7", "item8",
+                "live", "working"
+            ]
+        );
+        // The turn that goes on has no final reply yet.
+        assert_eq!(
+            pared(&st, Minimal, true, 7),
+            ["user0#0", "item3", "user5#1", "working"]
+        );
+        st.live = None;
+        assert_eq!(
+            pared(&st, Minimal, false, 7),
+            ["user0#0", "item3", "user5#1", "item8"]
+        );
+        // A question stays, with the text right before it.
+        st.items.push(Item::Approval(ApprovalItem::new(
+            ApprovalId("q".into()),
+            None,
+            "Bash".into(),
+            "ls".into(),
+            "{}".into(),
+        )));
+        assert_eq!(
+            pared(&st, Minimal, true, 7),
+            ["user0#0", "item3", "user5#1", "item8", "item9", "working"]
         );
     }
 

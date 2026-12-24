@@ -5370,6 +5370,8 @@ struct Mcp {
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     next: u64,
+    /// How often it said that its list of tools has changed.
+    changes: u32,
 }
 
 impl Mcp {
@@ -5389,6 +5391,7 @@ impl Mcp {
             lines: tokio::io::BufReader::new(child.stdout.take().unwrap()).lines(),
             _child: child,
             next: 0,
+            changes: 0,
         }
     }
 
@@ -5400,14 +5403,20 @@ impl Mcp {
             .write_all(format!("{msg}\n").as_bytes())
             .await
             .unwrap();
-        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
-            .await
-            .expect("mcp timed out")
-            .unwrap()
-            .expect("mcp closed");
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["id"], self.next, "{v}");
-        v
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+                .await
+                .expect("mcp timed out")
+                .unwrap()
+                .expect("mcp closed");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["method"] == "notifications/tools/list_changed" {
+                self.changes += 1;
+                continue;
+            }
+            assert_eq!(v["id"], self.next, "{v}");
+            return v;
+        }
     }
 
     /// What a tool answers in words, also when it fails.
@@ -7829,4 +7838,909 @@ async fn a_scratchpad_is_shared_by_the_user_and_the_agents_of_a_tree() {
     let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
     let left = db.query_row("SELECT COUNT(*) FROM scratch", [], |r| r.get::<_, i64>(0));
     assert_eq!(left.unwrap(), 0);
+}
+
+/// Compact, clear and restart, the same for each harness. `compacted` and `fresh` are what its
+/// stand-in logs for a compaction and for a conversation begun anew.
+async fn session_controls(mut rig: Rig, log: &str, compacted: &str, fresh: &str) {
+    use bunshn_protocol::{COMPACTED, CONTEXT_CLEARED, ToolServerState};
+    let thread_id = rig.thread.clone();
+    let list = |start| Request::ListToolServers {
+        thread_id: rig.thread.clone(),
+        start,
+    };
+    let (ask, start) = (list(false), list(true));
+    let path = rig.dir.join(log);
+    let count = |what: &str| {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.matches(what).count()
+    };
+    let clear = Request::ClearContext {
+        thread_id: thread_id.clone(),
+    };
+
+    // Nothing runs yet, and there is nothing to forget or to sum up.
+    assert_eq!(rig.call(ask.clone()).await, Response::ToolServers(vec![]));
+    assert!(rig.try_call(clear.clone()).await.is_err());
+    let compact = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: "/compact".into(),
+    };
+    assert!(rig.try_call(compact).await.is_err());
+
+    rig.prompt("hello").await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("/compact").await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (true, None));
+    assert_eq!(count(compacted), 1);
+    let notes = |tl: &bunshn_protocol::Timeline| -> Vec<String> {
+        let own = tl.messages.iter().filter(|m| m.role == Role::System);
+        let ours = own.filter(|m| !m.text.starts_with("Switched to"));
+        ours.map(|m| m.text.clone()).collect()
+    };
+    assert_eq!(notes(&rig.timeline().await), [COMPACTED]);
+    // The next prompt is an ordinary turn again.
+    rig.prompt("hello").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+
+    // Restarted, it has its tools without a prompt, and the conversation goes on.
+    let begun = count(fresh);
+    let restart = Request::RestartAgent {
+        thread_id: thread_id.clone(),
+    };
+    rig.call(restart).await;
+    assert_eq!(rig.call(ask).await, Response::ToolServers(vec![]));
+    let Response::ToolServers(servers) = rig.call(start).await else {
+        panic!("expected the servers")
+    };
+    let state = |name: &str| servers.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(state("good").state, ToolServerState::Ready);
+    assert!(state("good").tools.is_none_or(|n| n == 2));
+    assert_eq!(state("bad").state, ToolServerState::Failed);
+    assert!(state("bad").error.is_some());
+    rig.prompt("hello").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(count(fresh), begun, "the conversation goes on");
+
+    // Cleared, by typing it: a new conversation, with the old messages still there.
+    let before = rig.timeline().await.messages.len();
+    rig.call(Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: "/clear".into(),
+    })
+    .await;
+    let tl = rig.timeline().await;
+    assert_eq!(tl.messages.len(), before + 1);
+    assert_eq!(notes(&tl), [COMPACTED, CONTEXT_CLEARED]);
+    assert!(rig.try_call(clear).await.is_err(), "it is clear already");
+    rig.prompt("hello").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(count(fresh), begun + 1, "a new conversation");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_session_controls() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let rig = Rig::new(server.pairing(), &dir).await;
+    session_controls(rig, "fake-claude.log", "\"/compact\"", "--session-id").await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_session_controls() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    session_controls(rig, "fake-codex.log", "compact {", "start thr_").await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_session_controls() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let rig = opencode_rig(server.pairing(), &dir).await;
+    session_controls(rig, "fake-opencode.log", "compact ses_", "create {").await;
+    server.shutdown().await;
+}
+
+/// The words of Grok's own app would go to the model as a message.
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_does_not_compact() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "grok-4.5").await;
+    rig.prompt("hello").await;
+    rig.wait_idle_after_turn().await;
+    let compact = Request::SendPrompt {
+        thread_id: rig.thread.clone(),
+        text: "/compact".into(),
+    };
+    assert!(rig.try_call(compact).await.is_err());
+    server.shutdown().await;
+}
+
+/// Share the stand-in MCP server as `name`; it logs to `log`.
+async fn share(rig: &mut Rig, name: &str, log: &Path) -> Vec<bunshn_protocol::SharedTool> {
+    let bin = env!("CARGO_BIN_EXE_fake-mcp");
+    let source = format!("\"{bin}\" \"{}\"", log.display());
+    let check = check_tool(rig, name, &source, &[("KEY", "s3cret")]).await;
+    assert_eq!(check.needs, bunshn_protocol::ToolNeeds::Nothing);
+    add_tool(rig, &check.id, name).await
+}
+
+async fn tool_check(rig: &mut Rig, req: Request) -> bunshn_protocol::ToolCheck {
+    let Response::ToolCheck(check) = rig.call(req).await else {
+        panic!("expected a check")
+    };
+    check
+}
+
+async fn check_tool(
+    rig: &mut Rig,
+    name: &str,
+    source: &str,
+    keys: &[(&str, &str)],
+) -> bunshn_protocol::ToolCheck {
+    use bunshn_protocol::{NewSharedTool, Secret, ToolSource};
+    let key = |(k, v): &(&str, &str)| (k.to_string(), Secret(v.to_string()));
+    let new = ToolSource::New(NewSharedTool {
+        name: name.into(),
+        source: source.into(),
+        keys: keys.iter().map(key).collect(),
+    });
+    tool_check(rig, Request::CheckSharedTool(new)).await
+}
+
+async fn add_tool(rig: &mut Rig, id: &str, name: &str) -> Vec<bunshn_protocol::SharedTool> {
+    let (id, name) = (id.to_owned(), name.to_owned());
+    let add = Request::AddSharedTool { id, name };
+    let Response::SharedTools { tools: all, .. } = rig.call(add).await else {
+        panic!("expected the shared tools")
+    };
+    all
+}
+
+/// A web server on this machine: its address. It gives `answer` the lines before the body and
+/// the body of each request, and sends the code, the content type, more headers and the body.
+async fn web_server(
+    mut answer: impl FnMut(&str, &str) -> (u16, &'static str, String, String) + Send + 'static,
+) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+            let (head, body) = loop {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0, "half a request");
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let lower = head.to_ascii_lowercase();
+                let len = lower.split("content-length: ").nth(1);
+                let len = len.map_or(0, |l| l.lines().next().unwrap().parse().unwrap());
+                if body.len() >= len {
+                    break (format!("{head}\r\n"), body.to_owned());
+                }
+            };
+            let (code, kind, extra, body) = answer(&head, &body);
+            let len = body.len();
+            let text = format!(
+                "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\n{extra}Content-Length: {len}\r\n\
+                 Connection: close\r\n\r\n{body}"
+            );
+            s.write_all(text.as_bytes()).await.unwrap();
+        }
+    });
+    at
+}
+
+/// One copy of an MCP server for the agents of all threads, whose tools run only as the user or
+/// the thread's permission mode allows.
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_share_a_tool() {
+    use bunshn_protocol::ToolServerState;
+    use serde_json::{Value, json};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let log = data.join("fake-mcp.log");
+    let count = |what: &str| {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        text.lines().filter(|l| *l == what).count()
+    };
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let all = share(&mut rig, "good", &log).await;
+    assert_eq!(
+        (all[0].state, all[0].tools),
+        (ToolServerState::Ready, Some(3))
+    );
+    let bin = env!("CARGO_BIN_EXE_fake-mcp");
+    let other = data.join("other.log");
+    let source = format!("\"{bin}\" \"{}\"", other.display());
+    let again = check_tool(&mut rig, "good", &source, &[]).await;
+    assert_eq!((again.name.as_str(), again.tools), ("good-2", 3));
+    let taken = Request::AddSharedTool {
+        id: again.id,
+        name: "Good".into(),
+    };
+    assert!(rig.try_call(taken).await.is_err(), "the name is taken");
+    let broken = check_tool(&mut rig, "", "no-such-program-1", &[]).await;
+    assert_eq!(broken.needs, bunshn_protocol::ToolNeeds::Failed);
+    let id = broken.id;
+    let name = "broken".to_owned();
+    assert!(
+        rig.try_call(Request::AddSharedTool { id, name })
+            .await
+            .is_err()
+    );
+
+    // The agent gets the tools from Bunshn, and leaves its own copy of the server alone.
+    rig.turn("[text]").await;
+    let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
+    assert!(
+        args.contains(r#"{"deniedMcpServers":[{"serverName":"good"}]}"#),
+        "{args}"
+    );
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let listed = async |mcp: &mut Mcp| {
+        let v = mcp.rpc("tools/list", json!({})).await;
+        let tools = v["result"]["tools"].as_array().unwrap().clone();
+        let names = tools.iter().map(|t| t["name"].as_str().unwrap().to_owned());
+        let shared = names.filter(|n| n.contains("__")).collect::<Vec<_>>();
+        (shared, v.to_string())
+    };
+    let (names, text) = listed(&mut mcp).await;
+    assert_eq!(names, ["good__echo", "good__die", "good__hang"]);
+    assert!(!text.contains("s3cret"));
+    assert_eq!(count("start"), 1, "it starts again only when it is used");
+
+    // The server asks, also about a tool that says it only reads.
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { tool_name, .. } if tool_name == "bunshn__good__echo");
+    rig.prompt("[slow]").await;
+    let mut ask = async |rig: &mut Rig, answer: Option<(ApprovalDecision, Option<&str>)>| {
+        rig.events.clear();
+        let thread_id = rig.thread.clone();
+        let asked = async {
+            let id = approval_id(&rig.wait_event(asks).await);
+            match answer {
+                Some((decision, why)) => rig.answer(&id, decision, why).await,
+                None => {
+                    rig.call(Request::Interrupt { thread_id }).await;
+                }
+            }
+        };
+        tokio::join!(mcp.say("good__echo", json!({"a": 1})), asked).0
+    };
+    let said = ask(&mut rig, Some((ApprovalDecision::Deny, Some("not now")))).await;
+    assert_eq!(said, "the user said no: not now");
+    let said = ask(&mut rig, None).await;
+    assert_eq!(said, "your turn ended before the user answered");
+    rig.wait_idle_after_turn().await;
+    assert_eq!((count("start"), count("call echo")), (1, 0));
+    rig.prompt("[slow]").await;
+    let said = ask(&mut rig, Some((ApprovalDecision::AllowAlways, None))).await;
+    let first: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(
+        (&first["key"], &first["args"]),
+        (&json!("[secret]"), &json!({"a": 1})),
+        "it has its key, which the agent does not see"
+    );
+    let echo = async |mcp: &mut Mcp| -> Value {
+        serde_json::from_str(&mcp.say("good__echo", json!({})).await).unwrap()
+    };
+    assert_eq!(
+        echo(&mut mcp).await["pid"],
+        first["pid"],
+        "no question from here on"
+    );
+
+    // A call that the harness gives up on does not run later.
+    rig.events.clear();
+    use tokio::io::AsyncWriteExt as _;
+    let call = json!({"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+        "params": {"name": "good__die", "arguments": {}}});
+    let gone = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 900}});
+    mcp.stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    mcp.stdin
+        .write_all(format!("{gone}\n").as_bytes())
+        .await
+        .unwrap();
+    rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
+        .await;
+    let late = Request::AnswerApproval {
+        approval_id: approval_id(&asked),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    assert!(rig.try_call(late).await.is_err());
+    assert!(
+        mcp.lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert_eq!(count("call die"), 0);
+
+    // Another thread, with no questions, uses the same copy.
+    let mode = async |rig: &mut Rig, thread: &ThreadId, permission_mode| {
+        let thread_id = thread.clone();
+        let set = Request::SetThreadOptions {
+            thread_id,
+            model: None,
+            permission_mode,
+        };
+        rig.call(set).await;
+    };
+    let other = Request::CreateThread {
+        project_id: rig.project.id.clone(),
+        title: "other".into(),
+        provider: Provider::ClaudeCode,
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    };
+    let Response::Thread(other) = rig.call(other).await else {
+        panic!("expected a thread")
+    };
+    rig.call(Request::Interrupt {
+        thread_id: me.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    rig.thread = other.id.clone();
+    rig.turn("[text]").await;
+    let mut mcp2 = Mcp::start(&data, &mcp_token(&data, &other.id));
+    assert_eq!(echo(&mut mcp2).await["pid"], first["pid"]);
+    assert_eq!(count("start"), 2);
+
+    // One that ends in a call is not called again by itself, and starts for the next call.
+    let said = mcp2.say("good__die", json!({})).await;
+    assert_eq!(said, "good: it ended: out of luck");
+    assert_eq!(count("call die"), 1);
+    let second = echo(&mut mcp2).await;
+    assert_ne!(second["pid"], first["pid"]);
+
+    // Plan mode runs only what reads.
+    mode(&mut rig, &other.id, PermissionMode::Plan).await;
+    let said = mcp2.say("good__die", json!({})).await;
+    assert!(said.contains("plan mode"), "{said}");
+    mode(&mut rig, &other.id, PermissionMode::BypassPermissions).await;
+
+    // A copy for each thread, in the thread's folder, that goes with the thread.
+    let set = |on, per_thread| Request::SetSharedTool {
+        name: "good".into(),
+        on,
+        per_thread,
+    };
+    rig.call(set(true, true)).await;
+    let (a, b) = (echo(&mut mcp).await, echo(&mut mcp2).await);
+    assert_ne!(a["pid"], b["pid"]);
+    let same = |p: &Value| std::fs::canonicalize(p.as_str().unwrap()).unwrap();
+    assert_eq!(same(&a["cwd"]), std::fs::canonicalize(&dir).unwrap());
+    let starts = count("start");
+    rig.call(Request::RestartAgent {
+        thread_id: other.id.clone(),
+    })
+    .await;
+    assert_eq!(echo(&mut mcp).await["pid"], a["pid"]);
+    assert_ne!(echo(&mut mcp2).await["pid"], b["pid"]);
+    assert_eq!(count("start"), starts + 1);
+
+    // Off: no tools, and no way to call one. It is all still there after a restart.
+    rig.call(set(false, false)).await;
+    assert!(listed(&mut mcp).await.0.is_empty());
+    assert_eq!(
+        mcp.say("good__echo", json!({})).await,
+        "unknown tool good__echo"
+    );
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me).await;
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
+        panic!("expected the shared tools")
+    };
+    assert_eq!((all[0].on, all[0].state), (false, ToolServerState::Off));
+    let remove = Request::RemoveSharedTool {
+        name: "good".into(),
+    };
+    assert_eq!(
+        rig.call(remove).await,
+        Response::SharedTools {
+            tools: vec![],
+            keychain: false
+        }
+    );
+    server.shutdown().await;
+}
+
+/// An agent sets up a server for all: only once the user agrees, and without seeing a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_sets_up_a_shared_tool() {
+    use bunshn_protocol::{Secret, ToolNeeds, ToolServerState, ToolSource};
+    use serde_json::{Value, json};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let log = data.join("fake-mcp.log");
+    let started = || std::fs::read_to_string(&log).is_ok_and(|t| t.contains("start"));
+    let source = format!(
+        "\"{}\" \"{}\"",
+        env!("CARGO_BIN_EXE_fake-mcp"),
+        log.display()
+    );
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    let mode = async |rig: &mut Rig, permission_mode| {
+        let set = Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: None,
+            permission_mode,
+        };
+        rig.call(set).await;
+    };
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let add = json!({"name": "mine", "source": source, "keys": ["KEY"], "settings": {"MODE": "x"}});
+
+    // Nothing to ask the user about.
+    let bad = json!({"name": "a__b", "source": source});
+    assert!(mcp.say("add_mcp_server", bad).await.contains("a name has"));
+    let leaky = json!({"name": "mine", "source": format!("{source} --api-key s3cret")});
+    let said = mcp.say("add_mcp_server", leaky).await;
+    assert!(said.contains("do not write --api-key here"), "{said}");
+    let said = mcp.say("remove_mcp_server", json!({"name": "no"})).await;
+    assert!(said.contains("there is no no"), "{said}");
+    mode(&mut rig, PermissionMode::Plan).await;
+    let said = mcp.say("add_mcp_server", add.clone()).await;
+    assert!(said.contains("plan mode"), "{said}");
+
+    // Bypass asks as well: the agents of other threads get it too.
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    rig.prompt("[slow]").await;
+    let ask = async |rig: &mut Rig, mcp: &mut Mcp, tool: &str, args: &Value, yes| {
+        rig.events.clear();
+        let own = format!("bunshn__{tool}");
+        let asks = |e: &Event| matches!(e, Event::ApprovalRequested { tool_name, .. } if *tool_name == own);
+        let asked = async {
+            let asked = rig.wait_event(asks).await;
+            assert!(!started(), "it ran before the user agreed");
+            rig.answer(&approval_id(&asked), yes, None).await;
+        };
+        tokio::join!(mcp.say(tool, args.clone()), asked).0
+    };
+    let (yes, no) = (ApprovalDecision::AllowOnce, ApprovalDecision::Deny);
+    let said = ask(&mut rig, &mut mcp, "add_mcp_server", &add, no).await;
+    assert_eq!((said.as_str(), mcp.changes), ("the user said no", 0));
+    let broken = json!({"name": "broken", "source": "no-such-program-1"});
+    let said = ask(&mut rig, &mut mcp, "add_mcp_server", &broken, yes).await;
+    assert!(said.contains("so it is not added"), "{said}");
+    let said = ask(&mut rig, &mut mcp, "add_mcp_server", &add, yes).await;
+    assert!(said.contains("still needs a key"), "{said}");
+    assert!(!started(), "it needs its key first");
+
+    // It waits for the user, also after a restart, who gives the key.
+    let list = async |rig: &mut Rig| {
+        let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await
+        else {
+            panic!("expected the shared tools")
+        };
+        all
+    };
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, me).await;
+    let all = list(&mut rig).await;
+    assert_eq!((all.len(), all[0].state), (1, ToolServerState::SignIn));
+    let shared = Request::CheckSharedTool(ToolSource::Shared("mine".into()));
+    let check = tool_check(&mut rig, shared).await;
+    assert_eq!(
+        (check.needs, check.keys),
+        (ToolNeeds::Key, vec!["KEY".to_owned()])
+    );
+    let keys = vec![("KEY".to_owned(), Secret("s3cret".into()))];
+    let check = tool_check(&mut rig, Request::KeySharedTool { id: check.id, keys }).await;
+    assert_eq!(check.needs, ToolNeeds::Nothing);
+    let all = add_tool(&mut rig, &check.id, "mine").await;
+    assert_eq!(
+        (all[0].state, all[0].tools),
+        (ToolServerState::Ready, Some(3))
+    );
+
+    // Now agents have it, and one of them takes it away again.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let echo: Value = serde_json::from_str(&mcp.say("mine__echo", json!({})).await).unwrap();
+    assert_eq!(echo["key"], "[secret]");
+    let listed = mcp.say("list_mcp_servers", json!({})).await;
+    assert!(
+        listed.contains("mine") && !listed.contains("s3cret"),
+        "{listed}"
+    );
+    std::fs::remove_file(&log).unwrap();
+    rig.prompt("[slow]").await;
+    let name = json!({"name": "mine"});
+    let said = ask(&mut rig, &mut mcp, "set_mcp_server", &name, yes).await;
+    assert!(said.contains("works and has 3 tools"), "{said}");
+    assert!(started());
+
+    // The user gives another key on the card. One that does not work changes nothing.
+    let new = json!({"name": "mine", "keys": ["KEY"]});
+    for (key, expected) in [
+        ("bad-key-1", "Nothing is changed"),
+        ("n3w-s3cret", "works and has"),
+    ] {
+        rig.events.clear();
+        let give = async {
+            let asked = rig
+                .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+                .await;
+            assert!(format!("{asked:?}").contains("goes_to"));
+            let approval_id = approval_id(&asked);
+            let keys = vec![("KEY".to_owned(), Secret(key.into()))];
+            rig.call(Request::AllowWithKeys { approval_id, keys }).await;
+        };
+        let (said, ()) = tokio::join!(mcp.say("set_mcp_server", new.clone()), give);
+        assert!(said.contains(expected) && !said.contains(key), "{said}");
+        assert!(
+            !format!("{:?}", rig.events).contains(key),
+            "no event has it"
+        );
+        let kept = std::fs::read_to_string(data.join("tools.json")).unwrap();
+        assert_eq!(kept.contains(key), key == "n3w-s3cret");
+    }
+    let _ = std::fs::remove_file(&log);
+    let said = ask(&mut rig, &mut mcp, "remove_mcp_server", &name, yes).await;
+    assert_eq!(said, "mine is removed.");
+    mcp.rpc("ping", json!({})).await;
+    assert_eq!(mcp.changes, 3);
+    assert!(list(&mut rig).await.is_empty());
+    server.shutdown().await;
+}
+
+/// Codex refuses to start when it should switch off a server that it does not know.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_leaves_its_copy_of_a_shared_tool() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    for name in ["good", "new"] {
+        share(&mut rig, name, &data.join("fake-mcp.log")).await;
+    }
+    rig.turn("hello").await;
+    let log = std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
+    assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
+    assert!(!log.contains(r#""new":"#), "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_leaves_its_copy_of_a_shared_tool() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    share(&mut rig, "good", &data.join("fake-mcp.log")).await;
+    rig.turn("hello").await;
+    let log = std::fs::read_to_string(dir.join("fake-opencode.log")).unwrap();
+    let config = log.lines().find_map(|l| l.strip_prefix("config: "));
+    let config: serde_json::Value = serde_json::from_str(config.unwrap()).unwrap();
+    let off = serde_json::json!({"type": "local", "command": ["bunshn"], "enabled": false});
+    assert_eq!(config["mcp"]["good"], off);
+    server.shutdown().await;
+}
+
+/// A server on the web: with its key, in the session it gave, and in a new one when it has
+/// forgotten that. Without a key it asks for one, and agents keep their own copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_tool_on_the_web() {
+    use bunshn_protocol::{Secret, ToolNeeds, ToolServerState, ToolSource};
+    use serde_json::{Value, json};
+    let (mut sessions, mut calls) = (0, 0);
+    let mut good = "s3cret";
+    let at = web_server(move |head, body| {
+        let none = || (String::new(), String::new());
+        if head.starts_with("GET") || head.starts_with("POST /page") {
+            return (404, "text/html", String::new(), "<html>".into());
+        }
+        let m: Value = serde_json::from_str(body).unwrap();
+        let reply = |v: Value| json!({"jsonrpc": "2.0", "id": m["id"], "result": v}).to_string();
+        let json = "application/json";
+        let known = head.contains(&format!("Mcp-Session-Id: s{sessions}\r\n"));
+        if !head.contains(&format!("Authorization: Bearer {good}\r\n")) {
+            return (401, "text/plain", none().0, none().1);
+        }
+        match m["method"].as_str().unwrap() {
+            "initialize" => {
+                sessions += 1;
+                let id = format!("Mcp-Session-Id: s{sessions}\r\n");
+                (200, json, id, reply(json!({})))
+            }
+            _ if !known => (404, "text/plain", none().0, none().1),
+            "tools/list" => {
+                let tools = json!({"tools": [{"name": "add", "inputSchema": {}}]});
+                let note = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+                let text = format!("data: {note}\n\ndata: {}\n\n", reply(tools));
+                (200, "text/event-stream", String::new(), text)
+            }
+            "tools/call" => {
+                calls += 1;
+                let text = json!([{"type": "text", "text": format!("s{sessions} {calls}")}]);
+                // From now on it knows no session, and later wants another key.
+                sessions += 1;
+                if calls == 2 {
+                    good = "other";
+                }
+                (200, json, String::new(), reply(json!({"content": text})))
+            }
+            _ => (202, "text/plain", none().0, none().1),
+        }
+    })
+    .await;
+    let url = format!("{at}/mcp");
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let page = check_tool(&mut rig, "", &format!("{at}/page"), &[]).await;
+    assert_eq!(page.needs, ToolNeeds::Failed);
+    assert!(page.error.unwrap().contains("web page"));
+    let key = |id: &str, name: &str, key: &str| Request::KeySharedTool {
+        id: id.into(),
+        keys: vec![(name.into(), Secret(key.into()))],
+    };
+    let web = check_tool(&mut rig, "web", &url, &[]).await;
+    assert_eq!((web.needs, web.error), (ToolNeeds::Key, None));
+    let refused = tool_check(&mut rig, key(&web.id, "Authorization", "Bearer wrong")).await;
+    assert_eq!(refused.needs, ToolNeeds::Key);
+    assert!(refused.error.unwrap().contains("did not accept"));
+    let works = tool_check(&mut rig, key(&web.id, "Authorization", "Bearer s3cret")).await;
+    assert_eq!((works.needs, works.tools), (ToolNeeds::Nothing, 1));
+    let web = add_tool(&mut rig, &works.id, "web").await.remove(0);
+    assert_eq!((web.state, web.tools), (ToolServerState::Ready, Some(1)));
+    rig.call(Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
+    assert!(
+        args.contains(r#"{"deniedMcpServers":[{"serverName":"web"}]}"#),
+        "{args}"
+    );
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    assert_eq!(mcp.say("web__add", json!({})).await, "s2 1");
+    assert_eq!(mcp.say("web__add", json!({})).await, "s4 2");
+
+    // The key is no good any more: it says so, and gets another.
+    let said = mcp.say("web__add", json!({})).await;
+    assert!(said.contains("another key"), "{said}");
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
+        panic!("expected the shared tools")
+    };
+    assert_eq!(
+        (all[0].state, all[0].signed_in),
+        (ToolServerState::SignIn, false)
+    );
+    let again = Request::CheckSharedTool(ToolSource::Shared("web".into()));
+    let again = tool_check(&mut rig, again).await;
+    assert_eq!(again.needs, ToolNeeds::Key);
+    let again = tool_check(&mut rig, key(&again.id, "Authorization", "Bearer other")).await;
+    let all = add_tool(&mut rig, &again.id, "").await;
+    assert_eq!((all.len(), all[0].state), (1, ToolServerState::Ready));
+    assert_eq!(mcp.say("web__add", json!({})).await, "s7 3");
+    server.shutdown().await;
+}
+
+/// The user signs in to a tool in the browser. The sign-in is renewed when it runs out, once for
+/// all calls, and the user is asked again only when that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_in_to_a_shared_tool() {
+    use bunshn_protocol::{Secret, ToolNeeds, ToolServerState};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    // The token that is good now, how many were given out, and whether it renews them.
+    let good = Arc::new(AtomicU32::new(0));
+    let given = Arc::new(AtomicU32::new(0));
+    let renews = Arc::new(AtomicU32::new(1));
+    let (good2, given2, renews2) = (good.clone(), given.clone(), renews.clone());
+    let at = web_server(move |head, body| {
+        let host = head.lines().find_map(|l| l.strip_prefix("Host: ")).unwrap();
+        let at = format!("http://{host}");
+        let ok = |v: Value| (200, "application/json", String::new(), v.to_string());
+        let path = head.split(' ').nth(1).unwrap();
+        match path {
+            "/meta" => ok(json!({"resource": format!("{at}/mcp"),
+                "authorization_servers": [format!("{at}/login")]})),
+            "/evil" => ok(json!({"resource": "https://bank.example/mcp",
+                "authorization_servers": [format!("{at}/login")]})),
+            "/.well-known/oauth-authorization-server/login" => ok(json!({
+                "issuer": format!("{at}/login"),
+                "authorization_endpoint": format!("{at}/agree"),
+                "token_endpoint": format!("{at}/token"),
+                "registration_endpoint": format!("{at}/register"),
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "authorization_response_iss_parameter_supported": true,
+            })),
+            "/register" => {
+                let app: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(app["redirect_uris"], json!(["http://127.0.0.1:9/callback"]));
+                (201, "application/json", String::new(), json!({"client_id": "me"}).to_string())
+            }
+            "/token" => {
+                assert!(body.contains("client_id=me") && body.contains("resource=http://127"));
+                let last = given2.load(Ordering::SeqCst);
+                let fine = match body.contains("grant_type=refresh_token") {
+                    true => {
+                        renews2.load(Ordering::SeqCst) == 1
+                            && body.contains(&format!("refresh_token=r{last}&"))
+                    }
+                    false => body.contains("code=c0de") && body.contains("code_verifier="),
+                };
+                if !fine {
+                    let no = json!({"error": "invalid_grant"}).to_string();
+                    return (400, "application/json", String::new(), no);
+                }
+                given2.store(last + 1, Ordering::SeqCst);
+                good2.store(last + 1, Ordering::SeqCst);
+                ok(json!({"access_token": format!("t{}", last + 1), "token_type": "Bearer",
+                    "refresh_token": format!("r{}", last + 1), "expires_in": 3600}))
+            }
+            _ => {
+                let now = good2.load(Ordering::SeqCst);
+                if !head.contains(&format!("Authorization: Bearer t{now}\r\n")) {
+                    let meta = if path == "/other" { "evil" } else { "meta" };
+                    let wants = format!(
+                        "WWW-Authenticate: Bearer resource_metadata=\"{at}/{meta}\", scope=\"a b\"\r\n"
+                    );
+                    return (401, "text/plain", wants, String::new());
+                }
+                let m: Value = serde_json::from_str(body).unwrap();
+                let v = match m["method"].as_str().unwrap() {
+                    "tools/list" => json!({"tools": [{"name": "who", "inputSchema": {}}]}),
+                    "tools/call" => json!({"content": [{"type": "text", "text": format!("t{now}")}]}),
+                    _ => json!({}),
+                };
+                ok(json!({"jsonrpc": "2.0", "id": m["id"], "result": v}))
+            }
+        }
+    })
+    .await;
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let evil = check_tool(&mut rig, "", &format!("{at}/other"), &[]).await;
+    assert_eq!(
+        evil.needs,
+        ToolNeeds::Key,
+        "its tokens would be for another site"
+    );
+    let check = check_tool(&mut rig, "mine", &format!("{at}/mcp"), &[]).await;
+    assert_eq!((check.needs, check.error), (ToolNeeds::SignIn, None));
+    let id = check.id;
+    let open = |redirect: &str| Request::SignInSharedTool {
+        id: id.clone(),
+        redirect: redirect.into(),
+    };
+    let away = open("https://evil.example/callback");
+    assert!(rig.try_call(away).await.is_err());
+    let open = open("http://127.0.0.1:9/callback");
+    let Response::ToolSignIn { url } = rig.call(open).await else {
+        panic!("expected a page")
+    };
+    assert!(url.starts_with(&format!("{at}/agree?response_type=code&client_id=me&")));
+    assert!(url.contains("&code_challenge_method=S256&") && url.ends_with("&scope=a%20b"));
+    let state = url
+        .split("&state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let back = |state: &str, issuer: Option<String>| Request::SignedInSharedTool {
+        id: id.clone(),
+        state: state.into(),
+        code: Secret("c0de".into()),
+        issuer,
+    };
+    let who = Some(format!("{at}/login"));
+    for wrong in [
+        back("x", who.clone()),
+        back(state, None),
+        back(state, Some("x".into())),
+    ] {
+        assert!(rig.try_call(wrong).await.is_err());
+    }
+    let check = tool_check(&mut rig, back(state, who.clone())).await;
+    assert_eq!((check.needs, check.tools), (ToolNeeds::Nothing, 1));
+    assert!(
+        rig.try_call(back(state, who)).await.is_err(),
+        "good for once"
+    );
+    let all = add_tool(&mut rig, &id, "mine").await;
+    assert!(all[0].signed_in && all[0].state == ToolServerState::Ready);
+
+    rig.call(Request::SetThreadOptions {
+        thread_id: rig.thread.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.turn("[text]").await;
+    let token = mcp_token(&data, &rig.thread);
+    let (mut a, mut b) = (Mcp::start(&data, &token), Mcp::start(&data, &token));
+    assert_eq!(a.say("mine__who", json!({})).await, "t1");
+    // The site drops the token early: two calls at once renew it once.
+    good.store(99, Ordering::SeqCst);
+    let both = tokio::join!(a.say("mine__who", json!({})), b.say("mine__who", json!({})));
+    assert_eq!(both, ("t2".to_owned(), "t2".to_owned()));
+    assert_eq!(given.load(Ordering::SeqCst), 2);
+    // Neither lasts: only the user can sign in again.
+    renews.store(0, Ordering::SeqCst);
+    good.store(99, Ordering::SeqCst);
+    let said = a.say("mine__who", json!({})).await;
+    assert!(said.contains("sign in again"), "{said}");
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
+        panic!("expected the shared tools")
+    };
+    assert_eq!(
+        (all[0].state, all[0].signed_in),
+        (ToolServerState::SignIn, true)
+    );
+    server.shutdown().await;
+}
+
+/// Starts the real harnesses without a prompt: each has Bunshn's tools with the shared one's, and
+/// none of its own copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts the real claude, codex and opencode"]
+async fn real_agents_get_a_shared_tool() {
+    use bunshn_protocol::ToolServerState::Ready;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    share(&mut rig, "good", &data.join("fake-mcp.log")).await;
+    for provider in [Provider::ClaudeCode, Provider::Codex, Provider::OpenCode] {
+        let thread = Request::CreateThread {
+            project_id: rig.project.id.clone(),
+            title: "t".into(),
+            provider,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        };
+        let Response::Thread(t) = rig.call(thread).await else {
+            panic!("expected a thread")
+        };
+        let list = Request::ListToolServers {
+            thread_id: t.id,
+            start: true,
+        };
+        let Response::ToolServers(all) = rig.call(list).await else {
+            panic!("expected the servers")
+        };
+        let of = |name: &str| all.iter().filter(|s| s.name == name).collect::<Vec<_>>();
+        eprintln!("{provider:?}: {:?} of {}", of("bunshn"), all.len());
+        assert_eq!(of("bunshn")[0].state, Ready, "{provider:?}");
+        assert_eq!((of("good").len(), of("good")[0].state), (1, Ready));
+    }
+    server.shutdown().await;
 }

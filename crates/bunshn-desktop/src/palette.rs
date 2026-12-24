@@ -2,7 +2,7 @@
 //! (`filterable(false)`), highlighted matches, grouped rows and a hint footer. Sub-pickers
 //! (model, harness, grouping) replace the list in the same palette; Esc goes back, then closes.
 
-use bunshn_protocol::{ProjectId, Provider, ThreadId, ThreadStatus};
+use bunshn_protocol::{ProjectId, Provider, Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -53,6 +53,9 @@ enum Act {
     Git(crate::git::GitCmd),
     Archive(ThreadId, bool),
     Settle(ThreadId, bool),
+    Compact(ThreadId),
+    Clear(ThreadId),
+    RefreshTools(ThreadId),
     ShowArchived,
     DeleteThread(ThreadId),
     RemoveProject(ProjectId),
@@ -415,6 +418,31 @@ impl BunshnApp {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
+                    let idle = |t: &&Thread| t.status == ThreadStatus::Idle;
+                    if let Some(t) = self.selected_thread().filter(idle) {
+                        if !self.turns.is_empty() && !self.tl.cleared() {
+                            if crate::session::can_compact(t.provider) {
+                                cmd(
+                                    "Compact conversation",
+                                    "minimize-2",
+                                    Right::None,
+                                    Act::Compact(t.id.clone()),
+                                );
+                            }
+                            cmd(
+                                "Clear conversation",
+                                "eraser",
+                                Right::None,
+                                Act::Clear(t.id.clone()),
+                            );
+                        }
+                        cmd(
+                            "Refresh MCP servers",
+                            "refresh-cw",
+                            Right::None,
+                            Act::RefreshTools(t.id.clone()),
+                        );
+                    }
                     if let Some(t) = self.selected_thread().filter(|t| !t.archived) {
                         let on = t.settled_at.is_none();
                         cmd(
@@ -823,6 +851,9 @@ impl BunshnApp {
             Act::Git(c) => self.run_git(c, window, cx),
             Act::Archive(id, on) => self.archive(id, on, cx),
             Act::Settle(id, on) => self.settle(id, on, cx),
+            Act::Compact(id) => self.compact(id, cx),
+            Act::Clear(id) => self.clear_context(id, cx),
+            Act::RefreshTools(id) => self.refresh_tools(id, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,
             Act::DeleteThread(id) => self.confirm_delete_thread(id, window, cx),
             Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),

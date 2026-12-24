@@ -24,7 +24,7 @@ use bunshn_protocol::{
     RunOp, ThreadId, ThreadStatus,
 };
 use portable_pty::CommandBuilder;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, watch},
     time::timeout,
@@ -289,6 +289,49 @@ pub fn shell() -> (std::ffi::OsString, String) {
     }
 }
 
+/// Ask the user whether the thread's agent may use one of Bunshn's own tools.
+pub fn ask_user(
+    store: &Mutex<Store>,
+    thread: &ThreadId,
+    approval: &ApprovalId,
+    tool: &str,
+    input: &Value,
+) -> Result<(), ProtoError> {
+    let mut st = lock(store);
+    let summary = input["command"].as_str().map(str::to_owned);
+    let summary = summary.unwrap_or_else(|| input.to_string());
+    let asked = Event::ApprovalRequested {
+        thread_id: thread.clone(),
+        approval_id: approval.clone(),
+        tool_name: format!("{}__{tool}", crate::mcp::NAME),
+        input_summary: truncate(&summary, SUMMARY_MAX),
+        input_json: approval_json(input),
+        call_id: st.open_call(thread, tool),
+    };
+    let busy = st.ctx(thread)?.thread.status != ThreadStatus::Idle;
+    let status = busy.then_some(ThreadStatus::NeedsYou);
+    st.emit(thread, status, vec![asked])
+}
+
+/// Such a question has its answer.
+pub fn resolved(
+    store: &Mutex<Store>,
+    thread: &ThreadId,
+    approval: &ApprovalId,
+    decision: ApprovalDecision,
+) -> Result<(), ProtoError> {
+    let mut st = lock(store);
+    // The turn may have ended in the meantime.
+    let busy = st.ctx(thread)?.thread.status != ThreadStatus::Idle;
+    let resolved = Event::ApprovalResolved {
+        approval_id: approval.clone(),
+        decision,
+        thread_id: thread.clone(),
+    };
+    let status = busy.then_some(ThreadStatus::Working);
+    st.emit(thread, status, vec![resolved])
+}
+
 impl Runs {
     pub fn new(store: Arc<Mutex<Store>>) -> Self {
         Self {
@@ -357,25 +400,16 @@ impl Runs {
         drop(all);
         if allowed {
             self.start(&entry);
-        } else if let Err(e) = self.ask(&entry, command) {
+        } else if let Err(e) = ask_user(
+            &self.store,
+            &entry.thread,
+            &entry.approval,
+            "run_command",
+            &json!({"command": command}),
+        ) {
             entry.refuse(e.message);
         }
         Ok(entry)
-    }
-
-    fn ask(&self, entry: &Entry, command: &str) -> Result<(), ProtoError> {
-        let mut st = lock(&self.store);
-        let asked = Event::ApprovalRequested {
-            thread_id: entry.thread.clone(),
-            approval_id: entry.approval.clone(),
-            tool_name: format!("{}__run_command", crate::mcp::NAME),
-            input_summary: truncate(command, SUMMARY_MAX),
-            input_json: approval_json(&json!({"command": command})),
-            call_id: st.open_call(&entry.thread, "run_command"),
-        };
-        let busy = st.ctx(&entry.thread)?.thread.status != ThreadStatus::Idle;
-        let status = busy.then_some(ThreadStatus::NeedsYou);
-        st.emit(&entry.thread, status, vec![asked])
     }
 
     /// The user's answer to a question about one of these commands. `None` if it is not about one.
@@ -398,7 +432,7 @@ impl Runs {
             let always = (entry.thread.clone(), command);
             lock(&self.all).always.insert(always);
         }
-        let told = self.resolved(&entry, decision);
+        let told = resolved(&self.store, &entry.thread, &entry.approval, decision);
         if decision == ApprovalDecision::Deny {
             entry.refuse(message.map_or("the user said no".to_owned(), |m| {
                 format!("the user said no: {m}")
@@ -409,24 +443,11 @@ impl Runs {
         Some(told)
     }
 
-    fn resolved(&self, entry: &Entry, decision: ApprovalDecision) -> Result<(), ProtoError> {
-        let mut st = lock(&self.store);
-        // The turn may have ended in the meantime.
-        let busy = st.ctx(&entry.thread)?.thread.status != ThreadStatus::Idle;
-        let resolved = Event::ApprovalResolved {
-            approval_id: entry.approval.clone(),
-            decision,
-            thread_id: entry.thread.clone(),
-        };
-        let status = busy.then_some(ThreadStatus::Working);
-        st.emit(&entry.thread, status, vec![resolved])
-    }
-
     /// The thread's turn has ended: nobody waits for the answers any more.
     pub fn withdraw(&self, thread: &ThreadId) {
         let mine = lock(&self.all).threads.get(thread).cloned();
         for e in mine.iter().flatten().filter(|e| e.claim()) {
-            let _ = self.resolved(e, ApprovalDecision::Deny);
+            let _ = resolved(&self.store, thread, &e.approval, ApprovalDecision::Deny);
             e.refuse("your turn ended before the user answered".into());
         }
     }

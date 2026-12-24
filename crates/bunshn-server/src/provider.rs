@@ -3,7 +3,10 @@
 
 use std::{sync::Mutex, time::Duration};
 
-use bunshn_protocol::{ApprovalDecision, ApprovalId, ProtoError, ThreadId, TurnId};
+use bunshn_protocol::{
+    ApprovalDecision, ApprovalId, COMPACT, COMPACTED, Event, ProtoError, Role, ThreadId,
+    ToolServerState, TurnId,
+};
 
 use crate::{
     job::Tree,
@@ -41,6 +44,35 @@ pub trait ProviderAdapter {
 
     /// Stop all agent processes.
     async fn shutdown(&self);
+}
+
+/// Whether a prompt asks to compact the conversation; Claude takes instructions after the word.
+pub fn is_compact(prompt: &str) -> bool {
+    prompt.split_whitespace().next() == Some(COMPACT)
+}
+
+pub fn compacted(thread_id: &ThreadId) -> Event {
+    note(thread_id, COMPACTED)
+}
+
+pub fn note(thread_id: &ThreadId, text: &str) -> Event {
+    Event::MessageAppended {
+        thread_id: thread_id.clone(),
+        role: Role::System,
+        text: text.to_owned(),
+        message_id: None,
+    }
+}
+
+/// A harness's word for how an MCP server is.
+pub fn tool_state(word: &str) -> ToolServerState {
+    match word {
+        "connected" => ToolServerState::Ready,
+        "pending" | "starting" | "notStarted" => ToolServerState::Starting,
+        "needs-auth" | "needs_auth" | "authenticationRequired" => ToolServerState::SignIn,
+        "disabled" => ToolServerState::Off,
+        _ => ToolServerState::Failed,
+    }
 }
 
 /// How long an agent may take to get ready. OpenCode installs its plugins at the first start.

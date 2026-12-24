@@ -76,6 +76,18 @@ impl OpenCode {
         }
     }
 
+    /// Over ACP, OpenCode does not say.
+    pub async fn tool_servers(
+        &self,
+        ctx: &ThreadCtx,
+        start: bool,
+    ) -> anyhow::Result<Vec<bunshn_protocol::ToolServer>> {
+        match self {
+            Self::Http(a) => a.tool_servers(ctx, start).await,
+            Self::Acp(_) => Ok(Vec::new()),
+        }
+    }
+
     pub async fn list_models(
         &self,
         ctx: &ThreadCtx,
