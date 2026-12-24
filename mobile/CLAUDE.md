@@ -7,11 +7,12 @@ Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native 
 ## Rules
 
 - Commits follow Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `perf:`, `test:`,
-  `build:`, `ci:`, `chore:`; `!` marks a breaking change. One change per commit.
-- Versions follow Semantic Versioning. The one version is `[workspace.package] version` in
-  `Cargo.toml`; never write a version anywhere else. Every build handed to someone is a release
-  made by the steps in `docs/RELEASING.md` (version bump, `versionCode` + 1, `chore: release`
-  commit, annotated tag `vX.Y.Z`, GitHub release). Never publish an untagged or re-used version.
+  `build:`, `ci:`, `chore:`; `!` marks a breaking change. One change per commit. They publish the
+  app (`docs/RELEASING.md`): use `feat:` and `fix:` only for what a user notices, and write the
+  first line for users, as it becomes the release note.
+- Branch from `native` and push there; each push with a `feat:`, `fix:` or `perf:` publishes a test
+  build. Push or merge to `main` only when the user asks for a release: it is published at once.
+- Never set a version, make a `v*` tag or a release by hand. `Cargo.toml` stays at `0.0.0-dev`.
 - Logic goes in the Rust core with a test; Kotlin only draws and calls the platform.
 - Wire types come from `bunshn-protocol` (pinned commit of Bunshn/bunshn in `core/Cargo.toml`).
   Never define message types here.

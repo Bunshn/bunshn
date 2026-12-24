@@ -1,38 +1,44 @@
 # Releasing
 
-The app follows [Semantic Versioning](https://semver.org) and
-[Conventional Commits](https://www.conventionalcommits.org). The version lives in one place:
-`[workspace.package] version` in the root `Cargo.toml`. The Android `versionName` reads it.
+As in [Bunshn](https://github.com/Bunshn/bunshn/blob/dev/docs/RELEASING.md), you never pick a number or
+make a tag. [semantic-release](https://semantic-release.gitbook.io) reads the commit messages and does
+both; `.github/workflows/release.yml` runs it for every push to two branches:
 
-## Which number
+| Branch | What a push publishes |
+|---|---|
+| `native` | a test build, `0.2.0-dev.15`, `0.2.0-dev.16`, … (a GitHub pre-release) |
+| `main` | a release, `0.2.0`, at once: there is no draft |
 
-| Change since the last release | Version | Example |
+```
+push ── version ── CI (check, build APK) ── sign ── publish ── (main only) merge main into native
+```
+
+## Which commits release
+
+The largest change since the last release decides:
+
+| Commit | Bump while `0.x` | From `1.0.0` |
 |---|---|---|
-| Test build before a release | pre-release `-dev.N`, N counts up | 0.2.0-dev.9 → 0.2.0-dev.10 |
-| Only `fix:` commits | patch | 0.2.0 → 0.2.1 |
-| Any `feat:` commit | minor | 0.2.1 → 0.3.0 |
-| A `!` commit (`feat!:`, `fix!:`): old phones or servers stop working, or settings are lost | minor while `0.x`, major from `1.0.0` | |
+| `fix:`, `perf:`, `revert:` | patch | patch |
+| `feat:` | minor | minor |
+| `feat!:`, or a `BREAKING CHANGE:` footer | minor | major |
+| `docs:`, `test:`, `build:`, `ci:`, `chore:`, `refactor:` | no release | no release |
 
-A pre-release names the version it leads to: after `0.2.0` with a new feature, test builds are
-`0.3.0-dev.1`, `0.3.0-dev.2`, then `0.3.0`.
-
-## Commits
-
-`type: summary` in the imperative, lower case, no full stop. Types: `feat`, `fix`, `docs`,
-`refactor`, `perf`, `test`, `build`, `ci`, `chore`. Add `!` for a breaking change and say what
-breaks in the body. One change per commit.
+Breaking means that old phones or servers stop working (a new `PROTOCOL_VERSION`), or that settings
+are lost. The commit's first line becomes a line of the release notes, so write it for users. For
+`1.0.0`, remove the `releaseRules` in `.github/release/config.mjs`.
 
 ## Steps
 
-1. `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
-2. Set `version` in `Cargo.toml`, add 1 to `versionCode` in `android/app/build.gradle.kts`
-   (Android refuses an update whose code is not higher), run `cargo check` so `Cargo.lock` follows.
-3. Commit `chore: release X.Y.Z`, tag it `vX.Y.Z` (annotated, message `Bunshn mobile X.Y.Z`),
-   push the branch and the tag.
-4. The tag makes `.github/workflows/ci.yml` test, build and sign the app, and leave
-   `bunshn-X.Y.Z-arm64.apk` on GitHub as a draft release (a pre-release for a `-dev.N` version).
-5. The draft's notes are the commits since the last tag. Turn them into sections New, Changed,
-   Fixed, Known limitations, add the Bunshn server version it needs, and publish the draft.
+1. Push to `native`, or merge a pull request into it, and try the newest `-dev.N` build.
+2. Open a pull request from `native` to `main` and merge it with a **merge commit**. A squash would hide
+   the single commits from semantic-release.
+
+If a run fails, nothing was published: fix it with a new push, or re-run the failed jobs.
+
+`Cargo.toml` always says `0.0.0-dev`; the workflow puts the real version in before it builds. Android
+refuses an update whose `versionCode` is not higher, so that is the number of commits. The tag
+`v0.1.0` was made by hand, only for semantic-release to count from: without it, it starts at `1.0.0`.
 
 ## Signing key
 

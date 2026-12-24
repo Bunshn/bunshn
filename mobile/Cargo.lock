@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "bunshn-mobile-core"
-version = "0.2.0-dev.14"
+version = "0.0.0-dev"
 dependencies = [
  "anyhow",
  "bunshn-brand",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.2.0-dev.14"
+version = "0.0.0-dev"
 dependencies = [
  "uniffi",
 ]

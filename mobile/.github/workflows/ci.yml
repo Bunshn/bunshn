@@ -1,16 +1,19 @@
 name: CI
-# Every push is tested and built as a release would be. A version tag (docs/RELEASING.md) then
-# signs that build and leaves it on GitHub as a draft release.
+# For a pull request, and from release.yml for a push to main or native. The app is built as a
+# release would be, without the key that signs it.
 on:
-  push:
-    branches: [main, native]
-    tags: ["v*"]
   pull_request:
+  workflow_call:
+    inputs:
+      version:
+        description: What the app is called; empty for a build that is not published.
+        type: string
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -18,17 +21,25 @@ jobs:
       # rust-toolchain.toml names the version, tools and targets; rustup installs them on first use.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # All commits: their number is the versionCode.
+          fetch-depth: 0
           persist-credentials: false
-      - name: The tag names the version
-        if: github.ref_type == 'tag'
-        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Version
+        run: |
+          grep -qxF 'version = "0.0.0-dev"' Cargo.toml
+          sed -i "s/^version = \"0.0.0-dev\"\$/version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
+          echo "VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-test' }}
       # Phones only: the x86_64 APK is for the emulator. No build cache: whatever got into one
       # would ship.
       - name: Build
@@ -40,34 +51,3 @@ jobs:
           name: apk
           path: android/app/build/outputs/apk/release/app-arm64-v8a-release.apk
           if-no-files-found: error
-  # A job of its own: the build runs the code of hundreds of crates, so it never sees the key.
-  release:
-    if: github.ref_type == 'tag'
-    needs: [check, apk]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: apk
-      - name: Sign
-        env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          echo "${KEYSTORE:?this repository has no ANDROID_KEYSTORE secret}" | base64 -d > "$RUNNER_TEMP/keystore"
-          "$ANDROID_HOME/build-tools/36.1.0/apksigner" sign --ks "$RUNNER_TEMP/keystore" --ks-pass env:KEYSTORE_PASSWORD \
-              --out "bunshn-${GITHUB_REF_NAME#v}-arm64.apk" app-arm64-v8a-release.apk
-      - name: Draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git log --format='- %s' "$(git describe --tags --abbrev=0 HEAD^)..HEAD" > notes.md
-          case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" bunshn-*.apk --draft --verify-tag $pre \
-              --title "${GITHUB_REF_NAME#v}" --notes-file notes.md
