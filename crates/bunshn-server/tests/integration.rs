@@ -585,6 +585,7 @@ impl Rig {
                 name: String::new(),
                 default_thread_id: ThreadId(String::new()),
                 single_thread: false,
+                folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
             dir: project_dir.to_path_buf(),
@@ -9086,4 +9087,73 @@ async fn real_agents_get_a_shared_tool() {
         assert_eq!((of("good").len(), of("good")[0].state), (1, Ready));
     }
     server.shutdown().await;
+}
+
+// ---- projects with several folders ----
+
+/// Claude, Codex, OpenCode and Grok each get the project's other folders, from the turn after the
+/// change on, and lose one that is taken out.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_may_work_in_every_folder_of_a_project() {
+    for provider in [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::OpenCode,
+        Provider::Grok,
+    ] {
+        let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+        let more = std::fs::canonicalize(&more).unwrap();
+        let more = more.to_string_lossy().replace(r"\\?\", "");
+        let server = Server::start(Config {
+            opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+            opencode_acp: false,
+            ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+        })
+        .await
+        .unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let id = rig.thread.clone();
+        rig.call(Request::SetThreadProvider {
+            thread_id: id.clone(),
+            provider,
+            model: None,
+        })
+        .await;
+        rig.call(Request::SetThreadOptions {
+            thread_id: id,
+            model: None,
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .await;
+        let project_id = rig.project.id.clone();
+        let (log, sign) = match provider {
+            Provider::ClaudeCode => ("fake-claude.log", format!("--add-dir {more}")),
+            Provider::Codex => (
+                "fake-codex.log",
+                format!("\"writableRoots\":{}", serde_json::json!([more])),
+            ),
+            Provider::OpenCode => (
+                "fake-opencode.log",
+                format!("{}/*\":\"allow", more.replace('\\', "/")),
+            ),
+            Provider::Grok => ("fake-acp.log", format!("--add-dir {more} agent")),
+        };
+        let seen = |rig: &Rig| {
+            let log = std::fs::read_to_string(rig.dir.join(log)).unwrap();
+            log.matches(sign.as_str()).count()
+        };
+        let set = |folders: &[&String]| Request::SetProjectFolders {
+            project_id: project_id.clone(),
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        };
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 0, "{provider:?}");
+        rig.call(set(&[&more])).await;
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 1, "{provider:?}");
+        rig.call(set(&[])).await;
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 1, "{provider:?}");
+        server.shutdown().await;
+    }
 }

@@ -18,6 +18,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_GROK_BIN", "grok")),
         // A local agent per thread, never a shared leader process.
         args: vec!["agent".into(), "--no-leader".into(), "stdio".into()],
+        folder_arg: Some("--add-dir"),
         env: |_| Vec::new(),
         mode,
         after_open,

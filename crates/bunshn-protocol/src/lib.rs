@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -68,6 +68,8 @@ pub struct Project {
     pub default_thread_id: ThreadId,
     /// The project keeps one main thread (its default thread); work runs in sub-threads of it.
     pub single_thread: bool,
+    /// More folders its agents work in beside `path`, e.g. the project's other repositories.
+    pub folders: Vec<String>,
 }
 
 impl Project {
@@ -1218,6 +1220,13 @@ pub enum Request {
         approval_id: ApprovalId,
         keys: Vec<(String, Secret)>,
     },
+    /// Set `Project.folders`, in this order. A new one must exist, and no folder may hold another
+    /// one or the project's own. Agents get them with their next turn. Broadcast as
+    /// `ProjectUpdated`; responds `Ok`.
+    SetProjectFolders {
+        project_id: ProjectId,
+        folders: Vec<String>,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1422,6 +1431,7 @@ impl Request {
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::SetProjectSingleThread { .. }
+            | Request::SetProjectFolders { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::Transcribe { .. }

@@ -673,6 +673,7 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
+            | Request::SetProjectFolders { project_id, .. }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()

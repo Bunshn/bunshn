@@ -889,6 +889,7 @@ impl BunshnApp {
         let pid = project.id.clone();
         let pid2 = project.id.clone();
         let pid3 = project.id.clone();
+        let pid4 = project.id.clone();
         let hover = pal.accent.opacity(0.5);
         div()
             .id(("project", pix))
@@ -933,6 +934,17 @@ impl BunshnApp {
                     .gap(px(2.))
                     .invisible()
                     .group_hover("project", |s| s.visible())
+                    .children(project.main_thread().map(|_| {
+                        Button::new(("project-folders", pix))
+                            .icon(icon("folder-git-2"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Project folders…")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.open_project_folders(pid4.clone(), window, cx);
+                            }))
+                    }))
                     .children(project.main_thread().map(|_| {
                         Button::new(("remove-project", pix))
                             .icon(icon("trash"))
@@ -1400,7 +1412,7 @@ fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
 }
 
 /// Small outlined tag ("default", "Local").
-fn tag(pal: &Palette, text: &str) -> Div {
+pub(crate) fn tag(pal: &Palette, text: &str) -> Div {
     div()
         .flex_none()
         .flex()
@@ -1555,6 +1567,7 @@ mod tests {
             name: id.into(),
             default_thread_id: ThreadId(default.into()),
             single_thread: false,
+            folders: Vec::new(),
         }
     }
 

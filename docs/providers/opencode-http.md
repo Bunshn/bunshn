@@ -18,7 +18,7 @@ opencode serve --hostname 127.0.0.1 --port <free port>
 - Ready when stdout prints `… listening on http://127.0.0.1:<port>`. The whole start, session included, may take 120 s (`provider::start`).
 - `OPENCODE_CONFIG_CONTENT`: `{"permission": {"edit", "bash", "bunshn_*"}, "mcp": {"bunshn": {"type": "local", "command": [...], "environment": {"BUNSHN_MCP_TOKEN": ...}}}}`. Permissions follow the thread's mode (table below); `mcp` is left out when the thread's agent access is Off.
 - Plugins load after the server listens. `/api/agent` first returns the built-ins (`build, general, explore, plan`), and ~0.7 s later the plugin agents, which may replace `build`. Bunshn polls `GET /api/plugin` until it is non-empty and no plugin's `state.status` is loading, then lists agents.
-- **Restart triggers:** a change of model, permission mode, effort or picked agent kills the server at the next turn; the new one resumes the session.
+- **Restart triggers:** a change of model, permission mode, effort, picked agent or the project's other folders (`permission.external_directory`: `{"C:/dir/*": "allow"}`) kills the server at the next turn; the new one resumes the session.
 - If the event stream ends, Bunshn kills the server (no turn could finish without events).
 - A thread with limits (`Thread.tools`) runs the agent `bunshn-limited`, defined in that config: its rules come last, so they win over the user's (checked on 2.6.5).
 - Spec: `GET /openapi.json`.

@@ -64,6 +64,8 @@ pub struct ThreadCtx {
     /// The directory the agent runs in: the thread's worktree, else the project directory.
     pub cwd: String,
     pub project_path: String,
+    /// The project's other folders (`Project.folders`).
+    pub folders: Vec<String>,
     /// The provider's own session id, once the first turn has started.
     pub session_id: Option<String>,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
@@ -71,6 +73,12 @@ pub struct ThreadCtx {
 }
 
 impl ThreadCtx {
+    /// The other folders the agent may work in, without those that are gone (an unplugged drive).
+    pub fn extra_folders(&self) -> Vec<String> {
+        let there = |f: &&String| Path::new(f).is_dir();
+        self.folders.iter().filter(there).cloned().collect()
+    }
+
     /// The checkpoint target for this thread's work tree.
     pub fn target(&self) -> Target {
         Target {
@@ -244,6 +252,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "timers", "TEXT"),
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
+    // `Project.folders` as a JSON list.
+    ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
@@ -416,6 +426,10 @@ fn provider_from_i(i: i64) -> Provider {
     }
 }
 
+fn folder_list(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
 fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
         id: ProjectId(r.get(0)?),
@@ -423,6 +437,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         name: r.get(2)?,
         default_thread_id: ThreadId(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
         single_thread: r.get::<_, i64>(4)? != 0,
+        folders: folder_list(&r.get::<_, String>(5)?),
     })
 }
 
@@ -476,7 +491,7 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread";
+const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -1024,6 +1039,10 @@ impl Store {
             Request::SetProjectSingleThread { project_id, on } => {
                 self.set_single_thread(&project_id, on)
             }
+            Request::SetProjectFolders {
+                project_id,
+                folders,
+            } => self.set_folders(&project_id, folders),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
@@ -1163,6 +1182,7 @@ impl Store {
                 name,
                 default_thread_id: default_thread.id.clone(),
                 single_thread: false,
+                folders: Vec::new(),
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -1777,7 +1797,7 @@ impl Store {
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
                         t.pinned_at, t.tools, p.path,
-                        t.session_id, t.rewind_note
+                        t.session_id, t.rewind_note, p.folders
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
@@ -1792,6 +1812,7 @@ impl Store {
                         },
                         thread,
                         project_path,
+                        folders: folder_list(&r.get::<_, String>(28)?),
                         session_id: r.get(26)?,
                         rewind_note: r.get(27)?,
                     })
@@ -2856,6 +2877,56 @@ impl Store {
         })
     }
 
+    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
+    /// that is gone must not stand in the way of the others.
+    fn set_folders(
+        &mut self,
+        project_id: &ProjectId,
+        folders: Vec<String>,
+    ) -> Result<Response, ProtoError> {
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let real =
+            |p: &str| crate::folders::canonical(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
+        let mut taken = vec![real(&project.path)];
+        let mut kept = Vec::new();
+        for f in folders {
+            let path = real(&f);
+            if !project.folders.contains(&f) && !(Path::new(&f).is_absolute() && path.is_dir()) {
+                return Err(bad(format!("not a folder: {f}")));
+            }
+            if let Some(t) = taken
+                .iter()
+                .find(|t| t.starts_with(&path) || path.starts_with(t))
+            {
+                return Err(bad(if path.starts_with(t) {
+                    format!("already part of the project: {}", path.display())
+                } else {
+                    format!("{} already holds a folder of the project", path.display())
+                }));
+            }
+            kept.push(path.to_string_lossy().into_owned());
+            taken.push(path);
+        }
+        let json = serde_json::to_string(&kept).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET folders = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project {
+                folders: kept,
+                ..project
+            };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
     /// One-main-thread mode of a project; turning it on pins the main thread.
     fn set_single_thread(
         &mut self,
@@ -3697,6 +3768,38 @@ fn queue_changed(
 mod tests {
     use super::*;
     use bunshn_protocol::{ApprovalDecision, PlanEntry, PlanStatus};
+
+    #[test]
+    fn project_folders_exist_and_do_not_overlap() {
+        let dir = crate::temp::temp_dir("store");
+        for d in ["app/src", "web", "docs"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let at = |d: &str| {
+            let p = crate::folders::canonical(&dir).unwrap().join(d);
+            p.to_string_lossy().into_owned()
+        };
+        let Response::Project(p) = s.add_project(at("app")).unwrap() else {
+            panic!("expected project")
+        };
+        let ok = vec![at("web"), at("docs")];
+        s.set_folders(&p.id, ok.clone()).unwrap();
+        for wrong in ["app", "app/src", "", "gone"] {
+            assert!(s.set_folders(&p.id, vec![at(wrong)]).is_err(), "{wrong}");
+        }
+        assert!(s.set_folders(&p.id, vec![at("web"), at("web")]).is_err());
+        assert!(s.set_folders(&p.id, vec!["web".into()]).is_err());
+        assert_eq!(s.projects().unwrap()[0].folders, ok);
+        let ctx = |s: &Store| s.ctx(&p.default_thread_id).unwrap();
+        assert_eq!(ctx(&s).extra_folders(), ok);
+        // One that is gone stays listed and does not block the rest; its agent does not get it.
+        std::fs::remove_dir(dir.join("web")).unwrap();
+        s.set_folders(&p.id, ok.clone()).unwrap();
+        assert_eq!(ctx(&s).extra_folders(), [at("docs")]);
+        s.set_folders(&p.id, vec![at("docs")]).unwrap();
+        assert_eq!(s.projects().unwrap()[0].folders, [at("docs")]);
+    }
 
     #[test]
     fn old_events_are_pruned_and_far_behind_clients_get_a_snapshot() {

@@ -431,15 +431,23 @@ deleted with the thread. Put what the user should see on the scratchpad rather t
 
 fn instructions(core: &Core, caller: &ThreadId) -> String {
     let store = lock(&core.store);
-    let workspace = store.ctx(caller).map(|c| c.thread.workspace);
+    let ctx = store.ctx(caller).ok();
+    let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
+    let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
     let more = if store.single_main(caller) {
         MAIN_THREAD
-    } else if matches!(workspace, Ok(Workspace::Folder { .. })) {
+    } else if matches!(workspace, Some(Workspace::Folder { .. })) {
         NO_PROJECT
     } else {
         ""
     };
-    format!("{INSTRUCTIONS}{more}")
+    let mut text = format!("{INSTRUCTIONS}{more}");
+    if !folders.is_empty() {
+        text += " The project also has these folders, which you may work in like in your own: ";
+        text += &folders.join(", ");
+        text += ". Each can be a git repository of its own.";
+    }
+    text
 }
 
 // ---- tools -----------------------------------------------------------------------------------
@@ -1700,6 +1708,7 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
         "id": p.id.0,
         "name": p.name,
         "path": p.path,
+        "folders": p.folders,
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,
         "harness": t.map(|t| harness_str(t.provider)),
