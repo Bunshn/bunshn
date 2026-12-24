@@ -163,13 +163,7 @@ impl Repo {
     /// then goes in, and drops the entry as there is no such file.
     // shortcut: only repositories right inside the work tree; walk deeper when someone nests them.
     fn enter_nested(&self) -> Result<()> {
-        let nested: Vec<String> = std::fs::read_dir(&self.work_tree)?
-            .flatten()
-            .filter(|e| e.file_name() != ".git" && e.path().join(".git").exists())
-            // Not through a link: git does not follow one either.
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+        let nested = nested(&self.work_tree)?;
         if nested.is_empty() {
             return Ok(());
         }
@@ -238,6 +232,37 @@ impl Repo {
         self.ok(&["update-ref", &reference, &saved])?;
         Ok(tree)
     }
+}
+
+/// The names of the repositories right inside `dir`.
+fn nested(dir: &Path) -> std::io::Result<Vec<String>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| e.file_name() != ".git" && e.path().join(".git").exists())
+        // Not through a link: git does not follow one either.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect())
+}
+
+/// The object stores of the user's repositories in `target`, one a line. Those in `known` stay
+/// while they exist: older snapshots may still borrow from them.
+fn stores(target: &Target, known: &str) -> String {
+    let mut stores: Vec<String> = known.lines().map(str::to_owned).collect();
+    let folders = target.folders.iter().map(PathBuf::from);
+    for dir in std::iter::once(target.project_path.clone()).chain(folders) {
+        let inside = nested(&dir).unwrap_or_default();
+        let repos = inside.iter().map(|n| dir.join(n));
+        for repo in std::iter::once(dir.clone()).chain(repos) {
+            let objects = repo.join(".git").join("objects");
+            let line = objects.to_string_lossy().replace('\\', "/");
+            if !stores.contains(&line) {
+                stores.push(line);
+            }
+        }
+    }
+    stores.retain(|s| Path::new(s).is_dir());
+    stores.iter().map(|s| format!("{s}\n")).collect()
 }
 
 fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
@@ -383,21 +408,17 @@ impl Checkpoints {
             std::fs::create_dir_all(exclude.parent().expect("has parent"))?;
             std::fs::write(&exclude, EXCLUDE)?;
         }
-        let objects = target.project_path.join(".git").join("objects");
         let alternates = repo.git_dir.join("objects").join("info").join("alternates");
-        if objects.is_dir() {
-            let line = format!("{}\n", objects.to_string_lossy().replace('\\', "/"));
-            if std::fs::read_to_string(&alternates).ok().as_deref() != Some(&line) {
-                std::fs::create_dir_all(alternates.parent().expect("has parent"))?;
-                std::fs::write(&alternates, line)?;
-            }
+        let known = std::fs::read_to_string(&alternates).unwrap_or_default();
+        let stores = stores(target, &known);
+        if stores != known {
+            std::fs::create_dir_all(alternates.parent().expect("has parent"))?;
+            std::fs::write(&alternates, stores)?;
         }
         Ok(repo)
     }
 
     /// The shadow repository with folder `n` of the target as its work tree.
-    // shortcut: a folder's own objects are not borrowed as the project's are, so its first
-    // snapshot copies its files; add it to the alternates if that takes too much room.
     fn folder_repo(&self, target: &Target, n: usize) -> Result<Repo> {
         use std::hash::{DefaultHasher, Hash as _, Hasher as _};
         let main = self.repo(target)?;
@@ -517,21 +538,33 @@ impl Checkpoints {
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
         let mut message = format!("bunshn {} {} {which}", thread_id.0, turn_id.0);
-        for (n, folder) in target.folders.iter().enumerate() {
-            let taken = || {
-                let repo = self.folder_repo(target, n)?;
-                let commit = repo.commit(&repo.write_tree()?, &message)?;
+        let folders = (0..target.folders.len())
+            .map(|n| self.folder_repo(target, n))
+            .collect::<Result<Vec<_>>>()?;
+        // All at once: each has an index and refs of its own, and the turn waits for them.
+        let (tree, taken) = std::thread::scope(|s| {
+            let message = &message;
+            let start = |(n, repo): (usize, Repo)| {
                 let reference = format!("refs/bunshn/{}/{}/{which}-{n}", thread_id.0, turn_id.0);
-                repo.ok(&["update-ref", &reference, &commit])?;
-                anyhow::Ok(commit)
+                s.spawn(move || {
+                    let commit = repo.commit(&repo.write_tree()?, message)?;
+                    repo.ok(&["update-ref", &reference, &commit])?;
+                    anyhow::Ok(commit)
+                })
             };
+            let running: Vec<_> = folders.into_iter().enumerate().map(start).collect();
+            let tree = repo.write_tree();
+            let taken: Vec<_> = running.into_iter().map(|r| r.join()).collect();
+            (tree, taken)
+        });
+        for (folder, taken) in target.folders.iter().zip(taken) {
             // One that fails must not cost the others their snapshot.
-            match taken() {
+            match taken.unwrap_or_else(|_| Err(anyhow::anyhow!("the snapshot panicked"))) {
                 Ok(commit) => message += &format!("\n{FOLDER}{commit} {folder}"),
                 Err(e) => eprintln!("checkpoint: {folder}: {e:#}"),
             }
         }
-        let commit = repo.commit(&repo.write_tree()?, &message)?;
+        let commit = repo.commit(&tree?, &message)?;
         let reference = format!("refs/bunshn/{}/{}/{which}", thread_id.0, turn_id.0);
         repo.ok(&["update-ref", &reference, &commit])?;
         Ok(commit)
@@ -1145,11 +1178,15 @@ mod tests {
         };
         write(&proj, "app/main.rs", "one\n");
         write(&proj, "app/.gitignore", "out/\n");
+        write(&proj, "app/same", "app\n");
         git(&proj.join("app"), &["init", "-q"]);
         git(&proj.join("app"), &["add", "-A"]);
         git(&proj.join("app"), &["commit", "-qm", "x"]);
         write(&web, "page.html", "one\n");
+        write(&web, "same", "web\n");
         git(&web, &["init", "-q"]);
+        git(&web, &["add", "-A"]);
+        git(&web, &["commit", "-qm", "x"]);
         write(&late, "a.txt", "one\n");
         let path = |p: &Path| p.to_string_lossy().into_owned();
         let cp = Checkpoints::new(&data);
@@ -1186,6 +1223,24 @@ mod tests {
         let all = paths(&[a.clone(), c.clone()], &d);
         assert_eq!(all.len(), 5);
         assert!(all.contains(&at(&late, "a.txt")));
+
+        // What the user's repositories already hold is not stored again.
+        let shadow = data.join("checkpoints/p.git/objects");
+        for repo in [proj.join("app"), web.clone()] {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&repo).args(["rev-parse", "HEAD:same"]);
+            let id = run(cmd, None).unwrap().text();
+            assert_eq!(id.len(), 40);
+            assert!(!shadow.join(&id[..2]).join(&id[2..]).exists(), "{repo:?}");
+        }
+        // A folder that leaves the project: older snapshots may still need its objects.
+        let fewer = Target {
+            folders: Vec::new(),
+            ..t.clone()
+        };
+        cp.repo(&fewer).unwrap();
+        let known = std::fs::read_to_string(shadow.join("info/alternates")).unwrap();
+        assert!(known.contains(&at(&web, ".git/objects")), "{known}");
 
         // One file, here and there. The user's own repositories stay as they are.
         cp.revert_file(&t, &th, from_ref(&a), &at(&web, "page.html"))
