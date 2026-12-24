@@ -152,7 +152,9 @@ fun Sheet(onClose: () -> Unit, content: @Composable ColumnScope.(close: () -> Un
 
 /** A line to choose from in a sheet. */
 @Composable
-fun Pickable(name: String, on: Boolean, hint: String = "", onPick: () -> Unit) {
+fun Pickable(
+    name: String, on: Boolean, hint: String = "", tail: @Composable () -> Unit = {}, onPick: () -> Unit,
+) {
     val colours = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().selectable(on, role = Role.RadioButton, onClick = onPick).heightIn(min = 46.dp),
@@ -163,6 +165,7 @@ fun Pickable(name: String, on: Boolean, hint: String = "", onPick: () -> Unit) {
             if (hint.isNotEmpty()) Text(hint, color = colours.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp)
         }
         if (on) Icon(painterResource(R.drawable.check), null, Modifier.size(20.dp), tint = colours.primary)
+        tail()
     }
 }
 

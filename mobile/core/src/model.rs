@@ -541,6 +541,11 @@ pub mod tests {
             "src/a.rs"
         );
         assert_eq!(relative("/C:/tmp/a.png", ""), "C:/tmp/a.png");
+        // Another folder of the project: the server wants its full path.
+        assert_eq!(
+            relative("C:\\Work\\app-web\\a.css:3", "C:/Work/app"),
+            "C:/Work/app-web/a.css"
+        );
         assert_eq!(
             diagram("```html\n<svg></svg>\n```").map(|d| d.0),
             Some(DiagramKind::Svg)
@@ -614,6 +619,7 @@ pub mod tests {
             name: name.into(),
             default_thread_id: tid("d"),
             single_thread: false,
+            folders: Vec::new(),
         }
     }
 

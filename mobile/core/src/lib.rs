@@ -6,6 +6,7 @@ uniffi::setup_scaffolding!();
 
 mod chat;
 mod diagram;
+mod folders;
 mod list;
 mod log;
 mod model;
@@ -99,7 +100,8 @@ impl From<ThreadStatus> for Status {
 /// One line of the thread list.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum ListItem {
-    /// Heads the threads of a project. `id` is for `Core::new_thread`.
+    /// Heads the threads of a project. `id` is for `Core::new_thread` and
+    /// `Core::project_folders`.
     Project { id: String, name: String },
     /// A new thread, written but not sent: the start of its text. `key` is for
     /// `Core::open_unsent`.
@@ -1905,6 +1907,76 @@ mod tests {
         phone.hear(NetMsg::Event(Event::ProjectUpdated(one)));
         phone.core.new_thread(Some("p".into()));
         assert_eq!(phone.chat().thread_id, "a");
+    }
+
+    #[test]
+    fn folders_and_projects_are_added_from_here() {
+        use smol::future::zip;
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        phone.asked();
+        let answer = |r| {
+            let (mut asked, id) = phone.asked();
+            phone.hear(NetMsg::Response(id, r));
+            asked.pop().unwrap()
+        };
+        let set = |folders: &[&str]| Request::SetProjectFolders {
+            project_id: ProjectId("p".into()),
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        };
+        let mut two = project("p", "Shop");
+        two.folders = vec!["/web".into(), "/app".into()];
+        phone.hear(NetMsg::Event(Event::ProjectUpdated(two)));
+        let id = || "p".to_owned();
+        smol::block_on(async {
+            let add = core.add_folder(id(), "/docs".into());
+            let (done, req) = zip(add, async { answer(Ok(Response::Ok)) }).await;
+            done.unwrap();
+            assert_eq!(req, set(&["/web", "/app", "/docs"]));
+            let gone = core.remove_folder(id(), "/web".into());
+            let why = || ProtoError {
+                code: ErrorCode::BadRequest,
+                message: "no".into(),
+            };
+            let (done, req) = zip(gone, async { answer(Err(why())) }).await;
+            assert_eq!(done.unwrap_err().to_string(), "no");
+            assert_eq!(req, set(&["/app"]));
+
+            // A folder that is gone: the look starts at home.
+            let list = bunshn_protocol::FolderList {
+                path: "/home/me".into(),
+                parent: Some("/home".into()),
+                folders: vec![],
+                places: vec![],
+            };
+            let answers = async {
+                let first = answer(Err(why()));
+                smol::future::yield_now().await;
+                (first, answer(Ok(Response::Folders(list))))
+            };
+            let (look, asked) = zip(core.look(None, Some(id())), answers).await;
+            assert_eq!(look.unwrap().here.name, "me");
+            let browse = |path: Option<&str>| Request::BrowseFolders {
+                path: path.map(str::to_owned),
+            };
+            assert_eq!(asked, (browse(Some("/Shop/..")), browse(None)));
+
+            // From the list, a new thread opens in the new project; one that is written moves.
+            for name in ["One", "Two"] {
+                let made = Ok(Response::Project(project(name, name)));
+                let add = core.add_project(format!("/{name}"));
+                let (done, _) = zip(add, async { answer(made) }).await;
+                done.unwrap();
+                assert_eq!(phone.chat().project, name);
+                core.typed("Fix it".into());
+                phone.asked();
+            }
+            assert_eq!(core.text(), "Fix it");
+            let left = lock(&core.inner)
+                .state
+                .typed(&MessageTo::New(ProjectId("One".into())));
+            assert_eq!(left.text, "");
+        });
     }
 
     #[test]

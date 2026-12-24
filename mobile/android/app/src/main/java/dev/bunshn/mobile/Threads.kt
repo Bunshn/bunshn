@@ -93,6 +93,9 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
     // With what goes with it.
     var delete by remember { mutableStateOf<Pair<ListItem.Thread, String>?>(null) }
+    // The project whose folders are shown.
+    var folders by rememberSaveable { mutableStateOf<String?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     // Ask once the phone is paired: approvals arrive as notifications.
     val notify = rememberLauncherForActivityResult(RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -125,7 +128,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         LazyColumn(Modifier.padding(inner).fillMaxSize(), list) {
             items(rows) { row ->
                 when (row) {
-                    is ListItem.Project -> ProjectRow(row) { app.core.newThread(row.id) }
+                    is ListItem.Project -> ProjectRow(row, { folders = row.id }) { app.core.newThread(row.id) }
                     is ListItem.Unsent -> Line(0, { app.core.openUnsent(row.key) }) {
                         Title(row.text)
                         Icon(
@@ -157,12 +160,12 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         if (rows.isEmpty() && link == Link.Connecting) {
             Box(Modifier.padding(inner).fillMaxSize(), Alignment.Center) { Spinner(24.dp) }
         }
-        if (rows.isEmpty() && !canStart && link == Link.Online) {
-            Text(
-                "Add a project in Bunshn on your computer", Modifier.padding(inner).padding(20.dp), color = muted,
-            )
+        if (rows.isEmpty() && link == Link.Online) {
+            Box(Modifier.padding(inner).fillMaxSize(), Alignment.Center) { Primary("Add project", true) { adding = true } }
         }
     }
+    folders?.let { ProjectFolders(app, it, link == Link.Online) { folders = null } }
+    if (adding) AddProject(app, link == Link.Online) { adding = false }
     rename?.let { row -> Rename(row.title, { rename = null }) { app.core.rename(row.id, it) } }
     delete?.let { (row, what) ->
         AlertDialog(
@@ -242,7 +245,7 @@ private fun Rename(old: String, onClose: () -> Unit, onRename: (String) -> Unit)
 }
 
 @Composable
-private fun ProjectRow(row: ListItem.Project, onNew: () -> Unit) {
+private fun ProjectRow(row: ListItem.Project, onFolders: () -> Unit, onNew: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Row(
         Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
@@ -252,6 +255,9 @@ private fun ProjectRow(row: ListItem.Project, onNew: () -> Unit) {
             row.name, Modifier.weight(1f), color = muted, fontWeight = FontWeight.SemiBold,
             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
+        IconButton(onFolders) {
+            Icon(painterResource(R.drawable.folder), "Folders of ${row.name}", Modifier.size(18.dp), tint = muted)
+        }
         IconButton(onNew) {
             Icon(painterResource(R.drawable.plus), "New thread in ${row.name}", Modifier.size(18.dp), tint = muted)
         }

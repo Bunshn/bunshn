@@ -23,6 +23,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -81,6 +82,9 @@ private fun mark(harness: String) = when (harness) {
 @Composable
 fun Choices(app: App, setup: Setup, project: String, online: Boolean) {
     var open by rememberSaveable { mutableStateOf<Part?>(null) }
+    // The project whose folders are shown.
+    var folders by rememberSaveable { mutableStateOf<String?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     FlowRow(Modifier.padding(bottom = 6.dp), Arrangement.spacedBy(8.dp), Arrangement.spacedBy(8.dp)) {
         if (setup.movable) Chip(R.drawable.folder, "Project", project) { open = Part.PROJECT }
         Chip(mark(setup.harness), "Agent", setup.agent) { open = Part.HARNESS }
@@ -92,13 +96,36 @@ fun Choices(app: App, setup: Setup, project: String, online: Boolean) {
         LaunchedEffect(online) { app.core.askPicks(part) }
         Sheet({ open = null }) { close ->
             if (part == Part.HARNESS) Agent(app) else {
-                Picks(picks(app, part), if (part == Part.CHECKOUT) "New worktree from" else null) {
+                val tail: @Composable (Pick) -> Unit = {
+                    if (part == Part.PROJECT && app.core.projectFolders(it.id) != null) IconButton({
+                        open = null
+                        folders = it.id
+                    }) {
+                        Icon(
+                            painterResource(R.drawable.folder), "Folders of ${it.name}", Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Picks(picks(app, part), if (part == Part.CHECKOUT) "New worktree from" else null, tail = tail) {
                     app.core.pick(part, it.id)
                     close()
+                }
+                if (part == Part.PROJECT) Row(
+                    Modifier.fillMaxWidth().clickable(online, role = Role.Button) {
+                        open = null
+                        adding = true
+                    }.alpha(if (online) 1f else .5f).heightIn(min = 46.dp),
+                    Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+                ) {
+                    Icon(painterResource(R.drawable.plus), null, Modifier.size(18.dp))
+                    Text("Add project…")
                 }
             }
         }
     }
+    folders?.let { ProjectFolders(app, it, online) { folders = null } }
+    if (adding) AddProject(app, online) { adding = false }
 }
 
 /** What a thread runs on, in its text box. A tap changes it, on the computer: not while offline. */
@@ -151,7 +178,8 @@ private fun picks(app: App, part: Part, search: String = ""): List<Pick> {
 /** A list to choose from. `rest` says what those after the first have in common. */
 @Composable
 private fun ColumnScope.Picks(
-    picks: List<Pick>, rest: String?, modifier: Modifier = Modifier, onPick: (Pick) -> Unit,
+    picks: List<Pick>, rest: String?, modifier: Modifier = Modifier, tail: @Composable (Pick) -> Unit = {},
+    onPick: (Pick) -> Unit,
 ) {
     LazyColumn(Modifier.weight(1f, fill = false).then(modifier)) {
         if (picks.isEmpty()) item {
@@ -165,7 +193,7 @@ private fun ColumnScope.Picks(
                 rest, Modifier.padding(top = 10.dp, bottom = 4.dp), fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Pickable(its.name, its.on) { onPick(its) }
+            Pickable(its.name, its.on, tail = { tail(its) }) { onPick(its) }
         }
     }
 }

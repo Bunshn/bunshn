@@ -303,7 +303,7 @@ impl State {
             Part::Project => {
                 let now = self.project_of(to);
                 let one = |p: &bunshn_protocol::Project| {
-                    pick(to_string(&p.id), &p.name, now == Some(&p.id))
+                    pick(Ok(p.id.0.clone()), &p.name, now == Some(&p.id))
                 };
                 self.projects.iter().map(one).collect()
             }
@@ -357,7 +357,7 @@ impl State {
         let to = self.open.clone()?;
         let mut s = self.setup(&to)?;
         match part {
-            Part::Project => return self.move_to(from_str(id).ok()?),
+            Part::Project => return self.move_to(ProjectId(id.to_owned())),
             Part::Harness => {
                 let p = HARNESSES.iter().find(|h| h.key == id)?.provider;
                 if s.provider != p {
