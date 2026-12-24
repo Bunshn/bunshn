@@ -20,7 +20,8 @@ codex app-server      # JSON-RPC 2.0 without the "jsonrpc" field, one JSON objec
 - `thread/resume {threadId, excludeTurns:true, cwd, ...same options}` works across processes (verified: the model remembered the previous turn). Without `excludeTurns` the server warns that full-history hydration is deprecated.
 - **Resume fallback:** a resume that Codex rejects starts a new thread with `thread/start` (the earlier context is lost). A resume cut off by the process exiting fails the turn instead.
 - **No restarts:** model, effort, approval policy and sandbox go with every `turn/start`, so option changes apply on the next turn. The MCP `config` is read only when the thread is opened in a process. Removing a thread's worktree, archiving or deleting the thread, or giving it another harness (`end_session`) closes the loaded thread, so the next turn resumes it (after a worktree removal, with the new `cwd`).
-- **`approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
+- **Auto** sends `on-request`, `workspaceWrite` and `approvalsReviewer: "auto_review"`. `thread/settings/updated` tells the policy in force; Bunshn stores the mode it stands for.
+- **In the other modes `approvalsReviewer` must be `"user"`**: the default `auto_review` lets a Codex reviewer model approve requests itself (`item/autoApprovalReview/*`, `guardianWarning`) and no approval reaches Bunshn.
 - The user's `~/.codex/config.toml` default model applies when `Thread.model` is `None`; here it was a model the account may not use, so the turn failed with `error {codexErrorInfo:"modelNotFound"}` then `turn/completed status:"failed"` (fixture `model_error`).
 
 ## Turns

@@ -30,7 +30,7 @@ Grok seeds its permission mode from config, **including a Claude-compatible `def
 {"method":"_x.ai/yolo_mode_changed","params":{"yolo_mode":false,"auto_mode":false,"permission_mode":"ask"}}
 ```
 
-sent after the session opens (applies to every session in the process). Bunshn sends `ask` for Default, Accept edits and Plan, and `yolo_mode:true, permission_mode:"always-approve"` for Bypass. Grok has no accept-edits mode over ACP, so **Accept edits asks for everything**. Built-in read-only commands (`echo`, `git status`, file reads) still run without asking.
+sent after the session opens (applies to every session in the process). Bunshn sends `ask` for Default, Accept edits and Plan, `auto_mode:true, permission_mode:"auto"` for Auto (not tried live), and `yolo_mode:true, permission_mode:"always-approve"` for Bypass. A change of the mode is sent to a live session too, except into and out of Plan. Grok has no accept-edits mode over ACP, so **Accept edits asks for everything**. Built-in read-only commands (`echo`, `git status`, file reads) still run without asking.
 
 `session/request_permission` options: `allow-once` (`allow_once`), `always-allow` (`allow_always`), `reject-once` (`reject_once`), `reject-always` (`reject_always`). As with OpenCode, **rejecting ends the turn** with `stopReason:"cancelled"`; Bunshn reports it as completed (ok), not interrupted. ACP's permission outcome has no message field, so **a typed deny reply goes out as the thread's next message**. "Always allow" is remembered by Grok for the session (the process) and can cover far more than the call it was asked for ("Yes, allow edits in … for this session"), so the card shows the name of that option (`always_allow` in `input_json`). Grok asks for every MCP call; Bunshn answers its own read-only tools `allow_once` without showing an approval.
 
@@ -59,7 +59,8 @@ Same ACP updates as OpenCode, with these differences:
 | cancel | `session/cancel` → `stopReason:"cancelled"`; the running tool stays `in_progress` (Bunshn closes it as failed). A turn still running 5 s after the cancel (`CANCEL_GRACE`) is ended by killing the process |
 | usage | not in `result.usage` but `result._meta.usage {inputTokens (includes cache reads), outputTokens, cachedReadTokens, cacheCreationTokens, costUsdTicks}`; 1 USD = 1e10 ticks. Bunshn's input = `inputTokens` + `cacheCreationTokens`. **No context figures:** the Grok branch of the usage code sets none, so Grok threads show no context bar |
 | `agent_thought_chunk` | `ReasoningDelta` |
-| extra | `current_mode_update`, `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
+| `current_mode_update` | into or out of `plan`: the thread's permission mode |
+| extra | `config_option_update`, `session_info_update`, and vendor notifications `_x.ai/session_notification` (`pending_interaction`, `turn_completed`, ...), `_x.ai/mcp/*`, `_x.ai/session/setup` — all ignored |
 
 ## Not exposed
 

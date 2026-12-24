@@ -1544,6 +1544,7 @@ mod tests {
             settled_at: None,
             effort: None,
             pinned_at: None,
+            tools: None,
         }
     }
 

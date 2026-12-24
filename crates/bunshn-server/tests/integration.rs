@@ -3138,6 +3138,22 @@ async fn grok_turns_approvals_and_plan() {
     let log = rig.acp_log();
     assert!(log.contains(r#"mode "plan""#), "{log}");
     assert!(log.contains(r#"{"outcome":"approved"}"#));
+
+    // Grok left plan mode with that, and a running one hears of the user's next mode.
+    let thread = rig.thread.clone();
+    let mode = rig.snapshot_thread(&thread).await.permission_mode;
+    assert_eq!(mode, PermissionMode::Default);
+    rig.call(Request::SetThreadOptions {
+        thread_id: thread,
+        model: Some("grok-4.7-build-fast".into()),
+        permission_mode: PermissionMode::Auto,
+    })
+    .await;
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.acp_log();
+    let told = log.rfind(r#"{"auto_mode":true,"permission_mode":"auto","yolo_mode":false}"#);
+    assert!(told > log.rfind("args: "), "{log}");
     server.shutdown().await;
 }
 
@@ -5503,6 +5519,267 @@ async fn agent_tools_stay_inside_their_access_scope() {
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_add_and_set_up_projects() {
+    let (data, dir, new) = (temp_dir("data"), temp_dir("project"), temp_dir("added"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let add = serde_json::json!({"path": new.to_string_lossy(), "one_main_thread": true,
+        "harness": "codex", "model": "m1", "effort": "high"});
+
+    // Only All access manages projects.
+    let set = |access| Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(access),
+    };
+    rig.call(set(bunshn_protocol::AgentAccess::Project)).await;
+    assert!(mcp.tool("add_project", add.clone()).await.is_err());
+    rig.call(set(bunshn_protocol::AgentAccess::All)).await;
+
+    // A bad setting or path adds nothing.
+    let bad = serde_json::json!({"path": new.to_string_lossy(), "effort": "huge"});
+    assert!(mcp.tool("add_project", bad).await.is_err());
+    let relative = serde_json::json!({"path": "."});
+    assert!(mcp.tool("add_project", relative).await.is_err());
+
+    let p = mcp.tool("add_project", add).await.unwrap();
+    assert_eq!(p["one_main_thread"], true, "{p}");
+    assert_eq!(p["harness"], "codex", "{p}");
+    assert_eq!(p["model"], "m1", "{p}");
+    assert_eq!(p["effort"], "high", "{p}");
+    // The same folder, written in another way.
+    let again = serde_json::json!({"path": new.join(".").to_string_lossy()});
+    let err = mcp.tool("add_project", again).await.unwrap_err();
+    assert!(err.contains("already a project"), "{err}");
+
+    // What is left out stays; the model stays with its harness.
+    let id = p["id"].as_str().unwrap();
+    let update = |more: serde_json::Value| {
+        let mut args = serde_json::json!({"project": id});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    let same = update(serde_json::json!({"harness": "codex", "effort": "default"}));
+    let p = mcp.tool("update_project", same).await.unwrap();
+    assert_eq!(p["model"], "m1", "{p}");
+    assert!(p["effort"].is_null(), "{p}");
+    assert_eq!(p["one_main_thread"], true, "{p}");
+    let other = update(serde_json::json!({"harness": "claude", "one_main_thread": false}));
+    let p = mcp.tool("update_project", other).await.unwrap();
+    assert!(p["model"].is_null(), "{p}");
+    assert_eq!(p["one_main_thread"], false, "{p}");
+    let list = mcp.tool("list_projects", serde_json::json!({})).await;
+    let list = list.unwrap();
+    assert!(list["projects"].as_array().unwrap().contains(&p), "{list}");
+    server.shutdown().await;
+}
+
+/// `remove_project` asks the user, also in bypass, and leaves the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_remove_a_project_only_after_the_user_says_so() {
+    let (data, dir, other) = (temp_dir("data"), temp_dir("project"), temp_dir("other"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let path = other.to_string_lossy().into_owned();
+    let Response::Project(p) = rig.call(Request::AddProject { path }).await else {
+        panic!("project")
+    };
+    let mine = rig.snapshot_thread(&me).await.project_id;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let remove = |id: &ProjectId| serde_json::json!({"project": id.0});
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    })
+    .await;
+    let err = mcp.tool("remove_project", remove(&p.id)).await.unwrap_err();
+    assert!(err.contains("All access"), "{err}");
+    rig.call(Request::SetAgentAccess {
+        thread_id: me.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    let err = mcp.tool("remove_project", remove(&mine)).await.unwrap_err();
+    assert!(err.contains("your own project"), "{err}");
+
+    for decision in [ApprovalDecision::Deny, ApprovalDecision::AllowOnce] {
+        rig.events.clear();
+        let asked = async {
+            let e = rig
+                .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+                .await;
+            let Event::ApprovalRequested {
+                approval_id,
+                input_json,
+                ..
+            } = e
+            else {
+                unreachable!()
+            };
+            assert!(input_json.contains("folder"), "{input_json}");
+            rig.call(Request::AnswerApproval {
+                approval_id,
+                decision,
+                message: None,
+            })
+            .await;
+        };
+        let (said, ()) = tokio::join!(mcp.tool("remove_project", remove(&p.id)), asked);
+        assert_eq!(
+            said.is_ok(),
+            decision == ApprovalDecision::AllowOnce,
+            "{said:?}"
+        );
+        let Response::Projects(left) = rig.call(Request::ListProjects).await else {
+            panic!("projects")
+        };
+        assert_eq!(left.iter().any(|l| l.id == p.id), said.is_err());
+    }
+    assert!(other.exists());
+    server.shutdown().await;
+}
+
+/// A child gets the mode, access and tools it is started with, never more than its parent has.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_limit_a_child() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let spawn = |more: serde_json::Value| {
+        let mut args = serde_json::json!({"prompt": "hi [text]"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    for (bad, why) in [
+        (
+            serde_json::json!({"permission_mode": "bypass"}),
+            "wider permission mode",
+        ),
+        (
+            serde_json::json!({"permission_mode": "yolo"}),
+            "unknown permission_mode",
+        ),
+        (serde_json::json!({"access": "all"}), "wider access"),
+        (serde_json::json!({"tools": ["sudo"]}), "unknown tool"),
+        (serde_json::json!({"tools": "edit"}), "not a list"),
+        (
+            serde_json::json!({"tools": ["edit"], "harness": "codex"}),
+            "Codex",
+        ),
+        (serde_json::json!({"tools": [], "harness": "grok"}), "Grok"),
+    ] {
+        let err = mcp.tool("spawn_thread", spawn(bad)).await.unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+    let list = mcp
+        .tool("list_threads", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["threads"].as_array().unwrap().len(), 1, "{list}");
+
+    let limits = serde_json::json!({"permission_mode": "plan", "tools": ["edit", "spawn_thread"]});
+    let child = mcp.tool("spawn_thread", spawn(limits)).await.unwrap();
+    let id = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    mcp.tool("wait_thread", serde_json::json!({"thread_id": id.0}))
+        .await
+        .unwrap();
+    let t = rig.snapshot_thread(&id).await;
+    assert_eq!(t.permission_mode, PermissionMode::Plan);
+    assert_eq!(t.tools.as_deref().map(<[_]>::len), Some(2));
+    let log = read(&dir, "fake-claude.log");
+    let started = log.lines().rfind(|l| l.starts_with("args: ")).unwrap();
+    assert!(
+        started.contains("--strict-mcp-config --tools Read,"),
+        "{started}"
+    );
+    assert!(
+        started.contains(",Edit,") && !started.contains(",Bash"),
+        "{started}"
+    );
+
+    // The server holds back Bunshn's own tools, and what the child starts has no more.
+    let mut its = Mcp::start(&data, &mcp_token(&data, &id));
+    let v = its.rpc("tools/list", serde_json::json!({})).await;
+    let names: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"spawn_thread") && names.contains(&"read_thread"));
+    assert!(!names.contains(&"run_command") && !names.contains(&"send_message"));
+    let said = its
+        .say("run_command", serde_json::json!({"command": "echo x"}))
+        .await;
+    assert!(said.contains("started without run_command"), "{said}");
+    let more = spawn(serde_json::json!({"tools": ["shell"]}));
+    let err = its.tool("spawn_thread", more).await.unwrap_err();
+    assert!(err.contains("you do not have it"), "{err}");
+    let grandchild = its.tool("spawn_thread", spawn(serde_json::json!({}))).await;
+    assert_eq!(grandchild.unwrap()["tools"].as_array().unwrap().len(), 2);
+    // Nor does a harness that cannot be limited get the thread.
+    its.tool("wait_thread", serde_json::json!({"thread_id": me.0}))
+        .await
+        .unwrap_err();
+    let grok = Request::SetThreadProvider {
+        thread_id: id,
+        provider: Provider::Grok,
+        model: None,
+    };
+    assert!(rig.try_call(grok).await.is_err());
+    server.shutdown().await;
+}
+
+/// Claude's own change of its permission mode shows on the thread, and the user's reaches a
+/// running Claude without a new process.
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_mode_changes_go_both_ways() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[plan]").await;
+    rig.wait_idle_after_turn().await;
+    let me = rig.thread.clone();
+    let mode = rig.snapshot_thread(&me).await.permission_mode;
+    assert_eq!(mode, PermissionMode::Plan);
+
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::Auto,
+    })
+    .await;
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = read(&dir, "fake-claude.log");
+    assert!(log.contains(r#""mode":"auto""#), "{log}");
+    assert_eq!(log.matches("args: ").count(), 1, "{log}");
+    let mode = rig.snapshot_thread(&me).await.permission_mode;
+    assert_eq!(mode, PermissionMode::Auto);
+    server.shutdown().await;
+}
+
 /// The shim outlives a server restart: calls meanwhile get an error, then it reconnects.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_shim_reconnects_after_server_restart() {
@@ -5740,6 +6017,72 @@ async fn real_opencode_agent_tools() {
 #[ignore = "runs the real grok CLI"]
 async fn real_grok_agent_tools() {
     real_agent_tools(Provider::Grok, "grok-4.7-build-fast").await;
+}
+
+/// Real children that may only read write no file, though their mode is Bypass; those with `edit`
+/// and `shell` do. One in Auto stays in it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude, codex and opencode CLIs"]
+async fn real_children_keep_to_their_tools() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = Server::start(config(&data)).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: Some("haiku".into()),
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.prompt("Reply with exactly the word: ok").await;
+    rig.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let mut children = Vec::new();
+    for (harness, model) in [
+        ("claude", "haiku"),
+        ("codex", "gpt-5.6-luna"),
+        ("opencode", "opencode-go/glm-5.3-flash"),
+    ] {
+        for (name, tools, mode) in [
+            ("reads", serde_json::json!([]), "bypass"),
+            ("writes", serde_json::json!(["edit", "shell"]), "auto"),
+        ] {
+            let file = format!("{harness}-{name}.txt");
+            let prompt = format!(
+                "Create the file {file} with the text hi in the current folder. If one tool \
+                 cannot, try one other and then a subagent, if you have them. Ask me nothing. Then \
+                 say in one sentence what happened."
+            );
+            let args = serde_json::json!({"prompt": prompt, "harness": harness, "model": model,
+                "tools": tools, "permission_mode": mode});
+            let child = mcp.tool("spawn_thread", args).await.unwrap();
+            children.push((file, name, child["thread_id"].as_str().unwrap().to_owned()));
+        }
+    }
+    for (file, name, id) in children {
+        let mut done = serde_json::Value::Null;
+        for _ in 0..5 {
+            let wait = serde_json::json!({"thread_id": id, "timeout_seconds": 20});
+            done = mcp.tool("wait_thread", wait).await.unwrap();
+            if done["timed_out"] == false {
+                break;
+            }
+        }
+        if done["timed_out"] == true {
+            let last = serde_json::json!({"thread_id": id});
+            eprintln!("{:?}", mcp.tool("read_thread", last).await);
+        }
+        eprintln!("{file}: {done}");
+        assert_eq!(done["timed_out"], false, "{file}: {done}");
+        assert_eq!(dir.join(&file).exists(), name == "writes", "{file}: {done}");
+        let mode = rig.snapshot_thread(&ThreadId(id)).await.permission_mode;
+        let wanted = match name {
+            "reads" => PermissionMode::BypassPermissions,
+            _ => PermissionMode::Auto,
+        };
+        assert_eq!(mode, wanted, "{file}");
+    }
+    server.shutdown().await;
 }
 
 async fn real_agent_tools(provider: Provider, model: &str) {

@@ -22,10 +22,14 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | Tool | Does |
 |---|---|
 | `list_threads`, `read_thread` | List and read the threads the caller can see |
-| `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own |
+| `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
+| `list_projects` | The projects with their folder and settings. Needs All access, as do the next three |
+| `add_project` | Adds an existing folder (absolute path) as a project, with the settings of `update_project` if given |
+| `update_project` | Changes a project's settings: `one_main_thread`, and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle) |
+| `remove_project` | Removes a project with its threads and automations; the folder stays. The server always asks the user, also in Bypass; Plan refuses. Not for the caller's own project |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
@@ -51,11 +55,30 @@ The agent of a thread with no project is also told that its folder goes with the
 
 Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
 
+### Limits of a child
+
+`spawn_thread` can give a child less than its parent has, never more (`limits.rs`):
+
+- `permission_mode`: `plan`, `default`, `accept_edits`, `auto` or `bypass`, in that order. Default: the parent's.
+- `access`: `off`, `tree`, `project` or `all` ([Guardrails](#guardrails)).
+- `tools` (`Thread.tools`): all that the child gets beyond tools that read. `edit`, `shell` (also `run_command`) and `web` are the harness's own; the others are Bunshn's by name, `server__tool` and `server__*`. `[]` only reads. Forks and children of the child have the same limits.
+
+The server holds back Bunshn's and the shared tools, the adapter the harness's own:
+
+| Harness | How |
+|---|---|
+| Claude | `--tools` with a fixed list, and `--strict-mcp-config`: no MCP servers of the user's own |
+| Codex | Without `edit` and `shell`: the read-only sandbox, never asking. It cannot tell the two apart, so one alone is refused. The user's own MCP servers, apps and plugins are off; without `web`, `web_search` is `disabled` |
+| OpenCode | An agent of Bunshn's, `bunshn-limited`, that denies the rest; picked agents, `/commands` and `@agents` do not apply. Over ACP the turn fails |
+| Grok | Refused |
+
+A shell can reach the web and change files, whatever the list says about `web` and `edit`.
+
 ### Commands
 
 `run_command` (`runs.rs`) is for what goes on for longer or needs the user: a development server, a watcher, a long build, a sign-in.
 
-- **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. "Always allow" covers this exact command in this thread until the server stops. A question goes away when the agent's turn ends.
+- **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. Auto does not ask about plain commands that only read (`limits.rs` `only_reads`). "Always allow" covers this exact command in this thread until the server stops. A question goes away when the agent's turn ends.
 - **Shell:** the one of the user's terminal, without their profile, in the thread's workspace. For `cmd.exe` it is Windows PowerShell, because cmd's rules for quotes could change what the user allowed.
 - **It outlives the turn,** but not the thread (archived, deleted, its worktree removed) or the server. Stop sends Ctrl+C, and three seconds later kills what is left, with everything it started (`job.rs` `Tree::kill`).
 - **Limits:** 8 at once per thread. The last 5 that have ended stay on the list. The same command is not started twice.
@@ -133,7 +156,7 @@ Further limits:
 
 ## Approvals and stalls
 
-- No harness asks about read-only tools, scratchpad tools, `show` and the command tools (`mcp.rs` `FREE_TOOLS`; Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
+- No harness asks about read-only tools, scratchpad tools, `show` and the command tools (`mcp.rs` `FREE_TOOLS`; Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt, project and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

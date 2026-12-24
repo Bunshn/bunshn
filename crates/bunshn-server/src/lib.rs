@@ -19,6 +19,7 @@ mod harness;
 mod http;
 mod identity;
 mod job;
+mod limits;
 mod lsp;
 pub mod mcp;
 mod oauth;
@@ -700,6 +701,13 @@ impl Core {
                         .map(|_| thread_id.clone()),
                     _ => None,
                 };
+                // The mode or access of a thread may change: its agent has to hear of it.
+                let allowed = match &other {
+                    Request::SetThreadOptions { thread_id, .. }
+                    | Request::SetAgentAccess { thread_id, .. } => Some(thread_id.clone()),
+                    _ => None,
+                };
+                let had_tools = allowed.as_ref().and_then(|id| self.has_tools(id));
                 let store = self.store.clone();
                 let res = tokio::task::spawn_blocking(move || lock(&store).handle(other))
                     .await
@@ -716,6 +724,22 @@ impl Core {
                 }
                 if let Some(id) = switched.filter(|_| res.is_ok()) {
                     self.end_session(&id).await;
+                }
+                if let Some(id) = allowed.filter(|_| res.is_ok()) {
+                    if self.has_tools(&id) != had_tools {
+                        // A harness learns of Bunshn's tools only when its session starts. In a
+                        // turn the old session stays: the server refuses its calls.
+                        let _ = self.restart_agent(&id).await;
+                    }
+                    let ctx = lock(&self.store).ctx(&id);
+                    if let Ok(ctx) = ctx {
+                        match ctx.thread.provider {
+                            Provider::ClaudeCode => self.claude.set_mode(&ctx),
+                            Provider::Grok => self.grok.set_mode(&ctx),
+                            // Theirs starts with the next turn.
+                            Provider::OpenCode | Provider::Codex => {}
+                        }
+                    }
                 }
                 res
             }
@@ -839,6 +863,13 @@ impl Core {
             self.shared.close(&t.id);
             self.end_session(&t.id).await;
         }
+    }
+
+    /// Whether the thread's agent gets Bunshn's tools at all.
+    fn has_tools(&self, id: &bunshn_protocol::ThreadId) -> Option<bool> {
+        let store = lock(&self.store);
+        let thread = store.ctx(id).ok()?.thread;
+        Some(store.access(&thread) != bunshn_protocol::AgentAccess::Off)
     }
 
     /// See `Request::RestartAgent`.

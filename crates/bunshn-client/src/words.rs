@@ -373,7 +373,12 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
         ),
         "spawn_thread" => {
             fields.push(("Prompt".into(), s("prompt")));
-            for (label, key) in [("Harness", "harness"), ("Model", "model")] {
+            for (label, key) in [
+                ("Harness", "harness"),
+                ("Model", "model"),
+                ("Permissions", "permission_mode"),
+                ("Access", "access"),
+            ] {
                 fields.push((label.into(), s(key)));
             }
             if flag("worktree") == Some(true) {
@@ -415,6 +420,27 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Waited on",
             "Waiting on",
             th().unwrap_or_default(),
+        ),
+        "add_project" => (
+            "folder-plus",
+            "Add a project?",
+            "Added project",
+            "Adding project",
+            s("path"),
+        ),
+        "update_project" => (
+            "settings",
+            "Change a project's settings?",
+            "Changed settings of",
+            "Changing settings of",
+            s("project"),
+        ),
+        "remove_project" => (
+            "folder-minus",
+            "Remove a project, with its threads?",
+            "Removed project",
+            "Removing project",
+            s("project"),
         ),
         "create_automation" => {
             let when = if let Some(m) = v["every_minutes"].as_u64() {
@@ -1265,6 +1291,7 @@ mod tests {
             settled_at: None,
             effort: None,
             pinned_at: None,
+            tools: None,
         };
         let tree = |path: &str| Workspace::Worktree {
             path: path.into(),

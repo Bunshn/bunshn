@@ -6,7 +6,7 @@
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
 //! one for in an hour), `[timer off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
-//! late) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
+//! late), `[plan]` (goes into plan mode by itself) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
@@ -21,7 +21,7 @@ use std::{
     io::{BufRead, Write},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -44,6 +44,13 @@ fn log(line: &str) {
     );
 }
 
+/// What Claude says when its permission mode is another one.
+fn status_line() -> String {
+    let mode = MODE.lock().unwrap().clone();
+    json!({"type": "system", "subtype": "status", "status": null, "permissionMode": mode})
+        .to_string()
+}
+
 /// The text turn, with `line` in it.
 fn text_turn_with(line: &str) -> Vec<String> {
     let mut lines = fixture("text_turn");
@@ -57,8 +64,12 @@ fn emit(session_id: &str, lines: &[String]) {
             .as_str()
             .map(str::to_owned)
     });
+    let mode = format!("\"permissionMode\":\"{}\"", MODE.lock().unwrap());
     let mut out = std::io::stdout().lock();
     for l in lines {
+        let l = &l
+            .replace("\"permissionMode\":\"default\"", &mode)
+            .replace("\"permissionMode\":\"acceptEdits\"", &mode);
         let l = match &recorded {
             Some(r) => l.replace(r, session_id),
             None => l.clone(),
@@ -67,6 +78,9 @@ fn emit(session_id: &str, lines: &[String]) {
     }
     out.flush().unwrap();
 }
+
+/// The permission mode, from the arguments or set since.
+static MODE: Mutex<String> = Mutex::new(String::new());
 
 struct Fake {
     session_id: String,
@@ -91,6 +105,14 @@ impl Fake {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if v["request"]["subtype"] == "set_permission_mode" {
+                log(&format!("control_request: {}", line.trim()));
+                *MODE.lock().unwrap() = v["request"]["mode"].as_str().unwrap().to_owned();
+                let done = json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": v["request_id"], "response": {"mode": v["request"]["mode"]}}});
+                self.emit(&[done.to_string(), status_line()]);
+                continue;
+            }
             if v["type"] == kind {
                 log(&format!("{kind}: {}", line.trim()));
                 return Some(v);
@@ -266,6 +288,9 @@ fn apply_fs_ops(text: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&format!("args: {}", args.join(" ")));
+    if let Some(w) = args.windows(2).find(|w| w[0] == "--permission-mode") {
+        *MODE.lock().unwrap() = w[1].clone();
+    }
     let session = args
         .windows(2)
         .find(|w| w[0] == "--resume" || w[0] == "--session-id")
@@ -359,6 +384,12 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[plan]") => {
+                fake.emit(&fixture("text_turn")[..1]);
+                *MODE.lock().unwrap() = "plan".to_owned();
+                fake.emit(&[status_line()]);
+                fake.emit(&fixture("text_turn")[1..]);
+            }
             "/compact" => {
                 let mut lines = fixture("text_turn");
                 lines.retain(|l| l.contains(r#""init""#) || l.contains(r#""type":"result""#));

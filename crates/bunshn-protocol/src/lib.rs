@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -113,6 +113,22 @@ pub enum PermissionMode {
     AcceptEdits,
     Plan,
     BypassPermissions,
+    /// A reviewer of the harness decides instead of the user. One without a reviewer (OpenCode)
+    /// lets edits and commands that only read run, and asks about the rest.
+    Auto,
+}
+
+impl PermissionMode {
+    /// How much runs without the user; an agent gives a child at most its own.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Default => 1,
+            Self::AcceptEdits => 2,
+            Self::Auto => 3,
+            Self::BypassPermissions => 4,
+        }
+    }
 }
 
 /// How a child thread relates to its parent (PLAN §9): `Fork` copies its conversation,
@@ -169,6 +185,10 @@ pub struct Thread {
     /// When the user pinned the thread, Unix milliseconds; `None` when not pinned. Pinned
     /// threads keep their place at the top of a list, oldest pin first.
     pub pinned_at: Option<i64>,
+    /// The only tools its agent has beyond those that read, when the agent that started it set
+    /// limits: `edit`, `shell`, `web`, a Bunshn tool, `server__tool` or `server__*`. Its children
+    /// have them too. `None` is no limit.
+    pub tools: Option<Vec<String>>,
 }
 
 /// `Thread.project_id` of the global orchestrator thread and the children it starts without a

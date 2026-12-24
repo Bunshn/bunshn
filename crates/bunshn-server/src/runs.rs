@@ -355,6 +355,7 @@ impl Runs {
         all.last_id = head.map_err(|e| e.to_string())?.max(all.last_id + 1);
         let id = all.last_id;
         let allowed = mode == PermissionMode::BypassPermissions
+            || (mode == PermissionMode::Auto && crate::limits::only_reads(command))
             || all.always.contains(&(thread.clone(), command.to_owned()));
         let mine = all.threads.entry(thread.clone()).or_default();
         let going = || mine.iter().filter(|e| e.going());

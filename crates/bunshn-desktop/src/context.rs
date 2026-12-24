@@ -295,7 +295,14 @@ impl BunshnApp {
                             None => self.env_of_project(&t.project_id).default_label(t.provider),
                         },
                         mode_label(t.permission_mode)
-                    ))),
+                    )))
+                    .children(t.tools.as_ref().map(|tools| {
+                        sub(if tools.is_empty() {
+                            "Only tools that read".to_owned()
+                        } else {
+                            format!("Reads, and only: {}", tools.join(", "))
+                        })
+                    })),
             )
             .child(
                 div()

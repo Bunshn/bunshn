@@ -1517,6 +1517,12 @@ impl Shared {
         Err(format!("{server}: {why}. Nothing is changed."))
     }
 
+    /// Ask the user about one of Bunshn's own tools, whatever they allowed before.
+    pub async fn confirm(&self, thread: &ThreadId, name: &str, args: &Value) -> Result<(), String> {
+        let asked = self.ask(thread, name, args, format!("{name} {args}")).await;
+        asked.map(|_| ())
+    }
+
     /// Ask the user. "Always" is for what has the same `always` in this thread.
     async fn ask(
         &self,

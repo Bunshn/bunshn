@@ -194,7 +194,7 @@ impl Core {
             AutomationTarget::Thread(id) => id.clone(),
             AutomationTarget::NewChild(parent) => {
                 lock(&self.store)
-                    .agent_child(parent, a.name.clone(), None, None, None, false)?
+                    .agent_child(parent, a.name.clone(), None, false, Default::default())?
                     .id
             }
             AutomationTarget::NewThread => {

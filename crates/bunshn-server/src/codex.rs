@@ -16,8 +16,8 @@ use std::{
 
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, ModelInfo, PermissionMode, PlanEntry,
-    PlanStatus, ProtoError, Question, QuestionOption, Role, ThreadId, ThreadStatus, ToolServer,
-    ToolServerState, TurnId, Usage,
+    PlanStatus, ProtoError, Question, QuestionOption, Role, Thread, ThreadId, ThreadStatus,
+    ToolServer, ToolServerState, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -40,14 +40,55 @@ pub fn resolve(bin: Option<OsString>) -> OsString {
     bin.unwrap_or_else(|| resolve_program("BUNSHN_CODEX_BIN", "codex"))
 }
 
-/// `(approvalPolicy, sandbox mode, sandboxPolicy type)` for a Bunshn permission mode.
-fn policy(m: PermissionMode) -> (&'static str, &'static str, &'static str) {
+/// `(approvalPolicy, approvalsReviewer, sandbox mode, sandboxPolicy type)` for a Bunshn permission
+/// mode.
+type Policy = (&'static str, &'static str, &'static str, &'static str);
+
+fn policy(m: PermissionMode) -> Policy {
     match m {
-        PermissionMode::Default => ("untrusted", "read-only", "readOnly"),
-        PermissionMode::AcceptEdits => ("untrusted", "workspace-write", "workspaceWrite"),
-        PermissionMode::Plan => ("never", "read-only", "readOnly"),
-        PermissionMode::BypassPermissions => ("never", "danger-full-access", "dangerFullAccess"),
+        PermissionMode::Default => ("untrusted", "user", "read-only", "readOnly"),
+        PermissionMode::AcceptEdits => ("untrusted", "user", "workspace-write", "workspaceWrite"),
+        PermissionMode::Plan => ("never", "user", "read-only", "readOnly"),
+        PermissionMode::BypassPermissions => {
+            ("never", "user", "danger-full-access", "dangerFullAccess")
+        }
+        // Codex's reviewer model decides about what leaves the sandbox.
+        PermissionMode::Auto => (
+            "on-request",
+            "auto_review",
+            "workspace-write",
+            "workspaceWrite",
+        ),
     }
+}
+
+/// The thread's policy. Without `edit` and `shell` (`Thread.tools`) nothing leaves a sandbox that
+/// only reads, whatever the mode.
+fn policy_of(t: &Thread) -> Policy {
+    let limited = !crate::limits::permits(t.tools.as_deref(), "edit");
+    policy(if limited {
+        PermissionMode::Plan
+    } else {
+        t.permission_mode
+    })
+}
+
+/// The permission mode that `thread/settings/updated` tells of, if it is one of Bunshn's.
+fn mode_from(settings: &Value) -> Option<PermissionMode> {
+    [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::BypassPermissions,
+        PermissionMode::Auto,
+    ]
+    .into_iter()
+    .find(|m| {
+        let (approval, reviewer, _, sandbox) = policy(*m);
+        settings["approvalPolicy"] == approval
+            && settings["approvalsReviewer"] == reviewer
+            && settings["sandboxPolicy"]["type"] == sandbox
+    })
 }
 
 struct Proc {
@@ -68,6 +109,9 @@ struct Tool {
 
 #[derive(Default)]
 struct Run {
+    /// The permission mode Codex runs the thread in; `None` until a turn says so, and for one
+    /// with limits, whose policy is not that of its mode.
+    mode: Option<PermissionMode>,
     /// A turn was accepted but the process or Codex thread is still being set up.
     starting: bool,
     interrupt_requested: bool,
@@ -260,11 +304,11 @@ impl CodexAdapter {
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
-        let (approval, sandbox, _) = policy(ctx.thread.permission_mode);
+        let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
             "cwd": ctx.cwd,
             "approvalPolicy": approval,
-            "approvalsReviewer": "user",
+            "approvalsReviewer": reviewer,
             "sandbox": sandbox,
         });
         let spec = lock(&self.0.store).mcp_server(&ctx.thread);
@@ -282,6 +326,27 @@ impl CodexAdapter {
                 for own in spec.shared.iter().filter(|s| known.get(s).is_some()) {
                     p["config"]["mcp_servers"][own] = json!({"enabled": false});
                 }
+            }
+        }
+        if let Some(tools) = ctx.thread.tools.as_deref() {
+            let read = proc
+                .rpc
+                .request("config/read", json!({"cwd": ctx.cwd}))
+                .await;
+            let read = read.map_err(|e| anyhow::anyhow!("config/read: {e}"))?;
+            // Of the MCP servers only Bunshn's, which knows the limits.
+            for own in read["config"]["mcp_servers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+            {
+                if own.0 != crate::mcp::NAME {
+                    p["config"]["mcp_servers"][own.0] = json!({"enabled": false});
+                }
+            }
+            p["config"]["features"] = json!({"apps": false, "plugins": false});
+            if !crate::limits::permits(Some(tools), "web") {
+                p["config"]["web_search"] = json!("disabled");
             }
         }
         if let Some(m) = &ctx.thread.model {
@@ -372,7 +437,11 @@ impl CodexAdapter {
             }
             return;
         }
-        let (approval, _, sandbox) = policy(ctx.thread.permission_mode);
+        let (approval, reviewer, _, sandbox) = policy_of(&ctx.thread);
+        let mode = ctx.thread.permission_mode;
+        self.run(&thread_id, |r| {
+            r.mode = ctx.thread.tools.is_none().then_some(mode);
+        });
         let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.
         let named = crate::commands::mentions(&text, '$');
@@ -389,7 +458,7 @@ impl CodexAdapter {
             "input": input,
             "cwd": ctx.cwd,
             "approvalPolicy": approval,
-            "approvalsReviewer": "user",
+            "approvalsReviewer": reviewer,
             "sandboxPolicy": {"type": sandbox},
         });
         if let Some(m) = &ctx.thread.model {
@@ -646,6 +715,20 @@ impl CodexAdapter {
     }
 
     fn handle_notification(&self, thread_id: &ThreadId, method: &str, p: &Value) {
+        if method == "thread/settings/updated" {
+            let Some(mode) = mode_from(&p["threadSettings"]) else {
+                return;
+            };
+            let was = self.run(thread_id, |r| {
+                r.mode.as_mut().map(|m| std::mem::replace(m, mode))
+            });
+            if let Some(was) = was
+                && let Err(e) = lock(&self.0.store).mode_changed(thread_id, was, mode)
+            {
+                eprintln!("codex: failed to store its permission mode: {}", e.message);
+            }
+            return;
+        }
         if method == "turn/completed" {
             let turn = &p["turn"];
             let matches = self.run(thread_id, |r| {
@@ -1447,7 +1530,11 @@ mod tests {
 
     #[test]
     fn policies() {
-        assert_eq!(policy(PermissionMode::Default).1, "read-only");
+        assert_eq!(policy(PermissionMode::Default).2, "read-only");
+        let (approval, reviewer, _, sandbox) = policy(PermissionMode::Auto);
+        let told = json!({"approvalPolicy": approval, "approvalsReviewer": reviewer,
+            "sandboxPolicy": {"type": sandbox}});
+        assert_eq!(mode_from(&told), Some(PermissionMode::Auto));
         assert_eq!(policy(PermissionMode::BypassPermissions).0, "never");
     }
 }

@@ -4,8 +4,8 @@
 use std::{sync::Mutex, time::Duration};
 
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, COMPACT, COMPACTED, Event, ProtoError, Role, ThreadId,
-    ToolServerState, TurnId,
+    ApprovalDecision, ApprovalId, COMPACT, COMPACTED, Event, PermissionMode, ProtoError, Role,
+    ThreadId, ToolServerState, TurnId,
 };
 
 use crate::{
@@ -61,6 +61,17 @@ pub fn note(thread_id: &ThreadId, text: &str) -> Event {
         role: Role::System,
         text: text.to_owned(),
         message_id: None,
+    }
+}
+
+/// The permission mode after an agent went into its plan mode or left it by itself, if that is
+/// another one than `now`. `base` is the mode its permissions were set for.
+pub fn plan_mode(plan: bool, now: PermissionMode, base: PermissionMode) -> Option<PermissionMode> {
+    match (plan, now == PermissionMode::Plan) {
+        (true, false) => Some(PermissionMode::Plan),
+        (false, true) if base == PermissionMode::Plan => Some(PermissionMode::Default),
+        (false, true) => Some(base),
+        _ => None,
     }
 }
 

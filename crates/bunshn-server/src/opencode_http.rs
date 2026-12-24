@@ -30,7 +30,8 @@ use crate::{
         summarize, truncate,
     },
     http::{Endpoint, base64},
-    provider::{ProviderAdapter, compacted, is_compact, tool_state, unused},
+    limits::{only_reads, permits},
+    provider::{ProviderAdapter, compacted, is_compact, plan_mode, tool_state, unused},
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
@@ -47,6 +48,9 @@ struct Tool {
 
 #[derive(Default)]
 struct St {
+    /// The permission mode the agent is in, and the one the server was started for.
+    mode: PermissionMode,
+    base: PermissionMode,
     session_id: Option<String>,
     /// Sub-sessions the agent started (subagents); their tools and approvals are shown too.
     children: HashSet<String>,
@@ -78,7 +82,8 @@ struct Session {
     generation: u64,
     thread_id: ThreadId,
     model: Option<String>,
-    permission_mode: PermissionMode,
+    /// It runs `LIMITED`, for `Thread.tools`.
+    limited: bool,
     effort: Option<Effort>,
     picked: Option<String>,
     ep: Endpoint,
@@ -157,12 +162,43 @@ fn pick_variant(offered: &[String], e: Effort) -> Option<String> {
         .map(|w| (*w).to_owned())
 }
 
+/// The agent of a thread with limits (`Thread.tools`). One of the user's own could have wider
+/// permissions, which OpenCode puts above those of the config.
+const LIMITED: &str = "bunshn-limited";
+
+/// What `LIMITED` may do; the last rule that fits counts.
+fn limited(tools: &[String], mode: PermissionMode, bunshn: &str) -> Value {
+    let may = |tool| permits(Some(tools), tool);
+    let mut p = json!({"*": "deny"});
+    for tool in ["read", "grep", "glob", "list", "question", "todowrite"] {
+        p[tool] = json!("allow");
+    }
+    // As OpenCode has it for its own agents.
+    p["read"] = json!({"*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow"});
+    let bypass = mode == PermissionMode::BypassPermissions;
+    if may("edit") && mode != PermissionMode::Plan {
+        let asks = mode == PermissionMode::Default;
+        p["edit"] = json!(if asks { "ask" } else { "allow" });
+    }
+    if may("shell") {
+        p["bash"] = json!(if bypass { "allow" } else { "ask" });
+    }
+    if may("web") {
+        for tool in ["webfetch", "websearch"] {
+            p[tool] = json!(if bypass { "allow" } else { "ask" });
+        }
+    }
+    p["bunshn_*"] = json!(bunshn);
+    json!({"mode": "primary", "permission": p})
+}
+
 /// The inline config merged over the user's own: the permission policy for the thread's mode
 /// and Bunshn's MCP server.
 fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
     let (edit, bash) = match ctx.thread.permission_mode {
         PermissionMode::Default | PermissionMode::Plan => ("ask", "ask"),
-        PermissionMode::AcceptEdits => ("allow", "ask"),
+        // In Auto the adapter answers for commands that only read.
+        PermissionMode::AcceptEdits | PermissionMode::Auto => ("allow", "ask"),
         PermissionMode::BypassPermissions => ("allow", "allow"),
     };
     let bunshn = if ctx.thread.permission_mode == PermissionMode::BypassPermissions {
@@ -171,6 +207,10 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
         "ask"
     };
     let mut c = json!({"permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn}});
+    if let Some(tools) = ctx.thread.tools.as_deref() {
+        let agent = limited(tools, ctx.thread.permission_mode, bunshn);
+        c["agent"] = json!({LIMITED: agent});
+    }
     if let Some(m) = mcp {
         let mut command = vec![m.command.clone()];
         command.extend(m.args.iter().cloned());
@@ -212,6 +252,10 @@ async fn prompt_body(s: &Session, sid: &str, text: String) -> (String, Value) {
             .collect()
     };
     let mut path = format!("/api/session/{sid}/prompt");
+    if s.limited {
+        // A command or a subagent has permissions of its own.
+        return (path, json!({"text": text}));
+    }
     let mut body = json!({});
     let mut text = text;
     if let Some(rest) = text.strip_prefix('/') {
@@ -401,7 +445,7 @@ impl OpenCodeHttp {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
-            permission_mode: ctx.thread.permission_mode,
+            limited: ctx.thread.tools.is_some(),
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             ep: Endpoint {
@@ -415,7 +459,11 @@ impl OpenCodeHttp {
             tree: crate::job::contain(&child),
             kill: Mutex::new(Some(kill_tx)),
             stderr: tail,
-            state: Mutex::default(),
+            state: Mutex::new(St {
+                mode: ctx.thread.permission_mode,
+                base: ctx.thread.permission_mode,
+                ..St::default()
+            }),
         });
 
         // Ready once stdout says it listens; the rest of stdout is drained.
@@ -480,6 +528,11 @@ impl OpenCodeHttp {
             .agent
             .as_deref()
             .filter(|p| !subagents.iter().any(|a| a.id == *p));
+        let picked_primary = if session.limited {
+            Some(LIMITED)
+        } else {
+            picked_primary
+        };
 
         // Resume the stored session if the server still has it.
         let mut opened = None;
@@ -527,6 +580,9 @@ impl OpenCodeHttp {
                         .call("POST", &format!("/api/session/{id}/agent"), Some(&body))
                         .await
                     {
+                        if session.limited {
+                            anyhow::bail!("could not limit its tools: {e:#}");
+                        }
                         eprintln!("{NAME}: could not switch agent to {a}: {e:#}");
                     }
                 }
@@ -564,6 +620,9 @@ impl OpenCodeHttp {
                     .await
                     .map_err(|e| anyhow::anyhow!("create session: {e:#}"))?;
                 let d = &v["data"];
+                if session.limited && d["agent"] != LIMITED {
+                    anyhow::bail!("could not limit its tools: it runs {}", d["agent"]);
+                }
                 let model = model_now(d);
                 // No model picked: the effort applies to the default model now known.
                 if ctx.thread.model.is_none()
@@ -595,6 +654,7 @@ impl OpenCodeHttp {
                 .thread
                 .agent
                 .clone()
+                .filter(|_| !session.limited)
                 .or_else(|| opened["agent"].as_str().map(str::to_owned))
                 // OpenCode's own clients take the first primary agent as the default.
                 .or_else(|| primaries.first().map(|a| a.id.clone()));
@@ -691,7 +751,7 @@ impl OpenCodeHttp {
         let _starting = start.lock().await;
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             if s.model == ctx.thread.model
-                && s.permission_mode == ctx.thread.permission_mode
+                && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
             {
@@ -734,7 +794,7 @@ impl OpenCodeHttp {
             let sub = st
                 .agents
                 .iter()
-                .find(|a| a.subagent && Some(&a.id) == s.picked.as_ref())
+                .find(|a| !s.limited && a.subagent && Some(&a.id) == s.picked.as_ref())
                 .map(|a| a.id.clone());
             (st.session_id.clone().unwrap_or_default(), sub)
         };
@@ -1026,6 +1086,23 @@ impl OpenCodeHttp {
                 {
                     st.model = Some(format!("{p}/{m}"));
                 }
+                // Its plan agent and the one that builds can take turns by themselves. A picked
+                // agent is no permission mode.
+                if let Some(agent) = d["agent"].as_str()
+                    && s.picked.is_none()
+                    && !s.limited
+                {
+                    let was = st.agent.replace(agent.to_owned());
+                    let is = agent == "plan";
+                    if (is || was.as_deref() == Some("plan"))
+                        && let Some(mode) = plan_mode(is, st.mode, st.base)
+                    {
+                        let from = std::mem::replace(&mut st.mode, mode);
+                        if let Err(e) = lock(&self.0.store).mode_changed(thread_id, from, mode) {
+                            eprintln!("{NAME}: failed to store its mode: {}", e.message);
+                        }
+                    }
+                }
             }
             "session.step.failed" if is_root => {
                 if d["error"]["type"] != "aborted" {
@@ -1131,7 +1208,11 @@ impl OpenCodeHttp {
         if let Some(c) = &call_id {
             events.extend(start_tool(st, &s.thread_id, c));
         }
-        if own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
+        // OpenCode has no reviewer. The whole command line counts, not the parts it asks about.
+        let reads = st.mode == PermissionMode::Auto
+            && matches!(action.as_str(), "bash" | "shell")
+            && input["command"].as_str().is_some_and(only_reads);
+        if reads || own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
             let (ep, dir, path) = (
                 s.ep.clone(),
                 crate::http::encode(&s.dir),

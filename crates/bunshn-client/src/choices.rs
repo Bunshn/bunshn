@@ -69,10 +69,11 @@ pub fn harness_key(p: Provider) -> &'static str {
     harness(p).map_or("", |h| h.key)
 }
 
-pub const MODES: [(&str, PermissionMode); 4] = [
+pub const MODES: [(&str, PermissionMode); 5] = [
     ("Default", PermissionMode::Default),
     ("Accept edits", PermissionMode::AcceptEdits),
     ("Plan", PermissionMode::Plan),
+    ("Auto", PermissionMode::Auto),
     ("Bypass", PermissionMode::BypassPermissions),
 ];
 

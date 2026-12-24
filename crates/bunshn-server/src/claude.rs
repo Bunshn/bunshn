@@ -44,6 +44,8 @@ struct Pending {
 
 #[derive(Default)]
 struct SessionState {
+    /// The permission mode Claude is in, as far as we know.
+    mode: PermissionMode,
     /// The open turn. After Claude's reply it stays open while background agents work.
     turn: Option<TurnId>,
     interrupting: bool,
@@ -113,7 +115,6 @@ struct Session {
     generation: u64,
     thread_id: ThreadId,
     model: Option<String>,
-    permission_mode: PermissionMode,
     effort: Option<bunshn_protocol::Effort>,
     agent: Option<String>,
     /// Started with `--resume`.
@@ -199,7 +200,12 @@ impl ClaudeAdapter {
             PermissionMode::AcceptEdits => "acceptEdits",
             PermissionMode::Plan => "plan",
             PermissionMode::BypassPermissions => "bypassPermissions",
+            PermissionMode::Auto => "auto",
         });
+        if let Some(tools) = built_in(ctx.thread.tools.as_deref()) {
+            // Of the MCP servers only Bunshn's, which knows the limits.
+            cmd.args(["--strict-mcp-config", "--tools", &tools]);
+        }
         if let Some(model) = &ctx.thread.model {
             cmd.args(["--model", model]);
         }
@@ -270,14 +276,16 @@ impl ClaudeAdapter {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
-            permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
             agent: ctx.thread.agent.clone(),
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
             child: Mutex::new(child),
-            state: Mutex::default(),
+            state: Mutex::new(SessionState {
+                mode: ctx.thread.permission_mode,
+                ..SessionState::default()
+            }),
         });
 
         let s = session.clone();
@@ -582,6 +590,16 @@ impl ClaudeAdapter {
             st.replying = true;
             if st.turn.is_none() {
                 self.own_turn(s, st, "Claude goes on by itself.");
+            }
+        }
+        if !nested
+            && v["type"] == "system"
+            && let Some(mode) = v["permissionMode"].as_str().and_then(mode_from)
+        {
+            // Claude goes into plan mode and out of it by itself, and may refuse Auto.
+            let was = std::mem::replace(&mut s.state().mode, mode);
+            if let Err(e) = lock(&self.0.store).mode_changed(thread_id, was, mode) {
+                eprintln!("claude: failed to store its permission mode: {}", e.message);
             }
         }
         match v["type"].as_str() {
@@ -1053,6 +1071,79 @@ impl ClaudeAdapter {
     }
 }
 
+/// `permissionMode` in Claude's `system` messages.
+fn mode_from(word: &str) -> Option<PermissionMode> {
+    Some(match word {
+        "default" | "manual" => PermissionMode::Default,
+        "acceptEdits" => PermissionMode::AcceptEdits,
+        "plan" => PermissionMode::Plan,
+        "auto" => PermissionMode::Auto,
+        "bypassPermissions" => PermissionMode::BypassPermissions,
+        _ => return None,
+    })
+}
+
+/// Claude's own tools for a thread with these limits (`Thread.tools`); `None` is all of them.
+fn built_in(limits: Option<&[String]>) -> Option<String> {
+    limits?;
+    let mut tools =
+        "Read,Glob,Grep,Task,TodoWrite,AskUserQuestion,EnterPlanMode,ExitPlanMode,ToolSearch"
+            .to_owned();
+    for (what, more) in [
+        ("edit", ",Edit,Write,NotebookEdit"),
+        // A skill may run commands while it loads.
+        ("shell", ",Bash,PowerShell,Monitor,TaskStop,Skill"),
+        ("web", ",WebFetch,WebSearch"),
+    ] {
+        if crate::limits::permits(limits, what) {
+            tools += more;
+        }
+    }
+    Some(tools)
+}
+
+impl ClaudeAdapter {
+    /// The user picked another permission mode: a running Claude takes it at once. Bypass needs a
+    /// new process, which the next turn starts.
+    pub fn set_mode(&self, ctx: &ThreadCtx) {
+        let mode = ctx.thread.permission_mode;
+        let word = match mode {
+            PermissionMode::Default => "default",
+            PermissionMode::AcceptEdits => "acceptEdits",
+            PermissionMode::Plan => "plan",
+            PermissionMode::Auto => "auto",
+            PermissionMode::BypassPermissions => return,
+        };
+        let session = lock(&self.0.threads)
+            .get(&ctx.thread.id)
+            .and_then(|t| t.session.clone());
+        let Some(s) = session else { return };
+        let id = format!("bunshn-mode-{}", uuid::Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        let was = {
+            let mut st = s.state();
+            if st.mode == mode {
+                return;
+            }
+            st.asks.insert(id.clone(), tx);
+            std::mem::replace(&mut st.mode, mode)
+        };
+        s.send(json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "set_permission_mode", "mode": word}}));
+        tokio::spawn(async move {
+            let answer = tokio::time::timeout(ASK_TIMEOUT, rx).await;
+            if !matches!(answer, Ok(Ok(r)) if r["subtype"] == "success") {
+                // The next turn then starts a new process in the mode the user wants.
+                let mut st = s.state();
+                st.asks.remove(&id);
+                if st.mode == mode {
+                    st.mode = was;
+                }
+            }
+        });
+    }
+}
+
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
@@ -1066,7 +1157,7 @@ impl ProviderAdapter for ClaudeAdapter {
         match existing {
             Some(s)
                 if s.model == ctx.thread.model
-                    && s.permission_mode == ctx.thread.permission_mode
+                    && s.state().mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort
                     && s.agent == ctx.thread.agent =>
             {

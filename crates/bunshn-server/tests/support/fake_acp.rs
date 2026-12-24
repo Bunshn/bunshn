@@ -44,6 +44,10 @@ impl Fake {
     /// Replay a transcript for the prompt request `prompt_id`.
     fn play(&mut self, name: &str, prompt_id: &Value) {
         for line in common::fixture(agent(), name) {
+            // Recorded in a session that was in plan mode already.
+            if name == "text_turn" && line.contains("current_mode_update") {
+                continue;
+            }
             let (dir, body) = line.split_at(2);
             if dir == "> " {
                 // Wait for the client's answer or cancel.

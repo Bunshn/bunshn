@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
+use crate::limits::ChildSetup;
 
 pub type SeqEvent = (u64, Event);
 
@@ -243,6 +244,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "timers", "TEXT"),
     // 1 when the project keeps one main thread.
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
+    // `Thread.tools` as a JSON list; NULL is no limit.
+    ("threads", "tools", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -259,6 +262,7 @@ fn permission_to_i(m: PermissionMode) -> i64 {
         PermissionMode::AcceptEdits => 1,
         PermissionMode::Plan => 2,
         PermissionMode::BypassPermissions => 3,
+        PermissionMode::Auto => 4,
     }
 }
 
@@ -267,6 +271,7 @@ fn permission_from_i(i: i64) -> PermissionMode {
         1 => PermissionMode::AcceptEdits,
         2 => PermissionMode::Plan,
         3 => PermissionMode::BypassPermissions,
+        4 => PermissionMode::Auto,
         _ => PermissionMode::Default,
     }
 }
@@ -459,13 +464,17 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         settled_at: r.get(21)?,
         effort: r.get::<_, Option<i64>>(22)?.and_then(effort_from_i),
         pinned_at: r.get(23)?,
+        // A list that does not read allows nothing.
+        tools: r
+            .get::<_, Option<String>>(24)?
+            .map(|t| serde_json::from_str(&t).unwrap_or_default()),
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at";
+     pinned_at, tools";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread";
 
@@ -1237,13 +1246,13 @@ impl Store {
             }
             let sql = if beside {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
-                    (workspace_path, workspace_branch, branch, agent) =
-                    (SELECT workspace_path, workspace_branch, branch, agent
+                    (workspace_path, workspace_branch, branch, agent, tools) =
+                    (SELECT workspace_path, workspace_branch, branch, agent, tools
                      FROM threads WHERE id = ?2)
                  WHERE id = ?1"
             } else {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
-                    agent = (SELECT agent FROM threads WHERE id = ?2)
+                    (agent, tools) = (SELECT agent, tools FROM threads WHERE id = ?2)
                  WHERE id = ?1"
             };
             tx.execute(
@@ -1610,6 +1619,27 @@ impl Store {
         })
     }
 
+    /// The harness runs the thread in another mode than `from`, the one it was told. A mode that
+    /// the user has picked meanwhile stays.
+    pub fn mode_changed(
+        &mut self,
+        thread_id: &ThreadId,
+        from: PermissionMode,
+        to: PermissionMode,
+    ) -> Result<(), ProtoError> {
+        if self.ctx(thread_id)?.thread.permission_mode != from || from == to {
+            return Ok(());
+        }
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE threads SET permission_mode = ?2 WHERE id = ?1",
+                params![thread_id.0, permission_to_i(to)],
+            )
+            .map_err(internal)?;
+            touch(tx, events, thread_id)
+        })
+    }
+
     fn set_agent(
         &mut self,
         thread_id: ThreadId,
@@ -1685,6 +1715,7 @@ impl Store {
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is in progress"));
         }
+        crate::limits::fits(provider, ctx.thread.tools.as_deref()).map_err(bad)?;
         if ctx.thread.provider == provider {
             return self.set_options(thread_id, model, ctx.thread.permission_mode);
         }
@@ -1745,13 +1776,13 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, p.path,
+                        t.pinned_at, t.tools, p.path,
                         t.session_id, t.rewind_note
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(24)?;
+                    let project_path: String = r.get(25)?;
                     Ok(ThreadCtx {
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } | Workspace::Folder { path } => {
@@ -1761,8 +1792,8 @@ impl Store {
                         },
                         thread,
                         project_path,
-                        session_id: r.get(25)?,
-                        rewind_note: r.get(26)?,
+                        session_id: r.get(26)?,
+                        rewind_note: r.get(27)?,
                     })
                 },
             )
@@ -3044,11 +3075,19 @@ impl Store {
         &mut self,
         parent_id: &ThreadId,
         title: String,
-        provider: Option<Provider>,
-        model: Option<String>,
         project: Option<ProjectId>,
         worktree: bool,
+        setup: ChildSetup,
     ) -> Result<Thread, ProtoError> {
+        let parent = self.ctx(parent_id)?.thread;
+        setup.check(&parent, self.access(&parent))?;
+        let ChildSetup {
+            provider,
+            model,
+            mode,
+            access,
+            tools,
+        } = setup;
         let Response::Thread(child) = self.child_thread(
             parent_id,
             ThreadOrigin::Agent,
@@ -3064,6 +3103,24 @@ impl Store {
             self.set_provider(child.id.clone(), provider.unwrap_or(child.provider), model)?;
         } else if model.is_some() {
             self.set_options(child.id.clone(), model, child.permission_mode)?;
+        }
+        if mode.is_some() || access.is_some() || tools.is_some() {
+            let tools = tools.map(|t| serde_json::json!(t).to_string());
+            self.mutate(|tx, events| {
+                tx.execute(
+                    "UPDATE threads SET permission_mode = COALESCE(?2, permission_mode),
+                        agent_access = COALESCE(?3, agent_access), tools = COALESCE(?4, tools)
+                     WHERE id = ?1",
+                    params![
+                        child.id.0,
+                        mode.map(permission_to_i),
+                        access.map(access_to_i),
+                        tools
+                    ],
+                )
+                .map_err(internal)?;
+                touch(tx, events, &child.id)
+            })?;
         }
         Ok(self.ctx(&child.id)?.thread)
     }
@@ -3386,6 +3443,7 @@ fn insert_thread_row(
         settled_at: None,
         effort: None,
         pinned_at: None,
+        tools: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -4265,7 +4323,13 @@ mod tests {
         assert!(listed.contains(&p) && listed.iter().all(|p| p.id.0 != ORCHESTRATOR_PROJECT));
         // A child in a real project works there, not in the orchestrator's folder.
         let child = s
-            .agent_child(&o.id, "c".into(), None, None, Some(p.id.clone()), false)
+            .agent_child(
+                &o.id,
+                "c".into(),
+                Some(p.id.clone()),
+                false,
+                ChildSetup::default(),
+            )
             .unwrap();
         assert_eq!(child.project_id, p.id);
         assert_eq!(s.ctx(&child.id).unwrap().cwd, p.path);

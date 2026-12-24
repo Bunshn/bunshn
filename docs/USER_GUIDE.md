@@ -179,7 +179,7 @@ sub-threads in any project. It cannot be archived or deleted.
   and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
   Up/Down/Enter/Esc move through it.
 - **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
-- **Permission mode:** Default, Accept edits, Plan, Bypass.
+- **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in

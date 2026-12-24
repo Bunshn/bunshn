@@ -30,7 +30,8 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
 fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     let (edit, bash) = match ctx.thread.permission_mode {
         PermissionMode::Default | PermissionMode::Plan => ("ask", "ask"),
-        PermissionMode::AcceptEdits => ("allow", "ask"),
+        // In Auto the adapter answers for commands that only read.
+        PermissionMode::AcceptEdits | PermissionMode::Auto => ("allow", "ask"),
         PermissionMode::BypassPermissions => ("allow", "allow"),
     };
     // ACP sessions start on `build` and do not load plugin agents (OpenCode 2.0.6), so a setup

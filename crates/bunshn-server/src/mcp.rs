@@ -1,6 +1,6 @@
 //! Bunshn's MCP tools: let a thread's agent list, read, spawn, message, interrupt and wait on
-//! other threads, manage automations, write on the thread's scratchpad, and run commands that the
-//! user can watch.
+//! other threads, add, set up and remove projects, manage automations, write on the thread's
+//! scratchpad, and run commands that the user can watch.
 //!
 //! Harnesses start `bunshn-server mcp` as a stdio MCP server with a per-thread token in
 //! `BUNSHN_MCP_TOKEN`. The shim (`shim`) connects to the local server like a desktop and
@@ -18,21 +18,25 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
-    AgentAccess, Automation, AutomationTarget, ClientMsg, EphemeralEvent, Event, ProjectId,
-    ProtoError, Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread,
-    ThreadId, ThreadStatus, Trigger, Workspace, page_title,
+    AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
+    PermissionMode, Project, ProjectId, ProtoError, Provider, Request, Response, Role, ScratchPage,
+    ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use crate::{Core, store::lock};
+use crate::{
+    Core,
+    limits::{BUILT_IN, ChildSetup, permits},
+    store::lock,
+};
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
 pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad, show
-/// something or end the thread's own commands. Before `run_command` runs one or an MCP server is
-/// changed, the server asks.
-pub const FREE_TOOLS: [&str; 25] = [
+/// something or end the thread's own commands. Before `run_command` runs one, an MCP server is
+/// changed or a project is removed, the server asks.
+pub const FREE_TOOLS: [&str; 26] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -58,6 +62,7 @@ pub const FREE_TOOLS: [&str; 25] = [
     "add_mcp_server",
     "set_mcp_server",
     "remove_mcp_server",
+    "remove_project",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -324,18 +329,22 @@ pub(crate) async fn handle(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let access = caller_access(core, &caller);
+            let (access, limits) = caller_may(core, &caller);
             let mut tools = tools(access);
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
+            tools.retain(|t| permits(limits.as_deref(), t["name"].as_str().unwrap_or_default()));
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("").to_owned();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let shared = name.contains("__") || crate::shared::manages(&name);
-            let out = if shared && caller_access(core, &caller) != AgentAccess::Off {
+            let (access, limits) = caller_may(core, &caller);
+            let out = if !permits(limits.as_deref(), &name) {
+                Err(format!("this thread was started without {name}"))
+            } else if shared && access != AgentAccess::Off {
                 match core
                     .shared
                     .call(&caller, id.to_string(), &name, &args)
@@ -392,7 +401,9 @@ const INSTRUCTIONS: &str = "Bunshn threads are conversations with coding agents.
 you start child threads, give them work, wait for their results and read them, and set up \
 automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
 wait_thread to block until it finishes. What you may reach is limited by your thread's access \
-level. With All access (the orchestrator) list_projects shows every project, and spawn_thread \nwith a project starts the child in that project. The lsp_* tools ask the project's language \
+level. With All access (the orchestrator) list_projects shows every project, add_project, \
+update_project and remove_project manage them, and spawn_thread with a project starts the \
+child in that project. The lsp_* tools ask the project's language \
 server about your own working directory: after editing code, call lsp_diagnostics on each file \
 you changed and fix what it reports; use lsp_hover, lsp_definition, lsp_references and \
 lsp_symbols to understand code instead of guessing. For an overview of an unfamiliar project \
@@ -433,11 +444,20 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
 
 // ---- tools -----------------------------------------------------------------------------------
 
-fn caller_access(core: &Core, caller: &ThreadId) -> AgentAccess {
+/// The caller's access and the limits of its tools (`Thread.tools`).
+fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Option<Vec<String>>) {
     let st = lock(&core.store);
     st.ctx(caller)
-        .map(|c| st.access(&c.thread))
-        .unwrap_or(AgentAccess::Off)
+        .map(|c| (st.access(&c.thread), c.thread.tools))
+        .unwrap_or((AgentAccess::Off, Some(Vec::new())))
+}
+
+/// Whether `name` may stand in `Thread.tools`. A shared server may be off or gone, and its tools
+/// not known yet, so any name of one will do.
+pub fn is_tool(name: &str) -> bool {
+    BUILT_IN.contains(&name)
+        || name.contains("__")
+        || tools(AgentAccess::All).iter().any(|t| t["name"] == name)
 }
 
 fn tools(access: AgentAccess) -> Vec<Value> {
@@ -446,6 +466,17 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     }
     let id =
         json!({"type": "string", "description": "Thread id (from list_threads or spawn_thread)."});
+    let project_settings = json!({
+        "one_main_thread": {"type": "boolean", "description": "Keep a single pinned main thread, whose agent starts a sub-thread for each piece of work."},
+        "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Harness of the project's main thread. Another one starts a new session there."},
+        "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
+        "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
+    });
+    let with_settings = |key: &str, what: &str| {
+        let mut props = project_settings.clone();
+        props[key] = json!({"type": "string", "description": what});
+        json!({"type": "object", "properties": props, "required": [key]})
+    };
     let mut out = vec![
         json!({
             "name": "list_threads",
@@ -472,13 +503,34 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "model": {"type": "string", "description": "Harness model id or alias. Default: the harness default."},
                 "project": {"type": "string", "description": "Project id or name (from list_projects; needs All access): the child works in that project's folder, for \"No project\" in an empty one of its own. Default: your workspace."},
                 "worktree": {"type": "boolean", "description": "Give the child its own git worktree and branch, from your current commit (or that project's HEAD), so parallel children do not overwrite each other's files. Default false: it shares your workspace."},
+                "permission_mode": {"type": "string", "enum": MODES.map(|(m, _)| m), "description": "What the child may do without the user: plan only reads, default asks, accept_edits edits files, auto lets the harness's reviewer decide, bypass does all. At most yours. Default: yours."},
+                "access": {"type": "string", "enum": ACCESS.map(|(a, _)| a), "description": "Which threads the child's Bunshn tools reach: none (no Bunshn tools), its own children, its project, or all. At most yours. Default: tree."},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "The only tools the child gets beyond those that read: \"edit\", \"shell\", \"web\", Bunshn tools by name (such as spawn_thread), and tools of shared MCP servers as server__tool or server__*. [] only reads. Its own children get no more. Codex needs edit and shell both or neither; Grok cannot be limited. Default: yours."},
             }, "required": ["prompt"]},
         }),
         json!({
             "name": "list_projects",
-            "description": "List the projects (id, name, folder). Needs All access.",
+            "description": "List the projects (id, name, folder, settings). Needs All access.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "add_project",
+            "description": "Add an existing folder to Bunshn as a project, with settings if given. Returns the project. Needs All access.",
+            "inputSchema": with_settings("path", "Absolute path of the folder, on the server's machine."),
+        }),
+        json!({
+            "name": "update_project",
+            "description": "Change a project's settings; what you leave out stays as it is. Returns the project. Needs All access.",
+            "inputSchema": with_settings("project", "Project id or name (from list_projects)."),
+        }),
+        json!({
+            "name": "remove_project",
+            "description": "Remove a project from Bunshn, with all its threads and automations. Its folder and files stay; worktrees that Bunshn made for its threads go. The user is always asked first. Needs All access; not for your own project.",
+            "inputSchema": {"type": "object", "properties": {
+                "project": {"type": "string", "description": "Project id or name (from list_projects)."},
+            }, "required": ["project"]},
+            "annotations": {"destructiveHint": true},
         }),
         json!({
             "name": "archive_thread",
@@ -1217,6 +1269,8 @@ fn thread_json(t: &Thread, me: &ThreadId) -> Value {
         "status": status_str(t.status),
         "harness": harness_str(t.provider),
         "model": t.model,
+        "permission_mode": mode_str(t.permission_mode),
+        "tools": t.tools,
         "parent_id": t.parent_id.as_ref().map(|p| &p.0),
         "project_id": (!t.projectless()).then_some(&t.project_id.0),
         "archived": t.archived,
@@ -1231,6 +1285,56 @@ fn status_str(s: ThreadStatus) -> &'static str {
         ThreadStatus::Working => "working",
         ThreadStatus::NeedsYou => "needs_approval",
     }
+}
+
+/// The permission modes and access levels as `spawn_thread` names them.
+const MODES: [(&str, PermissionMode); 5] = [
+    ("plan", PermissionMode::Plan),
+    ("default", PermissionMode::Default),
+    ("accept_edits", PermissionMode::AcceptEdits),
+    ("auto", PermissionMode::Auto),
+    ("bypass", PermissionMode::BypassPermissions),
+];
+const ACCESS: [(&str, AgentAccess); 4] = [
+    ("off", AgentAccess::Off),
+    ("tree", AgentAccess::Tree),
+    ("project", AgentAccess::Project),
+    ("all", AgentAccess::All),
+];
+
+fn mode_str(mode: PermissionMode) -> &'static str {
+    MODES
+        .iter()
+        .find(|(_, m)| *m == mode)
+        .map_or("default", |(s, _)| s)
+}
+
+/// An argument that names one of `all`. What is not a name is an error: a child must not get more
+/// than was meant.
+fn arg_one_of<T: Copy>(args: &Value, key: &str, all: &[(&str, T)]) -> Result<Option<T>, String> {
+    if args[key].is_null() {
+        return Ok(None);
+    }
+    let found = all.iter().find(|(s, _)| args[key] == *s);
+    let found = found.ok_or_else(|| format!("unknown {key} {}", args[key]))?;
+    Ok(Some(found.1))
+}
+
+fn child_setup(args: &Value) -> Result<ChildSetup, String> {
+    let tools = match &args["tools"] {
+        Value::Null => None,
+        v => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|_| "tools is not a list of names".to_owned())?,
+        ),
+    };
+    Ok(ChildSetup {
+        provider: arg_harness(args)?,
+        model: args["model"].as_str().map(str::to_owned),
+        mode: arg_one_of(args, "permission_mode", &MODES)?,
+        access: arg_one_of(args, "access", &ACCESS)?,
+        tools,
+    })
 }
 
 fn harness_str(p: Provider) -> &'static str {
@@ -1307,15 +1411,6 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| crate::store::title_from(&prompt));
-            let provider = match args["harness"].as_str() {
-                None => None,
-                Some("claude") => Some(Provider::ClaudeCode),
-                Some("opencode") => Some(Provider::OpenCode),
-                Some("codex") => Some(Provider::Codex),
-                Some("grok") => Some(Provider::Grok),
-                Some(o) => return Err(format!("unknown harness {o}")),
-            };
-            let model = args["model"].as_str().map(str::to_owned);
             let project = match args["project"].as_str().filter(|s| !s.trim().is_empty()) {
                 None => None,
                 Some(_) if scope.access != AgentAccess::All => {
@@ -1324,6 +1419,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 Some(p) => Some(find_project(core, p)?),
             };
             let worktree = args["worktree"].as_bool().unwrap_or(false);
+            let setup = child_setup(args)?;
             let (store, caller_id) = (core.store.clone(), caller.clone());
             let child = tokio::task::spawn_blocking(move || {
                 // In another project the worktree starts from that project's HEAD.
@@ -1331,8 +1427,8 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                     (true, None) => Some(crate::workspace::parent_base(&store, &caller_id, None)?),
                     _ => None,
                 };
-                let child = lock(&store)
-                    .agent_child(&caller_id, title, provider, model, project, worktree)?;
+                let child =
+                    lock(&store).agent_child(&caller_id, title, project, worktree, setup)?;
                 if worktree {
                     crate::workspace::child_worktree(&store, &child.id, base.as_deref())?;
                 }
@@ -1344,7 +1440,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
-            Ok(json!({"thread_id": child.id.0, "title": child.title, "status": "working"}))
+            Ok(json!({
+                "thread_id": child.id.0,
+                "title": child.title,
+                "status": "working",
+                "permission_mode": mode_str(child.permission_mode),
+                "tools": child.tools,
+            }))
         }
         "list_projects" => {
             if scope.access != AgentAccess::All {
@@ -1353,12 +1455,52 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let projects = lock(&core.store).projects().map_err(|e| e.message)?;
             let list: Vec<Value> = projects
                 .iter()
-                .map(|p| {
-                    let path = p.main_thread().map(|_| &p.path);
-                    json!({"id": p.id.0, "name": p.name, "path": path})
-                })
+                .map(|p| project_json(p, &scope.threads))
                 .collect();
             Ok(json!({"projects": list}))
+        }
+        "add_project" | "update_project" => {
+            if scope.access != AgentAccess::All {
+                return Err("managing projects needs All access".into());
+            }
+            let settings = ProjectSettings::from(args)?;
+            let id = if name == "add_project" {
+                add_project(core, arg_str(args, "path")?).await?
+            } else {
+                find_project(core, arg_str(args, "project")?)?
+            };
+            settings.apply(core, &id).await?;
+            let st = lock(&core.store);
+            let threads = st.threads().map_err(|e| e.message)?;
+            let projects = st.projects().map_err(|e| e.message)?;
+            let p = projects.iter().find(|p| p.id == id);
+            Ok(project_json(p.ok_or("the project is gone")?, &threads))
+        }
+        "remove_project" => {
+            if scope.access != AgentAccess::All {
+                return Err("managing projects needs All access".into());
+            }
+            let id = find_project(core, arg_str(args, "project")?)?;
+            if id == scope.me.project_id {
+                return Err("that is your own project; the user can remove it".into());
+            }
+            if scope.me.permission_mode == PermissionMode::Plan {
+                return Err("this thread is in plan mode, in which no project is removed".into());
+            }
+            let projects = lock(&core.store).projects().map_err(|e| e.message)?;
+            let p = projects.iter().find(|p| p.id == id);
+            let p = p.ok_or("the project is gone")?;
+            if p.main_thread().is_none() {
+                return Err("\"No project\" cannot be removed".into());
+            }
+            let threads = scope.threads.iter().filter(|t| t.project_id == id).count();
+            // Also in bypass: the conversations do not come back.
+            let shown = json!({"project": p.name, "folder": p.path, "threads": threads});
+            core.shared.confirm(caller, name, &shown).await?;
+            Box::pin(core.handle(Request::RemoveProject { project_id: id }))
+                .await
+                .map_err(|e| e.message)?;
+            Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.path}))
         }
         "archive_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
@@ -1435,6 +1577,135 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+fn arg_harness(args: &Value) -> Result<Option<Provider>, String> {
+    Ok(Some(match args["harness"].as_str() {
+        None => return Ok(None),
+        Some("claude") => Provider::ClaudeCode,
+        Some("opencode") => Provider::OpenCode,
+        Some("codex") => Provider::Codex,
+        Some("grok") => Provider::Grok,
+        Some(o) => return Err(format!("unknown harness {o}")),
+    }))
+}
+
+/// The settings `add_project` and `update_project` take; `None` leaves one as it is.
+struct ProjectSettings {
+    single_thread: Option<bool>,
+    provider: Option<Provider>,
+    /// `Some(None)`: the harness default. So for `effort`.
+    model: Option<Option<String>>,
+    effort: Option<Option<Effort>>,
+}
+
+impl ProjectSettings {
+    fn from(args: &Value) -> Result<Self, String> {
+        let single_thread = match &args["one_main_thread"] {
+            Value::Null => None,
+            v => Some(v.as_bool().ok_or("one_main_thread is not true or false")?),
+        };
+        let effort = match args["effort"].as_str() {
+            None => None,
+            Some("default") => Some(None),
+            Some("low") => Some(Some(Effort::Low)),
+            Some("medium") => Some(Some(Effort::Medium)),
+            Some("high") => Some(Some(Effort::High)),
+            Some("xhigh") => Some(Some(Effort::XHigh)),
+            Some("max") => Some(Some(Effort::Max)),
+            Some(o) => return Err(format!("unknown effort {o}")),
+        };
+        let model = args["model"].as_str().map(str::trim);
+        Ok(Self {
+            single_thread,
+            provider: arg_harness(args)?,
+            model: model.map(|m| (!m.is_empty() && m != "default").then(|| m.to_owned())),
+            effort,
+        })
+    }
+
+    async fn apply(self, core: &Core, id: &ProjectId) -> Result<(), String> {
+        let main = {
+            let st = lock(&core.store);
+            let projects = st.projects().map_err(|e| e.message)?;
+            let main = projects.iter().find(|p| &p.id == id);
+            let main = main.and_then(Project::main_thread);
+            let main = main.ok_or("\"No project\" has no settings")?;
+            st.ctx(main).map_err(|e| e.message)?.thread
+        };
+        let mut steps = Vec::new();
+        // First: only this one is refused while the main thread works, and then nothing changes.
+        if self.provider.is_some() || self.model.is_some() {
+            let provider = self.provider.unwrap_or(main.provider);
+            // A model belongs to its harness.
+            let kept = main.model.filter(|_| provider == main.provider);
+            steps.push(Request::SetThreadProvider {
+                thread_id: main.id.clone(),
+                provider,
+                model: self.model.unwrap_or(kept),
+            });
+        }
+        if let Some(effort) = self.effort {
+            steps.push(Request::SetThreadEffort {
+                thread_id: main.id,
+                effort,
+            });
+        }
+        if let Some(on) = self.single_thread {
+            steps.push(Request::SetProjectSingleThread {
+                project_id: id.clone(),
+                on,
+            });
+        }
+        for step in steps {
+            Box::pin(core.handle(step)).await.map_err(|e| e.message)?;
+        }
+        Ok(())
+    }
+}
+
+/// Add the folder at `path`, unless it is a project already, however its path is written.
+async fn add_project(core: &Core, path: &str) -> Result<ProjectId, String> {
+    let path = PathBuf::from(path.trim());
+    if !path.is_absolute() {
+        return Err("path is not absolute".into());
+    }
+    let projects = lock(&core.store).projects().map_err(|e| e.message)?;
+    let path = tokio::task::spawn_blocking(move || {
+        let path = crate::folders::canonical(&path).map_err(|e| format!("{e:#}"))?;
+        let same = |p: &&Project| {
+            p.main_thread().is_some()
+                && crate::folders::canonical(Path::new(&p.path)).is_ok_and(|c| c == path)
+        };
+        match projects.iter().find(same) {
+            Some(p) => Err(format!("already a project: {} ({})", p.name, p.id.0)),
+            None => Ok(path.to_string_lossy().into_owned()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    match Box::pin(core.handle(Request::AddProject { path })).await {
+        Ok(Response::Project(p)) => Ok(p.id),
+        Ok(_) => Err("unexpected answer".into()),
+        Err(e) => Err(e.message),
+    }
+}
+
+fn project_json(p: &Project, threads: &[Thread]) -> Value {
+    let Some(main) = p.main_thread() else {
+        return json!({"id": p.id.0, "name": p.name, "path": null});
+    };
+    let t = threads.iter().find(|t| &t.id == main);
+    json!({
+        "id": p.id.0,
+        "name": p.name,
+        "path": p.path,
+        "main_thread_id": main.0,
+        "one_main_thread": p.single_thread,
+        "harness": t.map(|t| harness_str(t.provider)),
+        "model": t.and_then(|t| t.model.as_ref()),
+        "effort": t.and_then(|t| t.effort).map(|e| format!("{e:?}").to_lowercase()),
+    })
 }
 
 /// A project by id or (case-insensitive) name.
@@ -1630,6 +1901,9 @@ fn automation_from(scope: &Scope, args: &Value) -> Result<Automation, String> {
         "new_thread" => {
             if matches!(scope.access, AgentAccess::Tree) {
                 return Err("new_thread needs Project or All access".into());
+            }
+            if scope.me.tools.is_some() {
+                return Err("new_thread would not have the limits of this thread".into());
             }
             AutomationTarget::NewThread
         }

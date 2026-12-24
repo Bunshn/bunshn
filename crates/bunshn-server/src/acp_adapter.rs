@@ -19,7 +19,8 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
-    provider::{ProviderAdapter, unused},
+    limits::only_reads,
+    provider::{ProviderAdapter, plan_mode, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -99,6 +100,9 @@ struct Tool {
 
 #[derive(Default)]
 struct SessionState {
+    /// The permission mode the agent is in, and the one its permissions were set for.
+    mode: PermissionMode,
+    base: PermissionMode,
     session_id: Option<String>,
     /// `session/load` replays history as updates; they are not new events.
     loading: bool,
@@ -126,7 +130,6 @@ struct Session {
     generation: u64,
     thread_id: ThreadId,
     model: Option<String>,
-    permission_mode: PermissionMode,
     effort: Option<Effort>,
     /// The thread's picked agent when the session started.
     picked: Option<String>,
@@ -195,6 +198,9 @@ impl AcpAdapter {
     /// Start the process, handshake, and open or resume the ACP session.
     async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let spec = &self.0.spec;
+        if ctx.thread.tools.is_some() {
+            anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
+        }
         let mut cmd = Command::new(&spec.bin);
         cmd.args(&spec.args).current_dir(&ctx.cwd);
         for (k, v) in (spec.env)(ctx) {
@@ -207,11 +213,14 @@ impl AcpAdapter {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
-            permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             proc: OnceLock::new(),
-            state: Mutex::default(),
+            state: Mutex::new(SessionState {
+                mode: ctx.thread.permission_mode,
+                base: ctx.thread.permission_mode,
+                ..SessionState::default()
+            }),
         });
         let (this, s) = (self.clone(), session.clone());
         let proc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&s, inc))?;
@@ -384,6 +393,25 @@ impl AcpAdapter {
         Ok((st.models.clone(), st.model.clone()))
     }
 
+    /// The user picked another permission mode: a running Grok takes it at once. Into plan mode
+    /// and out of it goes the next turn.
+    pub fn set_mode(&self, ctx: &ThreadCtx) {
+        let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) else {
+            return;
+        };
+        let mode = ctx.thread.permission_mode;
+        {
+            let mut st = s.state();
+            if st.mode == mode || [st.mode, mode].contains(&PermissionMode::Plan) {
+                return;
+            }
+            (st.mode, st.base) = (mode, mode);
+        }
+        for (method, params) in (self.0.spec.after_open)(ctx) {
+            s.proc().notify(method, params);
+        }
+    }
+
     /// The live session for the thread if its start-up options still match, else a new one.
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
@@ -391,7 +419,7 @@ impl AcpAdapter {
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
         if let Some(s) = existing {
             if s.model == ctx.thread.model
-                && s.permission_mode == ctx.thread.permission_mode
+                && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
             {
@@ -731,6 +759,21 @@ impl AcpAdapter {
                         .collect(),
                 });
             }
+            // The agent went into plan mode or left it. A picked agent is no permission mode.
+            Some("current_mode_update") if s.picked.is_none() => {
+                let id = u["currentModeId"].as_str().unwrap_or_default().to_owned();
+                let was = st.agent.replace(id);
+                let is = st.agent.as_deref() == Some("plan");
+                if (is || was.as_deref() == Some("plan"))
+                    && let Some(mode) = plan_mode(is, st.mode, st.base)
+                {
+                    let from = std::mem::replace(&mut st.mode, mode);
+                    if let Err(e) = lock(&self.0.store).mode_changed(thread_id, from, mode) {
+                        let name = self.0.spec.name;
+                        eprintln!("{name}: failed to store its permission mode: {}", e.message);
+                    }
+                }
+            }
             Some("usage_update") => {
                 if let Some(c) = u["cost"]["amount"].as_f64() {
                     st.cost_seen = c;
@@ -778,7 +821,10 @@ impl AcpAdapter {
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
         let bunshn = own_tool(&tool.name);
-        let free = bunshn.is_some_and(crate::mcp::is_free_tool);
+        // Grok has a reviewer for Auto; OpenCode has none.
+        let reads = st.mode == PermissionMode::Auto
+            && tool.input["command"].as_str().is_some_and(only_reads);
+        let free = reads || bunshn.is_some_and(crate::mcp::is_free_tool);
         let mut input = tool.input.clone();
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
         // its name says so.
