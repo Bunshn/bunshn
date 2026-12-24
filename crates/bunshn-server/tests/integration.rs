@@ -585,6 +585,7 @@ impl Rig {
                 name: String::new(),
                 default_thread_id: ThreadId(String::new()),
                 single_thread: false,
+                folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
             dir: project_dir.to_path_buf(),
@@ -3152,8 +3153,17 @@ async fn grok_turns_approvals_and_plan() {
     rig.prompt("[text]").await;
     rig.wait_idle_after_turn().await;
     let log = rig.acp_log();
-    let told = log.rfind(r#"{"auto_mode":true,"permission_mode":"auto","yolo_mode":false}"#);
-    assert!(told > log.rfind("args: "), "{log}");
+    // Compared as JSON: the order of the keys depends on the features other crates turn on.
+    let auto =
+        serde_json::json!({"yolo_mode": false, "auto_mode": true, "permission_mode": "auto"});
+    let last_run = &log[log.rfind("args: ").unwrap()..];
+    let mut told = last_run
+        .lines()
+        .filter_map(|l| l.strip_prefix("notify yolo "));
+    assert!(
+        told.any(|l| serde_json::from_str::<serde_json::Value>(l).unwrap() == auto),
+        "{log}"
+    );
     server.shutdown().await;
 }
 
@@ -9085,5 +9095,139 @@ async fn real_agents_get_a_shared_tool() {
         assert_eq!(of("bunshn")[0].state, Ready, "{provider:?}");
         assert_eq!((of("good").len(), of("good")[0].state), (1, Ready));
     }
+    server.shutdown().await;
+}
+
+// ---- projects with several folders ----
+
+/// Claude, Codex, OpenCode and Grok each get the project's other folders, from the turn after the
+/// change on, and lose one that is taken out.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_may_work_in_every_folder_of_a_project() {
+    for provider in [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::OpenCode,
+        Provider::Grok,
+    ] {
+        let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+        let more = std::fs::canonicalize(&more).unwrap();
+        let more = more.to_string_lossy().replace(r"\\?\", "");
+        let server = Server::start(Config {
+            opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+            opencode_acp: false,
+            ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+        })
+        .await
+        .unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        let id = rig.thread.clone();
+        rig.call(Request::SetThreadProvider {
+            thread_id: id.clone(),
+            provider,
+            model: None,
+        })
+        .await;
+        rig.call(Request::SetThreadOptions {
+            thread_id: id,
+            model: None,
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .await;
+        let project_id = rig.project.id.clone();
+        let (log, sign) = match provider {
+            Provider::ClaudeCode => ("fake-claude.log", format!("--add-dir {more}")),
+            Provider::Codex => (
+                "fake-codex.log",
+                format!("\"writableRoots\":{}", serde_json::json!([more])),
+            ),
+            Provider::OpenCode => (
+                "fake-opencode.log",
+                format!("{}/*\":\"allow", more.replace('\\', "/")),
+            ),
+            Provider::Grok => ("fake-acp.log", format!("--add-dir {more} agent")),
+        };
+        let seen = |rig: &Rig| {
+            let log = std::fs::read_to_string(rig.dir.join(log)).unwrap();
+            log.matches(sign.as_str()).count()
+        };
+        let set = |folders: &[&String]| Request::SetProjectFolders {
+            project_id: project_id.clone(),
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        };
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 0, "{provider:?}");
+        rig.call(set(&[&more])).await;
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 1, "{provider:?}");
+        rig.call(set(&[])).await;
+        rig.turn("[text]").await;
+        assert_eq!(seen(&rig), 1, "{provider:?}");
+        server.shutdown().await;
+    }
+}
+
+/// The files, the diff and a rewind reach every folder, and nothing beside them.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_rewind_cover_every_folder_of_a_project() {
+    let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+    std::fs::create_dir_all(more.join("css")).unwrap();
+    std::fs::write(more.join("css/a.css"), "one\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![more.to_string_lossy().into_owned()],
+    })
+    .await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("expected projects")
+    };
+    let folder = projects[0].folders[0].replace('\\', "/");
+    let list = |path: String| Request::ListDir {
+        thread_id: thread_id.clone(),
+        path,
+    };
+    let read = |path: String| Request::ReadFile {
+        thread_id: thread_id.clone(),
+        path,
+    };
+    let Response::Dir(top) = rig.call(list(folder.clone())).await else {
+        panic!("expected a folder")
+    };
+    assert_eq!(top[0].name, "css");
+    let css = format!("{folder}/css/a.css");
+    let Response::File(f) = rig.call(read(css.clone())).await else {
+        panic!("expected a file")
+    };
+    assert_eq!(
+        (f.path.as_str(), f.text.as_deref()),
+        (css.as_str(), Some("one\n"))
+    );
+    for outside in [format!("{folder}/../x"), format!("{folder}-2/x")] {
+        assert!(rig.try_call(read(outside.clone())).await.is_err());
+        assert!(rig.try_call(list(outside)).await.is_err());
+    }
+
+    let made = more.join("css/b.css").to_string_lossy().replace('\\', "/");
+    let turn = rig.turn(&format!("[fs write {made}=new]")).await;
+    // The other one is the log of the fake.
+    assert_eq!(turn.files_changed, 2);
+    let scope = bunshn_protocol::DiffScope::Turn(turn.turn_id.clone());
+    let diff = Request::GetDiff {
+        thread_id: thread_id.clone(),
+        scope,
+    };
+    let Response::Diff(files) = rig.call(diff).await else {
+        panic!("expected a diff")
+    };
+    assert_eq!(files[1].path, format!("{folder}/css/b.css"));
+    rig.call(Request::RewindToTurn {
+        thread_id: thread_id.clone(),
+        turn_id: turn.turn_id,
+    })
+    .await;
+    assert!(!more.join("css/b.css").exists() && more.join("css/a.css").exists());
     server.shutdown().await;
 }

@@ -20,7 +20,7 @@ grok agent --no-leader stdio
 - Agents: `ListAgents` shows the session's ACP modes (`modes.availableModes`), if Grok sends any; the recorded handshake has none. Grok's agent profiles (`_meta.agentProfile`, `grok inspect --json` `.agents`) are not used.
 - `session/load {sessionId, cwd, mcpServers}` replays history as `session/update` (`user_message_chunk`, `agent_message_chunk`, `tool_call` with final status) before answering; ignored while loading. Verified across processes (the model named the file it created).
 - **Resume fallback:** if `session/load` fails with an agent error, Bunshn opens a new session (the earlier context is lost); if the process dies during the load, the turn fails.
-- **Restart triggers:** a change of model, permission mode, effort or picked agent kills the process at the next turn; the new one loads the session.
+- **Restart triggers:** a change of model, permission mode, effort, picked agent or the project's other folders (`grok --add-dir DIR … agent …`: accepted, not tried in a turn) kills the process at the next turn; the new one loads the session.
 
 ## Permissions
 

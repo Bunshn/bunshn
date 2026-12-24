@@ -117,6 +117,7 @@ struct Session {
     model: Option<String>,
     effort: Option<bunshn_protocol::Effort>,
     agent: Option<String>,
+    folders: Vec<String>,
     /// Started with `--resume`.
     resumed: bool,
     stdin: mpsc::UnboundedSender<String>,
@@ -218,6 +219,10 @@ impl ClaudeAdapter {
         if let Some(agent) = &ctx.thread.agent {
             cmd.args(["--agent", agent]);
         }
+        let folders = ctx.extra_folders();
+        for f in &folders {
+            cmd.args(["--add-dir", f]);
+        }
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Some of them run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
@@ -278,6 +283,7 @@ impl ClaudeAdapter {
             model: ctx.thread.model.clone(),
             effort: ctx.thread.effort,
             agent: ctx.thread.agent.clone(),
+            folders,
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
@@ -1159,7 +1165,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 if s.model == ctx.thread.model
                     && s.state().mode == ctx.thread.permission_mode
                     && s.effort == ctx.thread.effort
-                    && s.agent == ctx.thread.agent =>
+                    && s.agent == ctx.thread.agent
+                    && s.folders == ctx.extra_folders() =>
             {
                 begin(&s, turn_id, text);
             }

@@ -97,6 +97,11 @@ in that project, or in none.
 
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
   are marked). Works for remote environments too.
+- **Several repositories in one project:** choose what suits you.
+  - *One root folder:* check the repositories out side by side in one folder and add that folder.
+    Agents start in the root and reach every repository in it.
+  - *Folders anywhere:* add the repository where agents should start, then add the others with
+    **Project folders…** (hover on the project header, or the palette).
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
   Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
   text and the row goes.
@@ -345,6 +350,8 @@ flowchart LR
   "Reverted" tag.
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
   turns. The conversation is kept.
+- **Several folders or repositories:** the diff, revert and rewind cover all of them. Files in
+  another folder are listed under its name.
 
 ## Git: worktrees, commit, push, pull requests
 

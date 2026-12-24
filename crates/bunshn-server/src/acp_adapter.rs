@@ -38,6 +38,8 @@ pub struct AcpSpec {
     pub name: &'static str,
     pub bin: OsString,
     pub args: Vec<OsString>,
+    /// The option before `args` that names one more folder to work in, if the agent has one.
+    pub folder_arg: Option<&'static str>,
     /// Extra environment for the process, derived from the thread (permission policy).
     pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
     /// The agent's session mode for a Bunshn permission mode, set through the `mode` config option
@@ -133,6 +135,7 @@ struct Session {
     effort: Option<Effort>,
     /// The thread's picked agent when the session started.
     picked: Option<String>,
+    folders: Vec<String>,
     proc: OnceLock<Arc<AcpProcess>>,
     state: Mutex<SessionState>,
 }
@@ -202,6 +205,12 @@ impl AcpAdapter {
             anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
         }
         let mut cmd = Command::new(&spec.bin);
+        let folders = ctx.extra_folders();
+        if let Some(arg) = spec.folder_arg {
+            for f in &folders {
+                cmd.args([arg, f]);
+            }
+        }
         cmd.args(&spec.args).current_dir(&ctx.cwd);
         for (k, v) in (spec.env)(ctx) {
             cmd.env(k, v);
@@ -215,6 +224,7 @@ impl AcpAdapter {
             model: ctx.thread.model.clone(),
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
+            folders,
             proc: OnceLock::new(),
             state: Mutex::new(SessionState {
                 mode: ctx.thread.permission_mode,
@@ -422,6 +432,7 @@ impl AcpAdapter {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
+                && s.folders == ctx.extra_folders()
             {
                 return Ok(s);
             }

@@ -18,6 +18,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         name: "opencode",
         bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_OPENCODE_BIN", "opencode")),
         args: vec!["acp".into()],
+        folder_arg: None,
         env,
         mode,
         after_open: |_| Vec::new(),
@@ -45,10 +46,24 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
         "ask"
     };
     let config = json!({
-        "permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn},
+        "permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn,
+            "external_directory": folder_rules(ctx)},
         "agent": {"build": {"disable": false}},
     });
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
+}
+
+/// Leave to work in the project's other folders (`external_directory`). `*` goes past `/`.
+pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
+    let rule = |f: String| {
+        let f = f.replace('\\', "/");
+        (format!("{}/*", f.trim_end_matches('/')), json!("allow"))
+    };
+    ctx.extra_folders()
+        .into_iter()
+        .map(rule)
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Plan mode runs OpenCode's `plan` agent when the setup has one. Otherwise the session keeps

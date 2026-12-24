@@ -176,6 +176,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
+| `SetProjectFolders{project_id, folders}` | `Ok` | `ProjectUpdated`. Sets `Project.folders`, the folders its agents work in beside `path`. A new one must be a full path to a folder that exists; none may hold another one or the project's own. Running agents get them with their next turn |
 | `GetGitSettings` | `GitSettings` | Server-wide: `worktree_dir`, `branch_prefix`, plus the git `author` the server found |
 | `SetGitSettings{worktree_dir?, branch_prefix?}` | `GitSettings` | `None` leaves a value; an empty `worktree_dir` goes back to `<data>/worktrees`. The folder must be a full path the server can create; the prefix must be 1 to 40 characters git accepts. Applies to new worktrees only. No event |
 | `ListForges` | `Forges` | The hosts of the projects' `origin` remotes, plus every host with an account, and who is signed in to each. `Forge.kind` is `None` when the server could not tell what a self-hosted host runs (it asks the host once and remembers) |
@@ -244,6 +245,8 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
 
 ### Files, code and language servers
+
+Here and in `Diff`, `RevertFile` and `FilesReverted`, a path is relative to the thread's work tree. A path in another of the project's folders (`Project.folders`) is a full path with `/`. Any other full path is refused.
 
 | Request | Response | Events |
 |---|---|---|
@@ -322,7 +325,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
 | `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. |
 | `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
-| `ProjectUpdated(Project)` | A project's settings changed (`single_thread`). |
+| `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`). |
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
 | `PlanUpdated{thread_id, entries}` | The agent's plan, replacing the last one. |
 | `TurnCompleted{thread_id, turn_id, ok, error, usage}` | The turn ended. |

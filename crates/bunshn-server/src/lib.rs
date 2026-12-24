@@ -283,7 +283,7 @@ impl Core {
             }
             Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
-                let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
+                let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let d = self
                     .lsp
                     .diagnostics(&root, &path, Duration::from_secs(15))
@@ -300,7 +300,7 @@ impl Core {
                 line,
                 column,
             } => {
-                let root = PathBuf::from(lock(&self.store).ctx(&thread_id)?.cwd);
+                let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
                 let text = self.lsp.hover(&root, &path, line, column).await;
                 text.map(Response::Text).map_err(crate::store::bad)
             }
@@ -308,11 +308,19 @@ impl Core {
             | Request::CodeSearch { .. }
             | Request::CodeMap { .. }) => {
                 let id = req.thread_id().cloned().expect("thread request");
-                let root = PathBuf::from(lock(&self.store).ctx(&id)?.cwd);
+                let ctx = lock(&self.store).ctx(&id)?;
+                let root = PathBuf::from(&ctx.cwd);
                 let code = self.code.clone();
                 tokio::task::spawn_blocking(move || match req {
                     Request::CodeOutline { path, .. } => {
-                        code.outline(&root, &path).map(Response::Symbols)
+                        let (root, rel) = ctx.place(&path);
+
+                        let place = |s| bunshn_protocol::CodeSymbol {
+                            path: path.replace('\\', "/"),
+                            ..s
+                        };
+                        code.outline(&root, &rel)
+                            .map(|l| Response::Symbols(l.into_iter().map(place).collect()))
                     }
                     Request::CodeSearch { query, .. } => {
                         Ok(Response::Symbols(code.search(&root, &query, 100)))

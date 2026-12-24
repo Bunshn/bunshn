@@ -461,6 +461,9 @@ impl CodexAdapter {
             "approvalsReviewer": reviewer,
             "sandboxPolicy": {"type": sandbox},
         });
+        if sandbox == "workspaceWrite" {
+            p["sandboxPolicy"]["writableRoots"] = json!(ctx.extra_folders());
+        }
         if let Some(m) = &ctx.thread.model {
             p["model"] = json!(m);
         }

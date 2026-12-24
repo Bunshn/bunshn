@@ -1,8 +1,9 @@
 //! "Add project": a folder browser in a dialog, listing folders on the environment's machine
 //! through `Request::BrowseFolders` (so it works the same for remote servers). Places on the
 //! left, folders on the right (git repositories marked), an editable path for those who know it.
+//! The same browser adds a folder to a project, from the dialog with the project's folders.
 
-use bunshn_protocol::{FolderList, Request, Response};
+use bunshn_protocol::{FolderList, Project, ProjectId, Request, Response};
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -29,6 +30,8 @@ pub struct FolderPicker {
     busy: bool,
     error: Option<String>,
     env_id: EnvId,
+    /// The project that gets the folder; `None` makes a new project of it.
+    to: Option<ProjectId>,
 }
 
 /// `name` inside `dir`, with the separator the server's paths already use.
@@ -42,7 +45,7 @@ pub fn join(dir: &str, name: &str) -> String {
 }
 
 /// The last part of a path ("C:\" stays itself).
-fn leaf(path: &str) -> &str {
+pub(crate) fn leaf(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
@@ -64,6 +67,7 @@ impl FolderPicker {
     fn new(
         app: WeakEntity<BunshnApp>,
         env_id: EnvId,
+        to: Option<ProjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -84,6 +88,7 @@ impl FolderPicker {
             busy: false,
             error: None,
             env_id,
+            to,
         }
     }
 
@@ -156,7 +161,22 @@ impl FolderPicker {
             return;
         }
         let Some(path) = self.target() else { return };
-        let Some(reply) = self.request(Request::AddProject { path }, cx) else {
+        let req = match &self.to {
+            None => Request::AddProject { path },
+            Some(id) => {
+                let project = self.app.read_with(cx, |a, _| a.project(id).cloned());
+                let Some(p) = project.ok().flatten() else {
+                    self.error = Some("The project is gone".into());
+                    cx.notify();
+                    return;
+                };
+                Request::SetProjectFolders {
+                    project_id: p.id,
+                    folders: p.folders.into_iter().chain([path]).collect(),
+                }
+            }
+        };
+        let Some(reply) = self.request(req, cx) else {
             self.error = Some("Could not reach the selected machine".into());
             cx.notify();
             return;
@@ -172,6 +192,7 @@ impl FolderPicker {
                 app.update(cx, |a, cx| a.project_added(env_id, p, window, cx))
                     .ok();
             }
+            Some(Ok(Response::Ok)) => window.close_dialog(cx),
             Some(Err(e)) => {
                 v.busy = false;
                 v.error = Some(e);
@@ -284,9 +305,14 @@ impl Render for FolderPickerTitle {
                     .id("add-project-title")
                     .role(Role::Heading)
                     .whitespace_nowrap()
-                    .child("Add project"),
+                    .child(match picker.to {
+                        None => "Add project",
+                        Some(_) => "Add folder",
+                    }),
             )
-            .child(picker.machine_picker(self.picker.downgrade(), cx))
+            .when(picker.to.is_none(), |d| {
+                d.child(picker.machine_picker(self.picker.downgrade(), cx))
+            })
     }
 }
 
@@ -443,9 +469,14 @@ impl Render for FolderPicker {
                 div()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
-                    .child(
-                        "Pick the folder that holds your code. Double-click a folder to open it.",
-                    ),
+                    .child(match self.to {
+                        None => {
+                            "Double-click a folder to open it. For code in several repositories, add \
+                             the folder around them, or add one here and the others with “Project \
+                             folders”."
+                        }
+                        Some(_) => "Double-click a folder to open it.",
+                    }),
             )
             .when_some(self.error.clone(), |d, e| {
                 d.child(
@@ -478,6 +509,123 @@ impl Render for FolderPicker {
     }
 }
 
+/// The folders of a project: its own with the repositories in it, and those added to it.
+struct ProjectFolders {
+    app: WeakEntity<BunshnApp>,
+    id: ProjectId,
+    /// The repositories right inside the project's own folder.
+    inside: Vec<String>,
+    _look: Option<Task<()>>,
+}
+
+impl ProjectFolders {
+    fn remove(&self, folder: &str, cx: &mut Context<Self>) {
+        self.app
+            .update(cx, |app, cx| {
+                let Some(p) = app.project(&self.id) else {
+                    return;
+                };
+                let req = Request::SetProjectFolders {
+                    project_id: p.id.clone(),
+                    folders: p.folders.iter().filter(|f| *f != folder).cloned().collect(),
+                };
+                app.fire(req, cx);
+            })
+            .ok();
+    }
+}
+
+impl Render for ProjectFolders {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = palette(cx);
+        let project: Option<Project> = self
+            .app
+            .read_with(cx, |app, _| app.project(&self.id).cloned())
+            .ok()
+            .flatten();
+        let row = |glyph: &'static str, name: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(30.))
+                .px(px(8.))
+                .text_size(px(crate::theme::text::MD))
+                .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::MD))))
+                .child(div().flex_none().child(name.to_owned()))
+        };
+        let note = |text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(crate::theme::text::SM))
+                .text_color(pal.muted_fg)
+                .child(text)
+        };
+        let mut rows = div()
+            .id("project-folders")
+            .flex()
+            .flex_col()
+            .max_h(px(360.))
+            .overflow_y_scroll();
+        if let Some(p) = &project {
+            rows = rows
+                .child(
+                    row("folder", leaf(&p.path))
+                        .child(note(p.path.clone()))
+                        .child(crate::sidebar::tag(&pal, "agents start here")),
+                )
+                .children(
+                    self.inside
+                        .iter()
+                        .map(|name| row("folder-git-2", name).pl(px(30.))),
+                );
+            for (i, f) in p.folders.iter().enumerate() {
+                let folder = f.clone();
+                rows = rows.child(
+                    row("folder", leaf(f)).child(note(f.clone())).child(
+                        Button::new(("drop-folder", i))
+                            // Last in the tab order: the dialog focuses the first one, and Enter presses it.
+                            .tab_index(1)
+                            .icon(icon("x"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Take out of the project. The folder itself stays.")
+                            .on_click(cx.listener(move |v, _, _, cx| v.remove(&folder, cx))),
+                    ),
+                );
+            }
+        }
+        let id = self.id.clone();
+        let app = self.app.clone();
+        div().flex().flex_col().gap(px(12.)).child(rows).child(
+            div()
+                .flex()
+                .justify_between()
+                .child(
+                    Button::new("add-folder")
+                        .icon(icon("folder-plus"))
+                        .label("Add folder")
+                        .disabled(project.is_none())
+                        .on_click(move |_, window, cx| {
+                            app.update(cx, |app, cx| {
+                                let env_id = app.env_of_project(&id).cfg.id.clone();
+                                app.open_picker(env_id, Some(id.clone()), window, cx);
+                            })
+                            .ok();
+                        }),
+                )
+                .child(
+                    Button::new("folders-done")
+                        .primary()
+                        .label("Done")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+        )
+    }
+}
+
 impl BunshnApp {
     fn project_picker_start(&self, env_id: &str) -> Option<String> {
         self.projects
@@ -493,9 +641,18 @@ impl BunshnApp {
 
     pub(crate) fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = crate::View::Chat;
-        let env_id = self.add_env.clone();
+        self.open_picker(self.add_env.clone(), None, window, cx);
+    }
+
+    fn open_picker(
+        &mut self,
+        env_id: EnvId,
+        to: Option<ProjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let app = cx.entity().downgrade();
-        let view = cx.new(|cx| FolderPicker::new(app, env_id, window, cx));
+        let view = cx.new(|cx| FolderPicker::new(app, env_id, to, window, cx));
         let title = cx.new(|cx| {
             cx.observe(&view, |_, _, cx| cx.notify()).detach();
             FolderPickerTitle {
@@ -513,6 +670,43 @@ impl BunshnApp {
                 .w(px(720.))
                 .on_ok(|_, _, _| false)
                 .child(view.clone())
+        });
+    }
+
+    /// The dialog with a project's folders.
+    pub(crate) fn open_project_folders(
+        &mut self,
+        id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self.project(&id) else { return };
+        let title = format!("{} folders", p.name);
+        let path = Some(p.path.clone());
+        let browse = self
+            .env_of_project(&id)
+            .dispatch(Request::BrowseFolders { path });
+        let app = cx.entity();
+        let view = cx.new(|cx| {
+            cx.observe(&app, |_, _, cx| cx.notify()).detach();
+            let look = browse.map(|reply| {
+                wait_for_reply(reply, window, cx, |v: &mut ProjectFolders, reply, _, cx| {
+                    if let Some(Ok(Response::Folders(l))) = reply {
+                        let repos = l.folders.into_iter().filter(|f| f.git);
+                        v.inside = repos.map(|f| f.name).collect();
+                        cx.notify();
+                    }
+                })
+            });
+            ProjectFolders {
+                app: app.downgrade(),
+                id,
+                inside: Vec::new(),
+                _look: look,
+            }
+        });
+        window.open_dialog(cx, move |d, _, _| {
+            d.title(title.clone()).w(px(520.)).child(view.clone())
         });
     }
 

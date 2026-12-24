@@ -19,6 +19,8 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::composer::Opt;
+use crate::files::in_folder;
+use crate::picker::leaf;
 
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
@@ -158,11 +160,32 @@ fn status_letter(s: FileStatus) -> &'static str {
     }
 }
 
-fn shown_path(f: &FileDiff) -> String {
+/// A file in one of the project's other `folders` begins with that folder's name.
+fn shown_path(f: &FileDiff, folders: &[String]) -> String {
+    let short = |path: &str| match in_folder(folders, path) {
+        Some((folder, rest)) => format!("{}/{rest}", leaf(folder)),
+        None => path.to_owned(),
+    };
     match &f.old_path {
-        Some(old) if f.status == FileStatus::Renamed => format!("{old} → {}", f.path),
-        _ => f.path.clone(),
+        Some(old) if f.status == FileStatus::Renamed => {
+            format!("{} → {}", short(old), short(&f.path))
+        }
+        _ => short(&f.path),
     }
+}
+
+/// The name of a folder above its files, as high as one of them.
+fn folder_row(name: SharedString, pal: &theme::Palette) -> Div {
+    let row = div()
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .px(px(8.))
+        .text_size(px(crate::theme::text::SM))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.muted_fg)
+        .child(name);
+    div().w_full().pb(px(2.)).child(row)
 }
 
 fn reverted_tag(pal: &theme::Palette) -> Div {
@@ -777,11 +800,30 @@ impl BunshnApp {
 
     /// Only the rows on screen are built: a turn can change thousands of files.
     fn render_file_list(&self, pal: &theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        // With changes in several folders, the name of each stands above its files.
+        let folders = self.thread_folders();
+        let of = |f: &FileDiff| in_folder(&folders, &f.path).map(|(folder, _)| folder.to_owned());
+        let several = self.diff.files.iter().any(|f| of(f).is_some());
+        let mut rows = Vec::new();
+        let mut last = None;
+        for (i, f) in self.diff.files.iter().enumerate() {
+            let folder = of(f);
+            if several && last.as_ref() != Some(&folder) {
+                let name = folder.clone().unwrap_or_else(|| self.thread_root());
+                rows.push(Err(SharedString::from(leaf(&name).to_owned())));
+                last = Some(folder);
+            }
+            rows.push(Ok(i));
+        }
         uniform_list(
             "diff-files",
-            self.diff.files.len(),
-            cx.processor(|app: &mut Self, range: Range<usize>, _, cx| {
-                range.map(|i| app.render_file_row(i, cx)).collect()
+            rows.len(),
+            cx.processor(move |app: &mut Self, range: Range<usize>, _, cx| {
+                let row = |r: &Result<usize, SharedString>| match r {
+                    Ok(i) => app.render_file_row(*i, &folders, cx),
+                    Err(name) => folder_row(name.clone(), &palette(cx)),
+                };
+                rows[range].iter().map(row).collect()
             }),
         )
         .with_sizing_behavior(ListSizingBehavior::Infer)
@@ -793,7 +835,7 @@ impl BunshnApp {
         .into_any_element()
     }
 
-    fn render_file_row(&self, i: usize, cx: &mut Context<Self>) -> Div {
+    fn render_file_row(&self, i: usize, folders: &[String], cx: &mut Context<Self>) -> Div {
         let pal = palette(cx);
         let Some(f) = self.diff.files.get(i) else {
             return div();
@@ -833,7 +875,11 @@ impl BunshnApp {
                     .min_w_0()
                     .truncate()
                     .font_family(theme::mono())
-                    .child(shown_path(f)),
+                    // Its folder stands above it.
+                    .child(match in_folder(folders, &f.path) {
+                        Some((_, rest)) if f.old_path.is_none() => rest.to_owned(),
+                        _ => shown_path(f, folders),
+                    }),
             )
             .when(self.diff.reverted.contains(&f.path), |d| {
                 d.child(reverted_tag(&pal))
@@ -948,7 +994,7 @@ impl BunshnApp {
                     .truncate()
                     .font_family(theme::mono())
                     .text_size(px(crate::theme::text::SM))
-                    .child(shown_path(f)),
+                    .child(shown_path(f, &self.thread_folders())),
             )
             .child(badge(pal, f.status))
             .when(self.diff.reverted.contains(&f.path), |d| {
@@ -1072,7 +1118,9 @@ impl BunshnApp {
             .as_ref()
             .filter(|l| Some(&l.thread_id) == self.selected.as_ref())?;
         let turn_id = latest.turn.turn_id.clone();
+        let folders = self.thread_folders();
         let rows = latest.files.iter().take(5).map(|f| {
+            let full = shown_path(f, &folders);
             let mut name = basename(&f.path);
             // Files of one name are told apart by their folder.
             if latest
@@ -1082,7 +1130,7 @@ impl BunshnApp {
                 .count()
                 > 1
             {
-                name = &f.path;
+                name = &full;
             }
             div()
                 .flex()
@@ -1333,9 +1381,13 @@ mod tests {
     #[core::prelude::v1::test]
     fn renames_show_both_paths_and_basenames_drop_dirs() {
         let r = file("src/b.rs", Some("src/a.rs"), FileStatus::Renamed);
-        assert_eq!(shown_path(&r), "src/a.rs → src/b.rs");
+        assert_eq!(shown_path(&r, &[]), "src/a.rs → src/b.rs");
         let m = file("src/b.rs", None, FileStatus::Modified);
-        assert_eq!(shown_path(&m), "src/b.rs");
+        assert_eq!(shown_path(&m, &[]), "src/b.rs");
+        let folders = ["C:/w/web".to_owned()];
+        let shown = |path| shown_path(&file(path, None, FileStatus::Added), &folders);
+        assert_eq!(shown("C:/w/web/a.css"), "web/a.css");
+        assert_eq!(shown("C:/w/website/a.css"), "C:/w/website/a.css");
         assert_eq!(basename("a/b/c.rs"), "c.rs");
     }
 

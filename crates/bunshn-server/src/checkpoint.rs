@@ -31,6 +31,10 @@ const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const EXCLUDE: &str = ".git\n.claude/scheduled_tasks.lock\n";
 /// The file in a shadow repository whose time says when it was last maintained.
 const MAINTAINED: &str = "bunshn-maintained";
+/// Begins a line `folder <commit> <path>` in the message of a snapshot's commit.
+const FOLDER: &str = "folder ";
+/// Stands in a nested repository for one moment, in the index only (see [`Repo::enter_nested`]).
+const SEED: &str = ".bunshn-seed";
 const MAX_FILE_LINES: usize = 2000;
 const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -54,6 +58,17 @@ pub struct Target {
     /// The project directory, whose `.git/objects` is the shadow's alternate (a worktree's own
     /// `.git` is a file and shares those objects).
     pub project_path: PathBuf,
+    /// The project's other folders. Each is a snapshot of its own, which the commit of the work
+    /// tree names in its message ([`FOLDER`]).
+    pub folders: Vec<String>,
+}
+
+impl Target {
+    /// The folder `path` lies in, by its place in `folders`, and the path inside it.
+    fn folder_of(&self, path: &str) -> Option<(usize, String)> {
+        let mut folders = self.folders.iter().enumerate();
+        folders.find_map(|(n, f)| Some((n, crate::files::inside(f, path)?)))
+    }
 }
 
 pub struct Checkpoints {
@@ -134,12 +149,45 @@ impl Repo {
     }
 
     fn stage(&self) -> Result<String> {
+        self.enter_nested()?;
         // A file git cannot read (locked, permissions) must not sink the snapshot.
         let add = self.git(&["add", "-A", "--ignore-errors"], None)?;
         if !add.ok {
             eprintln!("checkpoint: git add: {}", add.stderr.trim());
         }
         self.ok(&["write-tree"])
+    }
+
+    /// Git records a repository inside the work tree as one link, or not at all while it has no
+    /// commit, unless the index already holds a file in it: give each one such an entry. `add`
+    /// then goes in, and drops the entry as there is no such file.
+    // shortcut: only repositories right inside the work tree; walk deeper when someone nests them.
+    fn enter_nested(&self) -> Result<()> {
+        let nested = nested(&self.work_tree)?;
+        if nested.is_empty() {
+            return Ok(());
+        }
+        let blob = self.git(&["hash-object", "-w", "--stdin"], Some(b""))?;
+        let entries: String = nested
+            .iter()
+            .map(|n| format!("100644 {}\t{n}/{SEED}\0", blob.text()))
+            .collect();
+        let args = ["update-index", "--add", "--replace", "-z", "--index-info"];
+        let out = self.git(&args, Some(entries.as_bytes()))?;
+        if !out.ok {
+            bail!("git update-index: {}", out.stderr.trim());
+        }
+        Ok(())
+    }
+
+    /// The snapshots of the project's other folders that belong to the one in `commit`, by path.
+    fn folders_of(&self, commit: &str) -> Result<HashMap<String, String>> {
+        let text = self.ok(&["cat-file", "commit", commit])?;
+        let lines = text.lines().filter_map(|l| l.strip_prefix(FOLDER));
+        Ok(lines
+            .filter_map(|l| l.split_once(' '))
+            .map(|(commit, path)| (path.to_owned(), commit.to_owned()))
+            .collect())
     }
 
     /// Remove the locks of a git that was killed, or lost its power: they would stop every later
@@ -173,17 +221,48 @@ impl Repo {
     }
 
     /// Keep the work tree as it is, about to be changed, under
-    /// `refs/bunshn/<thread>/rewound-<ms>`. Returns its tree.
-    fn keep(&self, thread_id: &ThreadId) -> Result<String> {
+    /// `refs/bunshn/<thread>/rewound-<ms>-<folder>`. Returns its tree.
+    fn keep(&self, thread_id: &ThreadId, folder: usize) -> Result<String> {
         let tree = self.write_tree()?;
         let saved = self.commit(&tree, &format!("bunshn {} before rewind", thread_id.0))?;
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let reference = format!("refs/bunshn/{}/rewound-{ms}", thread_id.0);
+        let reference = format!("refs/bunshn/{}/rewound-{ms}-{folder}", thread_id.0);
         self.ok(&["update-ref", &reference, &saved])?;
         Ok(tree)
     }
+}
+
+/// The names of the repositories right inside `dir`.
+fn nested(dir: &Path) -> std::io::Result<Vec<String>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| e.file_name() != ".git" && e.path().join(".git").exists())
+        // Not through a link: git does not follow one either.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect())
+}
+
+/// The object stores of the user's repositories in `target`, one a line. Those in `known` stay
+/// while they exist: older snapshots may still borrow from them.
+fn stores(target: &Target, known: &str) -> String {
+    let mut stores: Vec<String> = known.lines().map(str::to_owned).collect();
+    let folders = target.folders.iter().map(PathBuf::from);
+    for dir in std::iter::once(target.project_path.clone()).chain(folders) {
+        let inside = nested(&dir).unwrap_or_default();
+        let repos = inside.iter().map(|n| dir.join(n));
+        for repo in std::iter::once(dir.clone()).chain(repos) {
+            let objects = repo.join(".git").join("objects");
+            let line = objects.to_string_lossy().replace('\\', "/");
+            if !stores.contains(&line) {
+                stores.push(line);
+            }
+        }
+    }
+    stores.retain(|s| Path::new(s).is_dir());
+    stores.iter().map(|s| format!("{s}\n")).collect()
 }
 
 fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
@@ -329,16 +408,29 @@ impl Checkpoints {
             std::fs::create_dir_all(exclude.parent().expect("has parent"))?;
             std::fs::write(&exclude, EXCLUDE)?;
         }
-        let objects = target.project_path.join(".git").join("objects");
         let alternates = repo.git_dir.join("objects").join("info").join("alternates");
-        if objects.is_dir() {
-            let line = format!("{}\n", objects.to_string_lossy().replace('\\', "/"));
-            if std::fs::read_to_string(&alternates).ok().as_deref() != Some(&line) {
-                std::fs::create_dir_all(alternates.parent().expect("has parent"))?;
-                std::fs::write(&alternates, line)?;
-            }
+        let known = std::fs::read_to_string(&alternates).unwrap_or_default();
+        let stores = stores(target, &known);
+        if stores != known {
+            std::fs::create_dir_all(alternates.parent().expect("has parent"))?;
+            std::fs::write(&alternates, stores)?;
         }
         Ok(repo)
+    }
+
+    /// The shadow repository with folder `n` of the target as its work tree.
+    fn folder_repo(&self, target: &Target, n: usize) -> Result<Repo> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let main = self.repo(target)?;
+        let folder = &target.folders[n];
+        let mut hash = DefaultHasher::new();
+        folder.hash(&mut hash);
+        let name = format!("bunshn-index-{}-{:016x}", target.thread_id, hash.finish());
+        Ok(Repo {
+            index: main.git_dir.join(name),
+            work_tree: PathBuf::from(folder),
+            git_dir: main.git_dir,
+        })
     }
 
     /// The project's shadow repository if it has one, for work that needs no work tree.
@@ -351,7 +443,7 @@ impl Checkpoints {
         })
     }
 
-    /// Drop a deleted thread's checkpoint refs and private index. Its files go with the next
+    /// Drop a deleted thread's checkpoint refs and private indexes. Its files go with the next
     /// [`Self::maintain`], which is due from now on.
     pub fn forget_thread(&self, project_id: &str, thread_id: &str) -> Result<()> {
         let lock = self.lock_for(project_id);
@@ -373,10 +465,15 @@ impl Checkpoints {
                 bail!("git update-ref: {}", out.stderr.trim());
             }
         }
-        match std::fs::remove_file(&repo.index) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        let index = format!("bunshn-index-{thread_id}");
+        let of_folder = format!("{index}-");
+        for e in std::fs::read_dir(&repo.git_dir)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == index || name.starts_with(&of_folder) {
+                std::fs::remove_file(e.path())?;
+            }
         }
+        Ok(())
     }
 
     /// Delete a removed project's shadow repository.
@@ -440,19 +537,74 @@ impl Checkpoints {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
-        let tree = repo.write_tree()?;
-        let commit = repo.commit(
-            &tree,
-            &format!("bunshn {} {} {which}", thread_id.0, turn_id.0),
-        )?;
+        let mut message = format!("bunshn {} {} {which}", thread_id.0, turn_id.0);
+        let folders = (0..target.folders.len())
+            .map(|n| self.folder_repo(target, n))
+            .collect::<Result<Vec<_>>>()?;
+        // All at once: each has an index and refs of its own, and the turn waits for them.
+        let (tree, taken) = std::thread::scope(|s| {
+            let message = &message;
+            let start = |(n, repo): (usize, Repo)| {
+                let reference = format!("refs/bunshn/{}/{}/{which}-{n}", thread_id.0, turn_id.0);
+                s.spawn(move || {
+                    let commit = repo.commit(&repo.write_tree()?, message)?;
+                    repo.ok(&["update-ref", &reference, &commit])?;
+                    anyhow::Ok(commit)
+                })
+            };
+            let running: Vec<_> = folders.into_iter().enumerate().map(start).collect();
+            let tree = repo.write_tree();
+            let taken: Vec<_> = running.into_iter().map(|r| r.join()).collect();
+            (tree, taken)
+        });
+        for (folder, taken) in target.folders.iter().zip(taken) {
+            // One that fails must not cost the others their snapshot.
+            match taken.unwrap_or_else(|_| Err(anyhow::anyhow!("the snapshot panicked"))) {
+                Ok(commit) => message += &format!("\n{FOLDER}{commit} {folder}"),
+                Err(e) => eprintln!("checkpoint: {folder}: {e:#}"),
+            }
+        }
+        let commit = repo.commit(&tree?, &message)?;
         let reference = format!("refs/bunshn/{}/{}/{which}", thread_id.0, turn_id.0);
         repo.ok(&["update-ref", &reference, &commit])?;
         Ok(commit)
     }
 
-    /// Structured diff between two snapshot commits.
-    pub fn diff(&self, target: &Target, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+    /// Structured diff from the first of the snapshots `from` to `to`. A folder that joined the
+    /// project later starts at the first snapshot that has it; its files have full paths.
+    pub fn diff(&self, target: &Target, from: &[String], to: &str) -> Result<Vec<FileDiff>> {
         let repo = self.repo(target)?;
+        let first = from.first().context("no snapshot")?;
+        let mut budget = MAX_TOTAL_BYTES;
+        let mut files = Self::diff_trees(&repo, first, to, &mut budget)?;
+        let mut folders: Vec<_> = repo.folders_of(to)?.into_iter().collect();
+        folders.sort();
+        for (folder, to) in folders {
+            let Some(from) = Self::first_with(&repo, from, &folder)? else {
+                continue;
+            };
+            let full = |p: String| format!("{}/{p}", crate::files::slashed(&folder));
+            let more = Self::diff_trees(&repo, &from, &to, &mut budget)?;
+            files.extend(more.into_iter().map(|f| FileDiff {
+                path: full(f.path),
+                old_path: f.old_path.map(full),
+                ..f
+            }));
+        }
+        Ok(files)
+    }
+
+    /// The first snapshot of `folder` among those that belong to `commits`.
+    fn first_with(repo: &Repo, commits: &[String], folder: &str) -> Result<Option<String>> {
+        for c in commits {
+            if let Some(found) = repo.folders_of(c)?.remove(folder) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn diff_trees(repo: &Repo, from: &str, to: &str, budget: &mut usize) -> Result<Vec<FileDiff>> {
         let names = repo.git(&["diff", "-M", "--name-status", "-z", from, to], None)?;
         if !names.ok {
             bail!("git diff: {}", names.stderr.trim());
@@ -476,29 +628,46 @@ impl Checkpoints {
         Ok(parse_diff(
             &names.stdout,
             &String::from_utf8_lossy(&patch.stdout),
+            budget,
         ))
     }
 
-    /// Restore `path` to its state in `commit`; delete it if it did not exist there. What is
+    /// Restore `path` to its state in the first of the snapshots `from` ([`Self::diff`]); delete it if it did not exist there. What is
     /// discarded is kept, see `Repo::keep`.
     pub fn revert_file(
         &self,
         target: &Target,
         thread_id: &ThreadId,
-        commit: &str,
+        from: &[String],
         path: &str,
     ) -> Result<()> {
-        let path = clean_path(path)?;
+        let folder = target.folder_of(path);
+        let path = clean_path(folder.as_ref().map_or(path, |(_, rel)| rel))?;
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let repo = self.repo(target)?;
+        let first = from.first().context("no snapshot")?;
+        let (n, repo, commit) = match folder {
+            None => (0, self.repo(target)?, first.clone()),
+            Some((n, _)) => {
+                let repo = self.folder_repo(target, n)?;
+                let commit = Self::first_with(&repo, from, &target.folders[n])?;
+                (n + 1, repo, commit.context("no snapshot of this folder")?)
+            }
+        };
         // Not `cat-file -e`: that also fails when the commit cannot be read.
-        let then = repo.ok(&["ls-tree", "--full-tree", "--name-only", commit, "--", &path])?;
-        repo.keep(thread_id)?;
+        let then = repo.ok(&[
+            "ls-tree",
+            "--full-tree",
+            "--name-only",
+            &commit,
+            "--",
+            &path,
+        ])?;
+        repo.keep(thread_id, n)?;
         if then.is_empty() {
-            remove_file(&target.path, &path)?;
+            remove_file(&repo.work_tree, &path)?;
         } else {
-            repo.ok(&["checkout", commit, "--", &path])?;
+            repo.ok(&["checkout", &commit, "--", &path])?;
         }
         Ok(())
     }
@@ -506,7 +675,8 @@ impl Checkpoints {
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
     /// changed: they are restored or deleted. Other files, changed by the user or by other
     /// threads in the same checkout, and ignored files are not touched. The state being
-    /// discarded is kept, see `Repo::keep`.
+    /// discarded is kept, see `Repo::keep`. In a folder that joined the project later, back to the
+    /// first of `turns` that has it.
     pub fn rewind(
         &self,
         target: &Target,
@@ -517,7 +687,43 @@ impl Checkpoints {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let repo = self.repo(target)?;
-        let now_tree = repo.keep(thread_id)?;
+        // All are kept before any is changed.
+        let mut all = Vec::new();
+        for (n, folder) in target.folders.iter().enumerate() {
+            let mut mine = Vec::new();
+            for (before, after) in turns {
+                let Some(before) = repo.folders_of(before)?.remove(folder) else {
+                    continue;
+                };
+                let after = match after {
+                    None => None,
+                    Some(after) => match repo.folders_of(after)?.remove(folder) {
+                        None => continue,
+                        found => found,
+                    },
+                };
+                mine.push((before, after));
+            }
+            if let Some((commit, _)) = mine.first().cloned() {
+                let repo = self.folder_repo(target, n)?;
+                let now_tree = repo.keep(thread_id, n + 1)?;
+                all.push((repo, now_tree, commit, mine));
+            }
+        }
+        let now_tree = repo.keep(thread_id, 0)?;
+        all.push((repo, now_tree, commit.to_owned(), turns.to_vec()));
+        for (repo, now_tree, commit, turns) in &all {
+            Self::rewind_tree(repo, now_tree, commit, turns)?;
+        }
+        Ok(())
+    }
+
+    fn rewind_tree(
+        repo: &Repo,
+        now_tree: &str,
+        commit: &str,
+        turns: &[(String, Option<String>)],
+    ) -> Result<()> {
         let name_status = |from: &str, to: &str| -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             let diff = repo.git(
                 &[
@@ -543,11 +749,11 @@ impl Checkpoints {
         };
         let mut mine = std::collections::HashSet::new();
         for (before, after) in turns {
-            let after = after.as_deref().unwrap_or(&now_tree);
+            let after = after.as_deref().unwrap_or(now_tree);
             mine.extend(name_status(before, after)?.into_iter().map(|(_, p)| p));
         }
         let (mut restore, mut delete) = (Vec::new(), Vec::new());
-        for (status, path) in name_status(&now_tree, commit)? {
+        for (status, path) in name_status(now_tree, commit)? {
             if !mine.contains(&path) {
                 continue;
             }
@@ -579,7 +785,7 @@ impl Checkpoints {
             }
         }
         for path in &delete {
-            remove_file(&target.path, &String::from_utf8_lossy(path))?;
+            remove_file(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
         Ok(())
     }
@@ -604,7 +810,7 @@ fn remove_file(root: &Path, rel: &str) -> Result<()> {
 }
 
 /// Combine `git diff --name-status -z` with the unified patch of the same range (same order).
-fn parse_diff(name_status: &[u8], patch: &str) -> Vec<FileDiff> {
+fn parse_diff(name_status: &[u8], patch: &str, budget: &mut usize) -> Vec<FileDiff> {
     let mut files = Vec::new();
     let mut tokens = name_status
         .split(|b| *b == 0)
@@ -649,9 +855,8 @@ fn parse_diff(name_status: &[u8], patch: &str) -> Vec<FileDiff> {
         );
         return files;
     }
-    let mut budget = MAX_TOTAL_BYTES;
     for (file, section) in files.iter_mut().zip(sections) {
-        fill_file(file, section, &mut budget);
+        fill_file(file, section, budget);
     }
     files
 }
@@ -766,7 +971,8 @@ fn parse_hunk_header(rest: &str) -> (u32, u32) {
 /// Resolve a project's snapshot target and the commits bounding `scope`.
 pub struct Range {
     pub target: Target,
-    pub from: String,
+    /// The oldest first; see [`Checkpoints::diff`].
+    pub from: Vec<String>,
     pub to: String,
 }
 
@@ -798,7 +1004,13 @@ pub fn revert_file(
     path: &str,
 ) -> Result<Response, ProtoError> {
     let r = range(store, thread_id, scope)?;
-    let clean = clean_path(path).map_err(|e| bad(e.to_string()))?;
+    let folder = r.target.folder_of(path);
+    let rel = clean_path(folder.as_ref().map_or(path, |(_, rel)| rel));
+    let rel = rel.map_err(|e| bad(e.to_string()))?;
+    let clean = match folder {
+        None => rel,
+        Some((n, _)) => format!("{}/{rel}", crate::files::slashed(&r.target.folders[n])),
+    };
     // Not under a running agent, which could be editing the same file.
     lock(store).hold(thread_id)?;
     let reverted = cp
@@ -900,7 +1112,7 @@ fn finish_turn(
     if let (Some(cp), Some(target), Some(before)) = (&cp, &target, &before) {
         match cp.snapshot(target, thread_id, &turn_id, "after") {
             Ok(commit) => {
-                match cp.diff(target, before, &commit) {
+                match cp.diff(target, std::slice::from_ref(before), &commit) {
                     Ok(files) => {
                         stats = (
                             files.len() as u32,
@@ -938,6 +1150,8 @@ fn finish_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::temp::temp_dir as tmp;
 
@@ -950,6 +1164,113 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    /// Repositories inside the project's folder, and its other folders: their files are in the
+    /// snapshots like the project's own.
+    #[test]
+    fn every_folder_is_compared_reverted_and_rewound() {
+        let (data, proj, web, late) = (tmp("data"), tmp("proj"), tmp("web"), tmp("late"));
+        let git = |dir: &Path, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir).args(args).envs(IDENT);
+            assert!(run(cmd, None).unwrap().ok, "{args:?}");
+        };
+        write(&proj, "app/main.rs", "one\n");
+        write(&proj, "app/.gitignore", "out/\n");
+        write(&proj, "app/same", "app\n");
+        git(&proj.join("app"), &["init", "-q"]);
+        git(&proj.join("app"), &["add", "-A"]);
+        git(&proj.join("app"), &["commit", "-qm", "x"]);
+        write(&web, "page.html", "one\n");
+        write(&web, "same", "web\n");
+        git(&web, &["init", "-q"]);
+        git(&web, &["add", "-A"]);
+        git(&web, &["commit", "-qm", "x"]);
+        write(&late, "a.txt", "one\n");
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let cp = Checkpoints::new(&data);
+        let mut t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+            folders: vec![path(&web)],
+        };
+        let th = ThreadId("th".into());
+        let a = snap(&cp, &t, "a");
+        write(&proj, "app/main.rs", "two\n");
+        write(&proj, "app/out/x", "ignored\n");
+        write(&proj, "new/lib.rs", "made\n");
+        git(&proj.join("new"), &["init", "-q"]);
+        write(&web, "page.html", "two\n");
+        write(&web, "extra.css", "made\n");
+        let b = snap(&cp, &t, "b");
+        // A folder that joins now.
+        t.folders.push(path(&late));
+        let c = snap(&cp, &t, "c");
+        write(&late, "a.txt", "two\n");
+        let d = snap(&cp, &t, "d");
+
+        let at = |f: &Path, name: &str| format!("{}/{name}", crate::files::slashed(&path(f)));
+        let paths = |from: &[String], to: &str| -> Vec<String> {
+            let files = cp.diff(&t, from, to).unwrap();
+            files.into_iter().map(|f| f.path).collect()
+        };
+        let mut both = vec!["app/main.rs".to_owned(), "new/lib.rs".to_owned()];
+        both.extend([at(&web, "extra.css"), at(&web, "page.html")]);
+        assert_eq!(paths(from_ref(&a), &b), both);
+        let all = paths(&[a.clone(), c.clone()], &d);
+        assert_eq!(all.len(), 5);
+        assert!(all.contains(&at(&late, "a.txt")));
+
+        // What the user's repositories already hold is not stored again.
+        let shadow = data.join("checkpoints/p.git/objects");
+        for repo in [proj.join("app"), web.clone()] {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&repo).args(["rev-parse", "HEAD:same"]);
+            let id = run(cmd, None).unwrap().text();
+            assert_eq!(id.len(), 40);
+            assert!(!shadow.join(&id[..2]).join(&id[2..]).exists(), "{repo:?}");
+        }
+        // A folder that leaves the project: older snapshots may still need its objects.
+        let fewer = Target {
+            folders: Vec::new(),
+            ..t.clone()
+        };
+        cp.repo(&fewer).unwrap();
+        let known = std::fs::read_to_string(shadow.join("info/alternates")).unwrap();
+        assert!(known.contains(&at(&web, ".git/objects")), "{known}");
+
+        // One file, here and there. The user's own repositories stay as they are.
+        cp.revert_file(&t, &th, from_ref(&a), &at(&web, "page.html"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(web.join("page.html")).unwrap(),
+            "one\n"
+        );
+        let up = at(&web, "../page.html");
+        assert!(cp.revert_file(&t, &th, from_ref(&a), &up).is_err());
+
+        write(&web, "mine.txt", "by the user\n");
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b)), (c, Some(d))])
+            .unwrap();
+        for (file, text) in [
+            (proj.join("app/main.rs"), "one\n"),
+            (proj.join("app/out/x"), "ignored\n"),
+            (web.join("page.html"), "one\n"),
+            (web.join("mine.txt"), "by the user\n"),
+            (late.join("a.txt"), "one\n"),
+        ] {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{file:?}");
+        }
+        assert!(!web.join("extra.css").exists() && !proj.join("new/lib.rs").exists());
+        assert!(proj.join("new/.git/HEAD").exists() && web.join(".git/HEAD").exists());
+
+        cp.forget_thread("p", "th").unwrap();
+        let left = std::fs::read_dir(data.join("checkpoints/p.git")).unwrap();
+        let index = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().contains("index");
+        assert!(!left.flatten().any(|e| index(&e)));
     }
 
     /// A harness behind `cmd.exe` holds the pipes in a grandchild; the timeout must still end it.
@@ -999,6 +1320,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         write(&proj, "a.txt", "one\n");
         snap(&cp, &t, "a");
@@ -1037,6 +1359,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         write(&proj, "mod.txt", "one\ntwo\nthree\n");
         write(&proj, "del.txt", "gone\n");
@@ -1051,7 +1374,7 @@ mod tests {
         std::fs::write(proj.join("img.bin"), [0u8, 159, 146, 150, 0, 1, 2]).unwrap();
         let b = snap(&cp, &t, "b");
 
-        let files = cp.diff(&t, &a, &b).unwrap();
+        let files = cp.diff(&t, from_ref(&a), &b).unwrap();
         let by = |p: &str| files.iter().find(|f| f.path == p).unwrap();
         assert_eq!(files.len(), 5, "{files:#?}");
         let m = by("mod.txt");
@@ -1137,6 +1460,7 @@ mod tests {
                 thread_id: thread.into(),
                 path: proj.clone(),
                 project_path: proj.clone(),
+                folders: Vec::new(),
             };
             let snap = |thread: &str, turn: &str| {
                 let (id, turn) = (ThreadId(thread.into()), TurnId(turn.into()));
@@ -1166,7 +1490,10 @@ mod tests {
             assert!(left.contains("kept text"));
             write(&proj, "kept.txt", "new text\n");
             let next = snap("stays", "d");
-            assert_eq!(cp.diff(&of("stays"), &last, &next).unwrap().len(), 1);
+            assert_eq!(
+                cp.diff(&of("stays"), from_ref(&last), &next).unwrap().len(),
+                1
+            );
             std::fs::remove_dir_all(data).ok();
             std::fs::remove_dir_all(proj).ok();
         }
@@ -1182,6 +1509,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         write(&proj, "a.txt", "one\n");
         // Older than the index, or git reads it again to be sure.
@@ -1210,6 +1538,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         snap(&cp, &t, "a");
         cp.forget_project("p").unwrap();
@@ -1230,6 +1559,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         let a = snap(&cp, &t, "a");
         cp.maintain("p");
@@ -1285,6 +1615,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         let a = snap(&cp, &t, "a");
         write(
@@ -1299,7 +1630,7 @@ mod tests {
         );
         let b = snap(&cp, &t, "b");
         assert_eq!(state(&proj).0, before.0);
-        let files = cp.diff(&t, &a, &b).unwrap();
+        let files = cp.diff(&t, from_ref(&a), &b).unwrap();
         assert_eq!(files.len(), 1, "{files:#?}");
         assert_eq!(files[0].path, "a.txt");
         cp.rewind(
@@ -1336,6 +1667,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         let th = ThreadId("th".into());
         write(
@@ -1375,25 +1707,26 @@ mod tests {
         );
         let c = snap(&cp, &t, "c");
 
-        cp.revert_file(&t, &th, &a, "keep.txt").unwrap();
+        cp.revert_file(&t, &th, from_ref(&a), "keep.txt").unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("keep.txt")).unwrap(),
             "v1
 "
         );
-        cp.revert_file(&t, &th, &a, "deep/er/new.txt").unwrap();
+        cp.revert_file(&t, &th, from_ref(&a), "deep/er/new.txt")
+            .unwrap();
         assert!(!proj.join("deep").exists());
-        cp.revert_file(&t, &th, &a, "gone.txt").unwrap();
+        cp.revert_file(&t, &th, from_ref(&a), "gone.txt").unwrap();
         assert_eq!(
             std::fs::read_to_string(proj.join("gone.txt")).unwrap(),
             "bye
 "
         );
-        assert!(cp.revert_file(&t, &th, &a, "../evil").is_err());
+        assert!(cp.revert_file(&t, &th, from_ref(&a), "../evil").is_err());
 
         // What a revert overwrites or deletes is kept.
         write(&proj, "keep.txt", "my own edit\n");
-        cp.revert_file(&t, &th, &a, "keep.txt").unwrap();
+        cp.revert_file(&t, &th, from_ref(&a), "keep.txt").unwrap();
         let shadow = data.join("checkpoints/p.git");
         let kept = git(&shadow, &["for-each-ref", "--format=%(refname)"]);
         let kept = kept.lines().filter(|r| r.contains("/rewound-")).max();
@@ -1401,7 +1734,10 @@ mod tests {
         assert_eq!(old, "my own edit");
         // A snapshot that cannot be read says nothing about the file: it stays.
         let lost = "0123456789012345678901234567890123456789";
-        assert!(cp.revert_file(&t, &th, lost, "keep.txt").is_err());
+        assert!(
+            cp.revert_file(&t, &th, &[lost.to_owned()], "keep.txt")
+                .is_err()
+        );
         assert!(proj.join("keep.txt").exists());
 
         write(
@@ -1445,6 +1781,7 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         write(&proj, "[id].tsx", "old\n");
         write(&proj, "i.tsx", "old\n");
@@ -1452,7 +1789,7 @@ mod tests {
         let a = snap(&cp, &t, "a");
         write(&proj, "[id].tsx", "new\n");
         write(&proj, "i.tsx", "mine\n");
-        cp.revert_file(&t, &th, &a, "[id].tsx").unwrap();
+        cp.revert_file(&t, &th, from_ref(&a), "[id].tsx").unwrap();
         let read = |p: &str| std::fs::read_to_string(proj.join(p)).unwrap();
         assert_eq!(read("[id].tsx"), "old\n");
         assert_eq!(read("i.tsx"), "mine\n");
@@ -1467,12 +1804,13 @@ mod tests {
             thread_id: "th".into(),
             path: proj.clone(),
             project_path: proj.clone(),
+            folders: Vec::new(),
         };
         let a = snap(&cp, &t, "a");
         let big: String = (0..5000).map(|i| format!("line {i}\n")).collect();
         write(&proj, "big.txt", &big);
         let b = snap(&cp, &t, "b");
-        let files = cp.diff(&t, &a, &b).unwrap();
+        let files = cp.diff(&t, from_ref(&a), &b).unwrap();
         let f = &files[0];
         assert!(f.truncated);
         assert_eq!(f.additions, 5000);

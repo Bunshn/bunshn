@@ -59,6 +59,7 @@ enum Act {
     ShowArchived,
     DeleteThread(ThreadId),
     RemoveProject(ProjectId),
+    ProjectFolders(ProjectId),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -484,6 +485,14 @@ impl BunshnApp {
                         .selected_thread()
                         .and_then(|t| self.project(&t.project_id))
                     {
+                        if p.main_thread().is_some() {
+                            cmd(
+                                "Project folders…",
+                                "folder-git-2",
+                                Right::None,
+                                Act::ProjectFolders(p.id.clone()),
+                            );
+                        }
                         cmd(
                             "Remove project…",
                             "trash",
@@ -856,6 +865,7 @@ impl BunshnApp {
             Act::RefreshTools(id) => self.refresh_tools(id, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,
             Act::DeleteThread(id) => self.confirm_delete_thread(id, window, cx),
+            Act::ProjectFolders(id) => self.open_project_folders(id, window, cx),
             Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),
             Act::Pick(_) => {}
         }

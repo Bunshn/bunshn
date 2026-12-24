@@ -86,6 +86,7 @@ struct Session {
     limited: bool,
     effort: Option<Effort>,
     picked: Option<String>,
+    folders: Vec<String>,
     ep: Endpoint,
     dir: String,
     tree: crate::job::Tree,
@@ -206,9 +207,12 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
     } else {
         "ask"
     };
-    let mut c = json!({"permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn}});
+    let folders = crate::opencode::folder_rules(ctx);
+    let mut c = json!({"permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn,
+        "external_directory": folders}});
     if let Some(tools) = ctx.thread.tools.as_deref() {
-        let agent = limited(tools, ctx.thread.permission_mode, bunshn);
+        let mut agent = limited(tools, ctx.thread.permission_mode, bunshn);
+        agent["permission"]["external_directory"] = folders;
         c["agent"] = json!({LIMITED: agent});
     }
     if let Some(m) = mcp {
@@ -448,6 +452,7 @@ impl OpenCodeHttp {
             limited: ctx.thread.tools.is_some(),
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
+            folders: ctx.extra_folders(),
             ep: Endpoint {
                 port,
                 auth: format!(
@@ -754,6 +759,7 @@ impl OpenCodeHttp {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
+                && s.folders == ctx.extra_folders()
             {
                 return Ok(s);
             }
