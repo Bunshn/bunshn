@@ -45,6 +45,8 @@ enum Act {
     NewChild,
     Fork,
     AddProject,
+    AddEnvironment,
+    Share,
     Pick(Mode),
     SetModel(Option<String>),
     /// An agent by its name, as the composer's agent select picks it.
@@ -624,6 +626,18 @@ impl BunshnApp {
                 }
                 cmd("Add project…", "folder-plus", Right::None, Act::AddProject);
                 cmd(
+                    "Add environment…",
+                    "server",
+                    Right::None,
+                    Act::AddEnvironment,
+                );
+                cmd(
+                    "Share this computer…",
+                    "smartphone",
+                    Right::None,
+                    Act::Share,
+                );
+                cmd(
                     "Open settings",
                     "settings",
                     key(Cmd::Settings),
@@ -861,6 +875,8 @@ impl BunshnApp {
             Act::NewChild => self.new_child_draft(window, cx),
             Act::Fork => self.fork_draft(None, None, window, cx),
             Act::AddProject => self.open_add_project(window, cx),
+            Act::AddEnvironment => self.open_add_env(window, cx),
+            Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
             Act::SetModel(m) => self.set_options(Some(m), None, cx),
             Act::SetAgent(name) => self.pick_agent(&name, cx),
             Act::SetHarness(p) => self.set_harness(p, window, cx),

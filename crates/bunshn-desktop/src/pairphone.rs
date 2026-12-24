@@ -1,5 +1,5 @@
-//! Settings > Environments > "This computer": let phones and other machines reach this
-//! computer's server, and pair a phone by QR code. The code carries the address picked from
+//! Settings > Environments > "Share this computer": let phones and other computers reach this
+//! one's server, and pair them by QR code or its link. The code carries the address picked from
 //! this machine's networks (Tailscale, Wi-Fi, Ethernet) plus the certificate and token.
 
 use std::sync::Arc;
@@ -246,7 +246,7 @@ impl BunshnApp {
             }));
         let shown = self.pair_phone.shown.is_some();
         let toggle = Button::new("pair-show")
-            .label(if shown { "Hide code" } else { "Show QR code" })
+            .label(if shown { "Hide code" } else { "Show code" })
             .small()
             .disabled(!reachable || addrs.is_empty())
             .on_click(cx.listener(|app, _, _, cx| {
@@ -266,20 +266,20 @@ impl BunshnApp {
         } else if addrs.is_empty() {
             "This computer has no network address"
         } else {
-            "The Bunshn app scans it: Pair > Scan QR code. A code works once, for 5 minutes"
+            "A phone scans it, another computer takes its link in Add environment. Works once, for 5 minutes"
         };
         let mut rows = vec![
             crate::prefs::row(
                 pal,
                 "Address for other devices",
-                Some("The network your phone reaches this computer on"),
+                Some("The network they reach this computer on"),
                 if addrs.is_empty() {
                     muted("none found").into_any_element()
                 } else {
                     hosts.into_any_element()
                 },
             ),
-            crate::prefs::row(pal, "Pair a phone", Some(hint), toggle),
+            crate::prefs::row(pal, "Pair a device", Some(hint), toggle),
         ];
         if let Some((link, image)) = &self.pair_phone.shown {
             let link = link.clone();

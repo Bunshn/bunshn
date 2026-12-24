@@ -167,7 +167,8 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
     code.token = bunshn_client::new_pair_code(data_dir)?;
     let link = bunshn_client::pair_link(&format!("{host}:{port}"), &code);
     println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
-    println!("Both work once, within 5 minutes, and point phones at {host}.");
+    println!("Pair a desktop with only the link: paste it in Add environment.");
+    println!("Both work once, within 5 minutes, and point devices at {host}.");
     println!("For another of this machine's addresses, or a name, pass --host:");
     for a in bunshn_client::host_addrs() {
         println!("  --host {:<15}  {}", a.ip, a.name);

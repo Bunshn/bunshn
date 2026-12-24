@@ -748,20 +748,30 @@ impl BunshnApp {
                     ),
                     _ => e.cfg.describe(),
                 };
-                let id = e.cfg.id.clone();
-                let action = if e.cfg.id == crate::env::LOCAL {
-                    div().into_any_element()
-                } else {
-                    Button::new(("env-rm", i))
-                        .icon(icon("trash"))
-                        .ghost()
-                        .small()
-                        .tooltip("Remove environment")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.confirm_remove_environment(id.clone(), window, cx)
-                        }))
-                        .into_any_element()
-                };
+                let (id, named) = (e.cfg.id.clone(), e.cfg.id.clone());
+                let action = div().flex().when(id != crate::env::LOCAL, |d| {
+                    d.child(
+                        Button::new(("env-name", i))
+                            .icon(icon("pencil"))
+                            .ghost()
+                            .small()
+                            .tooltip("Rename environment")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let what = crate::menus::Renamed::Environment(named.clone());
+                                app.open_rename(what, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("env-rm", i))
+                            .icon(icon("trash"))
+                            .ghost()
+                            .small()
+                            .tooltip("Remove environment")
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.confirm_remove_environment(id.clone(), window, cx)
+                            })),
+                    )
+                });
                 div()
                     .flex()
                     .items_center()
@@ -792,7 +802,7 @@ impl BunshnApp {
                                             .child(e.cfg.name.clone()),
                                     ),
                             )
-                            .child(mono(detail))
+                            .child(mono(detail).max_w_full())
                             .when_some(state, |d, state| {
                                 d.child(
                                     div()
@@ -866,7 +876,7 @@ impl BunshnApp {
                     ),
             )
             .child(card(pal, rows))
-            .child(heading("This computer", pal))
+            .child(heading("Share this computer", pal))
             .child(card(pal, local))
             .when(!devices.is_empty(), |d| {
                 d.child(heading("Paired devices", pal))

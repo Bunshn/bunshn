@@ -23,6 +23,7 @@ pub(crate) struct ThreadActs {
 pub(crate) enum Renamed {
     Project(ProjectId),
     Thread(ThreadId),
+    Environment(crate::env::EnvId),
 }
 
 /// A menu entry that acts on the app.
@@ -187,6 +188,10 @@ impl BunshnApp {
                 let thread = self.threads.iter().find(|t| &t.id == id);
                 ("Rename thread", thread.map(|t| t.title.clone()))
             }
+            Renamed::Environment(id) => (
+                "Rename environment",
+                self.env(id).map(|e| e.cfg.name.clone()),
+            ),
         };
         let Some(name) = name else { return };
         let input = cx.new(|cx| {
@@ -206,13 +211,19 @@ impl BunshnApp {
                 .confirm()
                 .ok_text("Rename")
                 .cancel_text("Cancel")
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     let name = input.read(cx).value().trim().to_owned();
                     if name.is_empty() {
                         return false;
                     }
                     if name != old {
                         let req = match &*what {
+                            Renamed::Environment(id) => {
+                                app.update(cx, |app, cx| {
+                                    app.rename_environment(id, &name, window, cx)
+                                });
+                                return true;
+                            }
                             Renamed::Project(id) => Request::RenameProject {
                                 project_id: id.clone(),
                                 name,

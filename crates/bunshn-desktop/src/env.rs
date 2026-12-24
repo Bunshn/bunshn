@@ -65,6 +65,60 @@ impl EnvConfig {
     }
 }
 
+impl Kind {
+    /// Both reach the same server: a list with it twice would show its projects twice.
+    fn same_server(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Kind::Quic { cert_sha256: a, .. }, Kind::Quic { cert_sha256: b, .. }) => {
+                a.eq_ignore_ascii_case(b)
+            }
+            _ => self == other,
+        }
+    }
+}
+
+/// Keep a remote environment in `list`. A server that is there already gets the new address and
+/// token, and keeps its id and, unless a new one is `typed`, its name.
+pub fn put(list: &mut Vec<EnvConfig>, kind: Kind, typed: &str) -> EnvConfig {
+    let typed = typed.trim();
+    if let Some(i) = list.iter().position(|e| e.kind.same_server(&kind)) {
+        list[i].kind = kind;
+        if !typed.is_empty() {
+            list[i].name = free_name(list, typed, Some(&list[i].id));
+        }
+        return list[i].clone();
+    }
+    let name = match &kind {
+        _ if !typed.is_empty() => typed.to_owned(),
+        Kind::Quic { addr, .. } => default_name(addr),
+        Kind::Ssh { host, .. } => default_name(host),
+        Kind::Local => LOCAL.to_owned(),
+    };
+    let taken: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+    let cfg = EnvConfig {
+        id: new_id(&name, &taken),
+        name: free_name(list, &name, None),
+        kind,
+    };
+    list.push(cfg.clone());
+    cfg
+}
+
+/// `name`, with a number if another environment than `own` has it: the composer picks them by
+/// name.
+pub fn free_name(list: &[EnvConfig], name: &str, own: Option<&str>) -> String {
+    let local = EnvConfig::local();
+    let taken = |n: &str| {
+        let others = list.iter().filter(|e| Some(e.id.as_str()) != own);
+        others.chain([&local]).any(|e| e.name == n)
+    };
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    std::iter::once(name.to_owned())
+        .chain(numbered)
+        .find(|n| !taken(n))
+        .unwrap_or_default()
+}
+
 /// A live environment: its config, connection state and command queue.
 pub struct Env {
     pub cfg: EnvConfig,
@@ -190,6 +244,40 @@ pub fn new_id(name: &str, taken: &[&str]) -> EnvId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quic(addr: &str, cert: &str, token: &str) -> Kind {
+        Kind::Quic {
+            addr: addr.into(),
+            cert_sha256: cert.into(),
+            token: token.into(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn several_servers_are_kept_and_a_known_one_is_paired_again() {
+        let mut list = Vec::new();
+        let a = put(&mut list, quic("10.0.0.5:7878", "aa", "t1"), "Tower");
+        let b = put(&mut list, quic("devbox.lan:7878", "bb", "t2"), "");
+        assert_eq!((&*a.name, &*b.name), ("Tower", "devbox"));
+
+        // The same certificate at a new address: no second entry, and it is still "Tower".
+        let again = put(&mut list, quic("100.64.0.1:7878", "AA", "t3"), "");
+        assert_eq!((&again.id, &*again.name), (&a.id, "Tower"));
+        assert_eq!(list, [again.clone(), b.clone()]);
+        assert_eq!(again.kind, quic("100.64.0.1:7878", "AA", "t3"));
+        assert_eq!(
+            put(&mut list, again.kind.clone(), "Tower").name,
+            "Tower",
+            "its own name is free to it"
+        );
+
+        // Names stay apart, also from this computer's.
+        let c = put(&mut list, quic("10.0.0.6:7878", "cc", "t4"), "Tower");
+        assert_eq!(c.name, "Tower 2");
+        assert_eq!(free_name(&list, "Local", Some(&c.id)), "Local 2");
+        let ids: std::collections::HashSet<_> = list.iter().map(|e| &e.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
 
     #[core::prelude::v1::test]
     fn names_ids_and_fingerprints() {

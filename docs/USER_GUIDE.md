@@ -71,24 +71,34 @@ flowchart LR
 ## Environments
 
 An environment is a machine that runs a `bunshn-server`. Agents run on that machine, in its
-folders. Add one from the composer's environment menu ("Add environment…") or Settings >
-Environments.
+folders. Add one from the composer's environment menu ("Add environment…"), the command palette or
+Settings > Environments, where you also rename and remove them. All of them are connected at once:
+the sidebar lists the threads of every machine (group it by Environment to keep them apart), and
+the composer's environment menu switches where a new thread starts.
 
 | Kind | How it connects | What you need |
 |---|---|---|
 | This computer | Local QUIC, started for you | nothing |
-| QUIC (paired) | Direct QUIC to `host:7878`, certificate pinned | On that machine: `bunshn-server --addr 0.0.0.0:7878`, then `bunshn-server pair` |
+| QUIC (paired) | Direct QUIC to `host:7878`, certificate pinned | On that machine: "Allow other devices" and its pairing link. Without a desktop: `bunshn-server --addr 0.0.0.0:7878`, then `bunshn-server pair` |
 | SSH | `ssh <host> bunshn-server --stdio` | `bunshn-server` on that machine's `PATH`; SSH keys or an agent (no password prompts) |
 
-**Pairing over QUIC.** `bunshn-server pair` prints the address, a pairing token and the
-certificate fingerprint. Enter the address and token in Bunshn, then check that the certificate
+**Sharing this computer.** In Settings > Environments, "Share this computer" (also in the command
+palette): turn on "Allow other devices", restart Bunshn, pick the address the others reach it on
+and press "Show code". A phone scans it; on another computer, press "Copy link" and paste the link
+in "Add environment…". A code works once, for 5 minutes. "Paired devices" lists every phone and
+computer that has access; removing one cuts it off at once.
+
+**Pairing by hand.** The link names the certificate, so there is nothing to compare. Without it,
+`bunshn-server pair` prints the address, a pairing code and the certificate fingerprint. Enter the
+address and code in Bunshn, then check that the certificate
 Bunshn shows matches the printed one before you press "Trust and add".
 
 **SSH.** Bunshn suggests hosts from `~/.ssh/config`. The remote command defaults to
 `bunshn-server --stdio`; it uses the server already running there, or starts one.
 
 Removing an environment only removes its projects from the sidebar. Nothing on that machine is
-deleted. A paired server needs its token again to come back.
+deleted. A paired server needs a new code to come back. If a server no longer knows this computer,
+add it again with a new link: it keeps its name and place.
 
 ## Projects and threads
 
