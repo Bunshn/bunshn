@@ -50,7 +50,11 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn class() -> Vec<u16> {
-    wide("BunshnTray")
+    // Each instance finds only itself.
+    wide(&format!(
+        "BunshnTray{}",
+        crate::chrome::instance().unwrap_or_default()
+    ))
 }
 
 /// Show an already running Bunshn, if there is one. True when the caller should exit.
@@ -203,7 +207,11 @@ unsafe fn add_icon(hwnd: HWND) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = icon();
-    for (d, s) in nid.szTip.iter_mut().zip("Bunshn".encode_utf16()) {
+    for (d, s) in nid
+        .szTip
+        .iter_mut()
+        .zip(crate::chrome::app_name().encode_utf16())
+    {
         *d = s;
     }
     // SAFETY: `nid` is filled in for our window.
@@ -231,7 +239,7 @@ unsafe fn run() {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Bunshn").as_ptr(),
+            wide(&crate::chrome::app_name()).as_ptr(),
             WS_OVERLAPPED,
             0,
             0,
@@ -297,9 +305,11 @@ unsafe fn menu(hwnd: HWND) {
     // SAFETY: the menu is created, shown and destroyed here; the window is ours.
     unsafe {
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, ID_OPEN, wide("Open Bunshn").as_ptr());
+        let name = crate::chrome::app_name();
+        let (open, quit) = (wide(&format!("Open {name}")), wide(&format!("Quit {name}")));
+        AppendMenuW(menu, MF_STRING, ID_OPEN, open.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit Bunshn").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_QUIT, quit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         // Without this the menu does not close when clicking elsewhere.

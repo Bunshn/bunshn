@@ -1950,16 +1950,26 @@ fn append_log(path: &std::path::Path, text: &str, max: u64) -> std::io::Result<(
         .write_all(text.as_bytes())
 }
 
+/// What follows `flag` on the command line.
+fn arg(flag: &str) -> Option<String> {
+    std::env::args().skip_while(|a| a != flag).nth(1)
+}
+
 fn data_dir() -> PathBuf {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--data-dir"
-            && let Some(dir) = args.next()
-        {
-            return dir.into();
-        }
+    if let Some(dir) = arg("--data-dir") {
+        return dir.into();
     }
-    bunshn_client::default_data_dir().expect("no platform data dir; pass --data-dir")
+    let dir = bunshn_client::default_data_dir().expect("no platform data dir; pass --data-dir");
+    match chrome::instance() {
+        Some(name) => dir.with_file_name(format!("bunshn-{name}")),
+        None => dir,
+    }
+}
+
+/// It becomes part of a folder name.
+fn valid_instance(name: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (1..=20).contains(&name.len()) && name.chars().all(ok)
 }
 
 /// Close hides the window to the tray (or quits, per Settings > General > Close button); the
@@ -2006,7 +2016,12 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
 }
 
 fn main() {
-    // One Bunshn on the default data dir: a second launch shows the first (from the tray, say).
+    if std::env::args().any(|a| a == "--instance") {
+        let name = arg("--instance").filter(|n| valid_instance(n));
+        chrome::set_instance(name.expect("--instance needs a name of letters, digits and -"));
+    }
+    // One Bunshn on the default data dir, and one for each instance: a second launch shows the
+    // first (from the tray, say).
     #[cfg(windows)]
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
@@ -2084,6 +2099,22 @@ mod tests {
             "aaaabbbb"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[core::prelude::v1::test]
+    fn an_instance_name_stays_one_folder() {
+        assert!(super::valid_instance("test-2"));
+        for bad in [
+            "",
+            "..",
+            "a/b",
+            "a\\b",
+            "a b",
+            "--data-dir=x",
+            &"x".repeat(21),
+        ] {
+            assert!(!super::valid_instance(bad), "{bad}");
+        }
     }
 
     #[core::prelude::v1::test]
