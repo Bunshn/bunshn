@@ -23,7 +23,7 @@ const bunshn = {
 export default {
   repositoryUrl: `${repo}.git`,
   // No channel: the tags up to v0.2.0-dev.14 were made by hand and have none, and must count.
-  branches: ["main", { name: "native", prerelease: "dev", channel: false }],
+  branches: ["main", { name: "dev", prerelease: true, channel: false }],
   plugins: [
     // While the app is 0.x a breaking change is a minor release; drop this rule for 1.0.0.
     [{ ...analyzer }, { ...preset, releaseRules: [{ breaking: true, release: "minor" }] }],

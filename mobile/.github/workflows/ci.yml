@@ -1,5 +1,5 @@
 name: CI
-# For a pull request, and from release.yml for a push to main or native. The app is built as a
+# For a pull request, and from release.yml for a push to main or dev. The app is built as a
 # release would be, without the key that signs it.
 on:
   pull_request:

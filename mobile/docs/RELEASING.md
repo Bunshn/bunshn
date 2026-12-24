@@ -6,11 +6,11 @@ both; `.github/workflows/release.yml` runs it for every push to two branches:
 
 | Branch | What a push publishes |
 |---|---|
-| `native` | a test build, `0.2.0-dev.15`, `0.2.0-dev.16`, … (a GitHub pre-release) |
+| `dev` | a test build, `0.2.0-dev.15`, `0.2.0-dev.16`, … (a GitHub pre-release) |
 | `main` | a release, `0.2.0`, at once: there is no draft |
 
 ```
-push ── version ── CI (check, build APK) ── sign ── publish ── (main only) merge main into native
+push ── version ── CI (check, build APK) ── sign ── publish ── (main only) merge main into dev
 ```
 
 ## Which commits release
@@ -30,8 +30,8 @@ are lost. The commit's first line becomes a line of the release notes, so write 
 
 ## Steps
 
-1. Push to `native`, or merge a pull request into it, and try the newest `-dev.N` build.
-2. Open a pull request from `native` to `main` and merge it with a **merge commit**. A squash would hide
+1. Push to `dev`, or merge a pull request into it, and try the newest `-dev.N` build.
+2. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide
    the single commits from semantic-release.
 
 If a run fails, nothing was published: fix it with a new push, or re-run the failed jobs.

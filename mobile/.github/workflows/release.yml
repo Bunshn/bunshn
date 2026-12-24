@@ -1,16 +1,16 @@
 name: Release
-# A push to main or native is checked and built and, if a commit asks for a new version, published
+# A push to main or dev is checked and built and, if a commit asks for a new version, published
 # (docs/RELEASING.md).
 on:
   push:
-    branches: [main, native]
+    branches: [main, dev]
 permissions:
   contents: read
-# One run per branch at a time. On native a new push stops the run before it, which would not
+# One run per branch at a time. On dev a new push stops the run before it, which would not
 # publish any more: semantic-release skips a commit that is no longer the newest.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/native' }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -82,10 +82,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           BUILT_VERSION: ${{ needs.version.outputs.version }}
-      # Without the new tag, native would go on numbering builds of the version that is now out.
-      - name: Merge main back into native
+      # Without the new tag, dev would go on numbering builds of the version that is now out.
+      - name: Merge main back into dev
         if: github.ref == 'refs/heads/main'
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/merges" -f base=native -f head=main -f commit_message="chore: merge main into native"
+          gh api "repos/$GITHUB_REPOSITORY/merges" -f base=dev -f head=main -f commit_message="chore: merge main into dev"
         env:
           GH_TOKEN: ${{ github.token }}
