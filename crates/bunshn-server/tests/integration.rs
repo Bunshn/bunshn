@@ -7997,7 +7997,7 @@ async fn check_tool(
 async fn add_tool(rig: &mut Rig, id: &str, name: &str) -> Vec<bunshn_protocol::SharedTool> {
     let (id, name) = (id.to_owned(), name.to_owned());
     let add = Request::AddSharedTool { id, name };
-    let Response::SharedTools(all) = rig.call(add).await else {
+    let Response::SharedTools { tools: all, .. } = rig.call(add).await else {
         panic!("expected the shared tools")
     };
     all
@@ -8252,14 +8252,20 @@ async fn threads_share_a_tool() {
     server.shutdown().await;
     let server = start_fake(&data).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, me).await;
-    let Response::SharedTools(all) = rig.call(Request::ListSharedTools).await else {
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
         panic!("expected the shared tools")
     };
     assert_eq!((all[0].on, all[0].state), (false, ToolServerState::Off));
     let remove = Request::RemoveSharedTool {
         name: "good".into(),
     };
-    assert_eq!(rig.call(remove).await, Response::SharedTools(vec![]));
+    assert_eq!(
+        rig.call(remove).await,
+        Response::SharedTools {
+            tools: vec![],
+            keychain: false
+        }
+    );
     server.shutdown().await;
 }
 
@@ -8329,7 +8335,8 @@ async fn an_agent_sets_up_a_shared_tool() {
 
     // It waits for the user, also after a restart, who gives the key.
     let list = async |rig: &mut Rig| {
-        let Response::SharedTools(all) = rig.call(Request::ListSharedTools).await else {
+        let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await
+        else {
             panic!("expected the shared tools")
         };
         all
@@ -8522,7 +8529,7 @@ async fn a_shared_tool_on_the_web() {
     // The key is no good any more: it says so, and gets another.
     let said = mcp.say("web__add", json!({})).await;
     assert!(said.contains("another key"), "{said}");
-    let Response::SharedTools(all) = rig.call(Request::ListSharedTools).await else {
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
         panic!("expected the shared tools")
     };
     assert_eq!(
@@ -8692,7 +8699,7 @@ async fn signing_in_to_a_shared_tool() {
     good.store(99, Ordering::SeqCst);
     let said = a.say("mine__who", json!({})).await;
     assert!(said.contains("sign in again"), "{said}");
-    let Response::SharedTools(all) = rig.call(Request::ListSharedTools).await else {
+    let Response::SharedTools { tools: all, .. } = rig.call(Request::ListSharedTools).await else {
         panic!("expected the shared tools")
     };
     assert_eq!(

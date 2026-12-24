@@ -28,6 +28,8 @@ pub struct ToolsPage {
     /// Asked since the page was last opened.
     pub asked: bool,
     pub list: Vec<SharedTool>,
+    /// That computer has no keychain for the keys.
+    pub plain: bool,
     /// In the harnesses' own settings, and not shared.
     pub found: Vec<FoundTool>,
     /// The tool that is starting.
@@ -40,6 +42,7 @@ impl Default for ToolsPage {
             env: crate::env::LOCAL.to_owned(),
             asked: false,
             list: Vec::new(),
+            plain: false,
             found: Vec::new(),
             busy: None,
         }
@@ -108,7 +111,11 @@ impl BunshnApp {
             page.busy = None;
         }
         match reply {
-            Some(Ok(Response::SharedTools(all))) => {
+            Some(Ok(Response::SharedTools {
+                tools: all,
+                keychain,
+            })) => {
+                page.plain = !keychain;
                 let known = |f: &FoundTool| all.iter().any(|t| t.name == f.name);
                 page.found.retain(|f| !known(f));
                 page.list = all;
@@ -327,6 +334,15 @@ impl BunshnApp {
                         ),
                 ),
             )
+            .when(page.plain && !page.list.is_empty(), |d| {
+                d.child(
+                    div()
+                        .mt(px(12.))
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Bunshn cannot reach a keychain on this computer. Keys are in a file that only your account can read."),
+                )
+            })
             .when(!found.is_empty(), |d| {
                 d.child(heading("Only in one agent", pal))
                     .child(card(pal, found))

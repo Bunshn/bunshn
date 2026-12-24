@@ -1521,7 +1521,11 @@ pub enum Response {
     },
     /// Empty too for a harness that does not report them.
     ToolServers(Vec<ToolServer>),
-    SharedTools(Vec<SharedTool>),
+    SharedTools {
+        tools: Vec<SharedTool>,
+        /// Their keys are encrypted, with a key from that computer's keychain.
+        keychain: bool,
+    },
     FoundTools(Vec<FoundTool>),
     ToolCheck(ToolCheck),
     /// The page to open in the user's browser.

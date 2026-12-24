@@ -5,8 +5,8 @@
 //! it was set up. All threads use one copy, unless the user wants one for each thread.
 //!
 //! The server asks the user before a tool runs, by the thread's permission mode, and no harness
-//! does. Keys and sign-ins (`oauth.rs`) live in `<data>/tools.json`, an owner-only file. Neither
-//! agents nor clients get them: what goes to an agent is searched for them (`clean`). They go to `curl` on stdin, so they never show in a process list.
+//! does. Keys and sign-ins (`oauth.rs`) live in `<data>/tools.json`, an owner-only file, encrypted
+//! (`vault.rs`). Neither agents nor clients get them: what goes to an agent is searched for them (`clean`). They go to `curl` on stdin, so they never show in a process list.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -21,8 +21,8 @@ use std::{
 
 use bunshn_client::words::command_words as words;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, FoundTool, PermissionMode, ProtoError, Provider, Secret,
-    SharedTool, ThreadId, ToolCheck, ToolNeeds, ToolServerState, ToolSource,
+    ApprovalDecision, ApprovalId, FoundTool, PermissionMode, ProtoError, Provider, Response,
+    Secret, SharedTool, ThreadId, ToolCheck, ToolNeeds, ToolServerState, ToolSource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +37,7 @@ use crate::{
     job::{self, Tree},
     oauth, runs,
     store::{Store, bad, internal, lock, now_ms},
+    vault,
 };
 
 const FILE: &str = "tools.json";
@@ -74,10 +75,23 @@ pub struct Def {
 }
 
 impl Def {
-    /// The keys that the user still has to give.
+    /// The keys that the user still has to give, or give again.
     fn missing(&self) -> Vec<String> {
         let missing = self.asked.iter().filter(|k| !self.keys.contains_key(*k));
-        missing.cloned().collect()
+        let lost = self.keys.iter().filter(|(_, v)| vault::is_sealed(v));
+        missing.chain(lost.map(|(k, _)| k)).cloned().collect()
+    }
+
+    /// Whether it has a key or a sign-in that cannot be decrypted.
+    fn locked(&self) -> bool {
+        let grant = self.grant.iter().map(|g| &g.access);
+        self.keys.values().chain(grant).any(|s| vault::is_sealed(s))
+    }
+
+    /// What is encrypted in the file.
+    fn sealed(&mut self) -> impl Iterator<Item = &mut String> {
+        let grant = self.grant.iter_mut().flat_map(oauth::Grant::sealed);
+        self.keys.values_mut().chain(grant)
     }
 
     /// Put in the keys that the user gave, of those that were asked for.
@@ -352,7 +366,7 @@ const UNSAFE: &str = "a key would travel unprotected to an http address; use htt
 
 impl Link {
     fn open(def: &Def, cwd: &Path) -> Result<Link, Fail> {
-        if !def.missing().is_empty() {
+        if !def.missing().is_empty() || def.locked() {
             return Err(Fail::SignIn(None));
         }
         let other = |e: String| Fail::Other(e);
@@ -802,13 +816,16 @@ impl Shared {
             Err(e) => Err(e.to_string()),
             Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
         };
-        let defs = read.unwrap_or_else(|e| {
+        let mut defs: BTreeMap<String, Def> = read.unwrap_or_else(|e| {
             // The next change would write over it.
             let _ = std::fs::rename(&file, data.join("tools.json.bad"));
             eprintln!("shared tools: {FILE} cannot be read, kept as tools.json.bad: {e}");
             BTreeMap::new()
         });
-        Self(Arc::new(Inner {
+        let mut secrets = defs.values_mut().flat_map(Def::sealed);
+        let plain = secrets.any(|s| !vault::is_sealed(s));
+        drop(secrets);
+        let me = Self(Arc::new(Inner {
             store,
             data,
             defs: Arc::new(Mutex::new(defs)),
@@ -819,7 +836,23 @@ impl Shared {
             calls: Mutex::default(),
             drafts: Mutex::default(),
             renewing: Default::default(),
-        }))
+        }));
+        me.unlock();
+        // An older version, or one without a keychain, left them so.
+        if plain
+            && vault::on()
+            && let Err(e) = me.edit(|_| Ok(()))
+        {
+            eprintln!("shared tools: {}", e.message);
+        }
+        me
+    }
+
+    /// Decrypt what is not yet: the user may have unlocked the keychain since.
+    fn unlock(&self) {
+        let mut defs = lock(&self.0.defs);
+        let secrets = defs.values_mut().flat_map(Def::sealed);
+        secrets.for_each(vault::open);
     }
 
     pub fn defs(&self) -> Defs {
@@ -834,22 +867,35 @@ impl Shared {
         let mut new = defs.clone();
         change(&mut new)?;
         let tmp = self.0.data.join(format!("{FILE}.tmp"));
-        let bytes = serde_json::to_vec_pretty(&new).map_err(internal)?;
+        let mut kept = new.clone();
+        let mut secrets = kept.values_mut().flat_map(Def::sealed);
+        secrets.try_for_each(vault::seal).map_err(internal)?;
+        drop(secrets);
+        let bytes = serde_json::to_vec_pretty(&kept).map_err(internal)?;
         crate::identity::write_private(&tmp, &bytes).map_err(internal)?;
         std::fs::rename(&tmp, self.0.data.join(FILE)).map_err(internal)?;
         *defs = new;
         Ok(())
     }
 
+    /// For the client.
+    pub fn all(&self) -> Response {
+        Response::SharedTools {
+            tools: self.list(),
+            keychain: vault::on(),
+        }
+    }
+
     pub fn list(&self) -> Vec<SharedTool> {
+        self.unlock();
         let failed = lock(&self.0.failed).clone();
         let defs = lock(&self.0.defs);
         let one = |(name, d): (&String, &Def)| {
             let (state, error) = match failed.get(name) {
                 _ if !d.on => (ToolServerState::Off, None),
                 Some((state, why)) => (*state, Some(why.clone())),
-                // An agent added it, and it waits for the user's key or sign-in.
-                None if d.tools.is_none() => (ToolServerState::SignIn, None),
+                // It waits for the user's key or sign-in.
+                None if d.tools.is_none() || d.locked() => (ToolServerState::SignIn, None),
                 None => (ToolServerState::Ready, None),
             };
             SharedTool {
@@ -1077,8 +1123,9 @@ impl Shared {
     /// the server `refused`.
     async fn renew(&self, name: &str, refused: Option<String>) -> Result<(), Fail> {
         let stale = |g: &oauth::Grant| {
-            refused.as_ref() == Some(&g.access)
-                || g.refresh.is_some() && g.expires.is_some_and(|t| t < now_ms() + 60_000)
+            let refused = refused.as_ref() == Some(&g.access);
+            let late = g.refresh.is_some() && g.expires.is_some_and(|t| t < now_ms() + 60_000);
+            (refused || late) && !vault::is_sealed(&g.access)
         };
         let grant = |s: &Self| lock(&s.0.defs).get(name).and_then(|d| d.grant.clone());
         if !grant(self).as_ref().is_some_and(stale) {
@@ -1184,6 +1231,7 @@ impl Shared {
         let slot = lock(&self.0.links).entry(key.clone()).or_default().clone();
         let mut held = slot.lock().await;
         let name = &key.0;
+        self.unlock();
         let read = || {
             let def = lock(&self.0.defs).get(name).cloned();
             def.filter(|d| d.on).ok_or(Fail::Gone)
@@ -1886,6 +1934,69 @@ mod tests {
             v,
             json!({"a": ["x [secret] y", {"b": "?t=[secret]"}], "n": 5})
         );
+    }
+
+    #[tokio::test]
+    async fn secrets_are_encrypted_and_a_lost_key_is_asked_for_again() {
+        vault::test_key();
+        let data = crate::temp::temp_dir("vault");
+        let new = || {
+            let store = Store::open(&data.join("t.db")).unwrap();
+            Shared::new(Arc::new(Mutex::new(store)), data.to_path_buf())
+        };
+        let grant = |access: &str| {
+            json!({"token_url": "https://a.dev/t", "client_id": "c", "client_secret": "s3cret-c",
+                "resource": "https://a.dev", "access": access, "refresh": "s3cret-r",
+                "expires": 1})
+        };
+        let away = vault::sealed_elsewhere;
+        let web = |grant: Value, keys: Value| {
+            json!({"url": "https://a.dev/mcp", "keys": keys, "grant": grant, "on": true,
+                "per_thread": false, "tools": [{"name": "t"}]})
+        };
+        // As an older version wrote it, but for two whose key is lost.
+        let old = json!({
+            "fine": web(grant("s3cret-a"), json!({"X-Key": "s3cret-k"})),
+            "lost_key": web(Value::Null, json!({"X-Key": away("k")})),
+            "lost_grant": web(grant(&away("a")), json!({})),
+        });
+        std::fs::write(data.join(FILE), old.to_string()).unwrap();
+
+        for _ in 0..2 {
+            let shared = new();
+            let text = std::fs::read_to_string(data.join(FILE)).unwrap();
+            assert!(!text.contains("s3cret"), "{text}");
+            let defs = lock(&shared.0.defs).clone();
+            assert_eq!(defs["fine"].keys["X-Key"], "s3cret-k");
+            let g = defs["fine"].grant.clone().unwrap();
+            assert_eq!(
+                (&*g.access, g.refresh.as_deref()),
+                ("s3cret-a", Some("s3cret-r"))
+            );
+            assert_eq!(defs["lost_key"].missing(), ["X-Key"]);
+            let states: Vec<_> = shared.list().into_iter().map(|t| t.state).collect();
+            use ToolServerState::{Ready, SignIn};
+            assert_eq!(states, [Ready, SignIn, SignIn]);
+            // Nothing encrypted goes out: neither to the tool nor to renew the sign-in.
+            for name in ["lost_key", "lost_grant"] {
+                assert!(matches!(
+                    Link::open(&defs[name], &data),
+                    Err(Fail::SignIn(None))
+                ));
+            }
+            assert!(shared.renew("lost_grant", None).await.is_ok());
+            // What cannot be opened stays, for when its key is back.
+            assert_eq!(text.matches("bunshn-sealed-1:").count(), 8, "{text}");
+        }
+
+        let shared = new();
+        let give = |d: &mut Def| d.keys.insert("X-Key".into(), "n3w".into());
+        let gave = shared.edit(|defs| {
+            defs.get_mut("lost_key").map(give);
+            Ok(())
+        });
+        assert!(gave.is_ok());
+        assert_eq!(lock(&new().0.defs)["lost_key"].keys["X-Key"], "n3w");
     }
 
     #[test]

@@ -278,7 +278,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
 | `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |
 | `SetAutoContinue{thread_id, on}` | `Ok` | `ThreadUpdated` |
-| `ListSharedTools` | `SharedTools`: the MCP servers that Bunshn runs for every agent, without their keys | none |
+| `ListSharedTools` | `SharedTools{tools, keychain}`: the MCP servers that Bunshn runs for every agent, without their keys. `keychain`: the keys are encrypted with a key from that computer's keychain | none |
 | `CheckSharedTool(ToolSource)` | `ToolCheck{id, name, host, needs, tools, error, keys}` (`keys`: names of the keys the user still has to give): starts it once and says whether it works (`Nothing`), wants a browser sign-in (`SignIn`) or a `Key`, or `Failed`. Keeps nothing; the server forgets the `id` after an hour | none. `New(NewSharedTool{name, source, keys})`: `source` is a command line or a web address, `keys` are environment variables or headers. `Found` is one of `FindSharedTools`, `Shared` one that needs a new key or sign-in |
 | `KeySharedTool{id, keys}` | `ToolCheck`, with these keys | none |
 | `SignInSharedTool{id, redirect}` | `ToolSignIn{url}`: the page to open in the user's browser, which then goes to `redirect`, a `http://127.0.0.1:PORT/` address where the client listens | none |

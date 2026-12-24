@@ -303,6 +303,9 @@ agent.
   Bunshn asks you before anything is added, changed or removed. If it needs a key, type it on that
   question: it goes to the tool, not to the agent. For a sign-in, press **Set up** beside the tool here.
   Do not send keys in the chat.
+- Keys and sign-ins are encrypted, with a key from the keychain of your system. If that key is lost, the
+  tools stay and ask for theirs again. On macOS, the system may ask whether Bunshn may use the keychain:
+  choose **Always Allow**.
 - **Sign in** or **New key** appears beside a tool whose sign-in has run out or whose key no longer
   works.
 - **One for all threads** runs one copy for all agents. Choose **One per thread** for a tool that
@@ -425,7 +428,7 @@ Ctrl+, opens settings. Esc closes them.
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Keybindings | the shortcuts below (read-only) |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
-| Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
+| Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine, encrypted where it has a keychain |
 | Advanced | versions, data folder, reset desktop settings |
 
 Desktop settings are saved in `desktop.json` in the data folder.

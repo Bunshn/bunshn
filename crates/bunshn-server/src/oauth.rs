@@ -65,6 +65,14 @@ pub struct Grant {
     pub expires: Option<i64>,
 }
 
+impl Grant {
+    /// What is encrypted in the file.
+    pub fn sealed(&mut self) -> impl Iterator<Item = &mut String> {
+        let more = self.refresh.iter_mut().chain(&mut self.client_secret);
+        more.chain([&mut self.access])
+    }
+}
+
 /// `https://host` and `/path` of an address, without its query.
 fn split(url: &str) -> (&str, &str) {
     let url = url.split(['?', '#']).next().unwrap_or_default();

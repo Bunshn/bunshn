@@ -36,6 +36,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
+pub mod vault;
 mod workspace;
 
 use std::{
@@ -519,7 +520,7 @@ impl Core {
                     .await
                     .map_err(|e| internal_err(e.into()))?
             }
-            Request::ListSharedTools => Ok(Response::SharedTools(self.shared.list())),
+            Request::ListSharedTools => Ok(self.shared.all()),
             Request::CheckSharedTool(source) => {
                 let codex = self.bin(Provider::Codex)?;
                 let check = self.shared.check_new(source, &codex).await?;
@@ -543,7 +544,7 @@ impl Core {
             }
             Request::AddSharedTool { id, name } => {
                 self.shared.add(&id, name.trim())?;
-                Ok(Response::SharedTools(self.shared.list()))
+                Ok(self.shared.all())
             }
             Request::SetSharedTool {
                 name,
@@ -551,11 +552,11 @@ impl Core {
                 per_thread,
             } => {
                 self.shared.set(&name, on, per_thread).await?;
-                Ok(Response::SharedTools(self.shared.list()))
+                Ok(self.shared.all())
             }
             Request::RemoveSharedTool { name } => {
                 self.shared.remove(&name)?;
-                Ok(Response::SharedTools(self.shared.list()))
+                Ok(self.shared.all())
             }
             Request::FindSharedTools => {
                 let codex = self.bin(Provider::Codex)?;
@@ -1051,7 +1052,11 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
-            shared: shared::Shared::new(store.clone(), config.data_dir.clone()),
+            shared: {
+                let data = config.data_dir.clone();
+                std::thread::spawn(move || forge::protect(&data));
+                shared::Shared::new(store.clone(), config.data_dir.clone())
+            },
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),

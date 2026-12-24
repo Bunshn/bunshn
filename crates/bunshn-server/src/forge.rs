@@ -1,7 +1,8 @@
 //! Accounts on git hosts (GitHub, GitLab, Bitbucket and self-hosted ones): sign-in with a
 //! code or a pasted token, the stored tokens, and the pull request calls of each host.
 //!
-//! Tokens live in `<data>/forges.json`, an owner-only file beside the server's other secrets.
+//! Tokens live in `<data>/forges.json`, an owner-only file beside the server's other secrets,
+//! encrypted (`vault.rs`).
 //! They are sent to `curl` on stdin, so they never show in a process list, and never logged.
 
 use std::{
@@ -17,7 +18,7 @@ use bunshn_protocol::{DeviceCode, Forge, ForgeKind, PrState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{checkpoint::run_with, git};
+use crate::{checkpoint::run_with, git, vault};
 
 const FILE: &str = "forges.json";
 
@@ -91,7 +92,21 @@ struct Stored {
     kinds: BTreeMap<String, ForgeKind>,
 }
 
+impl Stored {
+    /// What is encrypted in the file.
+    fn secrets(&mut self) -> impl Iterator<Item = &mut String> {
+        let accounts = self.accounts.values_mut();
+        accounts.flat_map(|a| a.refresh.iter_mut().chain([&mut a.token]))
+    }
+}
+
 fn read(data: &Path) -> Result<Stored> {
+    let mut stored = read_sealed(data)?;
+    stored.secrets().for_each(vault::open);
+    Ok(stored)
+}
+
+fn read_sealed(data: &Path) -> Result<Stored> {
     match std::fs::read(data.join(FILE)) {
         Ok(b) => Ok(serde_json::from_slice(&b).unwrap_or_default()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
@@ -106,13 +121,28 @@ fn edit(data: &Path, change: impl FnOnce(&mut Stored)) -> Result<()> {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut stored = read(data)?;
     change(&mut stored);
+    stored.secrets().try_for_each(vault::seal)?;
     let tmp = data.join(format!("{FILE}.tmp"));
     crate::identity::write_private(&tmp, &serde_json::to_vec_pretty(&stored)?)?;
     std::fs::rename(&tmp, data.join(FILE)).context(FILE)
 }
 
+/// Encrypt what an older version, or one without a keychain, left plain.
+pub fn protect(data: &Path) {
+    let mut stored = read_sealed(data).unwrap_or_default();
+    if stored.secrets().any(|s| !vault::is_sealed(s))
+        && vault::on()
+        && let Err(e) = edit(data, |_| {})
+    {
+        eprintln!("{FILE}: {e:#}");
+    }
+}
+
+/// The accounts that can be used: not one whose token cannot be decrypted now.
 pub fn load(data: &Path) -> BTreeMap<String, Account> {
-    read(data).unwrap_or_default().accounts
+    let mut accounts = read(data).unwrap_or_default().accounts;
+    accounts.retain(|_, a| !vault::is_sealed(&a.token));
+    accounts
 }
 
 /// What `host` runs: known from its account, its name or its sign-in app, else asked of the
@@ -792,6 +822,30 @@ mod tests {
             drop(held.unwrap());
             assert_eq!(load(&data).len(), 16);
         }
+    }
+
+    #[test]
+    fn tokens_are_encrypted() {
+        vault::test_key();
+        let data = crate::temp::temp_dir("forge-vault");
+        let old = json!({"accounts": {
+            "a": {"kind": "GitLab", "token": "tok-a", "refresh": "tok-r"},
+            "b": {"kind": "GitHub", "token": vault::sealed_elsewhere("tok-b")},
+        }});
+        std::fs::write(data.join(FILE), old.to_string()).unwrap();
+        protect(&data);
+        let text = std::fs::read_to_string(data.join(FILE)).unwrap();
+        assert!(!text.contains("tok-"), "{text}");
+        let all = load(&data);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            (&*all["a"].token, all["a"].refresh.as_deref()),
+            ("tok-a", Some("tok-r"))
+        );
+        assert!(
+            read(&data).unwrap().accounts.contains_key("b"),
+            "kept for when its key is back"
+        );
     }
 
     #[test]
