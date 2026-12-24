@@ -3,6 +3,7 @@ package dev.bunshn.mobile
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -111,7 +112,7 @@ fun LinkNote(app: App, link: Link) {
 
         Link.OldComputer -> Note(R.drawable.laptop, "Update Bunshn on your computer")
         Link.Unknown -> Note(R.drawable.smartphone, "Your computer no longer knows this phone") {
-            Primary("Pair again", true) { app.core.unpair() }
+            Primary("Pair again", true) { app.addComputer() }
         }
 
         else -> {}
@@ -167,6 +168,16 @@ fun Pickable(
         if (on) Icon(painterResource(R.drawable.check), null, Modifier.size(20.dp), tint = colours.primary)
         tail()
     }
+}
+
+/** The line that pairs one more computer. */
+@Composable
+fun AddComputer(onClick: () -> Unit) = Row(
+    Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 46.dp),
+    Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+) {
+    Icon(painterResource(R.drawable.plus), null, Modifier.size(20.dp))
+    Text("Add computer")
 }
 
 /** A small text field. A `secret` is not shown, and the keyboard learns nothing from it. */

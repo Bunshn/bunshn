@@ -48,6 +48,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
 
 /** A value of a setting; `hint` where its name is not enough. */
@@ -70,9 +71,11 @@ private val MICS = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(app: App, link: Link, onBack: () -> Unit) {
+fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
     val prefs = app.prefs
-    var unpair by remember { mutableStateOf(false) }
+    val computers = remember(version) { app.core.computers() }
+    var rename by remember { mutableStateOf<ComputerInfo?>(null) }
+    var unpair by remember { mutableStateOf<ComputerInfo?>(null) }
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(
@@ -122,22 +125,39 @@ fun SettingsScreen(app: App, link: Link, onBack: () -> Unit) {
             Gap()
             // Who looks for the cause of "Offline" finds it here.
             val why = (link as? Link.Offline)?.why ?: ""
-            Setting(remember { app.core.address() }, hint = why) { TextButton({ unpair = true }) { Text("Unpair") } }
+            for (its in computers) {
+                val hint = listOf(its.address.takeIf { a -> a != its.name }, why.takeIf { its.current })
+                    .filterNot { line -> line.isNullOrEmpty() }.joinToString("\n")
+                Setting(its.name, hint = hint) {
+                    IconButton({ rename = its }) {
+                        Icon(painterResource(R.drawable.pencil), "Rename ${its.name}", Modifier.size(18.dp))
+                    }
+                    TextButton({ unpair = its }) { Text("Unpair") }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            AddComputer {
+                app.addComputer()
+                if (app.pairing) onBack()
+            }
         }
     }
-    if (unpair) {
+    rename?.let { its -> Rename(its.name, { rename = null }, empty = true) { app.core.renameComputer(its.id, it) } }
+    unpair?.let { its ->
         AlertDialog(
-            onDismissRequest = { unpair = false },
-            title = { Text("Unpair?") },
-            text = { Text("To pair again, scan a new QR code on your computer.") },
+            onDismissRequest = { unpair = null },
+            title = { Text("Unpair ${its.name}?") },
+            text = { Text("To pair again, show a new code on that computer.") },
             confirmButton = {
                 TextButton({
-                    unpair = false
-                    app.core.unpair()
-                    onBack()
+                    unpair = null
+                    if (!app.busy()) {
+                        app.core.forget(its.id)
+                        if (app.core.computers().isEmpty()) onBack()
+                    }
                 }) { Text("Unpair") }
             },
-            dismissButton = { TextButton({ unpair = false }) { Text("Cancel") } },
+            dismissButton = { TextButton({ unpair = null }) { Text("Cancel") } },
         )
     }
 }

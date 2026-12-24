@@ -5,12 +5,14 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,12 +20,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -33,9 +39,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
@@ -62,7 +70,7 @@ class MainActivity : ComponentActivity() {
             if (pairAddress(it) != null) app.offered = it
             else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
         }
-        intent.getStringExtra(App.THREAD)?.let { if (!app.held()) app.core.open(it) }
+        intent.getStringExtra(App.THREAD)?.let { app.openThread(intent.getStringExtra(App.COMPUTER), it) }
     }
 
     override fun onStart() {
@@ -107,9 +115,16 @@ private fun Root(app: App) {
     val screens = rememberSaveableStateHolder()
     // The thread was deleted elsewhere: there is nowhere for the words to go.
     LaunchedEffect(chat == null) { if (chat == null) app.dictation.stop() }
+    // A pairing that worked closes its screen; one that did not says why there.
+    LaunchedEffect(version, app.sent) {
+        if (app.sent && !app.core.trying()) {
+            app.sent = false
+            if (app.core.pairError().isEmpty()) app.pairing = false
+        }
+    }
     when {
-        settings -> SettingsScreen(app, link) { settings = false }
-        link == Link.Unpaired -> PairScreen(app, version)
+        app.pairing || link == Link.Unpaired -> PairScreen(app, version)
+        settings -> SettingsScreen(app, link, version) { settings = false }
         chat != null -> ChatScreen(app, chat, link, version)
         else -> screens.SaveableStateProvider("threads") {
             ThreadsScreen(app, link, version) { settings = true }
@@ -120,11 +135,10 @@ private fun Root(app: App) {
         AlertDialog(
             onDismissRequest = { app.offered = null },
             title = { Text("Pair with ${pairAddress(offered)}?") },
-            text = if (link == Link.Unpaired) null else ({ Text("It takes the place of the computer you are paired with.") }),
             confirmButton = {
                 TextButton({
                     app.offered = null
-                    app.core.pair(offered)
+                    if (!app.busy()) app.pair(offered)
                 }) { Text("Pair") }
             },
             dismissButton = { TextButton({ app.offered = null }) { Text("Cancel") } },
@@ -132,32 +146,50 @@ private fun Root(app: App) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairScreen(app: App, version: Int) {
     var scanning by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
     val error = remember(version) { app.core.pairError() }
+    val trying = remember(version) { app.core.trying() }
+    val others = remember(version) { app.core.computers().isNotEmpty() }
+    // Back to the computer in use, once the code is no longer on its way.
+    fun back() {
+        app.pairing = false
+        app.sent = false
+    }
+    BackHandler(others) { if (!trying) back() }
     fun noCamera() =
         Toast.makeText(app, "The camera cannot be used. Paste the link instead.", Toast.LENGTH_LONG).show()
     val camera = rememberLauncherForActivityResult(RequestPermission()) {
         scanning = it
         if (!it) noCamera()
     }
-    Scaffold { inner ->
+    Scaffold(topBar = {
+        if (others) TopAppBar(
+            { Text("Add computer") },
+            navigationIcon = {
+                IconButton(::back, enabled = !trying) { Icon(painterResource(R.drawable.arrow_left), "Back") }
+            },
+        )
+    }) { inner ->
         Column(
             Modifier.padding(inner).padding(24.dp).fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text("Pair with your computer", style = MaterialTheme.typography.headlineSmall)
+            if (!others) Text("Pair with your computer", style = MaterialTheme.typography.headlineSmall)
             Text(
                 "In Bunshn on your computer open Settings > Environments, turn on \"Allow other " +
-                    "devices\" and press \"Show QR code\".",
+                    "devices\" and press \"Show code\".",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (scanning) {
+            if (trying) {
+                Box(Modifier.fillMaxWidth(), Alignment.Center) { Spinner(24.dp) }
+            } else if (scanning) {
                 Scanner(Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.extraLarge)) {
                     scanning = false
-                    if (it == null) noCamera() else app.core.pair(it)
+                    if (it == null) noCamera() else app.pair(it)
                 }
                 OutlinedButton({ scanning = false }, Modifier.fillMaxWidth()) { Text("Cancel") }
             } else {
@@ -168,7 +200,7 @@ private fun PairScreen(app: App, version: Int) {
                     link, { link = it }, Modifier.fillMaxWidth(),
                     label = { Text("or paste the bunshn://pair link") }, maxLines = 3,
                 )
-                OutlinedButton({ app.core.pair(link); link = "" }, Modifier.fillMaxWidth(), enabled = link.isNotBlank()) {
+                OutlinedButton({ app.pair(link); link = "" }, Modifier.fillMaxWidth(), enabled = link.isNotBlank()) {
                     Text("Pair")
                 }
             }

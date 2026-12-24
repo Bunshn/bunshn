@@ -310,6 +310,7 @@ dependencies = [
  "qrcode",
  "resvg",
  "rqrr",
+ "serde",
  "serde_json",
  "smol",
  "uniffi",

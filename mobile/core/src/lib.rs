@@ -5,6 +5,7 @@
 uniffi::setup_scaffolding!();
 
 mod chat;
+mod computers;
 mod diagram;
 mod folders;
 mod list;
@@ -17,8 +18,7 @@ mod unsent;
 
 use std::{
     collections::HashMap,
-    io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,7 @@ use bunshn_protocol::{
     QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
 };
 use chat::Chat;
+use computers::{Computers, id as id_of};
 use list::{ListRow, Menu};
 use log::{Log, Row};
 use model::{Diagram, DiagramKind, State};
@@ -40,6 +41,8 @@ const VOICE: &str = "bf_emma";
 const PAGE: u32 = 100;
 /// The same for a sub-thread that shows as a card.
 const CARD_PAGE: u32 = 20;
+/// Why words are not written down when the phone has moved on.
+const ELSEWHERE: &str = "That was said for another computer";
 
 /// Implemented by the app. Called from background threads.
 #[uniffi::export(with_foreign)]
@@ -47,8 +50,20 @@ pub trait Listener: Send + Sync {
     /// Something `Core` shows has changed: read it again.
     fn changed(&self);
     /// A thread stopped and waits for the user (`needs_you`: it asks something; otherwise its turn
-    /// ended). Worth a notification unless it is `Core::on_screen`.
-    fn attention(&self, thread_id: String, title: String, needs_you: bool);
+    /// ended). Worth a notification unless it is `Core::on_screen`. `computer`: the id of the
+    /// computer it is on.
+    fn attention(&self, computer: String, thread_id: String, title: String, needs_you: bool);
+}
+
+/// A computer the phone is paired with.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct ComputerInfo {
+    /// For `Core::switch_to`, `rename_computer` and `forget`.
+    pub id: String,
+    pub name: String,
+    /// Without the port.
+    pub address: String,
+    pub current: bool,
 }
 
 /// The connection to the computer.
@@ -239,6 +254,15 @@ enum Pending {
 struct Inner {
     state: State,
     net: Option<Net>,
+    computers: Computers,
+    /// The id of the computer `net` is for.
+    computer: String,
+    /// Which connection `net` is; what an earlier one still says is not for the screen.
+    conn: u64,
+    /// A pairing code is not swapped for a token yet.
+    trying: bool,
+    /// This connection has had a new token.
+    renewed: bool,
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
@@ -250,6 +274,26 @@ struct Inner {
 }
 
 impl Inner {
+    /// Leave the computer, and all that is on screen of it.
+    fn disconnect(&mut self) {
+        self.conn += 1;
+        self.net = None;
+        self.computer.clear();
+        self.trying = false;
+        self.renewed = false;
+        self.address.clear();
+        self.state = State::default();
+        self.pending.clear();
+        self.error.clear();
+        self.hold = None;
+    }
+
+    fn save_computers(&mut self, dir: &Path) {
+        if let Err(e) = self.computers.save(dir) {
+            self.pair_error = format!("Could not save the pairing: {e}");
+        }
+    }
+
     fn request(&mut self, req: Request, what: Pending) {
         if let Some(net) = &mut self.net {
             let id = net.send(req);
@@ -431,7 +475,7 @@ impl Inner {
 pub struct Core {
     inner: Arc<Mutex<Inner>>,
     listener: Arc<dyn Listener>,
-    /// Where `pairing.json` is kept.
+    /// Where `computers.json` is kept.
     dir: PathBuf,
 }
 
@@ -477,27 +521,25 @@ fn parse_pairing(text: &str) -> anyhow::Result<Pairing> {
     bunshn_client::parse_pair_link(text).or_else(|e| serde_json::from_str(text).map_err(|_| e))
 }
 
+/// Connect to a computer, leaving the one before.
+fn connect(
+    inner: &Arc<Mutex<Inner>>,
+    listener: &Arc<dyn Listener>,
+    dir: &Path,
+    me: &mut Inner,
+    pairing: Pairing,
+) {
+    me.disconnect();
+    me.computer = id_of(&pairing);
+    me.address = computers::host(&pairing.addr).to_owned();
+    let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
+    let (conn, computer) = (me.conn, me.computer.clone());
+    me.net = Some(Net::start(pairing, move |msg| {
+        on_net(&inner, &listener, &dir, conn, &computer, msg)
+    }));
+}
+
 impl Core {
-    fn pairing_file(&self) -> PathBuf {
-        self.dir.join("pairing.json")
-    }
-
-    fn connect(&self, pairing: Pairing) {
-        let (inner, listener, file) = (
-            self.inner.clone(),
-            self.listener.clone(),
-            self.pairing_file(),
-        );
-        let mut me = lock(&self.inner);
-        me.state = State::default();
-        me.pending.clear();
-        let host = pairing.addr.rsplit_once(':').map(|(host, _)| host);
-        me.address = host.unwrap_or(&pairing.addr).to_owned();
-        me.net = Some(Net::start(pairing, move |msg| {
-            on_net(&inner, &listener, &file, msg)
-        }));
-    }
-
     /// Change a thread of the list. The event that says so changes the list.
     fn change(&self, req: Request) {
         let mut me = lock(&self.inner);
@@ -514,6 +556,7 @@ impl Core {
     async fn transcribe(
         &self,
         to: &MessageTo,
+        on: &str,
         pcm: Vec<u8>,
         polish: Polish,
         custom: &str,
@@ -523,7 +566,7 @@ impl Core {
         let samples: Vec<i16> = samples.map(|b| i16::from_le_bytes(*b)).collect();
         let mut said = Vec::new();
         for clip in clips(&samples) {
-            said.push(self.hear(clip).await?.trim().to_owned());
+            said.push(self.hear(on, clip).await?.trim().to_owned());
         }
         said.retain(|s| !s.is_empty());
         let text = said.join(" ");
@@ -540,21 +583,22 @@ impl Core {
             text: text.clone(),
         };
         // A failed rewrite keeps the transcript as heard.
-        Ok(match self.ask(req).await {
+        Ok(match self.ask_of(Some(on), req).await {
             Ok(Response::Text(tidy)) if !tidy.trim().is_empty() => tidy,
             _ => text,
         })
     }
 
     /// The words of one clip. What was said must not be lost: whatever is wrong, it is tried
-    /// again until it works or the user throws the recording away, which drops this.
-    async fn hear(&self, clip: &[i16]) -> Result<String, CoreError> {
+    /// again until it works or the user throws the recording away, which drops this. Only the
+    /// computer `on`, which it was said for, is asked.
+    async fn hear(&self, on: &str, clip: &[i16]) -> Result<String, CoreError> {
         let mut hold = None;
         loop {
             // A tenth of a second of silence finds out if it works now, without sending it all.
             let held = hold.is_some();
             let pcm = if held { vec![0; 1600] } else { clip.to_vec() };
-            let why = match self.ask(Request::Transcribe { pcm }).await {
+            let why = match self.ask_of(Some(on), Request::Transcribe { pcm }).await {
                 Ok(Response::Text(_)) if held => {
                     hold = None;
                     lock(&self.inner).hold = None;
@@ -570,6 +614,9 @@ impl Core {
             };
             {
                 let mut me = lock(&self.inner);
+                if me.computer != on {
+                    return Err(failed(ELSEWHERE));
+                }
                 if me.net.is_none() {
                     return Err(failed("Not connected"));
                 }
@@ -589,6 +636,11 @@ impl Core {
 
     /// Send `req` and wait for its answer.
     async fn ask(&self, req: Request) -> Reply {
+        self.ask_of(None, req).await
+    }
+
+    /// The same, but only if the computer is still the one `on`.
+    async fn ask_of(&self, on: Option<&str>, req: Request) -> Reply {
         let lost = |why: &str| {
             Err(ProtoError {
                 code: ErrorCode::Internal,
@@ -598,7 +650,8 @@ impl Core {
         let (tx, rx) = smol::channel::bounded(1);
         {
             let mut me = lock(&self.inner);
-            if me.net.is_none() || me.state.conn != Link::Online {
+            let moved = on.is_some_and(|on| on != me.computer);
+            if moved || me.net.is_none() || me.state.conn != Link::Online {
                 return lost("Not connected");
             }
             me.request(req, Pending::Reply(tx));
@@ -629,16 +682,6 @@ fn clips(mut pcm: &[i16]) -> Vec<&[i16]> {
     out
 }
 
-/// In one go: if the phone goes off half-way, the pairing it had is still there.
-fn save_pairing(file: &std::path::Path, p: &Pairing) -> std::io::Result<()> {
-    let json = serde_json::to_string(p).map_err(std::io::Error::other)?;
-    let new = file.with_extension("new");
-    let mut f = std::fs::File::create(&new)?;
-    f.write_all(json.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(new, file)
-}
-
 /// What `Listener::attention` is told when a thread turns into `t`, if that is worth it.
 fn news(state: &State, t: &Thread) -> Option<(String, String, bool)> {
     let was = (state.thread(&t.id)).map_or(ThreadStatus::Idle, |old| old.status);
@@ -652,13 +695,26 @@ fn news(state: &State, t: &Thread) -> Option<(String, String, bool)> {
 fn on_net(
     inner: &Arc<Mutex<Inner>>,
     listener: &Arc<dyn Listener>,
-    file: &std::path::Path,
+    dir: &Path,
+    conn: u64,
+    computer: &str,
     msg: NetMsg,
 ) {
     let mut attention = Vec::new();
     {
         let mut guard = lock(inner);
         let me = &mut *guard;
+        if conn != me.conn {
+            // A connection that was left says nothing more, but tokens rotate: a new one is
+            // kept for its computer, unless the present connection has a newer one.
+            if let NetMsg::Paired(p) = msg
+                && !(me.computer == computer && me.renewed)
+                && me.computers.set_token(computer, p.token)
+            {
+                me.save_computers(dir);
+            }
+            return;
+        }
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
@@ -682,13 +738,13 @@ fn on_net(
                 me.hang_up();
             }
             NetMsg::Paired(pairing) => {
-                if let Err(e) = save_pairing(file, &pairing) {
-                    me.pair_error = format!("Could not save the pairing: {e}");
-                }
+                me.computers.put(pairing);
+                me.computers.current = Some(computer.to_owned());
+                me.trying = false;
+                me.renewed = true;
+                me.save_computers(dir);
             }
             NetMsg::PairFailed(link) => {
-                me.net = None;
-                me.pending.clear();
                 me.pair_error = match link {
                     Link::OldApp => "Your computer has a newer Bunshn. Update this app, then scan \
                          again."
@@ -705,6 +761,11 @@ fn on_net(
                          new one and scan again."
                         .to_owned(),
                 };
+                // Back to the computer from before, if there is one.
+                match me.computers.current().map(|c| c.pairing.clone()) {
+                    Some(before) => connect(inner, listener, dir, me, before),
+                    None => me.disconnect(),
+                }
             }
             NetMsg::Event(e) => {
                 if let Event::ThreadUpdated(t) = &e {
@@ -773,7 +834,7 @@ fn on_net(
     }
     listener.changed();
     for (id, title, needs_you) in attention {
-        listener.attention(id, title, needs_you);
+        listener.attention(computer.to_owned(), id, title, needs_you);
     }
 }
 
@@ -813,9 +874,12 @@ impl Core {
             listener,
             dir: data_dir.into(),
         });
-        let saved = std::fs::read_to_string(core.pairing_file()).ok();
-        if let Some(p) = saved.as_deref().and_then(|s| parse_pairing(s).ok()) {
-            core.connect(p);
+        {
+            let mut me = lock(&core.inner);
+            me.computers = Computers::load(&core.dir);
+            if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
+                connect(&core.inner, &core.listener, &core.dir, &mut me, p);
+            }
         }
         core
     }
@@ -843,18 +907,34 @@ impl Core {
                 return false;
             }
         };
-        let mut error = String::new();
-        // A pairing code is not worth keeping: the token it is swapped for is saved when it
-        // arrives (`NetMsg::Paired`).
-        if !p.token.starts_with(PAIR_CODE_PREFIX)
-            && let Err(e) = save_pairing(&self.pairing_file(), &p)
+        // A pairing code is not worth keeping: the computer is added when its token arrives
+        // (`NetMsg::Paired`).
+        let code = p.token.starts_with(PAIR_CODE_PREFIX);
         {
-            error = format!("Could not save the pairing: {e}");
+            let mut me = lock(&self.inner);
+            me.save();
+            me.pair_error.clear();
+            if !code {
+                me.computers.current = Some(id_of(&p));
+                me.computers.put(p.clone());
+                me.save_computers(&self.dir);
+            }
+            connect(&self.inner, &self.listener, &self.dir, &mut me, p);
+            me.trying = code;
         }
-        self.connect(p);
-        lock(&self.inner).pair_error = error;
         self.listener.changed();
         true
+    }
+
+    /// A pairing code is on its way to become a pairing.
+    pub fn trying(&self) -> bool {
+        lock(&self.inner).trying
+    }
+
+    /// The last pairing error has been seen.
+    pub fn clear_pair_error(&self) {
+        lock(&self.inner).pair_error.clear();
+        self.listener.changed();
     }
 
     /// The user looks at the app again: connect now, if that has to wait.
@@ -864,15 +944,65 @@ impl Core {
         }
     }
 
-    /// Where the computer is, "" if the phone is not paired.
-    pub fn address(&self) -> String {
-        lock(&self.inner).address.clone()
+    /// The computers the phone is paired with.
+    pub fn computers(&self) -> Vec<ComputerInfo> {
+        let me = lock(&self.inner);
+        let current = me.computers.current().map(|c| id_of(&c.pairing));
+        let info = |c: &computers::Computer| ComputerInfo {
+            id: id_of(&c.pairing),
+            name: c.name.clone(),
+            address: computers::host(&c.pairing.addr).to_owned(),
+            current: current == Some(id_of(&c.pairing)),
+        };
+        me.computers.list.iter().map(info).collect()
     }
 
-    /// Forget the server.
-    pub fn unpair(&self) {
-        let _ = std::fs::remove_file(self.pairing_file());
-        *lock(&self.inner) = Inner::default();
+    /// Leave the computer for another one. What is typed is given to the one left.
+    pub fn switch_to(&self, id: String) {
+        {
+            let mut me = lock(&self.inner);
+            if me.computer == id {
+                return;
+            }
+            let Some(p) = me.computers.get(&id).map(|c| c.pairing.clone()) else {
+                return;
+            };
+            me.save();
+            me.pair_error.clear();
+            me.computers.current = Some(id);
+            connect(&self.inner, &self.listener, &self.dir, &mut me, p);
+            me.save_computers(&self.dir);
+        }
+        self.listener.changed();
+    }
+
+    /// An empty name is the computer's address again.
+    pub fn rename_computer(&self, id: String, name: String) {
+        {
+            let mut me = lock(&self.inner);
+            me.computers.rename(&id, &name);
+            me.save_computers(&self.dir);
+        }
+        self.listener.changed();
+    }
+
+    /// Forget a computer. If it was in use, the next one is, if there is one.
+    pub fn forget(&self, id: String) {
+        {
+            let mut me = lock(&self.inner);
+            if me.computers.get(&id).is_none() {
+                return;
+            }
+            me.computers.remove(&id);
+            me.pair_error.clear();
+            me.save_computers(&self.dir);
+            if me.computer == id {
+                match me.computers.current().map(|c| c.pairing.clone()) {
+                    Some(next) => connect(&self.inner, &self.listener, &self.dir, &mut me, next),
+                    None => me.disconnect(),
+                }
+            }
+        }
         self.listener.changed();
     }
 
@@ -1193,10 +1323,20 @@ impl Core {
         custom: String,
         send: bool,
     ) -> Result<(), CoreError> {
-        let to = lock(&self.inner).state.open.clone();
+        let (to, on) = {
+            let me = lock(&self.inner);
+            (me.state.open.clone(), me.computer.clone())
+        };
         let to = to.ok_or_else(|| failed("No thread is open"))?;
-        let said = self.transcribe(&to, pcm, polish, &custom).await?;
-        lock(&self.inner).said(&to, said.trim(), send);
+        let said = self.transcribe(&to, &on, pcm, polish, &custom).await?;
+        {
+            let mut me = lock(&self.inner);
+            // Its thread is not in the message boxes of another computer.
+            if me.computer != on {
+                return Err(failed(ELSEWHERE));
+            }
+            me.said(&to, said.trim(), send);
+        }
         self.listener.changed();
         Ok(())
     }
@@ -1313,6 +1453,7 @@ pub fn brand_palette(palette: String, dark: bool) -> HashMap<String, u32> {
 mod tests {
     use super::*;
     use crate::chat::{Ask, Card, Item};
+    use crate::computers::tests::{folder, pairing};
     use crate::model::tests::{msg, project, thread, tid};
     use bunshn_protocol::{
         ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
@@ -1324,31 +1465,6 @@ mod tests {
         assert!(e.to_string().contains("64 hex"), "{e}");
         let json = r#"{"addr":"a:1","cert_sha256":"ab","token":"t"}"#;
         assert_eq!(parse_pairing(json).unwrap().token, "t");
-    }
-
-    #[test]
-    fn a_pairing_stays_until_the_next_one_is_saved() {
-        let dir = std::env::temp_dir().join(format!("bunshn-pairing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("pairing.json");
-        let pairing = |token: &str| Pairing {
-            addr: "a:1".into(),
-            cert_sha256: "ab".into(),
-            token: token.into(),
-        };
-        let saved = || {
-            parse_pairing(&std::fs::read_to_string(&file).unwrap())
-                .unwrap()
-                .token
-        };
-        save_pairing(&file, &pairing("one")).unwrap();
-        save_pairing(&file, &pairing("two")).unwrap();
-        assert_eq!(saved(), "two");
-        // The next one cannot be written.
-        std::fs::create_dir(dir.join("pairing.new")).unwrap();
-        save_pairing(&file, &pairing("three")).unwrap_err();
-        assert_eq!(saved(), "two");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1366,11 +1482,12 @@ mod tests {
 
     /// Keeps what is worth a notification.
     #[derive(Default)]
-    struct Told(Mutex<Vec<(String, bool)>>);
+    struct Told(Mutex<Vec<(String, bool)>>, Mutex<Vec<String>>);
 
     impl Listener for Told {
         fn changed(&self) {}
-        fn attention(&self, id: String, _: String, needs_you: bool) {
+        fn attention(&self, computer: String, id: String, _: String, needs_you: bool) {
+            self.1.lock().unwrap().push(computer);
             self.0.lock().unwrap().push((id, needs_you));
         }
     }
@@ -1390,10 +1507,16 @@ mod tests {
             let core = Core {
                 inner: Default::default(),
                 listener: told.clone(),
-                dir: PathBuf::new(),
+                dir: folder(),
             };
             let (net, requests, _) = Net::queue();
-            lock(&core.inner).net = Some(net);
+            {
+                let mut me = lock(&core.inner);
+                me.net = Some(net);
+                me.computers.put(pairing("aa", "t"));
+                me.computer = "aa".repeat(32);
+                me.computers.current = Some(me.computer.clone());
+            }
             let phone = Phone {
                 core,
                 requests,
@@ -1409,8 +1532,17 @@ mod tests {
         }
 
         fn hear(&self, msg: NetMsg) {
+            let (conn, computer) = {
+                let me = lock(&self.core.inner);
+                (me.conn, me.computer.clone())
+            };
+            self.hear_of(conn, &computer, msg);
+        }
+
+        /// Hear from the connection `conn` to `computer`.
+        fn hear_of(&self, conn: u64, computer: &str, msg: NetMsg) {
             let core = &self.core;
-            on_net(&core.inner, &core.listener, "".as_ref(), msg);
+            on_net(&core.inner, &core.listener, &core.dir, conn, computer, msg);
         }
 
         /// What it asked since the last look, and the id of the last one. How the turns of its
@@ -1432,6 +1564,12 @@ mod tests {
 
         fn items(&self) -> Vec<Item> {
             self.chat().items.into_iter().map(|i| i.item).collect()
+        }
+    }
+
+    impl Drop for Phone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.core.dir);
         }
     }
 
@@ -1666,6 +1804,15 @@ mod tests {
         assert_eq!(
             told(),
             news.map(|(id, needs_you)| (id.to_owned(), needs_you))
+        );
+        assert!(
+            phone
+                .told
+                .1
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| *c == "aa".repeat(32))
         );
         lock(&phone.core.inner).state = State::default();
         phone.hear(NetMsg::Online(Some(now), vec![]));
@@ -2222,5 +2369,161 @@ mod tests {
         core.open("kid".into());
         core.leave();
         assert_eq!(core.chat(true), None);
+    }
+
+    /// A pairing at an address that never answers, so that a test is the only one to speak.
+    fn silent(cert: &str, token: &str) -> Pairing {
+        static SOCKET: std::sync::OnceLock<std::net::UdpSocket> = std::sync::OnceLock::new();
+        let socket = SOCKET.get_or_init(|| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        Pairing {
+            addr: socket.local_addr().unwrap().to_string(),
+            ..pairing(cert, token)
+        }
+    }
+
+    /// Two computers, "aa" in use, "bb" beside it.
+    fn two() -> (Phone, [String; 2]) {
+        let phone = Phone::new(vec![]);
+        {
+            let mut me = lock(&phone.core.inner);
+            me.computers.put(silent("aa", "t"));
+            me.computers.put(silent("bb", "t"));
+        }
+        (phone, ["aa", "bb"].map(|c| c.repeat(32)))
+    }
+
+    /// What is on disk: each computer's certificate, token and whether it is the one in use.
+    fn saved(phone: &Phone) -> Vec<(String, String, bool)> {
+        let all = Computers::load(&phone.core.dir);
+        let row = |c: &computers::Computer| {
+            let id = id_of(&c.pairing);
+            let current = all.current.as_deref() == Some(&*id);
+            (id[..2].to_owned(), c.pairing.token.clone(), current)
+        };
+        all.list.iter().map(row).collect()
+    }
+
+    fn row(cert: &str, token: &str, current: bool) -> (String, String, bool) {
+        (cert.into(), token.into(), current)
+    }
+
+    #[test]
+    fn a_switch_leaves_the_old_connection_behind() {
+        let (phone, [a, b]) = two();
+        let core = &phone.core;
+        core.open("a".into());
+        core.typed("for aa".into());
+        let old = lock(&core.inner).conn;
+        phone.asked();
+        core.switch_to(b.clone());
+        // What was typed goes to the computer left, and nothing of it stays.
+        let typed = Request::SetUnsent(text(to("a"), "for aa"));
+        assert!(phone.asked().0.contains(&typed));
+        assert!(core.threads(false, false).is_empty());
+        let current: Vec<_> = core.computers().into_iter().map(|c| c.current).collect();
+        assert_eq!(current, [false, true]);
+
+        // The old connection still talks: none of it shows, but its new token is kept.
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: vec![thread("a", "p", 2)],
+            ..Default::default()
+        };
+        phone.hear_of(old, &a, NetMsg::Online(Some(snapshot), vec![]));
+        phone.hear_of(old, &a, gone());
+        assert!(core.threads(false, false).is_empty());
+        assert_eq!(core.link(), Link::Connecting);
+        let rotated = silent("aa", "rotated");
+        phone.hear_of(old, &a, NetMsg::Paired(rotated.clone()));
+        let kept = [row("aa", "rotated", false), row("bb", "t", true)];
+        assert_eq!(saved(&phone), kept);
+        assert_eq!(lock(&core.inner).computer, b);
+
+        // A forgotten computer does not come back that way.
+        core.forget(a.clone());
+        phone.hear_of(old, &a, NetMsg::Paired(rotated));
+        assert_eq!(saved(&phone), [row("bb", "t", true)]);
+    }
+
+    #[test]
+    fn a_late_token_does_not_replace_a_newer_one() {
+        let (phone, [a, b]) = two();
+        let core = &phone.core;
+        let old = lock(&core.inner).conn;
+        core.switch_to(b);
+        core.switch_to(a.clone());
+        phone.hear(NetMsg::Paired(silent("aa", "newer")));
+        phone.hear_of(old, &a, NetMsg::Paired(silent("aa", "late")));
+        assert_eq!(saved(&phone)[0], row("aa", "newer", true));
+    }
+
+    #[test]
+    fn computers_are_renamed_and_forgotten() {
+        let (phone, [a, b]) = two();
+        let core = &phone.core;
+        core.rename_computer(b.clone(), " Desk ".into());
+        assert_eq!(core.computers()[1].name, "Desk");
+        core.open("a".into());
+        core.forget(a);
+        assert_eq!(saved(&phone), [row("bb", "t", true)]);
+        assert_eq!(lock(&core.inner).computer, b);
+        assert!(core.threads(false, false).is_empty());
+        core.forget(b);
+        assert_eq!((core.link(), core.computers()), (Link::Unpaired, vec![]));
+        assert!(saved(&phone).is_empty());
+    }
+
+    #[test]
+    fn a_code_that_fails_keeps_the_computers() {
+        let (phone, [a, _]) = two();
+        let core = &phone.core;
+        let (addr, cc) = (silent("cc", "").addr, "cc".repeat(32));
+        let link = format!("bunshn://pair?addr={addr}&fp={cc}&token=pair-x");
+        assert!(core.pair(link.clone()));
+        assert!(core.trying());
+        assert_eq!(core.computers().len(), 2);
+        phone.hear(NetMsg::PairFailed(Link::Unknown));
+        assert!(!core.trying() && !core.pair_error().is_empty());
+        assert_eq!(lock(&core.inner).computer, a);
+        assert_eq!(core.link(), Link::Connecting);
+
+        // It works: the computer is added, and is the one in use.
+        assert!(core.pair(link));
+        phone.hear(NetMsg::Paired(silent("cc", "token")));
+        assert!(!core.trying() && core.pair_error().is_empty());
+        assert_eq!(saved(&phone)[2], row("cc", "token", true));
+    }
+
+    #[test]
+    fn a_lasting_token_is_saved_at_once() {
+        let (phone, _) = two();
+        let json = serde_json::to_string(&silent("cc", "t")).unwrap();
+        assert!(phone.core.pair(json));
+        assert!(!phone.core.trying());
+        assert_eq!(saved(&phone)[2], row("cc", "t", true));
+    }
+
+    #[test]
+    fn dictation_does_not_cross_computers() {
+        // Switched while the words are on their way, and once they have come.
+        for came in [false, true] {
+            let (phone, [_, b]) = two();
+            let core = &phone.core;
+            core.open("a".into());
+            phone.asked();
+            let words = core.dictate(vec![0; 4], Polish::Verbatim, String::new(), true);
+            let server = async {
+                let (id, _) = phone.requests.recv().await.unwrap();
+                if came {
+                    phone.hear(NetMsg::Response(id, Ok(Response::Text("hi".into()))));
+                }
+                core.switch_to(b.clone());
+            };
+            let (result, ()) = smol::block_on(smol::future::zip(words, server));
+            assert_eq!(result.unwrap_err().to_string(), ELSEWHERE);
+            assert_eq!(lock(&core.inner).hold, None);
+            core.open("a".into());
+            assert_eq!(core.text(), "");
+        }
     }
 }

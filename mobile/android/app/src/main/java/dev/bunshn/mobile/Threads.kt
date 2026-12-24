@@ -96,6 +96,8 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     // The project whose folders are shown.
     var folders by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    val computers = remember(version) { app.core.computers() }
+    var switching by remember { mutableStateOf(false) }
     // Ask once the phone is paired: approvals arrive as notifications.
     val notify = rememberLauncherForActivityResult(RequestPermission()) {}
     LaunchedEffect(Unit) {
@@ -114,7 +116,15 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
+                    Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onSettings) { Icon(painterResource(R.drawable.settings), "Settings", tint = muted) }
+                        if (computers.size > 1) {
+                            TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
+                                val name = computers.firstOrNull { it.current }?.name ?: ""
+                                Text(name, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
                     if (canStart) {
                         Button({ app.core.newThread(null) }, Modifier.height(48.dp), shape = CircleShape) {
                             Icon(painterResource(R.drawable.square_pen), null, Modifier.size(20.dp))
@@ -162,6 +172,16 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
         }
         if (rows.isEmpty() && link == Link.Online) {
             Box(Modifier.padding(inner).fillMaxSize(), Alignment.Center) { Primary("Add project", true) { adding = true } }
+        }
+    }
+    if (switching) Sheet({ switching = false }) { close ->
+        for (its in computers) Pickable(its.name, its.current, if (its.address != its.name) its.address else "") {
+            app.switchTo(its.id)
+            close()
+        }
+        AddComputer {
+            app.addComputer()
+            close()
         }
     }
     folders?.let { ProjectFolders(app, it, link == Link.Online) { folders = null } }
@@ -226,8 +246,9 @@ private fun BoxScope.Menu(
     }
 }
 
+/** `empty`: no name is an answer too. */
 @Composable
-private fun Rename(old: String, onClose: () -> Unit, onRename: (String) -> Unit) {
+fun Rename(old: String, onClose: () -> Unit, empty: Boolean = false, onRename: (String) -> Unit) {
     var title by remember { mutableStateOf(old) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
@@ -238,7 +259,7 @@ private fun Rename(old: String, onClose: () -> Unit, onRename: (String) -> Unit)
             TextButton({
                 onClose()
                 onRename(title)
-            }, enabled = title.isNotBlank()) { Text("Rename") }
+            }, enabled = empty || title.isNotBlank()) { Text("Rename") }
         },
         dismissButton = { TextButton(onClose) { Text("Cancel") } },
     )

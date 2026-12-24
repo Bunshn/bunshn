@@ -33,6 +33,47 @@ class App : Application(), Listener {
     /** A pairing link that another app opened: used once the user says so. */
     var offered by mutableStateOf<String?>(null)
 
+    /** Show the pairing screen though the phone is paired. */
+    var pairing by mutableStateOf(false)
+
+    /** A pairing was begun and has not ended. */
+    var sent by mutableStateOf(false)
+
+    /** Another computer must not get what is being dictated: no switch or unpair until it is written. */
+    fun busy(): Boolean {
+        val busy = dictation.listening || dictation.writing
+        if (busy) Toast.makeText(this, "Finish dictating first", Toast.LENGTH_SHORT).show()
+        return busy
+    }
+
+    fun addComputer() {
+        if (busy()) return
+        core.clearPairError()
+        pairing = true
+    }
+
+    fun pair(text: String) {
+        pairing = true
+        sent = core.pair(text)
+    }
+
+    fun switchTo(computer: String) {
+        if (core.computers().any { it.id == computer && !it.current } && busy()) return
+        core.switchTo(computer)
+    }
+
+    /** Open the thread of a notification, on its computer. */
+    fun openThread(computer: String?, thread: String) {
+        if (computer != null) {
+            val its = core.computers().find { it.id == computer } ?: return
+            if (!its.current && busy()) return
+            core.switchTo(computer)
+            pairing = false
+            sent = false
+        }
+        if (!held()) core.open(thread)
+    }
+
     /** While the mic is on, the open thread must stay: the words go there. */
     fun held(): Boolean {
         if (dictation.listening) Toast.makeText(this, "Finish dictating to change thread", Toast.LENGTH_SHORT).show()
@@ -64,33 +105,34 @@ class App : Application(), Listener {
         if (core.link() == Link.Unpaired) stopService(service) else startForegroundService(service)
     }
 
-    fun openApp(thread: String? = null): PendingIntent {
-        val intent = Intent(this, MainActivity::class.java).putExtra(THREAD, thread)
+    fun openApp(computer: String? = null, thread: String? = null): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).putExtra(COMPUTER, computer).putExtra(THREAD, thread)
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        return PendingIntent.getActivity(this, thread.hashCode(), intent, flags)
+        return PendingIntent.getActivity(this, listOf(computer, thread).hashCode(), intent, flags)
     }
 
     override fun changed() {
         version.value += 1
     }
 
-    override fun attention(threadId: String, title: String, needsYou: Boolean) {
+    override fun attention(computer: String, threadId: String, title: String, needsYou: Boolean) {
         if (visible && core.onScreen(threadId)) return
         if (!needsYou && !prefs.notifyFinished) return
         val note = Notification.Builder(this, ATTENTION)
             .setSmallIcon(R.drawable.mark)
             .setContentTitle(title)
             .setContentText(if (needsYou) "Needs you" else "Finished")
-            .setContentIntent(openApp(threadId))
+            .setContentIntent(openApp(computer, threadId))
             .setAutoCancel(true)
             .build()
         // One notification per thread: a newer state replaces the older.
-        getSystemService(NotificationManager::class.java).notify(threadId.hashCode(), note)
+        getSystemService(NotificationManager::class.java).notify(listOf(computer, threadId).hashCode(), note)
     }
 
     companion object {
         const val ATTENTION = "attention"
         const val LINK = "link"
         const val THREAD = "thread"
+        const val COMPUTER = "computer"
     }
 }

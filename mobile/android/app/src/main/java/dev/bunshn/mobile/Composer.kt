@@ -248,6 +248,10 @@ fun Composer(
             ) {
                 Spinner()
                 Text("Writing it down", color = muted, style = MaterialTheme.typography.bodyMedium)
+                // Without a connection this waits, and no computer can be switched to meanwhile.
+                IconButton({ dictation.forget() }, Modifier.size(32.dp)) {
+                    Icon(painterResource(R.drawable.x), "Throw the recording away", Modifier.size(16.dp), tint = muted)
+                }
             }
         }
         chat.setup?.let { Choices(app, it, chat.project, online) }

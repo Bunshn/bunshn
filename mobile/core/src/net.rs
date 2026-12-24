@@ -158,10 +158,20 @@ async fn session(
     // before anything else. The first time this turns the pairing code into our token.
     let req = Request::PairToken;
     tx.send(&ClientMsg::Request { id: PAIR_ID, req }).await?;
+    let (answer, answered) = bounded(1);
     let writer = async {
         while let Ok((id, req)) = requests.recv().await {
             tx.send(&ClientMsg::Request { id, req }).await?;
         }
+        // The server swaps the token when it is asked: leaving before the answer is here, as
+        // for another computer, would lose the new one.
+        let late = async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+        };
+        let here = async {
+            let _ = answered.recv().await;
+        };
+        smol::future::or(here, late).await;
         tx.close();
         anyhow::Ok(())
     };
@@ -176,14 +186,17 @@ async fn session(
                 ServerMsg::Response {
                     id: PAIR_ID,
                     result,
-                } => match result {
-                    Ok(Response::Text(token)) if token == pairing.token => {}
-                    Ok(Response::Text(token)) => {
-                        pairing.token = token;
-                        sink(NetMsg::Paired(pairing.clone()));
+                } => {
+                    match result {
+                        Ok(Response::Text(token)) if token == pairing.token => {}
+                        Ok(Response::Text(token)) => {
+                            pairing.token = token;
+                            sink(NetMsg::Paired(pairing.clone()));
+                        }
+                        other => anyhow::bail!("the server did not give its token: {other:?}"),
                     }
-                    other => anyhow::bail!("the server did not give its token: {other:?}"),
-                },
+                    let _ = answer.try_send(());
+                }
                 ServerMsg::Response { id, result } => sink(NetMsg::Response(id, result)),
                 ServerMsg::Welcome { .. } => {}
             }
@@ -194,8 +207,10 @@ async fn session(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use bunshn_client::from_stream;
-    use bunshn_protocol::version_mismatch;
+    use bunshn_protocol::{read_frame, version_mismatch, write_frame};
 
     use super::*;
 
@@ -239,6 +254,51 @@ mod tests {
         let talk = session(conn, &mut pairing, &requests, &mut had, &|_| {});
         assert!(smol::block_on(talk).is_err());
         assert_eq!(had, Some(5));
+    }
+
+    #[test]
+    fn a_dropped_handle_still_gets_the_token() {
+        smol::block_on(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ours = smol::net::TcpStream::connect(addr).await.unwrap();
+            let (mut theirs, _) = listener.accept().await.unwrap();
+            let (tx, rx) = from_stream(ours.clone(), ours, ());
+            let welcome = Welcome {
+                server_version: "".into(),
+                seq: 0,
+                snapshot: None,
+                unsent: vec![],
+            };
+            let (mut net, requests, _) = Net::queue();
+            net.send(Request::ListClients);
+            // The UI leaves as soon as it is connected.
+            let net = Mutex::new(Some(net));
+            let token = Mutex::new(None);
+            let sink = |msg| match msg {
+                NetMsg::Online(..) => drop(net.lock().unwrap().take()),
+                NetMsg::Paired(p) => *token.lock().unwrap() = Some(p.token),
+                _ => {}
+            };
+            let (mut pairing, mut had) = (nowhere(), None);
+            let talk = session((tx, rx, welcome), &mut pairing, &requests, &mut had, &sink);
+            let server = async {
+                for (id, req) in [(PAIR_ID, Request::PairToken), (1, Request::ListClients)] {
+                    let asked: ClientMsg = read_frame(&mut theirs).await.unwrap();
+                    assert_eq!(asked, ClientMsg::Request { id, req });
+                }
+                smol::Timer::after(Duration::from_millis(50)).await;
+                let result = Ok(Response::Text("new".into()));
+                let answer = ServerMsg::Response {
+                    id: PAIR_ID,
+                    result,
+                };
+                write_frame(&mut theirs, &answer).await.unwrap();
+            };
+            let (end, ()) = smol::future::zip(talk, server).await;
+            end.unwrap();
+            assert_eq!(token.lock().unwrap().as_deref(), Some("new"));
+        });
     }
 
     #[test]
