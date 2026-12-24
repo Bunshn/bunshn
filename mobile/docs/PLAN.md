@@ -22,7 +22,7 @@ The phone is one more thin client. The server holds all state, unsent text inclu
 
 In: what the README lists under "What works".
 
-Out: diffs, files, terminal, git actions, the permissions of a thread that has begun.
+Out: diffs, files, terminal, git actions, the scratchpad, the settings of shared tools.
 
 ## Status
 

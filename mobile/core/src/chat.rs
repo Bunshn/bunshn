@@ -1,7 +1,7 @@
 //! What the chat screen draws.
 
 use bunshn_client::words::{Permit, Text, TextKind, error_text, fmt_secs, permit, shorten};
-use bunshn_protocol::{Approval, MessageTo, PlanStatus, QueuedPrompt, ThreadId, Workspace};
+use bunshn_protocol::{Approval, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, Workspace};
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
@@ -74,6 +74,8 @@ pub struct Ask {
     /// shortcut: read again with each change of the chat, about 50 ms for the longest one (1 MB); a
     /// call of its own once such long ones are common.
     pub lines: Vec<AskLine>,
+    /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
+    pub keys: Vec<String>,
     pub questions: Vec<Question>,
 }
 
@@ -239,7 +241,7 @@ impl Inner {
         let project = projects.find(|p| Some(&p.id) == project);
         let branch = t.and_then(|t| match &t.workspace {
             Workspace::Worktree { branch, .. } => t.branch.as_ref().or(Some(branch)),
-            Workspace::Main => t.branch.as_ref(),
+            Workspace::Main | Workspace::Folder { .. } => t.branch.as_ref(),
         });
         let waits = |p: &&QueuedPrompt| t.is_some_and(|t| t.id == p.thread_id);
         let queued = |p: &QueuedPrompt| Queued {
@@ -368,6 +370,7 @@ impl Ask {
             id: a.approval_id.0.clone(),
             lines: lines(&permit, at.root()),
             title: permit.title,
+            keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
         }
     }
@@ -378,6 +381,14 @@ fn choice(o: &bunshn_protocol::QuestionOption) -> Choice {
         label: o.label.clone(),
         about: o.description.clone(),
     }
+}
+
+/// The keys typed for a permission, each with its name; those left empty stay out.
+pub fn keys(a: &Approval, typed: Vec<String>) -> Vec<(String, Secret)> {
+    let names = permit(&a.tool_name, "", &a.input_json, &str::to_owned).keys;
+    let typed = typed.iter().map(|t| Secret(t.trim().to_owned()));
+    let all = names.into_iter().zip(typed);
+    all.filter(|(_, key)| !key.0.is_empty()).collect()
 }
 
 /// What a permission allows, line by line. What is short comes first, so that no long text

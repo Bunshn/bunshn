@@ -101,16 +101,18 @@ impl<'a> Place<'a> {
         self.kids().iter().any(|k| text.contains(&k.id.0))
     }
 
-    /// The folder its agent works in: its own worktree, else the project's.
+    /// The folder its agent works in: its own, else the project's.
     pub fn root(&self) -> &'a str {
         let Some(t) = self.thread(&self.id.0) else {
             return "";
         };
-        if let Workspace::Worktree { path, .. } = &t.workspace {
-            return path;
+        match &t.workspace {
+            Workspace::Worktree { path, .. } | Workspace::Folder { path } => path,
+            Workspace::Main => {
+                let project = self.projects.iter().find(|p| p.id == t.project_id);
+                project.map_or("", |p| &p.path)
+            }
         }
-        let project = self.projects.iter().find(|p| p.id == t.project_id);
-        project.map_or("", |p| &p.path)
     }
 
     /// What another thread is called: its title, or the start of its id when it is not known.

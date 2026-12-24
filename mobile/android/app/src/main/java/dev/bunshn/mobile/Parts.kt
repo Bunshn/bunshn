@@ -48,7 +48,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -163,13 +166,15 @@ fun Pickable(name: String, on: Boolean, hint: String = "", onPick: () -> Unit) {
     }
 }
 
-/** A small text field. */
+/** A small text field. A `secret` is not shown, and the keyboard learns nothing from it. */
 @Composable
-fun Field(text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier) = Typing(
+fun Field(
+    text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier, secret: Boolean = false,
+) = Typing(
     text, onText, hint, modifier,
     Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
         .padding(horizontal = 10.dp, vertical = 7.dp),
-    14.5.sp, Alignment.CenterStart,
+    14.5.sp, Alignment.CenterStart, if (secret) 1 else Int.MAX_VALUE, secret,
 )
 
 /** A text field with nothing around it but `box`. */
@@ -177,6 +182,7 @@ fun Field(text: String, onText: (String) -> Unit, hint: String, modifier: Modifi
 fun Typing(
     text: String, onText: (String) -> Unit, hint: String, modifier: Modifier, box: Modifier,
     size: TextUnit = 16.sp, at: Alignment = Alignment.TopStart, maxLines: Int = Int.MAX_VALUE,
+    secret: Boolean = false,
 ) {
     val colours = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodyLarge.copy(fontSize = size, color = colours.onSurface)
@@ -190,7 +196,9 @@ fun Typing(
             if (it.text != text) onText(it.text)
         },
         modifier, textStyle = style, cursorBrush = SolidColor(colours.primary), maxLines = maxLines,
-        keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
+        keyboardOptions = if (secret) KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password)
+        else KeyboardOptions(KeyboardCapitalization.Sentences),
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
     ) { field ->
         Box(box, contentAlignment = at) {
             if (text.isEmpty()) Text(hint, color = colours.onSurfaceVariant, style = style)

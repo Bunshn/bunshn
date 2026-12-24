@@ -28,7 +28,7 @@ pub struct Setup {
     pub agent: String,
     pub mode: String,
     pub worktree: bool,
-    /// "New worktree from main".
+    /// "New worktree from main"; "" where there is no repository, as the thread is for no project.
     pub checkout: String,
 }
 
@@ -39,6 +39,10 @@ pub struct Runs {
     pub harness: String,
     /// "Opus 5.5 · High".
     pub model: String,
+    /// "Default", "Accept edits", "Plan", "Auto" or "Bypass": as it is now, whoever changed it.
+    pub mode: String,
+    /// What its agent is held to: "Only tools that read". "" if nothing.
+    pub limits: String,
     /// Something was said in it, which another harness would not know.
     pub begun: bool,
 }
@@ -137,12 +141,20 @@ impl State {
             MessageTo::Thread(_) => None,
             MessageTo::Child(_) => self.thread(to.thread()?).map(like),
             MessageTo::New(id) => {
-                let its = self.threads.iter().filter(|t| t.project_id == *id);
-                let t = its.max_by_key(|t| (!t.archived, t.updated_at))?;
+                self.project_of(to)?;
+                // "No project" may have no thread yet.
+                let newest = |t: &&Thread| (t.project_id == *id, !t.archived, t.updated_at);
+                let t = self.threads.iter().max_by_key(newest);
+                let (provider, model) = t.map_or((Provider::ClaudeCode, None), |t| {
+                    (t.provider, t.model.clone())
+                });
                 Some(ThreadSetup {
+                    provider,
+                    model,
                     permission_mode: PermissionMode::Default,
                     effort: None,
-                    ..like(t)
+                    worktree: false,
+                    base: None,
                 })
             }
         }
@@ -177,6 +189,13 @@ impl State {
         let project = self.project_of(to)?;
         let main = self.projects.iter().find(|p| p.id == *project)?;
         self.thread(to.thread().unwrap_or(&main.default_thread_id))
+    }
+
+    /// It is for a project, which has a folder to start in: "No project" has none.
+    fn has_folder(&self, to: &MessageTo) -> bool {
+        let of = self.project_of(to);
+        let mut projects = self.projects.iter();
+        projects.any(|p| Some(&p.id) == of && p.main_thread().is_some())
     }
 
     /// It is for a project, not for a thread: also where a project keeps one main thread, which
@@ -221,6 +240,13 @@ impl State {
         Some(Runs {
             harness: harness_key(s.provider).to_owned(),
             model: self.model(&s),
+            mode: mode_label(s.permission_mode).to_owned(),
+            // In the words of the desktop (`context.rs`).
+            limits: match t.tools.as_deref() {
+                None => String::new(),
+                Some([]) => "Only tools that read".to_owned(),
+                Some(tools) => format!("Reads, and only: {}", tools.join(", ")),
+            },
             begun: self
                 .logs
                 .get(&t.id)
@@ -241,6 +267,7 @@ impl State {
             mode: mode_label(s.permission_mode).to_owned(),
             worktree: s.worktree,
             checkout: match base {
+                _ if !self.has_folder(to) => String::new(),
                 _ if !s.worktree => LOCAL.to_owned(),
                 Some(base) => format!("{NEW_WORKTREE} from {base}"),
                 None => NEW_WORKTREE.to_owned(),
@@ -379,7 +406,12 @@ impl State {
                 thread_id,
                 effort: from_str(id).ok()?,
             },
-            _ => return None,
+            Part::Mode => Request::SetThreadOptions {
+                thread_id,
+                model: t.model.clone(),
+                permission_mode: from_str(id).ok()?,
+            },
+            Part::Project | Part::Checkout => return None,
         })
     }
 
@@ -387,16 +419,20 @@ impl State {
     fn move_to(&mut self, project: ProjectId) -> Option<()> {
         let old = self.open.clone().filter(|to| self.movable(to))?;
         let p = self.projects.iter().find(|p| p.id == project)?;
-        let to = if p.single_thread {
-            MessageTo::Child(ChildOf::Spawn(p.default_thread_id.clone()))
-        } else {
-            MessageTo::New(project)
+        let to = match p.main_thread() {
+            Some(id) if p.single_thread => MessageTo::Child(ChildOf::Spawn(id.clone())),
+            _ => MessageTo::New(project),
         };
         if to == old {
             return None;
         }
-        // The other repository has other branches.
-        let setup = self.setup(&old).map(|s| ThreadSetup { base: None, ..s });
+        // The other repository has other branches, and "No project" is none.
+        let folder = self.has_folder(&to);
+        let setup = self.setup(&old).map(|s| ThreadSetup {
+            worktree: s.worktree && folder,
+            base: None,
+            ..s
+        });
         let text = both(&self.typed(&to).text, &self.typed(&old).text);
         self.put(Unsent::nothing(old));
         self.show(to.clone());
@@ -631,6 +667,66 @@ mod tests {
         s.change(Part::Harness, "grok");
         s.show(MessageTo::Thread(tid("d")));
         assert_eq!(harnesses(&s), ["claude", "claude", all]);
+    }
+
+    #[test]
+    fn a_thread_shows_and_changes_what_its_agent_may_do() {
+        let mut s = state();
+        let thread_id = tid("newest");
+        s.show(MessageTo::Thread(thread_id.clone()));
+        let may = |s: &State| s.runs().map(|r| (r.mode, r.limits)).unwrap();
+        assert_eq!(may(&s), ("Bypass".to_owned(), String::new()));
+        let auto = s.picks(Part::Mode, "auto")[0].id.clone();
+        // Its model stays, also while another harness is looked at.
+        s.change(Part::Harness, "claude");
+        let req = Request::SetThreadOptions {
+            thread_id,
+            model: Some("gpt-6-luna".into()),
+            permission_mode: PermissionMode::Auto,
+        };
+        assert_eq!(s.change(Part::Mode, &auto), Some(req));
+        // It counts once the computer says so, whoever changed it.
+        assert_eq!(may(&s).0, "Bypass");
+        let mut t = s.open_thread().unwrap().clone();
+        t.permission_mode = PermissionMode::Plan;
+        for (tools, limits) in [
+            (vec![], "Only tools that read"),
+            (vec!["edit", "web"], "Reads, and only: edit, web"),
+        ] {
+            t.tools = Some(tools.into_iter().map(str::to_owned).collect());
+            s.apply_event(bunshn_protocol::Event::ThreadUpdated(t.clone()));
+            assert_eq!(may(&s), ("Plan".to_owned(), limits.to_owned()));
+        }
+        let on: Vec<_> = s
+            .picks(Part::Mode, "")
+            .into_iter()
+            .filter(|p| p.on)
+            .collect();
+        assert_eq!((on.len(), &*on[0].name), (1, "Plan"));
+    }
+
+    #[test]
+    fn a_new_thread_can_be_for_no_project() {
+        let mut s = state();
+        let mut none = project("none", "No project");
+        none.default_thread_id = tid("");
+        s.projects.push(none);
+        choose(&mut s, Part::Checkout, LOCAL);
+        let to = s.open.clone().unwrap();
+        let worktree = |s: &State, to| s.setup(to).unwrap().worktree;
+        s.pick(Part::Checkout, &to_string(&(true, Some("dev"))).unwrap());
+        assert!(worktree(&s, &to));
+        choose(&mut s, Part::Project, "No project");
+        let none = MessageTo::New(ProjectId("none".into()));
+        assert_eq!(s.open, Some(none.clone()));
+        // It has no repository.
+        assert!(!worktree(&s, &none));
+        assert_eq!(s.shown_setup().unwrap().checkout, "");
+        // No thread is in it yet: it begins like the newest one.
+        s.put(Unsent::nothing(none));
+        assert_eq!(s.shown_setup().unwrap().agent, "Codex · gpt-6-luna");
+        // One of a project that is gone does not begin.
+        assert_eq!(s.setup(&MessageTo::New(ProjectId("gone".into()))), None);
     }
 
     #[test]

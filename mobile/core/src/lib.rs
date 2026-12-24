@@ -963,10 +963,9 @@ impl Core {
         let Some(p) = me.state.project_for_new(project_id.as_deref()) else {
             return;
         };
-        let to = if p.single_thread {
-            MessageTo::Thread(p.default_thread_id.clone())
-        } else {
-            MessageTo::New(p.id.clone())
+        let to = match p.main_thread() {
+            Some(id) if p.single_thread => MessageTo::Thread(id.clone()),
+            _ => MessageTo::New(p.id.clone()),
         };
         me.open(to);
         drop(me);
@@ -987,7 +986,7 @@ impl Core {
     }
 
     /// What there is to choose for a part of the open chat's thread: any of `Chat::setup`, or the
-    /// agent of `Chat::runs`. `search`: only what has all these words.
+    /// agent and permissions of `Chat::runs`. `search`: only what has all these words.
     pub fn picks(&self, part: Part, search: String) -> Vec<Pick> {
         lock(&self.inner).state.picks(part, &search)
     }
@@ -1152,6 +1151,16 @@ impl Core {
                 Answer::No => ApprovalDecision::Deny,
             },
             message: None,
+        });
+        self.listener.changed();
+    }
+
+    /// Allow what an agent asks for once, with a key for each of `Ask::keys`, "" for none. They go
+    /// to the computer alone: nothing here keeps them.
+    pub fn allow_with_keys(&self, id: String, typed: Vec<String>) {
+        lock(&self.inner).answer(id, |approval_id, a| Request::AllowWithKeys {
+            approval_id,
+            keys: chat::keys(&a, typed),
         });
         self.listener.changed();
     }
@@ -2034,6 +2043,24 @@ mod tests {
         fn ask(&self) -> Ask {
             self.card().ask.unwrap()
         }
+    }
+
+    #[test]
+    fn a_key_goes_to_the_computer_alone() {
+        let input = r#"{"name":"x","source":"npx x","keys":["API_KEY","OTHER"]}"#;
+        let phone = waiting(vec![wants("bunshn__add_mcp_server", input)]);
+        assert_eq!(phone.ask().keys, ["API_KEY", "OTHER"]);
+        let typed = vec![" s3cret ".into(), " ".into()];
+        phone.core.allow_with_keys("ap".into(), typed);
+        let asked = phone.asked().0;
+        let key = bunshn_protocol::Secret("s3cret".into());
+        let with_key = Request::AllowWithKeys {
+            approval_id: ApprovalId("ap".into()),
+            keys: vec![("API_KEY".into(), key)],
+        };
+        assert_eq!(asked, [with_key]);
+        assert!(!format!("{asked:?}").contains("s3cret"));
+        assert_eq!(phone.card().ask, None);
     }
 
     #[test]

@@ -165,7 +165,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         },
     ) { inner ->
-        if (chat.setup != null && chat.items.isEmpty()) Greeting(chat.project, Modifier.padding(inner))
+        if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
         // Back from a sub-thread, its parent's chat is where it was.
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
             Messages(app, chat, online, version, sent, Modifier.padding(inner))
@@ -385,7 +385,9 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
             if (ask.lines.isNotEmpty()) Allows(ask.lines)
-            if (ask.questions.isNotEmpty()) Questions(app, ask, online) else Actions {
+            if (ask.questions.isNotEmpty()) Questions(app, ask, online)
+            else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
+            else Actions {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
                 FilledTonalButton(
                     { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
@@ -394,6 +396,26 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
                 Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
             }
         }
+    }
+}
+
+/** The keys a tool needs. They are only in memory here, and gone with the card. */
+@Composable
+private fun Keys(app: App, ask: Ask, online: Boolean) {
+    var typed by remember(ask.id) { mutableStateOf(ask.keys.map { "" }) }
+    ask.keys.forEachIndexed { at, name ->
+        Field(
+            typed[at], { typed = typed.mapIndexed { i, old -> if (i == at) it else old } }, name,
+            Modifier.fillMaxWidth(), secret = true,
+        )
+    }
+    Text(
+        "Goes to this tool. The agent does not see it.", color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+    Actions {
+        Primary("Allow once", online) { app.core.allowWithKeys(ask.id, typed) }
+        Quiet("Deny", online) { app.core.answer(ask.id, Answer.NO) }
     }
 }
 

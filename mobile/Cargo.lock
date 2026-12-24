@@ -285,8 +285,8 @@ source = "git+https://github.com/Bunshn/brand?tag=v0.2.0#c3716ddb410f17fd5e3ecd7
 
 [[package]]
 name = "bunshn-client"
-version = "0.3.0"
-source = "git+https://github.com/Bunshn/bunshn?rev=424ad2743bf815ccc2a61c70846ae618b1597c58#424ad2743bf815ccc2a61c70846ae618b1597c58"
+version = "0.0.0-dev"
+source = "git+https://github.com/Bunshn/bunshn?rev=b10fe1d097a79f20856e26f0bb9bf53e94f62750#b10fe1d097a79f20856e26f0bb9bf53e94f62750"
 dependencies = [
  "anyhow",
  "bunshn-protocol",
@@ -295,6 +295,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "similar",
 ]
 
 [[package]]
@@ -316,8 +317,8 @@ dependencies = [
 
 [[package]]
 name = "bunshn-protocol"
-version = "0.3.0"
-source = "git+https://github.com/Bunshn/bunshn?rev=424ad2743bf815ccc2a61c70846ae618b1597c58#424ad2743bf815ccc2a61c70846ae618b1597c58"
+version = "0.0.0-dev"
+source = "git+https://github.com/Bunshn/bunshn?rev=b10fe1d097a79f20856e26f0bb9bf53e94f62750#b10fe1d097a79f20856e26f0bb9bf53e94f62750"
 dependencies = [
  "futures-lite",
  "postcard",
@@ -1602,6 +1603,12 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simplecss"

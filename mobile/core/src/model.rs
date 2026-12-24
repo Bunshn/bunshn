@@ -603,6 +603,7 @@ pub mod tests {
             archived: false,
             settled_at: None,
             effort: None,
+            tools: None,
         }
     }
 

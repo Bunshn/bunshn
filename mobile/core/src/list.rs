@@ -4,9 +4,7 @@
 use std::cmp::Reverse;
 
 use bunshn_client::words::deleted_with;
-use bunshn_protocol::{
-    MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent, Workspace,
-};
+use bunshn_protocol::{MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent};
 
 use crate::model::State;
 
@@ -77,11 +75,6 @@ impl<'a> Forest<'a> {
 
     fn below(&self, t: &Thread) -> u32 {
         self.under(t).into_iter().map(|k| 1 + self.below(k)).sum()
-    }
-
-    fn has_worktree(&self, t: &Thread) -> bool {
-        matches!(t.workspace, Workspace::Worktree { .. })
-            || self.under(t).into_iter().any(|k| self.has_worktree(k))
     }
 
     fn tree(&self, thread: &'a Thread, depth: u32, out: &mut Vec<ListRow<'a>>) {
@@ -170,7 +163,7 @@ impl State {
             pinned: root.then_some(t.pinned_at.is_some()),
             settled: (!main && !t.archived).then_some(t.settled_at.is_some()),
             archived: (t.archived || goes).then_some(t.archived),
-            delete: goes.then(|| deleted_with(all.below(t) as usize, all.has_worktree(t))),
+            delete: goes.then(|| deleted_with(&self.threads, id)),
         })
     }
 
@@ -203,7 +196,7 @@ pub fn age(ms: i64, now: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{ChildOf, Event, ORCHESTRATOR_PROJECT, Snapshot};
+    use bunshn_protocol::{ChildOf, Event, ORCHESTRATOR_PROJECT, Snapshot, Workspace};
 
     use super::*;
     use crate::model::tests::{project, thread, tid};

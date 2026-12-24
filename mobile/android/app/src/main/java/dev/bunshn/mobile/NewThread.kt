@@ -63,7 +63,7 @@ fun Greeting(project: String, modifier: Modifier) = BoxWithConstraints(modifier.
             tint = MaterialTheme.colorScheme.primary,
         )
         Text(
-            "What should we work on in $project?", fontSize = 21.sp, lineHeight = 28.sp,
+            if (project.isEmpty()) "What should we work on?" else "What should we work on in $project?", fontSize = 21.sp, lineHeight = 28.sp,
             fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
         )
     }
@@ -86,7 +86,7 @@ fun Choices(app: App, setup: Setup, project: String, online: Boolean) {
         Chip(mark(setup.harness), "Agent", setup.agent) { open = Part.HARNESS }
         Chip(R.drawable.shield_check, "Permissions", setup.mode) { open = Part.MODE }
         val place = if (setup.worktree) R.drawable.folder_git_2 else R.drawable.laptop
-        Chip(place, "Checkout", setup.checkout) { open = Part.CHECKOUT }
+        if (setup.checkout.isNotEmpty()) Chip(place, "Checkout", setup.checkout) { open = Part.CHECKOUT }
     }
     open?.let { part ->
         LaunchedEffect(online) { app.core.askPicks(part) }
@@ -114,11 +114,13 @@ fun AgentButton(app: App, runs: Runs, online: Boolean) {
     ) {
         Icon(painterResource(mark(runs.harness)), "Agent", Modifier.size(15.dp), tint = muted)
         // On a small phone, beside Stop, there is only room for the model.
-        Text(runs.model.replace("· ", "·\u00a0"), color = muted, fontSize = 14.sp, maxLines = 1)
+        Text(runs.model.replace("· ", "·\u00a0"), Modifier.weight(1f, fill = false), muted, 14.sp, maxLines = 1)
+        if (runs.mode != "Default" || runs.limits.isNotEmpty())
+            Icon(painterResource(R.drawable.shield_check), "Permissions: ${runs.mode}", Modifier.size(15.dp), tint = muted)
     }
     if (open) {
         LaunchedEffect(Unit) { app.core.askPicks(Part.HARNESS) }
-        Sheet({ open = false }) { Agent(app, runs.begun) }
+        Sheet({ open = false }) { Agent(app, runs) }
     }
 }
 
@@ -168,9 +170,10 @@ private fun ColumnScope.Picks(
     }
 }
 
-/** The harness, its model and how hard it thinks: all three can be changed before it is closed. */
+/** The harness, its model and how hard it thinks, and with `runs` what a thread that is made may
+ * do: all can be changed before it is closed. */
 @Composable
-private fun ColumnScope.Agent(app: App, begun: Boolean = false) {
+private fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     val colours = MaterialTheme.colorScheme
     val harnesses = picks(app, Part.HARNESS)
     Row(Modifier.padding(bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
@@ -192,7 +195,7 @@ private fun ColumnScope.Agent(app: App, begun: Boolean = false) {
     val listed = harnesses.find { it.listed }
     val note = when {
         listed?.on == false ->
-            (if (begun) "${listed.name} will not know what was said so far. " else "") + "Pick a model to switch."
+            (if (runs?.begun == true) "${listed.name} will not know what was said so far. " else "") + "Pick a model to switch."
         harnesses.any { !it.free && !it.missing } -> "Another agent can take over when this turn is done"
         else -> null
     }
@@ -209,15 +212,26 @@ private fun ColumnScope.Agent(app: App, begun: Boolean = false) {
     Picks(picks(app, Part.MODEL, search), null, if (many) Modifier.height(440.dp) else Modifier) {
         app.core.pick(Part.MODEL, it.id)
     }
+    Segments(app, Part.EFFORT)
+    if (runs == null) return
+    val what = if (runs.limits.isEmpty()) "Permissions" else "Permissions · ${runs.limits}"
+    Text(what, Modifier.padding(top = 12.dp), colours.onSurfaceVariant, 13.sp)
+    Segments(app, Part.MODE)
+}
+
+/** The few picks of a part, side by side. */
+@Composable
+private fun Segments(app: App, part: Part) {
+    val colours = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
     val ruler = rememberTextMeasurer()
     val style = LocalTextStyle.current.copy(fontSize = 13.5.sp)
     Row(Modifier.padding(top = 8.dp).clip(shape).border(1.dp, colours.outlineVariant, shape)) {
         // Six words fit only if each has the room it needs.
-        for (its in picks(app, Part.EFFORT)) Box(
+        for (its in picks(app, part)) Box(
             Modifier.weight(ruler.measure(its.name, style).size.width + 24f)
                 .background(if (its.on) colours.surfaceContainerHigh else colours.surfaceContainer)
-                .selectable(its.on, role = Role.RadioButton) { app.core.pick(Part.EFFORT, its.id) }.heightIn(min = 38.dp),
+                .selectable(its.on, role = Role.RadioButton) { app.core.pick(part, its.id) }.heightIn(min = 38.dp),
             Alignment.Center,
         ) { Text(its.name, style = style, maxLines = 1) }
     }
