@@ -3153,8 +3153,17 @@ async fn grok_turns_approvals_and_plan() {
     rig.prompt("[text]").await;
     rig.wait_idle_after_turn().await;
     let log = rig.acp_log();
-    let told = log.rfind(r#"{"auto_mode":true,"permission_mode":"auto","yolo_mode":false}"#);
-    assert!(told > log.rfind("args: "), "{log}");
+    // Compared as JSON: the order of the keys depends on the features other crates turn on.
+    let auto =
+        serde_json::json!({"yolo_mode": false, "auto_mode": true, "permission_mode": "auto"});
+    let last_run = &log[log.rfind("args: ").unwrap()..];
+    let mut told = last_run
+        .lines()
+        .filter_map(|l| l.strip_prefix("notify yolo "));
+    assert!(
+        told.any(|l| serde_json::from_str::<serde_json::Value>(l).unwrap() == auto),
+        "{log}"
+    );
     server.shutdown().await;
 }
 
