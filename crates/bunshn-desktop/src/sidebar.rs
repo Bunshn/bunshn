@@ -725,7 +725,19 @@ impl BunshnApp {
                     .items_center()
                     .h(px(crate::theme::layout::TOPBAR))
                     .child(toggle)
-                    .child(crate::chrome::drag_region(div().flex_1().h_full())),
+                    .child(crate::chrome::drag_region(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .h_full()
+                            .px_2()
+                            .text_size(px(crate::theme::text::SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.warning_fg)
+                            // So that nobody takes it for the Bunshn they work in.
+                            .children(crate::chrome::instance()),
+                    )),
             )
             .child(
                 nav(

@@ -31,11 +31,27 @@ pub fn reserved_left() -> f32 {
     if cfg!(target_os = "macos") { 72. } else { 0. }
 }
 
+/// `--instance NAME`: this Bunshn runs beside the normal one, with its own data.
+static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_instance(name: String) {
+    let _ = INSTANCE.set(name);
+}
+
+pub fn instance() -> Option<&'static str> {
+    INSTANCE.get().map(String::as_str)
+}
+
+/// "Bunshn", or "Bunshn (test)" for the instance `test`.
+pub fn app_name() -> String {
+    instance().map_or("Bunshn".into(), |name| format!("Bunshn ({name})"))
+}
+
 pub fn window_options() -> WindowOptions {
     WindowOptions {
         // Not drawn: Alt+Tab, the taskbar and screen readers read it.
         titlebar: Some(TitlebarOptions {
-            title: Some("Bunshn".into()),
+            title: Some(app_name().into()),
             ..TitleBar::title_bar_options()
         }),
         window_min_size: Some(size(px(720.), px(480.))),

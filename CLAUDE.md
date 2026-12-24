@@ -30,6 +30,7 @@ cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
 cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
+pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
 ```
 

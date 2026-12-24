@@ -20,6 +20,14 @@ pixels; `target/screens/out` gets `*.actual.png` and `*.diff.png`). References d
 fonts and display scaling: after a deliberate UI change, or on another machine, regenerate
 them with `BUNSHN_UPDATE_SCREENS=1` and review the new images before committing.
 
+Try a build while you work in Bunshn (Windows): `pwsh -File scripts/try.ps1`. It builds this
+checkout, ends the test instance that still runs, and starts the new one from a copy, so the next
+build is not blocked. The test instance has its own data (`%APPDATA%\bunshn-test`), port and tray
+icon, and shows **test** at the top of the sidebar. It goes on when the agent or terminal that
+started it ends. For a fresh start quit it and delete that folder. Its agents are real, and work on
+the projects that you add there. Elsewhere, or for a build you downloaded:
+`bunshn-desktop --instance test`.
+
 Real-harness smokes (cost money, need logins): `cargo test -p bunshn-server --test integration -- --ignored real_claude real_opencode real_grok` (and `real_codex` once a Codex subscription is back).
 
 ---

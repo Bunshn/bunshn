@@ -300,13 +300,14 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     let log = std::fs::File::create(&log_path).context("server.log")?;
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("--data-dir").arg(data_dir).arg("--owned");
-    if LISTEN_PUBLIC.load(std::sync::atomic::Ordering::Relaxed) {
-        let port = bunshn_protocol::DEFAULT_ADDR
-            .rsplit(':')
-            .next()
-            .unwrap_or("7878");
-        cmd.arg("--addr").arg(format!("0.0.0.0:{port}"));
-    }
+    let public = LISTEN_PUBLIC.load(std::sync::atomic::Ordering::Relaxed);
+    let (host, port) = bunshn_protocol::DEFAULT_ADDR
+        .split_once(':')
+        .unwrap_or(("127.0.0.1", "7878"));
+    let host = if public { "0.0.0.0" } else { host };
+    // The normal Bunshn has the usual port; any free one does for an instance beside it.
+    let port = crate::chrome::instance().map_or(port, |_| "0");
+    cmd.arg("--addr").arg(format!("{host}:{port}"));
     cmd.stdin(std::process::Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
