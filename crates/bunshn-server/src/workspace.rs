@@ -160,8 +160,8 @@ impl Core {
         match req {
             Request::ListDir { thread_id, path } => {
                 self.blocking_ok(move |store| {
-                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
-                    crate::files::list_dir(&root, &path)
+                    let (root, rel) = ctx(store, &thread_id)?.place(&path);
+                    crate::files::list_dir(&root, &rel)
                         .map(Response::Dir)
                         .map_err(git_err)
                 })
@@ -169,9 +169,14 @@ impl Core {
             }
             Request::ReadFile { thread_id, path } => {
                 self.blocking_ok(move |store| {
-                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
-                    crate::files::read_file(&root, &path)
-                        .map(Response::File)
+                    let (root, rel) = ctx(store, &thread_id)?.place(&path);
+                    crate::files::read_file(&root, &rel)
+                        .map(|f| {
+                            Response::File(bunshn_protocol::FileText {
+                                path: path.replace('\\', "/"),
+                                ..f
+                            })
+                        })
                         .map_err(git_err)
                 })
                 .await

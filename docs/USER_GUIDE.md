@@ -350,6 +350,8 @@ flowchart LR
   "Reverted" tag.
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
   turns. The conversation is kept.
+- **Several folders or repositories:** the diff, revert and rewind cover all of them. Files in
+  another folder are listed under its name.
 
 ## Git: worktrees, commit, push, pull requests
 

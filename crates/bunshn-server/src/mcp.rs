@@ -942,7 +942,7 @@ fn panel_tools() -> Vec<Value> {
             "name": "show",
             "description": "Show the user one place beside the chat: a file, at a line; what you changed in this turn; or a scratchpad page. The chat gets a button for it, and it opens by itself where it does not disturb them. For the place you are talking about, not for every file you read or change. Markdown, Mermaid, SVG and HTML files are shown drawn, without scripts.",
             "inputSchema": {"type": "object", "properties": {
-                "file": {"type": "string", "description": "A file in your workspace."},
+                "file": {"type": "string", "description": "A file in your workspace, or the full path of one in the project's other folders."},
                 "line": {"type": "integer", "description": "With file: the line to show, from 1."},
                 "diff": {"type": "boolean", "description": "Show what you changed in this turn, at file if given. It opens when the turn ends."},
                 "page": {"type": "integer", "description": "A scratchpad page, instead of a file."},
@@ -1068,9 +1068,18 @@ fn call_show(core: &Core, caller: &ThreadId, args: &Value) -> ToolResult {
     let runs = core.terminals.runs.list(caller);
     let st = lock(&core.store);
     let diff = args["diff"].as_bool() == Some(true);
-    let cwd = PathBuf::from(st.ctx(caller).map_err(|e| e.message)?.cwd);
+    let ctx = st.ctx(caller).map_err(|e| e.message)?;
     let file = args["file"].as_str().filter(|f| !f.trim().is_empty());
-    let path = file.map(|f| arg_file(&cwd, f, diff)).transpose()?;
+    let path = file.map(|f| {
+        let (root, rel) = ctx.place(f);
+        let rel = arg_file(&root, &rel, diff)?;
+        Ok::<_, String>(if root == Path::new(&ctx.cwd) {
+            rel
+        } else {
+            format!("{}/{rel}", crate::files::slashed(&root.to_string_lossy()))
+        })
+    });
+    let path = path.transpose()?;
     let line = arg_number(args, "line")?.and_then(|n| u32::try_from(n).ok());
     let place = match (arg_number(args, "page")?, path) {
         (None, None) if !args["command"].is_null() => {

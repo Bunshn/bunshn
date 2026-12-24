@@ -246,6 +246,8 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 
 ### Files, code and language servers
 
+Here and in `Diff`, `RevertFile` and `FilesReverted`, a path is relative to the thread's work tree. A path in another of the project's folders (`Project.folders`) is a full path with `/`. Any other full path is refused.
+
 | Request | Response | Events |
 |---|---|---|
 | `ListDir{thread_id, path}` | `Dir` | none |

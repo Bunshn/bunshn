@@ -320,6 +320,14 @@ fn put_cursor(
     });
 }
 
+/// The folder of `folders` that the full path `path` lies in, and the path inside it.
+pub(crate) fn in_folder<'a>(folders: &'a [String], path: &'a str) -> Option<(&'a str, &'a str)> {
+    folders.iter().find_map(|f| {
+        let rest = path.strip_prefix(f.as_str())?.strip_prefix('/')?;
+        Some((f.as_str(), rest))
+    })
+}
+
 fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
@@ -355,6 +363,23 @@ fn size_label(n: u64) -> String {
 }
 
 impl BunshnApp {
+    /// The other folders of the open thread's project, as the server begins the paths in them.
+    pub(crate) fn thread_folders(&self) -> Vec<String> {
+        let project = self
+            .selected_thread()
+            .and_then(|t| self.project(&t.project_id));
+        let slashed = |f: &String| {
+            // Not this machine's rule: the server can run elsewhere.
+            let f = if f.starts_with('/') {
+                f.clone()
+            } else {
+                f.replace('\\', "/")
+            };
+            f.trim_end_matches('/').to_owned()
+        };
+        project.map_or_else(Vec::new, |p| p.folders.iter().map(slashed).collect())
+    }
+
     /// Load the root of the selected thread's tree when it is not loaded yet, and the file that
     /// was shown in it.
     pub(crate) fn files_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,6 +426,8 @@ impl BunshnApp {
                     Some(Ok(Response::Dir(entries))) => {
                         app.files.dirs.insert(dir, entries);
                     }
+                    // One folder that is gone does not hide the tree.
+                    Some(Err(e)) if !dir.is_empty() => app.error = Some(e),
                     Some(Err(e)) => app.files.error = Some(e),
                     _ => {}
                 }
@@ -673,8 +700,16 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.set_panel_tab(PanelTab::Files, window, cx);
-        let mut dir = String::new();
-        for part in path
+        let folders = self.thread_folders();
+        let (mut dir, rest) = match in_folder(&folders, &path) {
+            Some((folder, rest)) => (folder.to_owned(), rest),
+            None => (String::new(), path.as_str()),
+        };
+        let mut open = Vec::new();
+        if !dir.is_empty() {
+            open.push(dir.clone());
+        }
+        for part in rest
             .split('/')
             .collect::<Vec<_>>()
             .iter()
@@ -683,9 +718,12 @@ impl BunshnApp {
             .rev()
         {
             dir = join(&dir, part);
+            open.push(dir.clone());
+        }
+        for dir in open {
             self.files.open.insert(dir.clone());
             if !self.files.dirs.contains_key(&dir) {
-                self.files_fetch(dir.clone(), cx);
+                self.files_fetch(dir, cx);
             }
         }
         // Read again even if it is open: it is a line of the file as it is now.
@@ -863,23 +901,34 @@ impl BunshnApp {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        for e in entries {
-            let path = join(dir, &e.name);
-            let open = e.is_dir && self.files.open.contains(&path);
+        let own = entries.iter();
+        let own = own.map(|e| (join(dir, &e.name), e.name.clone(), e.is_dir));
+        // The project's other folders stand below its own files.
+        let folders = if dir.is_empty() {
+            self.thread_folders()
+        } else {
+            Vec::new()
+        };
+        let first = entries.len();
+        let more = folders.into_iter();
+        let more = more.map(|f| (f.clone(), crate::picker::leaf(&f).to_owned(), true));
+        for (i, (path, name, is_dir)) in own.chain(more).enumerate() {
+            let folder = i >= first;
+            let open = is_dir && self.files.open.contains(&path);
             let viewing = self.files.view().is_some_and(|v| v.path == path);
-            let dirty = self.dirty(&path, e.is_dir);
+            let dirty = self.dirty(&path, is_dir);
             let tone = dirty.map(|s| match s {
                 DirtyStatus::Added | DirtyStatus::Untracked => pal.success,
                 DirtyStatus::Deleted | DirtyStatus::Conflicted => pal.error,
                 _ => pal.warning_fg,
             });
-            let glyph = match (e.is_dir, open) {
+            let glyph = match (is_dir, open) {
+                _ if folder => "folder-git-2",
                 (true, true) => "folder-open",
                 (true, false) => "folder",
                 _ => "file",
             };
             let p = path.clone();
-            let is_dir = e.is_dir;
             out.push(
                 div()
                     .id(SharedString::from(format!("f:{path}")))
@@ -891,6 +940,7 @@ impl BunshnApp {
                     .pr_2()
                     .rounded(px(5.))
                     .cursor_pointer()
+                    .when(folder, |d| d.tooltip(crate::panel::tip(path.clone())))
                     .when(viewing, |d| d.bg(pal.accent))
                     .when(!viewing, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
                     .child(div().w(px(12.)).flex_none().when(is_dir, |d| {
@@ -915,7 +965,7 @@ impl BunshnApp {
                             .min_w_0()
                             .truncate()
                             .text_color(tone.unwrap_or(pal.foreground))
-                            .child(e.name.clone()),
+                            .child(name),
                     )
                     .when_some(tone, |d, t| {
                         d.child(div().flex_none().size(px(6.)).rounded_full().bg(t))

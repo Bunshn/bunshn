@@ -101,6 +101,15 @@ fn workspace_file(link: &str, root: Option<&Path>) -> Option<(String, u32)> {
     })
 }
 
+/// [`workspace_file`] for a full path into one of the project's other `folders`.
+fn folder_file(link: &str, folders: &[String]) -> Option<(String, u32)> {
+    local_path(link)?.is_absolute().then_some(())?;
+    folders.iter().find_map(|f| {
+        let (path, line) = workspace_file(link, Some(Path::new(f)))?;
+        Some((format!("{f}/{path}"), line))
+    })
+}
+
 /// A link of a file in `folder` as the workspace's root sees it: `../a.md` in `docs/x` is
 /// `docs/a.md`, and `/a.md` is the root's own, as on GitHub. Other links stay as they are.
 pub(crate) fn from_root(link: &str, folder: &str) -> String {
@@ -789,6 +798,7 @@ impl BunshnApp {
         let app = cx.weak_entity();
         let root = self.image_workspace();
         let click_root = root.clone();
+        let click_folders = self.thread_folders();
         let inline_root = root.clone();
         let cache = self.linked_images.clone();
         let inline_cache = cache.clone();
@@ -836,7 +846,9 @@ impl BunshnApp {
                 let url = &click_link(url);
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
-                } else if let Some((path, line)) = workspace_file(url, click_root.as_deref()) {
+                } else if let Some((path, line)) = workspace_file(url, click_root.as_deref())
+                    .or_else(|| folder_file(url, &click_folders))
+                {
                     let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
                 } else if let Some(name) = url.strip_prefix('#').filter(|_| in_file) {
                     let _ = app.update(cx, |app, cx| match app.settings.panel_tab {
@@ -1069,6 +1081,14 @@ mod tests {
             assert_eq!(file(outside), None, "{outside}");
         }
         assert_eq!(workspace_file("src/a.rs", None), None);
+        let web = root.with_file_name("web");
+        let web = web.to_string_lossy().replace('\\', "/");
+        let folders = [web.clone()];
+        let there = format!("{web}/a.css");
+        let link = format!("{there}:3");
+        assert_eq!(folder_file(&link, &folders), Some((there, 2)));
+        assert_eq!(folder_file("a.css", &folders), None);
+        assert_eq!(folder_file(&format!("{web}/../x"), &folders), None);
     }
 
     #[core::prelude::v1::test]

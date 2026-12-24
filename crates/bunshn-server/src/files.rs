@@ -11,6 +11,31 @@ use bunshn_protocol::{DirEntry, FileText};
 /// Largest part of a file sent for viewing.
 pub const READ_MAX: u64 = 1 << 20;
 
+/// A folder's path as the clients get it: `/` between its parts and none at the end.
+pub(crate) fn slashed(folder: &str) -> String {
+    let f = if cfg!(windows) {
+        folder.replace('\\', "/")
+    } else {
+        folder.to_owned()
+    };
+    f.trim_end_matches('/').to_owned()
+}
+
+/// The part of the full path `path` inside `folder` ("" is the folder itself), if it is there. By
+/// its text only: [`resolve`] checks the rest.
+pub(crate) fn inside(folder: &str, path: &str) -> Option<String> {
+    let (folder, path) = (slashed(folder), slashed(path));
+    let start = path.get(..folder.len())?;
+    let same = if cfg!(windows) {
+        start.eq_ignore_ascii_case(&folder)
+    } else {
+        start == folder
+    };
+    let rest = &path[start.len()..];
+    (same && (rest.is_empty() || rest.starts_with('/')))
+        .then(|| rest.trim_start_matches('/').to_owned())
+}
+
 /// `rel` inside `root` ("" is the root itself), with links resolved and still inside `root`.
 pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     let root = dunce_canon(root).context("workspace is missing")?;

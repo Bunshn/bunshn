@@ -86,7 +86,17 @@ impl ThreadCtx {
             thread_id: self.thread.id.0.clone(),
             path: PathBuf::from(&self.cwd),
             project_path: PathBuf::from(&self.project_path),
+            folders: self.extra_folders(),
         }
+    }
+
+    /// The folder of the project that `path` lies in, and the path inside it: a full path into
+    /// one of the other folders, else one inside `cwd`.
+    pub fn place(&self, path: &str) -> (PathBuf, String) {
+        self.extra_folders()
+            .into_iter()
+            .find_map(|f| Some((PathBuf::from(&f), crate::files::inside(&f, path)?)))
+            .unwrap_or_else(|| (PathBuf::from(&self.cwd), path.to_owned()))
     }
 }
 
@@ -1837,7 +1847,8 @@ impl Store {
         let in_held_checkout = self.held.iter().any(|id| {
             self.ctx(id).is_ok_and(|h| {
                 h.thread.id == me.id
-                    || (h.thread.project_id == me.project_id && h.thread.workspace == me.workspace)
+                    || (h.thread.project_id == me.project_id
+                        && (h.thread.workspace == me.workspace || !ctx.folders.is_empty()))
             })
         });
         if in_held_checkout {
@@ -2118,14 +2129,16 @@ impl Store {
                     .iter()
                     .find(|t| t.0 == *id)
                     .ok_or_else(|| not_found("turn"))?;
-                (t.1.clone().ok_or_else(none)?, t.2.clone().ok_or_else(none)?)
+                let from = t.1.clone().ok_or_else(none)?;
+                (vec![from], t.2.clone().ok_or_else(none)?)
             }
             DiffScope::Thread => {
                 let live = || turns.iter().filter(|t| !t.3);
-                let from = live().find_map(|t| t.1.clone());
+                let from: Vec<_> = live().filter_map(|t| t.1.clone()).collect();
                 let to = live().rev().find_map(|t| t.2.clone());
+                let to = to.filter(|_| !from.is_empty());
                 (
-                    from.ok_or_else(|| bad("no checkpoints in this thread"))?,
+                    from,
                     to.ok_or_else(|| bad("no checkpoints in this thread"))?,
                 )
             }
@@ -2186,13 +2199,16 @@ impl Store {
     /// Keep turns out of a thread's checkout until [`Self::release`]. Refused while this thread
     /// or another one works there: changing the files would undo its work.
     pub fn hold(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let me = self.ctx(thread_id)?.thread;
+        let ctx = self.ctx(thread_id)?;
+        let me = &ctx.thread;
         if me.status != ThreadStatus::Idle {
             return Err(bad("a turn is in progress"));
         }
+        // Worktrees share the project's other folders.
+        let shares = !ctx.folders.is_empty();
         let busy_beside = self.threads()?.iter().any(|t| {
             t.project_id == me.project_id
-                && t.workspace == me.workspace
+                && (shares || t.workspace == me.workspace)
                 && t.status != ThreadStatus::Idle
         });
         if busy_beside {

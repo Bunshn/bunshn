@@ -9157,3 +9157,68 @@ async fn agents_may_work_in_every_folder_of_a_project() {
         server.shutdown().await;
     }
 }
+
+/// The files, the diff and a rewind reach every folder, and nothing beside them.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_rewind_cover_every_folder_of_a_project() {
+    let (data, dir, more) = (temp_dir("data"), temp_dir("project"), temp_dir("more"));
+    std::fs::create_dir_all(more.join("css")).unwrap();
+    std::fs::write(more.join("css/a.css"), "one\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::SetProjectFolders {
+        project_id: rig.project.id.clone(),
+        folders: vec![more.to_string_lossy().into_owned()],
+    })
+    .await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("expected projects")
+    };
+    let folder = projects[0].folders[0].replace('\\', "/");
+    let list = |path: String| Request::ListDir {
+        thread_id: thread_id.clone(),
+        path,
+    };
+    let read = |path: String| Request::ReadFile {
+        thread_id: thread_id.clone(),
+        path,
+    };
+    let Response::Dir(top) = rig.call(list(folder.clone())).await else {
+        panic!("expected a folder")
+    };
+    assert_eq!(top[0].name, "css");
+    let css = format!("{folder}/css/a.css");
+    let Response::File(f) = rig.call(read(css.clone())).await else {
+        panic!("expected a file")
+    };
+    assert_eq!(
+        (f.path.as_str(), f.text.as_deref()),
+        (css.as_str(), Some("one\n"))
+    );
+    for outside in [format!("{folder}/../x"), format!("{folder}-2/x")] {
+        assert!(rig.try_call(read(outside.clone())).await.is_err());
+        assert!(rig.try_call(list(outside)).await.is_err());
+    }
+
+    let made = more.join("css/b.css").to_string_lossy().replace('\\', "/");
+    let turn = rig.turn(&format!("[fs write {made}=new]")).await;
+    // The other one is the log of the fake.
+    assert_eq!(turn.files_changed, 2);
+    let scope = bunshn_protocol::DiffScope::Turn(turn.turn_id.clone());
+    let diff = Request::GetDiff {
+        thread_id: thread_id.clone(),
+        scope,
+    };
+    let Response::Diff(files) = rig.call(diff).await else {
+        panic!("expected a diff")
+    };
+    assert_eq!(files[1].path, format!("{folder}/css/b.css"));
+    rig.call(Request::RewindToTurn {
+        thread_id: thread_id.clone(),
+        turn_id: turn.turn_id,
+    })
+    .await;
+    assert!(!more.join("css/b.css").exists() && more.join("css/a.css").exists());
+    server.shutdown().await;
+}

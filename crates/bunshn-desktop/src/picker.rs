@@ -45,7 +45,7 @@ pub fn join(dir: &str, name: &str) -> String {
 }
 
 /// The last part of a path ("C:\" stays itself).
-fn leaf(path: &str) -> &str {
+pub(crate) fn leaf(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
