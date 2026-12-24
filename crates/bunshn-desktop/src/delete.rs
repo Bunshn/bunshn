@@ -115,13 +115,12 @@ impl BunshnApp {
         self.forget_gone_threads();
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
-        self.collapsed_projects.remove(id);
+        self.settings.collapsed_projects.remove(id);
         let gone = |to| self.project_of(to).is_none();
         if self.unsent.to.as_ref().is_some_and(gone) {
             self.select_fallback(None, window, cx);
         }
         self.sync_selects(window, cx);
-        self.sync_prefs_projects(window, cx);
     }
 
     /// Drop what is kept per thread for threads that no longer exist.

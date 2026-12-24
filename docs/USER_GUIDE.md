@@ -101,7 +101,10 @@ in that project, or in none.
   - *One root folder:* check the repositories out side by side in one folder and add that folder.
     Agents start in the root and reach every repository in it.
   - *Folders anywhere:* add the repository where agents should start, then add the others with
-    **Project folders…** (hover on the project header, or the palette).
+    **Project folders…** (the project's menu, or the palette).
+- **Manage projects:** right-click a project in the sidebar (grouped by Projects or Environment),
+  or press **…** on it, to rename it, move it up or down, copy its path or remove it.
+  Settings > Projects lists all of them with their settings. A new name does not touch the folder.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
   Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
   text and the row goes.
@@ -110,8 +113,9 @@ in that project, or in none.
   things on the [scratchpad](#scratchpad). When you start Bunshn for the first time, **Start
   without one** does the same.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
-  whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
-- **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
+  whether Ctrl+N opens the default thread or a fresh one (Settings > Projects).
+- **Thread menu:** right-click a thread in the sidebar for everything you can do with it.
+- **Rename:** double-click the title in the header, or "Rename…" in the thread's menu. A new thread is
   titled from the first line of its first prompt (up to 60 characters).
 
 ### Sub-threads
@@ -148,7 +152,7 @@ flowchart TD
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
 | Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
-| Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
+| Remove project… | the project's menu, Settings > Projects, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches. An agent keeps its own copy of a
 conversation, such as Claude in `~/.claude`; Bunshn does not delete that one.
@@ -430,7 +434,8 @@ Ctrl+, opens settings. Esc closes them.
 | Page | Contains |
 |---|---|
 | General | sidebar, details panel, close button and notifications (Windows), archive settled threads |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Full, Little, Only failed, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator, "New thread opens" per project |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Full, Little, Only failed, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
+| Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Keybindings | the shortcuts below (read-only) |

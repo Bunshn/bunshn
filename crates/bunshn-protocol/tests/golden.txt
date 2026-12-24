@@ -136,6 +136,7 @@ Request::RemoveSharedTool 5e046e616d65
 Request::FindSharedTools 5f
 Request::AllowWithKeys 600b617070726f76616c5f696401046b657973046b657973
 Request::SetProjectFolders 610a70726f6a6563745f69640107666f6c64657273
+Request::RenameProject 620a70726f6a6563745f6964046e616d65
 Request::AnswerApproval>ApprovalDecision::AllowAlways 060b617070726f76616c5f69640101076d657373616765
 Request::AnswerApproval>ApprovalDecision::Deny 060b617070726f76616c5f69640201076d657373616765
 Request::GetDiff>DiffScope::Thread 0c097468726561645f696401

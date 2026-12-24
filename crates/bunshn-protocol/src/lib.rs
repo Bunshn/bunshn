@@ -1227,6 +1227,12 @@ pub enum Request {
         project_id: ProjectId,
         folders: Vec<String>,
     },
+    /// Set `Project.name`; the folder keeps its own. A main thread that still has the project's
+    /// name is renamed with it. Broadcast as `ProjectUpdated`; responds `Ok`.
+    RenameProject {
+        project_id: ProjectId,
+        name: String,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1432,6 +1438,7 @@ impl Request {
             | Request::RemoveProject { .. }
             | Request::SetProjectSingleThread { .. }
             | Request::SetProjectFolders { .. }
+            | Request::RenameProject { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::Transcribe { .. }

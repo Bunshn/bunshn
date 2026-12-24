@@ -12,6 +12,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
+use crate::menus::Renamed;
 use crate::providers::HARNESSES;
 use crate::settings::Group;
 use crate::sidebar::{icon, rel_time};
@@ -60,6 +61,7 @@ enum Act {
     DeleteThread(ThreadId),
     RemoveProject(ProjectId),
     ProjectFolders(ProjectId),
+    RenameProject(ProjectId),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -487,6 +489,12 @@ impl BunshnApp {
                     {
                         if p.main_thread().is_some() {
                             cmd(
+                                "Rename project…",
+                                "pencil",
+                                Right::None,
+                                Act::RenameProject(p.id.clone()),
+                            );
+                            cmd(
                                 "Project folders…",
                                 "folder-git-2",
                                 Right::None,
@@ -866,6 +874,7 @@ impl BunshnApp {
             Act::ShowArchived => self.show_archived = !self.show_archived,
             Act::DeleteThread(id) => self.confirm_delete_thread(id, window, cx),
             Act::ProjectFolders(id) => self.open_project_folders(id, window, cx),
+            Act::RenameProject(id) => self.open_rename(Renamed::Project(id), window, cx),
             Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),
             Act::Pick(_) => {}
         }

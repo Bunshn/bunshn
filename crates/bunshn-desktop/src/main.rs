@@ -27,6 +27,7 @@ mod image_gallery;
 mod keymap;
 mod layout;
 mod linked_image;
+mod menus;
 mod modelpick;
 mod net;
 mod notify;
@@ -37,6 +38,7 @@ mod panel;
 mod picker;
 mod prefs;
 mod preview;
+mod projects;
 mod providers;
 mod remote;
 mod runs;
@@ -179,7 +181,8 @@ struct BunshnApp {
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
     collapsed: HashSet<ThreadId>,
-    collapsed_projects: HashSet<ProjectId>,
+    /// A project's menu was opened from its name: no tooltip over it until the pointer leaves.
+    no_path_tip: bool,
     filter: Filter,
     group_sel: Entity<Choice>,
     search: Entity<InputState>,
@@ -196,8 +199,8 @@ struct BunshnApp {
     page: prefs::Page,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
-    /// Project shown in Settings > "New thread opens".
-    opens_project: Option<ProjectId>,
+    /// The project that is unfolded in Settings > Projects.
+    open_project: Option<ProjectId>,
     /// Keeps keyboard focus inside the window so shortcuts always reach the root.
     focus: FocusHandle,
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
@@ -467,7 +470,7 @@ impl BunshnApp {
             page: prefs::Page::Appearance,
             palette: None,
             prefs,
-            opens_project: None,
+            open_project: None,
             focus,
             renaming: false,
             focus_rename: false,
@@ -526,7 +529,7 @@ impl BunshnApp {
             notes: Default::default(),
             pair_phone: Default::default(),
             collapsed: HashSet::new(),
-            collapsed_projects: HashSet::new(),
+            no_path_tip: false,
             filter: Filter::All,
             group_sel,
             search,
@@ -674,6 +677,7 @@ impl BunshnApp {
                 ..
             })
             | Request::SetProjectFolders { project_id, .. }
+            | Request::RenameProject { project_id, .. }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
@@ -1281,7 +1285,6 @@ impl BunshnApp {
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
-                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
@@ -1310,7 +1313,6 @@ impl BunshnApp {
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
                 self.put_project(env_id, p);
                 self.sync_selects(window, cx);
-                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);

@@ -254,3 +254,68 @@ fn a_working_agent_does_not_rebuild_the_window(cx: &mut TestAppContext) {
         assert!(built(0) && !built(499), "only the rows in sight are built");
     });
 }
+
+/// Right-click the sidebar's row `ix`, then choose with the keys.
+fn choose(app: &Entity<BunshnApp>, ix: usize, keys: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let row = app.read_with(cx, |app, _| app.side_list.bounds_for_item(ix));
+    let at = row.expect("the row is drawn").center();
+    cx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_keystrokes(keys);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn projects_move_within_their_computer(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
+    app.update(cx, |app, cx| {
+        app.settings.group = crate::settings::Group::Projects;
+        let env = app.envs[0].cfg.id.clone();
+        for (id, main) in [("a", "t1"), ("b", "t2"), ("none", "")] {
+            app.put_project(env.clone(), project(id, main));
+        }
+        app.put_project("away".into(), project("far", "t3"));
+        app.settings.project_order = vec![ProjectId("elsewhere".into())];
+        cx.notify();
+    });
+    let names = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            let names = app.projects.iter().map(|p| p.id.0.clone());
+            names.collect::<Vec<_>>().join(" ")
+        })
+    };
+    // "Rename…", "Project folders…", then "Move up": only "b" can.
+    choose(&app, 1, "down down down enter", cx);
+    assert_eq!(names(cx), "b a none far");
+    app.update(cx, |app, cx| {
+        for (id, up) in [("b", true), ("a", false), ("far", true), ("none", true)] {
+            app.move_project(&ProjectId(id.into()), up, cx);
+        }
+        // News of a project leaves it in its place; a project of a computer that is away has one.
+        app.put_project(app.envs[0].cfg.id.clone(), project("a", "t1"));
+        assert_eq!(app.settings.project_order[0].0, "elsewhere");
+    });
+    assert_eq!(names(cx), "b a none far");
+}
+
+#[gpui_kit::test]
+fn a_threads_menu_works_on_its_own_row(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
+    app.update(cx, |app, cx| {
+        app.threads = vec![working(1), working(2)];
+        app.selected = Some(app.threads[1].id.clone());
+        cx.notify();
+    });
+    // The newest is on top. "Rename…", "Pin to top", then "New sub-thread".
+    choose(&app, 1, "down down down enter", cx);
+    app.read_with(cx, |app, _| {
+        let child = app.draft.as_ref().and_then(|d| d.child.clone());
+        let first = ThreadId("t1".into());
+        assert_eq!(child, Some(bunshn_protocol::ChildOf::Spawn(first)));
+    });
+}

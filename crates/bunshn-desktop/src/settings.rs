@@ -1,8 +1,12 @@
 //! Small local settings file (`desktop.json` in the data dir). What is missing or invalid
 //! gets its default; a file that cannot be read is never saved over.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
+use bunshn_protocol::ProjectId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -407,6 +411,10 @@ pub struct Settings {
     pub inbox_mode: InboxMode,
     /// By project id.
     pub new_opens: HashMap<String, NewOpens>,
+    /// The projects as the user put them; those not in it come last.
+    pub project_order: Vec<ProjectId>,
+    /// Folded in the sidebar.
+    pub collapsed_projects: HashSet<ProjectId>,
     /// Harness keys (see `providers::key`) hidden from the composer.
     pub disabled_harnesses: Vec<String>,
     /// Default model per harness key; absent means the harness default.
@@ -496,6 +504,8 @@ impl Default for Settings {
             density: Density::default(),
             inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),
+            project_order: Vec::new(),
+            collapsed_projects: HashSet::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
             environments: Vec::new(),

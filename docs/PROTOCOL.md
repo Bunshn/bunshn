@@ -177,6 +177,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
 | `SetProjectFolders{project_id, folders}` | `Ok` | `ProjectUpdated`. Sets `Project.folders`, the folders its agents work in beside `path`. A new one must be a full path to a folder that exists; none may hold another one or the project's own. Running agents get them with their next turn |
+| `RenameProject{project_id, name}` | `Ok` | `ProjectUpdated`, and `ThreadUpdated` when the default thread still had the project's name: it is renamed too. The folder keeps its name. Refused for "No project" |
 | `GetGitSettings` | `GitSettings` | Server-wide: `worktree_dir`, `branch_prefix`, plus the git `author` the server found |
 | `SetGitSettings{worktree_dir?, branch_prefix?}` | `GitSettings` | `None` leaves a value; an empty `worktree_dir` goes back to `<data>/worktrees`. The folder must be a full path the server can create; the prefix must be 1 to 40 characters git accepts. Applies to new worktrees only. No event |
 | `ListForges` | `Forges` | The hosts of the projects' `origin` remotes, plus every host with an account, and who is signed in to each. `Forge.kind` is `None` when the server could not tell what a self-hosted host runs (it asks the host once and remembers) |

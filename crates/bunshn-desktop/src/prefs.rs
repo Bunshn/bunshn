@@ -20,7 +20,7 @@ use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
     ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight,
-    NewOpens, PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
+    PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
 };
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
@@ -33,6 +33,7 @@ const SAME_AS_UI: &str = "Same as UI font";
 pub enum Page {
     General,
     Appearance,
+    Projects,
     Providers,
     Tools,
     Dictation,
@@ -43,9 +44,10 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::General,
         Page::Appearance,
+        Page::Projects,
         Page::Providers,
         Page::Tools,
         Page::Dictation,
@@ -59,6 +61,7 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Appearance => "Appearance",
+            Page::Projects => "Projects",
             Page::Providers => "Providers",
             Page::Tools => "Tools",
             Page::Dictation => "Dictation",
@@ -73,6 +76,7 @@ impl Page {
         match self {
             Page::General => "settings",
             Page::Appearance => "palette",
+            Page::Projects => "folder",
             Page::Providers => "plug",
             Page::Tools => "wrench",
             Page::Dictation => "mic",
@@ -103,14 +107,11 @@ const INBOX_LABELS: [&str; 2] = [
     "Most urgent section only (default)",
     "Every matching section",
 ];
-const OPENS_LABELS: [&str; 2] = ["Default thread", "Fresh thread"];
 
 /// Select entities of the settings screen.
 pub struct PrefSelects {
     inbox: Entity<Choice>,
     group: Entity<Choice>,
-    opens_project: Entity<Choice>,
-    opens_mode: Entity<Choice>,
     code_font: Entity<Choice>,
     syntax_theme: Entity<Choice>,
     ui_font: Entity<Choice>,
@@ -172,42 +173,6 @@ impl PrefSelects {
                     && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
                 {
                     this.set_group(*g, window, cx);
-                }
-            },
-        )
-        .detach();
-
-        let opens_project = choice(opts([]), window, cx);
-        cx.subscribe_in(
-            &opens_project,
-            window,
-            |this, _, ev: &SelectEvent<_>, window, cx| {
-                if let SelectEvent::Confirm(Some(v)) = ev
-                    && let Some(p) = this.projects.iter().find(|p| p.name == v.as_ref())
-                {
-                    this.opens_project = Some(p.id.clone());
-                    this.sync_opens_mode(window, cx);
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
-        let opens_mode = choice(opts(OPENS_LABELS), window, cx);
-        cx.subscribe_in(
-            &opens_mode,
-            window,
-            |this, _, ev: &SelectEvent<_>, _, cx| {
-                if let SelectEvent::Confirm(Some(v)) = ev
-                    && let Some(id) = this.opens_project.clone()
-                {
-                    let mode = if v.as_ref() == OPENS_LABELS[0] {
-                        NewOpens::Default
-                    } else {
-                        NewOpens::Fresh
-                    };
-                    this.settings.new_opens.insert(id.0, mode);
-                    this.save_settings();
-                    cx.notify();
                 }
             },
         )
@@ -359,8 +324,6 @@ impl PrefSelects {
         Self {
             inbox,
             group,
-            opens_project,
-            opens_mode,
             code_font,
             syntax_theme,
             ui_font,
@@ -475,40 +438,6 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// Fill the "New thread opens" project list and select its first project.
-    pub(crate) fn sync_prefs_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let real = |p: &&bunshn_protocol::Project| p.main_thread().is_some();
-        let real = || self.projects.iter().filter(real);
-        let names = opts(real().map(|p| p.name.as_str()));
-        let cur = real()
-            .find(|p| Some(&p.id) == self.opens_project.as_ref())
-            .or_else(|| real().next());
-        let name = cur.map(|p| SharedString::from(p.name.clone()));
-        self.opens_project = cur.map(|p| p.id.clone());
-        self.prefs.opens_project.update(cx, |s, cx| {
-            s.set_items(
-                gpui_kit::component::searchable_list::SearchableVec::new(names),
-                window,
-                cx,
-            );
-            if let Some(n) = &name {
-                s.set_selected_value(n, window, cx);
-            }
-        });
-        self.sync_opens_mode(window, cx);
-    }
-
-    fn sync_opens_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = &self.opens_project else {
-            return;
-        };
-        let ix = (self.settings.new_opens(&id.0) == NewOpens::Fresh) as usize;
-        let label = SharedString::from(OPENS_LABELS[ix]);
-        self.prefs
-            .opens_mode
-            .update(cx, |s, cx| s.set_selected_value(&label, window, cx));
-    }
-
     pub(crate) fn apply_font_size(&self, cx: &mut App) {
         gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
     }
@@ -602,6 +531,7 @@ impl BunshnApp {
         let body = match self.page {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
+            Page::Projects => self.page_projects(&pal, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
@@ -663,7 +593,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn switch(
+    pub(crate) fn switch(
         &self,
         id: &'static str,
         on: bool,
@@ -1747,8 +1677,7 @@ impl BunshnApp {
                 a.ensure_orchestrator(cx);
             },
         );
-        let has_projects = self.projects.iter().any(|p| p.main_thread().is_some());
-        let mut sidebar_rows = vec![
+        let sidebar_rows = vec![
             row(
                 pal,
                 "Global orchestrator thread",
@@ -1773,47 +1702,6 @@ impl BunshnApp {
                 sub_threads,
             ),
         ];
-        if has_projects {
-            sidebar_rows.push(
-                div()
-                    .px(px(16.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .bg(pal.muted)
-                    .text_size(px(crate::theme::text::XS))
-                    .text_color(pal.muted_fg)
-                    .child("PROJECTS")
-                    .into_any_element(),
-            );
-            sidebar_rows.push(row(
-                pal,
-                "New thread opens",
-                Some("Ctrl+N in this project"),
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(pick(&self.prefs.opens_project, 150.))
-                    .child(pick(&self.prefs.opens_mode, 150.)),
-            ));
-            let single = self
-                .opens_project
-                .as_ref()
-                .and_then(|id| self.projects.iter().find(|p| &p.id == id))
-                .is_some_and(|p| p.single_thread);
-            sidebar_rows.push(row(
-                pal,
-                "One main thread",
-                Some(
-                    "This project keeps a single pinned thread; its agent starts a sub-thread for each piece of work, and New thread opens it",
-                ),
-                self.switch("set-single", single, cx, |a, on, _, cx| {
-                    if let Some(project_id) = a.opens_project.clone() {
-                        a.fire(bunshn_protocol::Request::SetProjectSingleThread { project_id, on }, cx);
-                    }
-                }),
-            ));
-        }
         div()
             .child(
                 div()

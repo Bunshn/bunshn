@@ -1053,6 +1053,7 @@ impl Store {
                 project_id,
                 folders,
             } => self.set_folders(&project_id, folders),
+            Request::RenameProject { project_id, name } => self.rename_project(&project_id, &name),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
@@ -2895,6 +2896,42 @@ impl Store {
 
     /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
     /// that is gone must not stand in the way of the others.
+    fn rename_project(
+        &mut self,
+        project_id: &ProjectId,
+        name: &str,
+    ) -> Result<Response, ProtoError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(bad("name is empty"));
+        }
+        let mut project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let old = std::mem::replace(&mut project.name, name.to_owned());
+        let main = project.default_thread_id.clone();
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET name = ?2 WHERE id = ?1",
+                params![project_id.0, name],
+            )
+            .map_err(internal)?;
+            append(tx, events, Event::ProjectUpdated(project))?;
+            let titled = tx
+                .execute(
+                    "UPDATE threads SET title = ?2 WHERE id = ?1 AND title = ?3",
+                    params![main.0, name, old],
+                )
+                .map_err(internal)?;
+            if titled > 0 {
+                append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &main)?))?;
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     fn set_folders(
         &mut self,
         project_id: &ProjectId,
@@ -4367,6 +4404,47 @@ mod tests {
         let v = overview(&mut s, 0);
         assert!(v[0].waits.iter().all(|w| w.ended_at.is_some()));
         assert!(overview(&mut s, now_ms() + 60_000).is_empty());
+    }
+
+    #[test]
+    fn a_renamed_project_takes_its_untitled_main_thread_along() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let rename = |s: &mut Store, id: &ProjectId, name: &str| {
+            s.handle(Request::RenameProject {
+                project_id: id.clone(),
+                name: name.into(),
+            })
+        };
+        let now = |s: &Store| {
+            let mut projects = s.projects().unwrap().into_iter();
+            let project = projects.find(|q| q.id == p.id).unwrap();
+            assert_eq!(project.path, p.path);
+            let main = s.ctx(&p.default_thread_id).unwrap().thread.title;
+            (project.name, main)
+        };
+        let both = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        rename(&mut s, &p.id, "  Shop ").unwrap();
+        assert_eq!(now(&s), both("Shop", "Shop"));
+        // A title that the user gave stays.
+        s.handle(Request::RenameThread {
+            thread_id: p.default_thread_id.clone(),
+            title: "Plans".into(),
+        })
+        .unwrap();
+        rename(&mut s, &p.id, "Store").unwrap();
+        assert_eq!(now(&s), both("Store", "Plans"));
+        assert!(rename(&mut s, &p.id, " ").is_err());
+        // Neither an unknown project nor "No project" has a name to change.
+        let none = s.projects().unwrap().into_iter();
+        let none = none.filter(|q| q.main_thread().is_none()).map(|q| q.id);
+        for id in none.chain([ProjectId("nope".into())]) {
+            assert!(rename(&mut s, &id, "x").is_err());
+        }
     }
 
     #[test]

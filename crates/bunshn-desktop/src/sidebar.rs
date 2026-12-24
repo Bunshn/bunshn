@@ -13,6 +13,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::Input,
+    menu::{ContextMenuExt as _, DropdownMenu as _},
     select::Select,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +21,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
+use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::settings::{Density, Group, InboxMode, SubThreads};
 use crate::theme::{Palette, palette};
 
@@ -94,6 +96,21 @@ struct ThreadRow {
     archived: bool,
     /// The global orchestrator.
     orchestrator: bool,
+}
+
+impl ThreadRow {
+    fn acts(&self) -> ThreadActs {
+        // A project's main thread and the orchestrator are never settled, archived or deleted.
+        let free = !self.is_default && !self.orchestrator;
+        let idle = self.status == ThreadStatus::Idle;
+        ThreadActs {
+            // A pin locks a top-level thread's place at the top.
+            pin: (self.depth == 0 && !self.archived).then_some(self.pinned),
+            settle: (free && !self.archived).then_some(self.settled),
+            archive: (free && (self.archived || idle)).then_some(self.archived),
+            delete: free && idle,
+        }
+    }
 }
 
 enum Row {
@@ -369,7 +386,7 @@ impl BunshnApp {
             orchestrator: self.orchestrator().map(|t| t.id.clone()),
             show_archived: self.show_archived,
             collapsed: &self.collapsed,
-            collapsed_projects: &self.collapsed_projects,
+            collapsed_projects: &self.settings.collapsed_projects,
             filter: self.filter,
             query: self.search_text(cx),
             group: self.settings.group,
@@ -879,19 +896,17 @@ impl BunshnApp {
         env_chip: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tone = [pal.primary, pal.success, pal.warning_fg][pix % 3];
-        let letter: String = project
-            .name
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_default();
         let pid = project.id.clone();
         let pid2 = project.id.clone();
-        let pid3 = project.id.clone();
-        let pid4 = project.id.clone();
+        let app = cx.entity();
+        // "No project" has nothing to manage.
+        let managed = project.main_thread().is_some();
+        let menu = {
+            let (app, id) = (app.clone(), project.id.clone());
+            move |menu, _: &mut Window, cx: &mut Context<_>| project_menu(&app, &id, menu, cx)
+        };
         let hover = pal.accent.opacity(0.5);
-        div()
+        let row = div()
             .id(("project", pix))
             .group("project")
             .flex()
@@ -903,9 +918,11 @@ impl BunshnApp {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |app, _, _, cx| {
-                if !app.collapsed_projects.remove(&pid) {
-                    app.collapsed_projects.insert(pid.clone());
+                let folded = &mut app.settings.collapsed_projects;
+                if !folded.remove(&pid) {
+                    folded.insert(pid.clone());
                 }
+                app.save_settings();
                 cx.notify();
             }))
             .child(
@@ -917,11 +934,28 @@ impl BunshnApp {
                 .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg),
             )
-            .child(monogram(&letter, 16., tone))
+            .child(project_tile(pal, pix, &project.name))
             .child(
                 div()
+                    .id(("project-name", pix))
+                    .min_w_0()
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
+                    .on_hover(cx.listener(|app, over: &bool, _, cx| {
+                        if !over && std::mem::take(&mut app.no_path_tip) {
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|app, _, _, cx| {
+                            app.no_path_tip = true;
+                            cx.notify();
+                        }),
+                    )
+                    .when(managed && !self.no_path_tip, |d| {
+                        d.tooltip(crate::panel::tip(project.path.clone()))
+                    })
                     .child(project.name.clone()),
             )
             .when(env_chip, |d| {
@@ -930,32 +964,14 @@ impl BunshnApp {
             .child(div().flex_1())
             .child(
                 div()
+                    .id(("project-acts", pix))
                     .flex()
+                    .flex_none()
                     .gap(px(2.))
                     .invisible()
                     .group_hover("project", |s| s.visible())
-                    .children(project.main_thread().map(|_| {
-                        Button::new(("project-folders", pix))
-                            .icon(icon("folder-git-2"))
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Project folders…")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                cx.stop_propagation();
-                                app.open_project_folders(pid4.clone(), window, cx);
-                            }))
-                    }))
-                    .children(project.main_thread().map(|_| {
-                        Button::new(("remove-project", pix))
-                            .icon(icon("trash"))
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Remove project…")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                cx.stop_propagation();
-                                app.confirm_remove_project(pid3.clone(), window, cx);
-                            }))
-                    }))
+                    // A click here does not fold the project.
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         Button::new(("new-in", pix))
                             .icon(icon("plus"))
@@ -967,15 +983,28 @@ impl BunshnApp {
                                 cx.stop_propagation();
                                 app.new_thread(pid2.clone(), window, cx);
                             })),
-                    ),
+                    )
+                    .when(managed, |d| {
+                        d.child(
+                            Button::new(("project-more", pix))
+                                .icon(icon("ellipsis"))
+                                .ghost()
+                                .xsmall()
+                                .dropdown_menu(menu.clone()),
+                        )
+                    }),
             )
             .child(
                 div()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
                     .child(count.to_string()),
-            )
-            .into_any_element()
+            );
+        if managed {
+            row.context_menu(menu).into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     fn thread_row(
@@ -999,14 +1028,10 @@ impl BunshnApp {
         let cid = t.id.clone();
         let rail = pal.border;
         let hover = pal.accent.opacity(0.5);
-        // Settle (or reopen) and archive (or restore) on hover; default threads and the
-        // orchestrator are never archived.
-        let can_archive =
-            !t.is_default && !t.orchestrator && (t.archived || t.status == ThreadStatus::Idle);
-        // Protected threads (a project's main thread, the orchestrator) are never settled.
-        let settle = (!t.archived && !t.is_default && !t.orchestrator).then(|| {
+        // On hover; the menu of the row has them too.
+        let acts = t.acts();
+        let settle = acts.settle.map(|settled| {
             let sid = t.id.clone();
-            let settled = t.settled;
             Button::new(("settle", ix))
                 .icon(icon(if settled { "circle-check" } else { "check" }))
                 .ghost()
@@ -1018,9 +1043,8 @@ impl BunshnApp {
                     app.settle(sid.clone(), !settled, cx);
                 }))
         });
-        let archive = can_archive.then(|| {
+        let archive = acts.archive.map(|restore| {
             let aid = t.id.clone();
-            let restore = t.archived;
             Button::new(("archive", ix))
                 .icon(icon(if restore {
                     "archive-restore"
@@ -1035,25 +1059,21 @@ impl BunshnApp {
                     app.archive(aid.clone(), !restore, cx);
                 }))
         });
-        // Delete behind a confirm dialog; never default threads or the orchestrator.
-        let delete =
-            (!t.is_default && !t.orchestrator && t.status == ThreadStatus::Idle).then(|| {
-                let did = t.id.clone();
-                Button::new(("delete", ix))
-                    .icon(icon("trash"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Delete thread…")
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.confirm_delete_thread(did.clone(), window, cx);
-                    }))
-            });
+        let delete = acts.delete.then(|| {
+            let did = t.id.clone();
+            Button::new(("delete", ix))
+                .icon(icon("trash"))
+                .ghost()
+                .xsmall()
+                .tooltip("Delete thread…")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.confirm_delete_thread(did.clone(), window, cx);
+                }))
+        });
         let has_trailing = t.status != ThreadStatus::Idle || self.settings.show_timestamps;
-        // Top-level threads can be pinned: a pin locks the thread's place at the top.
-        let pin = (!child && !t.archived).then(|| {
+        let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
-            let pinned = t.pinned;
             Button::new(("pin", ix))
                 .icon(icon("pin"))
                 .ghost()
@@ -1314,6 +1334,10 @@ impl BunshnApp {
                 .when(two_lines, |d| d.child(line2)),
         )
         .children(actions)
+        .context_menu({
+            let (app, id) = (cx.entity(), t.id.clone());
+            move |menu, _, cx| thread_menu(&app, &id, acts, menu, cx)
+        })
         .into_any_element()
     }
 
@@ -1409,6 +1433,13 @@ fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
         .items_center()
         .justify_center()
         .child(letter.to_owned())
+}
+
+/// The tile of the project at `ix` in the list.
+pub(crate) fn project_tile(pal: &Palette, ix: usize, name: &str) -> Div {
+    let tone = [pal.primary, pal.success, pal.warning_fg][ix % 3];
+    let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+    monogram(&letter.unwrap_or_default(), 16., tone)
 }
 
 /// Small outlined tag ("default", "Local").

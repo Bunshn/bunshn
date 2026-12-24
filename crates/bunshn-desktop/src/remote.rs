@@ -63,13 +63,18 @@ impl BunshnApp {
         self.sort_projects();
     }
 
-    /// By environment, "No project" last in each.
+    /// By environment, as the user put them, "No project" last in each.
     fn sort_projects(&mut self) {
         let mut projects = std::mem::take(&mut self.projects);
         projects.sort_by_cached_key(|p| {
             let id = self.project_env.get(&p.id);
             let env = self.envs.iter().position(|e| Some(&e.cfg.id) == id);
-            (env.unwrap_or(usize::MAX), p.main_thread().is_none())
+            let place = self.settings.project_order.iter().position(|o| o == &p.id);
+            (
+                env.unwrap_or(usize::MAX),
+                p.main_thread().is_none(),
+                place.unwrap_or(usize::MAX),
+            )
         });
         self.projects = projects;
     }

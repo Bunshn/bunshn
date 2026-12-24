@@ -161,7 +161,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Palette **New sub-thread** and **Fork from here** on a user message: the sub-thread appears nested and reports back when done.
 - [ ] New sub-thread with **New worktree** chosen in the composer: the sub-thread runs in its own worktree, based on the parent's HEAD (or the base you pick).
 - [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its sub-threads leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
-- [ ] **Remove project…** (hover trash on the project header or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
+- [ ] **Remove project…** (right-click the project, Settings > Projects or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
 
 ### 8a. Notifications (Windows)
 
