@@ -6,6 +6,7 @@ use bunshn_server::{Config, Server};
 const USAGE: &str = "\
 usage: bunshn-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
        bunshn-server pair [--data-dir DIR] [--host NAME]
+       bunshn-server --version
        bunshn-server mcp [--data-dir DIR]   (started by agent harnesses; needs BUNSHN_MCP_TOKEN)
 
   --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
@@ -45,6 +46,11 @@ async fn run() -> Result<()> {
             "--owned" => owned = true,
             "pair" => pair = true,
             "mcp" => mcp = true,
+            // The desktop asks before it installs an update (its `update.rs`).
+            "--version" => {
+                println!("bunshn-server {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());

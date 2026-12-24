@@ -474,6 +474,8 @@ pub struct Settings {
     pub activity_alone: bool,
     /// Removing a worktree also deletes its branch, unless unticked in the dialog.
     pub delete_branch: bool,
+    /// Look for new versions and download them (`updater.rs`).
+    pub auto_update: bool,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -542,6 +544,7 @@ impl Default for Settings {
             tab_labels: TabLabels::default(),
             activity_alone: false,
             delete_branch: false,
+            auto_update: true,
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,

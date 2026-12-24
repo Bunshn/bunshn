@@ -119,7 +119,7 @@ struct Open {
 
 /// Whether a server holds the data dir's `SERVER_LOCK`. Only a lock that is free for the
 /// taking counts as "not running"; anything unexpected is treated as running.
-fn server_running(data_dir: &Path) -> bool {
+pub(crate) fn server_running(data_dir: &Path) -> bool {
     let path = data_dir.join(bunshn_protocol::SERVER_LOCK);
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
@@ -277,9 +277,16 @@ fn server_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("BUNSHN_SERVER_BIN") {
         return Some(p.into());
     }
-    let exe = std::env::current_exe().ok()?;
-    let bin = exe.with_file_name(format!("bunshn-server{}", std::env::consts::EXE_SUFFIX));
+    let bin = crate::update::program()?
+        .with_file_name(format!("bunshn-server{}", std::env::consts::EXE_SUFFIX));
     bin.is_file().then_some(bin)
+}
+
+/// Whether the local server is the one this desktop started, and ends with it.
+pub(crate) fn owns_server() -> bool {
+    let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
 }
 
 /// Start the bundled server unless ours is still running. False when there is none to start.

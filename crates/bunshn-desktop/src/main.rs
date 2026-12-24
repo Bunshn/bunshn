@@ -56,6 +56,8 @@ mod tools;
 #[cfg(windows)]
 mod tray;
 mod unsent;
+mod update;
+mod updater;
 mod zoom;
 
 use std::{
@@ -278,6 +280,7 @@ struct BunshnApp {
     term_redraw_pending: bool,
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
+    updates: updater::Updates,
 }
 
 fn choice(
@@ -517,6 +520,7 @@ impl BunshnApp {
             term_drawn: std::time::Instant::now(),
             term_redraw_pending: false,
             dictation: Default::default(),
+            updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
@@ -1239,6 +1243,7 @@ impl BunshnApp {
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
                     if env_id == self.envs[0].cfg.id {
+                        update::works();
                         self.ensure_orchestrator(cx);
                     }
                 }
@@ -2032,17 +2037,22 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
 }
 
 fn main() {
+    update::program();
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        return println!("bunshn-desktop {}", update::CURRENT);
+    }
     if std::env::args().any(|a| a == "--instance") {
         let name = arg("--instance").filter(|n| valid_instance(n));
         chrome::set_instance(name.expect("--instance needs a name of letters, digits and -"));
     }
+    let dir = data_dir();
+    update::wait_for_quit(&dir);
     // One Bunshn on the default data dir, and one for each instance: a second launch shows the
     // first (from the tray, say).
     #[cfg(windows)]
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
     }
-    let dir = data_dir();
     // Release builds have no console, so panics go to `<data>/desktop.log`.
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
@@ -2054,6 +2064,16 @@ fn main() {
         let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
         default_hook(info);
     }));
+    let note = |text: &str| {
+        drop(append_log(
+            &dir.join("desktop.log"),
+            &format!("{text}\n"),
+            1 << 20,
+        ))
+    };
+    if update::at_start(&dir, &note) {
+        return;
+    }
     let settings = Settings::load(&dir);
     #[cfg(windows)]
     tray::set_close_to_tray(settings.close_to_tray);
@@ -2066,6 +2086,7 @@ fn main() {
         let (tx, rx) = async_channel::unbounded();
         open_window(chrome::window_options(), cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
+            view.update(cx, |app, cx| app.start_updates(cx));
             let weak = view.downgrade();
             keymap::bind(cx);
             #[cfg(windows)]

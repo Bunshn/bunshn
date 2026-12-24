@@ -843,6 +843,7 @@ impl BunshnApp {
                     .tooltip(crate::panel::tip(state))
                     .child(self.current_env().cfg.name.clone()),
             )
+            .children(self.update_button(cx))
             .child(
                 Button::new("add-project")
                     .icon(icon("folder-plus"))

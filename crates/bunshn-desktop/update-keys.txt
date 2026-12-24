@@ -1,0 +1,2 @@
+# The public keys a Bunshn update may be signed with, one a line in hex (docs/RELEASING.md,
+# "Update key"). With none, a build does not look for updates.

@@ -1,0 +1,314 @@
+//! Updates in the window: when to look for one, what Settings > General says about it, and
+//! "Restart to update". What an update does to the files is in `update.rs`.
+
+use std::time::Duration;
+
+use bunshn_protocol::ThreadStatus;
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    switch::Switch,
+};
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::prefs::row;
+use crate::sidebar::icon;
+use crate::theme::Palette;
+use crate::update::{self, Folder, Got, Version};
+
+/// After the start, so that it is not in the way of it.
+const FIRST: Duration = Duration::from_secs(15);
+const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum State {
+    /// Not looked yet.
+    #[default]
+    Idle,
+    Looking,
+    Downloading(Version),
+    /// This is the newest version.
+    Newest,
+    /// The next start installs it.
+    Ready(Version),
+    /// The user has to install it.
+    Tell(Version),
+    Failed(String),
+}
+
+impl State {
+    fn words(&self) -> String {
+        match self {
+            State::Idle => String::new(),
+            State::Looking => "Looking for a new version…".into(),
+            State::Downloading(v) => format!("Downloading {v}…"),
+            State::Newest => "Up to date".into(),
+            State::Ready(v) => format!("{v} is ready. The next start of Bunshn installs it."),
+            State::Tell(v) => format!("{v} is out. This copy cannot replace itself."),
+            State::Failed(why) => format!("Could not update: {why}"),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self, State::Looking | State::Downloading(_))
+    }
+}
+
+#[derive(Default)]
+pub struct Updates {
+    state: State,
+    /// The look or download in progress; dropping it ends that.
+    task: Option<Task<()>>,
+}
+
+/// What a restart ends: "2 agents are working, 1 command is running".
+fn at_work(agents: usize, commands: usize, terminals: usize) -> Option<String> {
+    let some = |n: usize, one: &str, more: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let agents = some(agents, "agent is working", "agents are working");
+    let commands = some(commands, "command is running", "commands are running");
+    let terminals = some(terminals, "terminal is open", "terminals are open");
+    let all: Vec<String> = [agents, commands, terminals]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
+impl BunshnApp {
+    /// Look now and every few hours, while the setting is on.
+    pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
+        if update::current().is_none() {
+            return;
+        }
+        if let Some(here) = Folder::here() {
+            if let Some(v) = here.ready() {
+                self.updates.state = State::Ready(v);
+            } else if let Some((v, why)) = here.bad() {
+                self.updates.state = State::Failed(format!("{v} did not work here ({why})"));
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let mut wait = FIRST;
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = EVERY;
+                let look = |app: &mut Self, cx: &mut Context<Self>| {
+                    if app.settings.auto_update {
+                        app.look_for_update(false, cx);
+                    }
+                };
+                if this.update(cx, look).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Look for a newer version and download it. One that did not work here is only tried again
+    /// when the user `asked`.
+    fn look_for_update(&mut self, asked: bool, cx: &mut Context<Self>) {
+        let (Some(current), Some(here)) = (update::current(), Folder::here()) else {
+            return;
+        };
+        if self.updates.state.busy() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.updates.state, State::Looking);
+        cx.notify();
+        self.updates.task = Some(cx.spawn(async move |this, cx| {
+            let set = |state: State, cx: &mut AsyncApp| {
+                this.update(cx, |app, cx| {
+                    app.updates.state = state;
+                    cx.notify();
+                })
+                .ok();
+            };
+            let state = match update::find(current).await {
+                Ok(None) => here.ready().map_or(State::Newest, State::Ready),
+                Ok(Some(v)) if here.ready() == Some(v) => State::Ready(v),
+                Ok(Some(v)) if !asked && here.bad().is_some_and(|(bad, _)| bad == v) => before,
+                Ok(Some(v)) => {
+                    set(State::Downloading(v), cx);
+                    // Off the window's thread: it reads the whole download to check it.
+                    let got = cx.background_executor().spawn({
+                        let here = here.clone();
+                        async move { here.fetch(v).await }
+                    });
+                    match got.await {
+                        Ok(Got::Ready) => State::Ready(v),
+                        Ok(Got::Tell) => State::Tell(v),
+                        Err(e) => State::Failed(format!("{e:#}")),
+                    }
+                }
+                Err(e) => here
+                    .ready()
+                    .map_or_else(|| State::Failed(format!("{e:#}")), State::Ready),
+            };
+            set(state, cx);
+        }));
+    }
+
+    fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            return self.look_for_update(false, cx);
+        }
+        self.updates = Updates::default();
+        if let Some(here) = Folder::here() {
+            here.discard();
+        }
+    }
+
+    /// The rows of Settings > General.
+    pub(crate) fn update_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(current) = update::current() else {
+            let why = if Version::parse(update::CURRENT).is_some() {
+                "This build has no key to check updates with, so it does not update itself"
+            } else {
+                "A build of your own does not update itself"
+            };
+            let off = Switch::new("auto-update").checked(false).disabled(true);
+            return vec![row(pal, "Update automatically", Some(why), off)];
+        };
+        let line = if current.is_dev() {
+            "Follows the test builds (dev)"
+        } else {
+            "Follows the releases, never test builds"
+        };
+        let auto = self.switch(
+            "auto-update",
+            self.settings.auto_update,
+            cx,
+            |app, on, _, cx| {
+                app.settings.auto_update = on;
+                app.set_auto_update(on, cx);
+            },
+        );
+        let state = &self.updates.state;
+        let button = match state {
+            State::Ready(_) => Button::new("update-restart")
+                .label("Restart to update")
+                .on_click(cx.listener(|app, _, window, cx| app.restart_to_update(window, cx))),
+            State::Tell(v) => {
+                let page = update::page(*v);
+                Button::new("update-get")
+                    .label("Open its page")
+                    .on_click(move |_, _, cx| cx.open_url(&page))
+            }
+            _ => Button::new("update-look")
+                .label("Look now")
+                .disabled(state.busy())
+                .on_click(cx.listener(|app, _, _, cx| app.look_for_update(true, cx))),
+        };
+        let words = state.words();
+        let words = (!words.is_empty()).then_some(words.as_str());
+        vec![
+            row(pal, "Update automatically", Some(line), auto),
+            row(pal, &format!("Bunshn {current}"), words, button.small()),
+        ]
+    }
+
+    /// In the sidebar's footer while there is something for the user to do.
+    pub(crate) fn update_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let tip = match &self.updates.state {
+            State::Ready(v) => format!("Restart to update to {v}"),
+            State::Tell(v) => format!("Bunshn {v} is out"),
+            _ => return None,
+        };
+        let open = |app: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            app.open_settings(crate::prefs::Page::General, cx)
+        };
+        Some(
+            Button::new("update")
+                .icon(icon("circle-arrow-up"))
+                .ghost()
+                .small()
+                .tooltip(tip)
+                .on_click(cx.listener(open)),
+        )
+    }
+
+    /// Quit and start again. Asks first if that ends work on this computer.
+    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::net::owns_server() {
+            let why = "The server on this computer was not started by this window. The update is \
+                       installed once that server has ended and Bunshn starts again.";
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                alert
+                    .title("Bunshn cannot restart its server")
+                    .description(why)
+            });
+            return;
+        }
+        let here = |id| {
+            self.project_env
+                .get(id)
+                .is_some_and(|e| e == crate::env::LOCAL)
+        };
+        let local: Vec<_> = self
+            .threads
+            .iter()
+            .filter(|t| here(&t.project_id))
+            .collect();
+        let agents = local.iter().filter(|t| t.status != ThreadStatus::Idle);
+        let runs = local.iter().filter_map(|t| self.runs.get(&t.id)).flatten();
+        let commands = runs.filter(|r| r.ended_at.is_none());
+        // The user's own shells: one may have a build in it.
+        let shells = local
+            .iter()
+            .filter_map(|t| self.terms.get(&(t.id.clone(), 0)));
+        let shells = shells.filter(|t| t.exited.is_none());
+        let Some(work) = at_work(agents.count(), commands.count(), shells.count()) else {
+            return restart(window, cx);
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            alert
+                .title("Restart Bunshn now?")
+                .description(format!(
+                    "{work}. A restart stops that. If you wait, the next start of Bunshn installs \
+                     the update."
+                ))
+                .confirm()
+                .ok_text("Restart")
+                .cancel_text("Later")
+                .on_ok(|_, window, cx| {
+                    restart(window, cx);
+                    true
+                })
+        });
+    }
+}
+
+fn restart(window: &mut Window, cx: &mut App) {
+    if let Err(e) = update::start_after_quit() {
+        let why = format!("Bunshn could not start again: {e:#}");
+        window.push_notification(
+            gpui_kit::component::notification::Notification::error(why),
+            cx,
+        );
+        return;
+    }
+    #[cfg(windows)]
+    crate::tray::remove();
+    cx.quit();
+}
+
+#[cfg(test)]
+mod tests {
+    #[core::prelude::v1::test]
+    fn a_restart_names_the_work_it_ends() {
+        let work = super::at_work;
+        assert_eq!(work(0, 0, 0), None);
+        assert_eq!(work(1, 0, 0).unwrap(), "1 agent is working");
+        assert_eq!(work(0, 2, 0).unwrap(), "2 commands are running");
+        assert_eq!(
+            work(3, 1, 1).unwrap(),
+            "3 agents are working, 1 command is running, 1 terminal is open"
+        );
+    }
+}

@@ -15,13 +15,7 @@ if (-not (Test-Path $makensis)) { throw 'makensis not found: install NSIS' }
 
 Compress-Archive $Dir "$Dir.zip" -Force
 
-# The uninstaller names each licence file: it never removes a folder with what is in it.
-$list = New-TemporaryFile
-Get-ChildItem "$Dir\licences" -File | ForEach-Object { "Delete `"`$INSTDIR\licences\$($_.Name)`"" } |
-    Set-Content $list
 $size = [int]((Get-ChildItem $Dir -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
 & $makensis /V2 /WX "/DVERSION=$Version" "/DSRC=$Dir" "/DOUT=$Dir-setup.exe" "/DSIZE_KB=$size" `
-    "/DLICENCES_NSH=$($list.FullName)" "/DPRODUCT=$Product" (Join-Path $PSScriptRoot 'bunshn.nsi')
-$code = $LASTEXITCODE
-Remove-Item -LiteralPath $list.FullName
-if ($code) { throw "makensis failed ($code)" }
+    "/DPRODUCT=$Product" (Join-Path $PSScriptRoot 'bunshn.nsi')
+if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }

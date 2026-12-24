@@ -33,7 +33,7 @@ export default {
     [
       { ...github },
       // No comments or labels on issues and PRs: the token may not write there.
-      { assets: ["bunshn-*.zip", "bunshn-*.tar.gz", "bunshn-*-setup.exe", "bunshn-*.deb"], successComment: false, failComment: false, failTitle: false, releasedLabels: false },
+      { assets: ["bunshn-*.zip", "bunshn-*.tar.gz", "bunshn-*-setup.exe", "bunshn-*.deb", "bunshn-*-update.txt"], successComment: false, failComment: false, failTitle: false, releasedLabels: false },
     ],
   ],
 };

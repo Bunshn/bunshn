@@ -443,7 +443,7 @@ Ctrl+, opens settings. Esc closes them.
 
 | Page | Contains |
 |---|---|
-| General | sidebar, details panel, close button and notifications (Windows), archive settled threads |
+| General | sidebar, details panel, close button and notifications (Windows), archive settled threads, [updates](#updates) |
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Full, Little, Only failed, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |
@@ -454,6 +454,19 @@ Ctrl+, opens settings. Esc closes them.
 | Advanced | versions, data folder, reset desktop settings |
 
 Desktop settings are saved in `desktop.json` in the data folder.
+
+### Updates
+
+This works from the first build with a signing key on; Settings > General says if yours has none.
+
+Bunshn looks for a new version of its own line: a release finds releases, a test build (`-dev.N`)
+finds test builds. It downloads it in the background and checks its signature. The next start
+installs it, or **Restart to update** (Settings > General, or the arrow at the bottom of the
+sidebar), which asks first if agents are working. If the new version does not work on your computer,
+the old one comes back with your data as it was. The Linux `.deb` only tells you.
+
+Turn it off with **Update automatically**: then only **Look now** checks.
+A check asks GitHub for the list of releases, and says nothing about you or your projects.
 
 ## Keyboard shortcuts
 

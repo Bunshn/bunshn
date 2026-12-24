@@ -1,5 +1,5 @@
 ; The Windows installer: per user, no admin. Built by package.ps1, which passes VERSION, SRC (the
-; release folder), OUT, SIZE_KB, LICENCES_NSH and, to try it beside a real Bunshn, PRODUCT.
+; release folder), OUT, SIZE_KB and, to try it beside a real Bunshn, PRODUCT.
 Unicode True
 ; The default zlib compression stays: NSIS's LZMA module is under the CPL (CLAUDE.md licence rule).
 !include MUI2.nsh
@@ -52,6 +52,7 @@ FunctionEnd
 Section "${PRODUCT}"
   SectionIn RO
   Call CloseRunning
+  RMDir /r "$INSTDIR\.update"  ; what an update of Bunshn itself left (its update.rs)
   SetOutPath "$INSTDIR"
   SetOverwrite try
   ClearErrors
@@ -95,7 +96,9 @@ Section "Uninstall"
     SetErrorLevel 2
     Abort
   ${EndIf}
-  !include "${LICENCES_NSH}"
+  RMDir /r "$INSTDIR\.update"
+  ; All of them: an update may have brought others than this uninstaller knows.
+  Delete "$INSTDIR\licences\*.*"
   RMDir "$INSTDIR\licences"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

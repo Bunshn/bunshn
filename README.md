@@ -62,8 +62,10 @@ the archives.
 Where Smart App Control is on (Settings › Windows Security › App & browser control), Windows
 blocks every unsigned program it does not know, so Bunshn cannot run there yet.
 
-To update, run the script or the new installer again; it closes a running Bunshn first. With the
-zip, quit Bunshn from its tray icon and unpack the new one. To remove an installed Bunshn, use
+Bunshn updates itself, from the first build with a signing key on
+([how](docs/USER_GUIDE.md#updates)). By hand: run the script or the new
+installer again; it closes a running Bunshn first. With the zip, quit Bunshn from its tray icon and
+unpack the new one. To remove an installed Bunshn, use
 Settings › Apps. Your threads and settings are kept; they are in `%APPDATA%\bunshn`.
 
 ### Linux
@@ -77,7 +79,7 @@ root, on any distribution:
 curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.sh | sh
 ```
 
-Run it again to update, or with `sh -s -- --uninstall` to remove it. On Debian and Ubuntu you can
+Run it again to update by hand, or with `sh -s -- --uninstall` to remove it. On Debian and Ubuntu you can
 instead install the `.deb` of the latest release: `sudo apt install ./bunshn-<version>-linux-x86_64.deb`.
 Or unpack the `.tar.gz` and start `bunshn-desktop` in the folder. Your threads and settings are kept
 in `~/.local/share/bunshn` whichever you use. The script and the `.deb` work from the first release

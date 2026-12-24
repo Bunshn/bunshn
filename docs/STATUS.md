@@ -93,7 +93,7 @@ Genuinely open, roughly by weight:
 |---|---|
 | Codex | Real smoke (`real_codex`) deferred; open sandbox issue: an approved escalated write did nothing (`docs/providers/codex.md` "Open issue") |
 | Platforms | CI and releases cover Windows and Linux; macOS needs CI, and both need ports of the Windows-only parts (tray, notifications, mic capture, HTML snapshots and Preview, zoom) |
-| Shipping | Code signing, auto-update |
+| Shipping | Code signing (Authenticode) |
 | Remote | SSH host-key prompt (`BatchMode=yes` refuses unknown hosts; connect once with `ssh` first) |
 | Keys | Rebindable shortcuts (Settings > Keybindings is a read-only list) |
 | Accessibility | Screen-reader and keyboard-only pass |
@@ -141,3 +141,4 @@ Genuinely open, roughly by weight:
 - Projects with several folders (protocol v9): `Project.folders` + `Request::SetProjectFolders` (`store.rs` `set_folders`), edited in the "Project folders…" dialog (`picker.rs` `ProjectFolders`: project header, palette). Agents start in the project's own folder and get the others as `--add-dir` (Claude, Grok), `writableRoots` (Codex) or `external_directory` rules (OpenCode), and are told of them (`mcp.rs` `instructions`). A root folder with repositories in it needs no setting. The Files and Diff tabs, revert and rewind cover every folder, and repositories inside a folder (`checkpoint.rs` `enter_nested`, `folder_repo`; `store.rs` `ThreadCtx::place`). Git actions and worktrees still cover only the project's own folder.
 - Project management: right-click menus on project and thread rows (`menus.rs`; projects also behind "…"), Settings > Projects (`projects.rs`; took over the per-project settings from Appearance), `Request::RenameProject`. The order of projects and which are folded stay in `desktop.json` (`project_order`, `collapsed_projects`), as the list spans several servers.
 - Several computers: "Add environment…" (also in the palette) takes the pairing link of another computer (Settings > Environments > Share this computer > Show code > Copy link), with its certificate pinned from the link. Environments can be renamed; pairing a known one again replaces its token and keeps its name and projects (`env.rs` `put`, `free_name`). A failed pairing says what to check (`remote.rs` `refusal`).
+- Updates (`update.rs`, `updater.rs`; `docs/RELEASING.md` "Updates"): Bunshn follows its own line, stable or dev, checks the signature of what it downloads, and swaps its programs at a start. If the new version does not reach its server, the old programs and data come back. Settings > General > Updates; an icon in the sidebar's footer when one is ready. The `.deb` only tells. Needs a key in `update-keys.txt`. Tried on Windows only.

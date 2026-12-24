@@ -345,8 +345,9 @@ fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// `curl` or `tar` of the system, never one that a folder in `PATH` puts before it.
 #[cfg(windows)]
-fn curl_path() -> Result<PathBuf> {
+pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -357,26 +358,22 @@ fn curl_path() -> Result<PathBuf> {
         length > 0 && length < path.len(),
         "Could not find the Windows system directory"
     );
-    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("curl.exe"))
+    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join(format!("{name}.exe")))
 }
 
 #[cfg(not(windows))]
-fn curl_path() -> Result<PathBuf> {
-    [
-        "/usr/bin/curl",
-        "/bin/curl",
-        "/run/current-system/sw/bin/curl",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-    .context("Could not find curl in a system directory")
+pub(crate) fn system_program(name: &str) -> Result<PathBuf> {
+    ["/usr/bin", "/bin", "/run/current-system/sw/bin"]
+        .into_iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|p| p.is_file())
+        .with_context(|| format!("Could not find {name} in a system directory"))
 }
 
 async fn download(url: &Url) -> Result<Vec<u8>> {
     // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
     // so the limit also applies when the server sends a response without a content length.
-    let program = curl_path()?;
+    let program = system_program("curl")?;
     let mut curl = smol::process::Command::new(&program);
     curl.current_dir(program.parent().expect("system curl directory"));
     curl.args([

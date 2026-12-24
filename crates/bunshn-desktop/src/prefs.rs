@@ -1339,7 +1339,12 @@ impl BunshnApp {
                 cx.notify();
             }));
         rows.push(row(pal, "Archive settled threads", None, auto));
-        div().mt(px(22.)).child(card(pal, rows)).into_any_element()
+        div()
+            .mt(px(22.))
+            .child(card(pal, rows))
+            .child(heading("Updates", pal))
+            .child(card(pal, self.update_rows(pal, cx)))
+            .into_any_element()
     }
 
     fn theme_card(
