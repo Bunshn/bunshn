@@ -282,7 +282,7 @@ impl BunshnApp {
         self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
             // Without a reply the connection dropped, and it is asked again at the next.
             let Some(Ok(Response::Scratch(pages))) = reply else {
-                return app.on_reply(reply, cx);
+                return reply.map_or((), |r| app.on_reply(Some(r), cx));
             };
             let there = |id: &i64| pages.iter().any(|p| p.id == *id);
             for id in asked.iter().filter(|id| !there(id)) {

@@ -73,6 +73,17 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
 }
 
 #[gpui_kit::test]
+fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    app.update(cx, |app, cx| {
+        app.on_reply(None, cx);
+        // Taken before a render: the notice needs a part of the window that tests lack.
+        assert!(std::mem::take(&mut app.reply_lost));
+        assert_eq!(app.error, None, "the reconnect would clear it");
+    });
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {

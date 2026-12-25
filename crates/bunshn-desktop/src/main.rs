@@ -183,6 +183,8 @@ struct BunshnApp {
     /// was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
+    /// A reply was lost with its connection; said in a notice at the next render.
+    reply_lost: bool,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
@@ -534,6 +536,7 @@ impl BunshnApp {
             updates: Default::default(),
             server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
+            reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
                     "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
@@ -1228,10 +1231,13 @@ impl BunshnApp {
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
-        if let Some(Err(e)) = reply {
-            self.error = Some(e);
-            cx.notify();
+        match reply {
+            Some(Ok(_)) => return,
+            Some(Err(e)) => self.error = Some(e),
+            // Not `error`: the reconnect clears that.
+            None => self.reply_lost = true,
         }
+        cx.notify();
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -1629,6 +1635,17 @@ impl Render for BunshnApp {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),
+                    cx,
+                );
+            });
+        }
+        if std::mem::take(&mut self.reply_lost) {
+            cx.defer_in(window, |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(
+                        "Connection lost, this may not have been done",
+                    )
+                    .autohide(false),
                     cx,
                 );
             });

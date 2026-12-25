@@ -66,8 +66,9 @@ impl BunshnApp {
             thread_id: thread_id.clone(),
         };
         self.request(req, cx, move |app, reply, cx| {
+            // Without a reply the connection dropped, and it is asked again at the next.
             let Some(Ok(Response::Runs(mut runs))) = reply else {
-                return app.on_reply(reply, cx);
+                return reply.map_or((), |r| app.on_reply(Some(r), cx));
             };
             // The list may be from just before an end that we have heard of.
             for old in app.runs.remove(&thread_id).iter().flatten() {
