@@ -458,7 +458,7 @@ pub struct Settings {
     pub chat_font: String,
     pub chat_font_size: f32,
     pub chat_line_height: LineHeight,
-    /// Font of agent replies; empty is the bundled Source Serif 4.
+    /// Font of agent replies; empty is the bundled Noto Serif.
     pub reply_font: String,
     /// Code blocks and tool output in chat, px.
     pub code_block_size: f32,

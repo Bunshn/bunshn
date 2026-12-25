@@ -23,13 +23,13 @@ use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
 use bunshn_brand::{AI_DARK, AI_LIGHT, FONTS, LATTE, MOCHA, Roles, SUMI_DARK, SUMI_LIGHT};
 pub use bunshn_brand::{MONO, SANS};
 
-/// The bundled reading face of agent replies (assets/fonts/SourceSerif4-OFL.txt).
-pub const SERIF: &str = "Source Serif 4";
+/// The bundled reading face of agent replies (assets/fonts/NotoSerif-OFL.txt).
+pub const SERIF: &str = "Noto Serif";
 const SERIF_FONTS: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../assets/fonts/SourceSerif4-It.ttf"),
-    include_bytes!("../assets/fonts/SourceSerif4-Semibold.ttf"),
-    include_bytes!("../assets/fonts/SourceSerif4-SemiboldIt.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-Italic.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-SemiBoldItalic.ttf"),
 ];
 
 /// Layout scale (px).
