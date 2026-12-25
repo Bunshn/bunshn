@@ -123,6 +123,8 @@ struct Core {
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
+    /// Threads whose agent has the delegate rule in the instructions it last fetched.
+    ruled: std::sync::Mutex<std::collections::HashSet<ThreadId>>,
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
     code: Arc<code::CodeIndex>,
@@ -177,6 +179,16 @@ impl Core {
         }
     }
 
+    /// The thread's agent fetched its instructions, with the delegate rule or without.
+    fn ruled(&self, thread: &ThreadId, with_rule: bool) {
+        let mut ruled = lock(&self.ruled);
+        if with_rule {
+            ruled.insert(thread.clone());
+        } else {
+            ruled.remove(thread);
+        }
+    }
+
     /// Start a turn: snapshot, then hand the prompt to the thread's harness.
     async fn send_prompt(
         &self,
@@ -213,15 +225,25 @@ impl Core {
             Some(note) if !compact => format!("{note}\n\n{text}"),
             _ => text,
         };
-        // Every prompt but a compact or a slash command carries the delegate rule and the project's steering: the tool server's
-        // instructions alone did not make a real agent delegate, and a thread without Bunshn
-        // tools has none.
+        // Every prompt but a compact or a slash command carries the delegate rule and the
+        // project's steering: the tool server's instructions alone did not make a real agent
+        // delegate. A reminder of the rule is enough for an agent that has it in those.
         let text = if compact || command {
             text
         } else {
-            let store = lock(&self.store);
+            let mut store = lock(&self.store);
             let mut before = String::new();
-            if let Some(rule) = mcp::delegate_rule(&store, &thread_id) {
+            if let Some(mut rule) = mcp::delegate_rule(&store, &thread_id) {
+                // Codex shows the instructions only once it looks its tools up, and Grok is
+                // not known to show them. A session that started before the mode has none.
+                if matches!(
+                    ctx.thread.provider,
+                    Provider::ClaudeCode | Provider::OpenCode
+                ) && lock(&self.ruled).contains(&thread_id)
+                    && store.mcp_server(&ctx.thread).is_some()
+                {
+                    rule = mcp::delegate_reminder(rule);
+                }
                 before = format!("[Bunshn:{rule}]\n\n");
             }
             let steering = store.steering(&thread_id);
@@ -1205,6 +1227,7 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
+            ruled: Default::default(),
             shared: {
                 let data = config.data_dir.clone();
                 std::thread::spawn(move || forge::protect(&data));

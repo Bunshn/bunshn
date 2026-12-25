@@ -400,9 +400,18 @@ fn text_of(v: &Value) -> String {
 
 const INSTRUCTIONS: &str = "Bunshn threads are conversations with coding agents. These tools let \
 you start child threads, give them work, wait for their results and read them, and set up \
-automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
-wait_thread to block until it finishes, unless you were told not to wait. What you may reach is limited by your thread's access \
-level. With All access (the orchestrator) list_projects shows every project, add_project, \
+automations (scheduled or event-driven prompts). The app shows the user each thread you start, \
+its task, state and reply, and your commands, file changes and approvals: do not announce, \
+describe or repeat them. After spawn_thread, or send_message to your sub-thread, write at most \
+one short sentence (no id, title, plan or promise to report) and end your turn: Bunshn sends you \
+the reply. Call wait_thread only if the user asks you to wait, you need the result within this \
+turn, or the thread is not your sub-thread. When a reply arrives the user can already read it: \
+do not restate it or its checks. Answer in one or two sentences with only the outcome, what \
+failed, and what they must decide or do. If the next step is agreed, start it without a report. \
+With several threads running, speak early only for failures and decisions, then sum up once. Do \
+small tasks yourself, unless you are a main thread or the orchestrator. What you may reach is \
+limited by your thread's access level. \
+With All access (the orchestrator) list_projects shows every project, add_project, \
 update_project and remove_project manage them, and spawn_thread with a project starts the \
 child in that project. The lsp_* tools ask the project's language \
 server about your own working directory: after editing code, call lsp_diagnostics on each file \
@@ -425,9 +434,7 @@ const MAIN_THREAD: &str = " This thread is its project's one main thread. Do not
 here: for each piece of work call spawn_thread with a clear prompt, independent pieces in \
 parallel threads. Threads that edit the same repository at the same time each get worktree: \
 true, which starts from the last commit, without uncommitted changes. Send follow-ups to the \
-same work to its thread with send_message. After either, do not call wait_thread unless the \
-user asks you to wait: tell the user briefly what you started and end your turn. Bunshn sends \
-you the thread's reply as a message when it finishes; then check the result and tell the user. \
+same work to its thread with send_message. Check a result before you rely on it. \
 merge_thread brings a worktree thread's committed work into yours. \
 Answer questions and plan here.";
 
@@ -436,14 +443,12 @@ const ORCHESTRATOR: &str = " This thread is the orchestrator. Do not do project 
 the project with list_projects and start a thread there with spawn_thread and its project \
 argument, one per piece of work and independent ones in parallel. Threads that edit the same \
 repository at the same time each get worktree: true, which starts from the last commit, without \
-uncommitted changes. After spawn_thread, or send_message to a thread you started, do not call \
-wait_thread unless the user asks you to wait: tell the user briefly what you started and end \
-your turn. Bunshn sends you the thread's reply as a message when it finishes; then check the \
-result and report. merge_thread cannot merge a thread you started in another project. \
+uncommitted changes. Check a result before you rely on it. merge_thread cannot merge a thread \
+you started in another project. \
 Answer questions and plan here.";
 
-/// What a thread that hands its work on is told, in the instructions and before each prompt
-/// but slash commands (`Core::send_prompt`).
+/// What a thread that hands its work on is told, in the instructions and, where the harness does
+/// not show those up front, before each prompt but slash commands (`Core::send_prompt`).
 pub(crate) fn delegate_rule(store: &Store, thread_id: &ThreadId) -> Option<&'static str> {
     if store.single_main(thread_id) {
         Some(MAIN_THREAD)
@@ -454,12 +459,22 @@ pub(crate) fn delegate_rule(store: &Store, thread_id: &ThreadId) -> Option<&'sta
     }
 }
 
+/// Said instead of `delegate_rule` to an agent that has it in its instructions.
+pub(crate) fn delegate_reminder(rule: &str) -> &'static str {
+    if rule == MAIN_THREAD {
+        " Main thread: hand work to sub-threads, do not do it here."
+    } else {
+        " Orchestrator: hand project work to a thread in its project, do not do it here."
+    }
+}
+
 /// Added for a thread with no project.
 const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
 deleted with the thread. Put what the user should see on the scratchpad rather than in files.";
 
 fn instructions(core: &Core, caller: &ThreadId) -> String {
     let store = lock(&core.store);
+    core.ruled(caller, delegate_rule(&store, caller).is_some());
     let ctx = store.ctx(caller).ok();
     let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
     let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
@@ -533,7 +548,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "spawn_thread",
-            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. For the result call wait_thread, unless you were told to end your turn and let Bunshn send you the reply. The child works in your workspace unless worktree is true.",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. The user sees it: add at most one short sentence and end your turn; Bunshn sends you its reply when it finishes. Call wait_thread only if the user asks you to wait or you need the result within this turn. The child works in your workspace unless worktree is true.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
@@ -603,7 +618,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "wait_thread",
-            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting. A main thread or the orchestrator calls it only when the user asks to wait: the reply of a thread it started comes to it as a message.",
+            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting. The reply of your sub-thread comes to you as a message anyway: call this only if the user asks you to wait, you need the result within this turn, or the thread is not your sub-thread.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id,
                 "timeout_seconds": {"type": "integer", "description": "Default 50, max 600."},
@@ -1489,6 +1504,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.message)?;
+            lock(&core.store)
+                .owe_reply(caller, &child.id)
+                .map_err(|e| e.message)?;
             core.deliver(&child.id, prompt)
                 .await
                 .map_err(|e| e.message)?;
@@ -1582,6 +1600,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         "send_message" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
             let text = arg_str(args, "text")?.to_owned();
+            lock(&core.store)
+                .owe_reply(caller, &t)
+                .map_err(|e| e.message)?;
             let sent = core.deliver(&t, text).await.map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }}))
         }

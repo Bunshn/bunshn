@@ -272,6 +272,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
     // `Project.folders` as a JSON list.
     ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
+    // 1 when the parent's agent sent this thread work: its replies go to the parent.
+    ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `Project.steering`.
@@ -1391,6 +1393,28 @@ impl Store {
         seed.push_str(&lines[dropped..].join("\n\n"));
         seed.push_str("\n\n(End of the earlier conversation. The new message follows.)");
         Ok(Some(seed))
+    }
+
+    /// `parent`'s agent sends `child` work: if it is `parent`'s sub-thread, its replies are
+    /// sent there from now on.
+    pub fn owe_reply(&self, parent: &ThreadId, child: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE threads SET owes_reply = 1 WHERE id = ?1 AND parent_id = ?2",
+                [&child.0, &parent.0],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    pub fn owes_reply(&self, child: &ThreadId) -> bool {
+        self.db
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND owes_reply = 1",
+                [&child.0],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     /// When a turn of a spawned child ends, tell its parent.

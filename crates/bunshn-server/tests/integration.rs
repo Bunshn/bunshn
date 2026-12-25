@@ -7509,6 +7509,35 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .iter()
             .all(|m| !m.text.contains("one main thread"))
     );
+    // An agent that has fetched instructions with the rule in them is only reminded of it.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", serde_json::json!({})).await;
+    let before = rig.fake_log().matches("one main thread").count();
+    rig.turn("[text]").await;
+    let log = rig.fake_log();
+    assert!(log.contains("[Bunshn: Main thread: hand work"), "{log}");
+    assert_eq!(log.matches("one main thread").count(), before);
+    server.shutdown().await;
+}
+
+/// An agent is sent the reply of a sub-thread it started, whatever its auto-continue switch says.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_parents_agent_gets_the_reply_of_its_sub_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    assert!(!rig.snapshot_thread(&parent).await.auto_continue);
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    rig.events.clear();
+    let args = serde_json::json!({"title": "Worker", "prompt": "work [text]"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == parent && text.starts_with("[Bunshn] Child thread \u{201c}Worker"))
+    })
+    .await;
     server.shutdown().await;
 }
 
