@@ -39,7 +39,31 @@ fn command(cwd: &Path, args: &[&str]) -> Command {
     cmd
 }
 
+/// Run git with no hook ([`without_hooks`]): the files a hook would come from are an agent's or
+/// another branch's. Only the user's Commit and Push run them ([`run_hooked`]).
 pub fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
+    // These write no file, so no hook can start.
+    let inert = [
+        "rev-parse",
+        "symbolic-ref",
+        "config",
+        "check-ref-format",
+        "ls-files",
+        "merge-base",
+        "merge-tree",
+        "remote",
+    ];
+    if args.first().is_some_and(|a| inert.contains(a)) {
+        return run_hooked(cwd, args, timeout);
+    }
+    let quiet = without_hooks(cwd)?;
+    let quiet = quiet.iter().flat_map(|c| ["-c", c.as_str()]);
+    let args: Vec<&str> = quiet.chain(args.iter().copied()).collect();
+    run_hooked(cwd, &args, timeout)
+}
+
+/// Run git with the user's hooks.
+fn run_hooked(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     run_with(command(cwd, args), None, timeout)
 }
 
@@ -319,6 +343,17 @@ pub fn add_worktree(
     title: &str,
     base: Option<&str>,
 ) -> Result<(PathBuf, String)> {
+    add_within(project, root, prefix, title, base, WORKTREE_ADD)
+}
+
+fn add_within(
+    project: &Path,
+    root: &Path,
+    prefix: &str,
+    title: &str,
+    base: Option<&str>,
+    timeout: Duration,
+) -> Result<(PathBuf, String)> {
     if !is_repo_root(project) {
         bail!("project is not the root of a git repository");
     }
@@ -381,14 +416,14 @@ pub fn add_worktree(
     let added = run_git(
         project,
         &["worktree", "add", "-b", &branch, &dir, base],
-        WORKTREE_ADD,
+        timeout,
     );
     let err = match added {
         Ok(out) if out.ok => return Ok((path, branch)),
         Ok(out) => anyhow!("git worktree add: {}", out.stderr.trim()),
         Err(e) => e,
     };
-    // A failed hook leaves the whole worktree behind; one cut off by the time limit is locked too.
+    // One cut off by the time limit is left behind, and locked.
     let _ = run_git(project, &["worktree", "unlock", &dir], LOCAL);
     let _ = remove_worktree(project, &path, &branch, true, true);
     Err(err)
@@ -455,16 +490,18 @@ pub fn commit(cwd: &Path, message: &str, paths: Option<&[String]>) -> Result<Str
     if message.trim().is_empty() {
         bail!("commit message is empty");
     }
+    let mut add = vec!["add", "-A"];
     match paths {
-        None => {
-            ok(cwd, &["add", "-A"])?;
-        }
+        None => {}
         Some([]) => bail!("no paths to commit"),
         Some(paths) => {
-            let mut args = vec!["add", "-A", "--"];
-            args.extend(paths.iter().map(String::as_str));
-            ok(cwd, &args)?;
+            add.push("--");
+            add.extend(paths.iter().map(String::as_str));
         }
+    }
+    let added = run_hooked(cwd, &add, LOCAL)?;
+    if !added.ok {
+        bail!("git {}: {}", add.join(" "), added.stderr.trim());
     }
     // Nothing staged (for the given paths) is an error rather than an empty commit.
     let mut diff = vec!["diff", "--cached", "--quiet"];
@@ -556,14 +593,14 @@ fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The `-c` settings under which git runs no hook. A merge writes the other branch's files and
-/// then runs hooks: from a tracked folder (`core.hooksPath`), those would be that branch's own,
-/// with the server's rights.
-fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
+/// The `-c` settings under which git runs no hook. A hook in a tracked folder
+/// (`core.hooksPath`) is whatever the checkout holds, such as a merged branch's own, and would
+/// run with the server's rights.
+pub(crate) fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
     // A path below a file exists on no system. An empty value would mean the root folder, and
     // `/dev/null` is an ordinary path on Windows.
-    let dir = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let mut settings = vec![format!("core.hooksPath={}/HEAD", ok(cwd, &dir)?)];
+    let exe = std::env::current_exe()?;
+    let mut settings = vec![format!("core.hooksPath={}/none", exe.display())];
     // Hooks named in the configuration (git 2.54) do not look at `core.hooksPath`.
     let named = [
         "config",
@@ -585,7 +622,7 @@ fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
 }
 
 /// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
-/// is aborted. Nothing is forced, reset or stashed, and no hook runs ([`without_hooks`]).
+/// is aborted. Nothing is forced, reset or stashed, and no hook runs ([`run_git`]).
 pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     merge_within(cwd, branch, WORKTREE_ADD)
 }
@@ -615,8 +652,6 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
     // The full ref, so that a tag of the same name is not taken; git would put all of it into
     // its message.
     let message = format!("Merge branch '{branch}' into {into}");
-    let no_hooks = without_hooks(cwd)?;
-    let no_hooks: Vec<&str> = no_hooks.iter().flat_map(|c| ["-c", c.as_str()]).collect();
     // The options override what the user's configuration could add to a plain merge.
     let args = [
         "merge",
@@ -629,7 +664,7 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
         "--no-rerere-autoupdate",
         &full,
     ];
-    let done = run_git(cwd, &[&no_hooks[..], &args].concat(), timeout);
+    let done = run_git(cwd, &args, timeout);
     let why = match done {
         Ok(out) if out.ok => {
             let commit = ok(cwd, &["rev-parse", "HEAD"])?;
@@ -643,7 +678,7 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
     let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
     let conflicts = paths(&run_git(cwd, &unmerged, LOCAL)?.stdout);
     let aborted = if git_path_exists(cwd, "MERGE_HEAD")? {
-        ok(cwd, &[&no_hooks[..], &["merge", "--abort"]].concat()).map(drop)
+        ok(cwd, &["merge", "--abort"]).map(drop)
     } else {
         Ok(())
     };
@@ -698,7 +733,7 @@ pub fn push(cwd: &Path) -> Result<()> {
     } else {
         vec!["push", "-u", remote, &branch]
     };
-    let out = run_git(cwd, &args, NETWORK).map_err(|e| anyhow!("git push: {e:#}"))?;
+    let out = run_hooked(cwd, &args, NETWORK).map_err(|e| anyhow!("git push: {e:#}"))?;
     if !out.ok {
         bail!("git push: {}", out.stderr.trim());
     }
@@ -1049,25 +1084,32 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert!(err.to_string().contains("index.lock"), "{err:#}");
     }
 
-    /// A folder and a branch no thread knows of would stay for good. The hook also locks the
-    /// worktree, as a checkout that was cut off does.
+    /// A folder and a branch no thread knows of would stay for good. A checkout that is cut off
+    /// leaves the worktree locked.
     #[test]
     fn a_failed_worktree_leaves_nothing_behind() {
         let (dir, repo) = repo();
         let root = dir.join("trees");
-        let hook = repo.join(".git/hooks/post-checkout");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\ngit worktree lock .\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let run = |args: &[&str]| ok(&repo, args).unwrap();
+        run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
+        std::fs::write(repo.join(".gitattributes"), ".gitignore filter=slow\n").unwrap();
+        run(&["add", ".gitattributes"]);
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "slow"];
+        run(&[&me[..], &commit].concat());
         let add = || add_worktree(&repo, &root, "bunshn/", "Fix it", None);
-        assert!(add().is_err());
+        let cut = add_within(
+            &repo,
+            &root,
+            "bunshn/",
+            "Fix it",
+            None,
+            Duration::from_secs(2),
+        );
+        assert!(cut.is_err());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         assert_eq!(ok(&repo, &["branch", "--list", "bunshn/*"]).unwrap(), "");
-        std::fs::remove_file(&hook).unwrap();
+        run(&["config", "--unset", "filter.slow.smudge"]);
         assert_eq!(add().unwrap().1, "bunshn/fix-it");
         // The next thread of that title has one of its own.
         assert_eq!(add().unwrap().1, "bunshn/fix-it-2");

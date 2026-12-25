@@ -10215,6 +10215,12 @@ async fn a_merge_runs_no_hook() {
         "{merged:?}"
     );
     assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+
+    // The parent's checkout now holds the child's hooks: a new worktree runs none of them.
+    clear();
+    child_in_worktree(&mut rig, &parent).await;
+    rig.call(Request::GetGitStatus { thread_id: parent }).await;
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
     server.shutdown().await;
 }
 

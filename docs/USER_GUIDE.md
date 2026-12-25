@@ -391,6 +391,9 @@ flowchart LR
 
 ## Git: worktrees, commit, push, pull requests
 
+Of Bunshn's own git commands only Commit and Push run your git hooks. A new worktree therefore runs
+no `post-checkout` hook: run such a setup step yourself, or ask the agent.
+
 **New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
 The thread then works in its own worktree on branch `bunshn/<thread>` (the folder and the `bunshn/` prefix are settings). Only offered for a draft,
 or an idle thread with no messages that is still in the main checkout.
@@ -407,7 +410,8 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 
 **Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
 `post-merge` and the rest): hooks kept in the repository would be those of the branch being
-merged. Run your checks yourself afterwards. Both threads must be idle
+merged. Filters or a `gpg.program` in your git config that point to scripts kept in the repository
+still run during a merge, in the merged branch's version. Run your checks yourself afterwards. Both threads must be idle
 (an agent may merge its own sub-threads during its turn, with `merge_thread`) and the sub-thread
 must have committed its work. Uncommitted changes in the parent stay; git refuses if the merge
 would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread

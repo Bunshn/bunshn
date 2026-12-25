@@ -93,6 +93,8 @@ struct Repo {
     git_dir: PathBuf,
     work_tree: PathBuf,
     index: PathBuf,
+    /// No hook runs for a snapshot or a rewind ([`crate::git::without_hooks`]).
+    quiet: Vec<String>,
 }
 
 impl Repo {
@@ -116,6 +118,7 @@ impl Repo {
             "-c",
             "gc.auto=0",
         ])
+        .args(self.quiet.iter().flat_map(|c| ["-c", c.as_str()]))
         .args(args)
         .current_dir(&self.work_tree)
         .env("GIT_DIR", &self.git_dir)
@@ -393,6 +396,7 @@ impl Checkpoints {
             index: git_dir.join(format!("bunshn-index-{}", target.thread_id)),
             git_dir,
             work_tree: target.path.clone(),
+            quiet: crate::git::without_hooks(&target.path)?,
         };
         if !repo.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.root)?;
@@ -430,15 +434,20 @@ impl Checkpoints {
             index: main.git_dir.join(name),
             work_tree: PathBuf::from(folder),
             git_dir: main.git_dir,
+            quiet: main.quiet,
         })
     }
 
     /// The project's shadow repository if it has one, for work that needs no work tree.
     fn existing(&self, project_id: &str, thread_id: &str) -> Option<Repo> {
         let git_dir = self.root.join(format!("{project_id}.git"));
-        git_dir.join("HEAD").exists().then(|| Repo {
+        if !git_dir.join("HEAD").exists() {
+            return None;
+        }
+        Some(Repo {
             index: git_dir.join(format!("bunshn-index-{thread_id}")),
             work_tree: git_dir.clone(),
+            quiet: crate::git::without_hooks(&git_dir).ok()?,
             git_dir,
         })
     }
@@ -1164,6 +1173,40 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    /// A `core.hooksPath` of the user's that is relative points into the project, whose files an
+    /// agent writes.
+    #[test]
+    fn a_hooks_folder_in_the_project_runs_for_no_snapshot() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        write(
+            &proj,
+            ".hooks/post-index-change",
+            "#!/bin/sh\necho ran > ran\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = proj.join(".hooks/post-index-change");
+            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cp = Checkpoints::new(&data);
+        let t = Target {
+            project_id: "p".into(),
+            thread_id: "th".into(),
+            path: proj.clone(),
+            project_path: proj.clone(),
+            folders: Vec::new(),
+        };
+        snap(&cp, &t, "a");
+        let mut cmd = Command::new("git");
+        cmd.arg("--git-dir").arg(data.join("checkpoints/p.git"));
+        cmd.args(["config", "core.hooksPath", ".hooks"]);
+        assert!(run(cmd, None).unwrap().ok);
+        write(&proj, "a.txt", "one\n");
+        snap(&cp, &t, "b");
+        assert!(!proj.join("ran").exists());
     }
 
     /// Repositories inside the project's folder, and its other folders: their files are in the
