@@ -133,7 +133,7 @@ fn reply_parts(text: &str) -> (String, String) {
 /// The latest turn's outcome. While it works: the step it is on, else its latest step or reply.
 /// Otherwise why it failed, else its last reply, with the question it closes on apart (the second
 /// string). Nothing of an earlier turn.
-fn result_line(
+pub(crate) fn result_line(
     tl: &TimelineState,
     working: bool,
     step: impl Fn(&ToolItem) -> String,
@@ -174,7 +174,7 @@ fn result_line(
 
 /// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken so far.
 /// What is not known, and the number of an only turn, is left out.
-fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
+pub(crate) fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
     let number = (turns.len() > 1).then(|| format!("Turn {}", turns.len()));
     let took = turns.last().and_then(|t| {
         // Turns that do not match the thread's state are about to be fetched again.
