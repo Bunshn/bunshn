@@ -105,7 +105,13 @@ before it builds. A dependency change in a shared crate needs both lock files.
 Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
-Anyone can check that a download came from this workflow: `gh attestation verify FILE -R Bunshn/bunshn`.
+Anyone can check that a download came from this workflow, run for the branch that releases it
+(`refs/heads/dev` for a `-dev.N` build):
+
+```sh
+gh attestation verify FILE -R Bunshn/bunshn \
+  --signer-workflow Bunshn/bunshn/.github/workflows/release.yml --source-ref refs/heads/main
+```
 
 ## Downloads
 
