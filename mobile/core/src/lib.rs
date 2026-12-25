@@ -52,6 +52,9 @@ pub trait Listener: Send + Sync {
     /// ended). Worth a notification unless it is `Core::on_screen`. `computer`: the id of the
     /// computer it is on.
     fn attention(&self, computer: String, thread_id: String, title: String, needs_you: bool);
+    /// The threads of `computer` that wait for the user, each time that may have changed: a
+    /// notification that says so of any other one is out of date.
+    fn waiting(&self, computer: String, thread_ids: Vec<String>);
 }
 
 /// A computer the phone is paired with.
@@ -719,6 +722,13 @@ fn news(state: &State, t: &Thread) -> Option<(String, String, bool)> {
     (was != t.status && (needs_you || ended)).then(|| (t.id.0.clone(), t.title.clone(), needs_you))
 }
 
+/// The threads that ask the user something.
+fn waiting(state: &State) -> Vec<String> {
+    let asks = |t: &&Thread| t.status == ThreadStatus::NeedsYou;
+    let ids = state.threads.iter().filter(asks).map(|t| t.id.0.clone());
+    ids.collect()
+}
+
 /// Apply what the network thread says, then tell the app.
 fn on_net(
     inner: &Arc<Mutex<Inner>>,
@@ -729,6 +739,7 @@ fn on_net(
     msg: NetMsg,
 ) {
     let mut attention = Vec::new();
+    let asking;
     {
         let mut guard = lock(inner);
         let me = &mut *guard;
@@ -743,6 +754,9 @@ fn on_net(
             }
             return;
         }
+        let before = waiting(&me.state);
+        // A whole list may end what was asked before this app was started.
+        let listed = matches!(msg, NetMsg::Online(Some(_), _));
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
@@ -877,8 +891,14 @@ fn on_net(
             }
         }
         draw_new_diagrams(me, inner, listener);
+        let now = waiting(&me.state);
+        asking = (listed || now != before).then_some(now);
     }
     listener.changed();
+    // First: a turn that has ended puts its own notification in that one's place.
+    if let Some(threads) = asking {
+        listener.waiting(computer.to_owned(), threads);
+    }
     for (id, title, needs_you) in attention {
         listener.attention(computer.to_owned(), id, title, needs_you);
     }
@@ -1676,13 +1696,20 @@ mod tests {
 
     /// Keeps what is worth a notification.
     #[derive(Default)]
-    struct Told(Mutex<Vec<(String, bool)>>, Mutex<Vec<String>>);
+    struct Told(
+        Mutex<Vec<(String, bool)>>,
+        Mutex<Vec<String>>,
+        Mutex<Vec<Vec<String>>>,
+    );
 
     impl Listener for Told {
         fn changed(&self) {}
         fn attention(&self, computer: String, id: String, _: String, needs_you: bool) {
             self.1.lock().unwrap().push(computer);
             self.0.lock().unwrap().push((id, needs_you));
+        }
+        fn waiting(&self, _: String, threads: Vec<String>) {
+            self.2.lock().unwrap().push(threads);
         }
     }
 
@@ -2084,6 +2111,28 @@ mod tests {
         lock(&phone.core.inner).state = State::default();
         phone.hear(NetMsg::Online(Some(now), vec![]));
         assert_eq!(told(), [], "the first list is no news");
+    }
+
+    #[test]
+    fn a_thread_that_no_longer_asks_is_told() {
+        let phone = Phone::new(vec![]);
+        let told = || std::mem::take(&mut *phone.told.2.lock().unwrap());
+        // The first list, though nothing waits: an earlier run of the app may have said so.
+        assert_eq!(told(), [Vec::<String>::new()]);
+        let is = |status| {
+            let t = Thread {
+                status,
+                ..thread("a", "p", 3)
+            };
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+        };
+        is(ThreadStatus::NeedsYou);
+        assert_eq!(told(), [vec!["a".to_owned()]]);
+        is(ThreadStatus::NeedsYou);
+        assert_eq!(told(), Vec::<Vec<String>>::new());
+        // Answered on the computer.
+        is(ThreadStatus::Working);
+        assert_eq!(told(), [Vec::<String>::new()]);
     }
 
     #[test]

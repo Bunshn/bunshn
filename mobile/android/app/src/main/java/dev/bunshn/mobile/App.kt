@@ -133,6 +133,9 @@ class App : Application(), Listener {
     override fun attention(computer: String, threadId: String, title: String, needsYou: Boolean) {
         if (visible && core.onScreen(threadId)) return
         if (!needsYou && !prefs.notifyFinished) return
+        val notes = getSystemService(NotificationManager::class.java)
+        val tag = "$computer/$threadId"
+        val kind = if (needsYou) NEEDS_YOU else FINISHED
         val note = Notification.Builder(this, ATTENTION)
             .setSmallIcon(R.drawable.mark)
             .setContentTitle(title)
@@ -141,7 +144,18 @@ class App : Application(), Listener {
             .setAutoCancel(true)
             .build()
         // One notification per thread: a newer state replaces the older.
-        getSystemService(NotificationManager::class.java).notify(listOf(computer, threadId).hashCode(), note)
+        notes.cancel(tag, if (needsYou) FINISHED else NEEDS_YOU)
+        notes.notify(tag, kind, note)
+    }
+
+    /** Withdraws "Needs you" for what was answered elsewhere. */
+    override fun waiting(computer: String, threadIds: List<String>) {
+        val notes = getSystemService(NotificationManager::class.java)
+        for (shown in notes.activeNotifications) {
+            val tag = shown.tag ?: continue
+            val (of, thread) = tag.substringBefore('/') to tag.substringAfter('/')
+            if (shown.id == NEEDS_YOU && of == computer && thread !in threadIds) notes.cancel(tag, NEEDS_YOU)
+        }
     }
 
     companion object {
@@ -149,5 +163,7 @@ class App : Application(), Listener {
         const val LINK = "link"
         const val THREAD = "thread"
         const val COMPUTER = "computer"
+        private const val NEEDS_YOU = 2
+        private const val FINISHED = 3
     }
 }
