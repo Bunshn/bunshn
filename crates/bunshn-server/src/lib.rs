@@ -1623,7 +1623,6 @@ fn lane(req: &Request) -> Lane {
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
         | Request::StartWithFiles { .. }
-        | Request::Upload { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
         | Request::RemoveProject { .. }
@@ -1659,6 +1658,17 @@ fn lane(req: &Request) -> Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uploads wait in the connection, not decoded in memory.
+    #[test]
+    fn uploads_run_in_order() {
+        let upload = Request::Upload {
+            to: MessageTo::New(bunshn_protocol::ProjectId("p".into())),
+            name: "a".into(),
+            bytes: Vec::new(),
+        };
+        assert!(matches!(lane(&upload), Lane::Line));
+    }
 
     #[test]
     fn only_this_machine_is_local() {

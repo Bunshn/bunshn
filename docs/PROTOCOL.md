@@ -114,7 +114,7 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `Upload`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
   - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
@@ -215,7 +215,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 
 | Request | Response | Events |
 |---|---|---|
-| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day |
+| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day; at most 50 files or 100 MiB wait at once, else an error. Runs in order, so uploads do not pile up in memory |
 | `StartWithFiles{files, start}` | as `StartThread` | as `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
 | `SendWithFiles{files, thread_id, text, queue}` | as `SendPrompt` or, if `queue`, `QueuePrompt` | as those; `files` as above. No request holds another request |
 

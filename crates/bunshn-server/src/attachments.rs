@@ -12,6 +12,9 @@ use bunshn_protocol::{MAX_ATTACHMENT, MAX_ATTACHMENTS, ThreadId, split_attachmen
 const STAGED: &str = ".staged";
 /// An upload that no message named is gone after this.
 const STAGED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most uploads, and the most bytes of them, that may wait for their message.
+const STAGED_FILES: usize = 50;
+const STAGED_BYTES: u64 = 100 * 1024 * 1024;
 /// The largest image sent to a model with the prompt: Claude takes 5 MB of base64. A larger one
 /// goes as its path alone, and the agent's file reader scales it down.
 const INLINE_MAX: u64 = 3_700_000;
@@ -79,13 +82,44 @@ pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String
             MAX_ATTACHMENT >> 20
         ));
     }
+    // Connections upload beside each other: counted and written one at a time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = crate::store::lock(&ONE);
     prune(data_dir, STAGED_FOR);
+    let (files, size) = staged(data_dir);
+    if files >= STAGED_FILES || size + bytes.len() as u64 > STAGED_BYTES {
+        return Err(format!(
+            "too many attached files wait for a message ({STAGED_FILES} files or {} MiB at most): \
+             send the messages that hold them; a file that is not sent goes after a day",
+            STAGED_BYTES >> 20
+        ));
+    }
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = root(data_dir).join(STAGED).join(&id);
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(dir.join(safe_name(name)), bytes))
         .map_err(|e| format!("keeping the file: {e}"))?;
     Ok(id)
+}
+
+/// How many uploads wait, and their size.
+fn staged(data_dir: &Path) -> (usize, u64) {
+    let Ok(uploads) = std::fs::read_dir(root(data_dir).join(STAGED)) else {
+        return (0, 0);
+    };
+    let size = |dir: std::fs::DirEntry| -> u64 {
+        let files = std::fs::read_dir(dir.path())
+            .into_iter()
+            .flatten()
+            .flatten();
+        files
+            .filter_map(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    };
+    uploads
+        .flatten()
+        .fold((0, 0), |(n, total), d| (n + 1, total + size(d)))
 }
 
 /// Drop the uploads older than `age` that no message named.
@@ -305,6 +339,26 @@ mod tests {
             (found[0].name.as_str(), found[0].mime),
             ("a.png", "image/png")
         );
+    }
+
+    #[test]
+    fn uploads_that_wait_are_limited_in_number_and_size() {
+        let d = crate::temp::temp_dir("attach");
+        let ids: Vec<_> = (0..STAGED_FILES)
+            .map(|_| stage(&d, "a", b"x").unwrap())
+            .collect();
+        let err = stage(&d, "a", b"x").unwrap_err();
+        assert!(err.contains("too many attached files"), "{err}");
+        // Room again once a message took one.
+        discard(&d, &ids[..1]);
+        stage(&d, "a", b"x").unwrap();
+
+        let d = crate::temp::temp_dir("attach");
+        let big = vec![0; MAX_ATTACHMENT];
+        for _ in 0..STAGED_BYTES / MAX_ATTACHMENT as u64 {
+            stage(&d, "big", &big).unwrap();
+        }
+        assert!(stage(&d, "a", b"x").is_err());
     }
 
     #[test]
