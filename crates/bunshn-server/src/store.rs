@@ -66,6 +66,9 @@ pub struct ThreadCtx {
     pub project_path: String,
     /// Where the files attached to the thread's prompts are; its agent may read them.
     pub attachments: String,
+    /// The same of the thread that started this one, which the agent may read too: it may be told
+    /// to work on a file the user gave there.
+    pub parent_attachments: Option<String>,
     /// The project's other folders (`Project.folders`).
     pub folders: Vec<String>,
     /// The provider's own session id, once the first turn has started.
@@ -1843,7 +1846,13 @@ impl Store {
                 |r| {
                     let thread = thread_row(r)?;
                     let project_path: String = r.get(25)?;
+                    let parent_attachments = thread.parent_id.as_ref().map(|parent| {
+                        crate::attachments::thread_dir(&self.data_dir, parent)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
                     Ok(ThreadCtx {
+                        parent_attachments,
                         cwd: match &thread.workspace {
                             Workspace::Worktree { path, .. } | Workspace::Folder { path } => {
                                 path.clone()

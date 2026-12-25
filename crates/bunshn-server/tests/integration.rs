@@ -9616,6 +9616,56 @@ async fn a_start_clears_the_files_of_threads_that_are_gone() {
     server.shutdown().await;
 }
 
+/// What a sub-thread is asked to work on may be a file the user gave its parent. No further: not a
+/// grandparent's, a sibling's or a stranger's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_thread_may_read_its_parents_files_only() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let top = rig.thread.clone();
+    let spawn = |parent: &ThreadId| Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Child".into(),
+        worktree: false,
+        base: None,
+    };
+    let mut made = Vec::new();
+    // Two children of `top`, and a child of the second.
+    for parent in [None, None, Some(1)] {
+        let req = spawn(parent.map_or(&top, |i: usize| &made[i]));
+        let Response::Thread(t) = rig.call(req).await else {
+            panic!("expected thread")
+        };
+        made.push(t.id);
+    }
+    let [child, sibling, grandchild]: [ThreadId; 3] = made.try_into().unwrap();
+    let stranger = rig.new_thread("Stranger").await;
+    let all = [&top, &child, &sibling, &grandchild, &stranger];
+    for (thread, parent) in [
+        (&child, Some(&top)),
+        (&sibling, Some(&top)),
+        (&grandchild, Some(&sibling)),
+        (&stranger, None),
+    ] {
+        rig.thread = thread.clone();
+        rig.prompt("hello [text]").await;
+        rig.wait_idle_after_turn().await;
+        let log = rig.fake_log();
+        let own = format!("mcp{}{}.json", std::path::MAIN_SEPARATOR, thread.0);
+        let args = log.lines().find(|l| l.contains(&own)).expect("args");
+        for other in all {
+            let rule = format!("attachments/{}/**)", other.0);
+            assert_eq!(
+                args.contains(&rule),
+                other == thread || Some(other) == parent,
+                "{thread:?} and {other:?}: {args}"
+            );
+        }
+    }
+    server.shutdown().await;
+}
+
 /// A client sends a first message again when the reply to it was lost. The refusal leaves the files
 /// that the message which was taken names.
 #[tokio::test(flavor = "multi_thread")]

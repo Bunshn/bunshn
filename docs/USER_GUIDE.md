@@ -206,7 +206,9 @@ sub-threads in any project. It cannot be archived or deleted.
   gets the files, on the server's computer also when you work from another one. A clipboard that
   holds text pastes as text. At most 10 files of 10 MB each; no folders. Files that wait to be sent are limited too: 50
   files or 100 MB in all. Attached files that
-  you have not sent are gone when you close the app. They are deleted with their thread.
+  you have not sent are gone when you close the app. They are deleted with their thread. A
+  sub-thread may also read the files of the thread that started it (Claude Code and Codex;
+  OpenCode and Grok ask first).
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that

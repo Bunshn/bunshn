@@ -223,8 +223,9 @@ impl ClaudeAdapter {
         for f in &folders {
             cmd.args(["--add-dir", f]);
         }
-        // It may read, and only read, what the user attaches.
+        // It may read, and only read, what the user attaches, here or in the parent.
         let mut allowed = vec![read_rule(&ctx.attachments)];
+        allowed.extend(ctx.parent_attachments.as_deref().map(read_rule));
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Some of them run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
