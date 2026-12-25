@@ -687,6 +687,7 @@ impl BunshnApp {
             })
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
+            | Request::SetProjectSteering { project_id, .. }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()
@@ -1540,6 +1541,7 @@ fn tokens(n: u64) -> String {
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.steering_left(cx);
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();

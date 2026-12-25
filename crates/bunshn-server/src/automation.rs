@@ -1,6 +1,6 @@
 //! Automations and prompt delivery: prompts queued for busy threads, scheduled and
 //! event-driven automations, and auto-continue (a child's report becomes its parent's next
-//! prompt).
+//! prompt; always for a parent that is told to hand work on and end its turn).
 //!
 //! Every automatic prompt counts against its thread; after `MAX_AUTO_TURNS` without the user
 //! writing to that thread, further automatic prompts are refused, so agents prompting each
@@ -14,7 +14,7 @@ use std::{
 
 use bunshn_protocol::{
     Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Trigger,
+    ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -37,6 +37,9 @@ pub struct Auto {
     /// Threads an agent is blocked on in `wait_thread`; their reports are not also sent to the
     /// parent as a prompt.
     waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
+    /// The turn whose reply `wait_thread` last returned for a thread: it can return before
+    /// `turn_ended` looks at `waits`.
+    collected: Mutex<HashMap<ThreadId, TurnId>>,
     stop: watch::Sender<bool>,
     /// One `send_queued` at a time per thread (resync and a turn end can race).
     sending: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
@@ -64,6 +67,7 @@ impl Default for Auto {
     fn default() -> Self {
         Self {
             waits: Default::default(),
+            collected: Default::default(),
             stop: watch::channel(false).0,
             sending: Default::default(),
         }
@@ -84,8 +88,17 @@ impl Auto {
         }
     }
 
-    fn waited_on(&self, thread: &ThreadId) -> bool {
+    /// `wait_thread` returned the reply of `turn`. Call while still [`Self::waiting`].
+    pub fn collect(&self, thread: &ThreadId, turn: TurnId) {
+        let mut c = self.collected.lock().expect("collected");
+        c.insert(thread.clone(), turn);
+    }
+
+    /// The waiter has, or is about to get, the reply of `turn`.
+    fn waited_on(&self, thread: &ThreadId, turn: &TurnId) -> bool {
+        // In this order: a waiter records the turn before it stops waiting.
         self.waits.lock().expect("waits").contains_key(thread)
+            || self.collected.lock().expect("collected").get(thread) == Some(turn)
     }
 
     pub fn stop(&self) {
@@ -298,7 +311,13 @@ impl Core {
 
     /// A turn of `thread` ended: send its next queued prompt, report to a parent that asked
     /// for it, and fire matching automations.
-    async fn turn_ended(&self, thread_id: &ThreadId, ok: bool, error: Option<String>) {
+    async fn turn_ended(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        ok: bool,
+        error: Option<String>,
+    ) {
         // After a failure the user decides; an interrupt is the user moving on.
         // The hold lasts until the user writes again (`Store::user_wrote`).
         if !ok
@@ -319,11 +338,14 @@ impl Core {
             return;
         };
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
-        // blocked in `wait_thread` on it (it gets the reply there).
+        // blocked in `wait_thread` on it (it gets the reply there). A parent that is told to
+        // hand work on and end its turn gets it whatever its switch says.
         if let (Some(pid), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
             (&t.parent_id, t.origin)
-            && threads.iter().any(|p| &p.id == pid && p.auto_continue)
-            && !self.auto.waited_on(thread_id)
+            && let Some(parent) = threads.iter().find(|p| &p.id == pid)
+            && let delegating = { crate::mcp::delegate_rule(&lock(&self.store), pid).is_some() }
+            && (delegating || parent.auto_continue)
+            && !self.auto.waited_on(thread_id, turn_id)
         {
             let reply = lock(&self.store).last_reply(thread_id);
             let text = match (ok, reply) {
@@ -344,6 +366,16 @@ impl Core {
             };
             if let Err(e) = self.deliver(pid, text).await {
                 eprintln!("auto-continue: {}", e.message);
+                // Nothing else would tell the user that the report is gone.
+                if delegating {
+                    let note = format!(
+                        "The report of child thread \u{201c}{}\u{201d} ({}) was not delivered: {}",
+                        t.title, t.id.0, e.message
+                    );
+                    if let Err(e) = lock(&self.store).note(pid, note) {
+                        eprintln!("auto-continue: {}", e.message);
+                    }
+                }
             }
         }
         for a in autos.into_iter().filter(|a| a.enabled) {
@@ -559,10 +591,10 @@ pub async fn run(core: Arc<Core>) {
                     stalls.on_event(&e, tokio::time::Instant::now());
                     let core = core.clone();
                     match e {
-                        Event::TurnCompleted { thread_id, ok, error, .. } => {
+                        Event::TurnCompleted { thread_id, turn_id, ok, error, .. } => {
                             core.terminals.runs.withdraw(&thread_id);
                             core.shared.withdraw(&thread_id);
-                            tokio::spawn(async move { core.turn_ended(&thread_id, ok, error).await });
+                            tokio::spawn(async move { core.turn_ended(&thread_id, &turn_id, ok, error).await });
                         }
                         Event::ApprovalRequested { thread_id, .. } => {
                             tokio::spawn(async move { core.needs_approval(&thread_id).await });

@@ -156,10 +156,14 @@ impl BunshnApp {
     /// Context tab: what the thread's agent may do through the Bunshn tools.
     pub(crate) fn render_agent_tools(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let is_default = self
+        let main_of = self
             .projects
             .iter()
-            .any(|p| p.id == t.project_id && p.default_thread_id == t.id);
+            .find(|p| p.id == t.project_id && p.default_thread_id == t.id);
+        let is_default = main_of.is_some();
+        // A main thread and the orchestrator get their sub-threads' replies whatever is stored.
+        let delegating =
+            main_of.is_some_and(|p| p.single_thread) || (t.projectless() && t.parent_id.is_none());
         let current = t
             .agent_access
             .unwrap_or_else(|| AgentAccess::default_for(is_default));
@@ -205,7 +209,8 @@ impl BunshnApp {
             });
         let tid = t.id.clone();
         let auto = Switch::new("auto-continue")
-            .checked(t.auto_continue)
+            .checked(delegating || t.auto_continue)
+            .disabled(delegating)
             .small()
             .label("Continue when a sub-thread finishes")
             .on_click(cx.listener(move |app, on: &bool, _, cx| {

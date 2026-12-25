@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -70,6 +70,9 @@ pub struct Project {
     pub single_thread: bool,
     /// More folders its agents work in beside `path`, e.g. the project's other repositories.
     pub folders: Vec<String>,
+    /// The user's standing instructions for the project's agents, put before the prompts of its
+    /// threads (not slash commands); empty is none.
+    pub steering: String,
 }
 
 impl Project {
@@ -192,6 +195,9 @@ pub struct Thread {
     /// have them too. `None` is no limit.
     pub tools: Option<Vec<String>>,
 }
+
+/// The most characters `Project.steering` holds.
+pub const MAX_STEERING: usize = 8000;
 
 /// `Thread.project_id` of the global orchestrator thread and the children it starts without a
 /// project. No `Project` with this id is ever listed.
@@ -1233,6 +1239,12 @@ pub enum Request {
         project_id: ProjectId,
         name: String,
     },
+    /// Set `Project.steering`, trimmed, at most `MAX_STEERING` characters; empty removes it.
+    /// Threads get it from their next prompt. Broadcast as `ProjectUpdated`; responds `Ok`.
+    SetProjectSteering {
+        project_id: ProjectId,
+        text: String,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1439,6 +1451,7 @@ impl Request {
             | Request::SetProjectSingleThread { .. }
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
+            | Request::SetProjectSteering { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::Transcribe { .. }

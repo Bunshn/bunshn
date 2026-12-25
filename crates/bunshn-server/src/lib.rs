@@ -205,16 +205,29 @@ impl Core {
             lock(&self.store).begin_turn(&thread_id, &text)?
         };
         self.snapshot_before(&ctx, &turn_id).await;
+        // A harness runs a slash command or skill only when the prompt starts with it.
+        let command = text.starts_with('/');
         let text = match &ctx.rewind_note {
             Some(note) if !compact => format!("{note}\n\n{text}"),
             _ => text,
         };
-        // One-main-thread mode: every prompt carries the rule, since the tool server's
-        // instructions alone did not make a real agent delegate.
-        let text = if !compact && lock(&self.store).single_main(&thread_id) {
-            format!("[Bunshn:{}]\n\n{text}", mcp::MAIN_THREAD)
-        } else {
+        // Every prompt but a compact or a slash command carries the delegate rule and the project's steering: the tool server's
+        // instructions alone did not make a real agent delegate, and a thread without Bunshn
+        // tools has none.
+        let text = if compact || command {
             text
+        } else {
+            let store = lock(&self.store);
+            let mut before = String::new();
+            if let Some(rule) = mcp::delegate_rule(&store, &thread_id) {
+                before = format!("[Bunshn:{rule}]\n\n");
+            }
+            let steering = store.steering(&thread_id);
+            if !steering.is_empty() {
+                before +=
+                    &format!("[Bunshn: The user's steering for this project:\n{steering}]\n\n");
+            }
+            before + &text
         };
         match ctx.thread.provider {
             Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,

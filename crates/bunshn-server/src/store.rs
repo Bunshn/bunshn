@@ -13,10 +13,10 @@ use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
     EphemeralEvent, ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, ScratchPage, Snapshot,
-    Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId,
-    TurnInfo, Unsent, Usage, Wait, Workspace,
+    MAX_STEERING, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
+    PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role,
+    ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::broadcast;
@@ -266,6 +266,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
+    // `Project.steering`.
+    ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -448,6 +450,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         default_thread_id: ThreadId(r.get::<_, Option<String>>(3)?.unwrap_or_default()),
         single_thread: r.get::<_, i64>(4)? != 0,
         folders: folder_list(&r.get::<_, String>(5)?),
+        steering: r.get(6)?,
     })
 }
 
@@ -501,7 +504,7 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders";
+const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -929,6 +932,17 @@ impl Store {
         self.eph.subscribe()
     }
 
+    pub fn last_finished_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
+        self.db
+            .query_row(
+                "SELECT turn_id FROM turns WHERE thread_id = ?1 AND finished_at IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [&thread_id.0],
+                |r| Ok(TurnId(r.get(0)?)),
+            )
+            .ok()
+    }
+
     /// Append a system note to a thread's timeline.
     pub fn note(&mut self, thread_id: &ThreadId, text: String) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
@@ -1054,6 +1068,9 @@ impl Store {
                 folders,
             } => self.set_folders(&project_id, folders),
             Request::RenameProject { project_id, name } => self.rename_project(&project_id, &name),
+            Request::SetProjectSteering { project_id, text } => {
+                self.set_steering(&project_id, &text)
+            }
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
@@ -1194,6 +1211,7 @@ impl Store {
                 default_thread_id: default_thread.id.clone(),
                 single_thread: false,
                 folders: Vec::new(),
+                steering: String::new(),
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -2930,6 +2948,56 @@ impl Store {
             }
             Ok(Response::Ok)
         })
+    }
+
+    fn set_steering(&mut self, project_id: &ProjectId, text: &str) -> Result<Response, ProtoError> {
+        let text = text.trim();
+        if text.chars().count() > MAX_STEERING {
+            return Err(bad(format!(
+                "steering is longer than {MAX_STEERING} characters"
+            )));
+        }
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET steering = ?2 WHERE id = ?1",
+                params![project_id.0, text],
+            )
+            .map_err(internal)?;
+            let updated = Project {
+                steering: text.to_owned(),
+                ..project
+            };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    /// The steering of the thread's project; empty when it has none.
+    pub fn steering(&self, thread_id: &ThreadId) -> String {
+        self.db
+            .query_row(
+                "SELECT p.steering FROM projects p JOIN threads t ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
+    }
+
+    /// The thread is the global orchestrator's own, not one it started.
+    pub fn orchestrator_root(&self, thread_id: &ThreadId) -> bool {
+        self.db
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1 AND default_thread_id = ?2",
+                [ORCHESTRATOR_PROJECT, &thread_id.0],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     fn set_folders(

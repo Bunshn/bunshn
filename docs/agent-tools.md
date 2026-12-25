@@ -28,7 +28,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `wait_thread` | Returns when the thread is idle with nothing queued (user prompts held after a failed turn do not count), or needs approval. Default 50 s, at most 600 s; `timed_out` says the limit was hit |
 | `list_projects` | The projects with their folder and settings. Needs All access, as do the next three |
 | `add_project` | Adds an existing folder (absolute path) as a project, with the settings of `update_project` if given |
-| `update_project` | Changes a project's settings: `one_main_thread`, and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle) |
+| `update_project` | Changes a project's settings: `one_main_thread`, `steering` (the user's standing instructions for its threads), and the `harness`, `model` and `effort` of its main thread (harness and model only while that is idle) |
 | `remove_project` | Removes a project with its threads and automations; the folder stays. The server always asks the user, also in Bypass; Plan refuses. Not for the caller's own project |
 | `create_automation`, `list_automations`, `delete_automation` | Manage automations |
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
@@ -142,7 +142,7 @@ Further limits:
   - A new top-level thread each run.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
-- **Auto-continue** (`Thread.auto_continue`): when a spawned child finishes, its reply becomes the parent's next prompt. This is skipped while the parent is blocked in `wait_thread` on that child.
+- **Auto-continue** (`Thread.auto_continue`): when a spawned child finishes, its reply becomes the parent's next prompt. This is skipped while the parent is blocked in `wait_thread` on that child. A main thread of a one-main-thread project and the orchestrator's own thread get it always, whatever the switch: they are told to start the thread and end their turn, so the user can go on talking to them. If the loop guard refuses such a report, a note in their timeline names the child.
 
 ## Desktop
 

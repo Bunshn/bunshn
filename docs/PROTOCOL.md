@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 8`.
+Current version: `PROTOCOL_VERSION = 10`.
 
 ## Transports
 
@@ -138,7 +138,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -178,6 +178,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
 | `SetProjectFolders{project_id, folders}` | `Ok` | `ProjectUpdated`. Sets `Project.folders`, the folders its agents work in beside `path`. A new one must be a full path to a folder that exists; none may hold another one or the project's own. Running agents get them with their next turn |
 | `RenameProject{project_id, name}` | `Ok` | `ProjectUpdated`, and `ThreadUpdated` when the default thread still had the project's name: it is renamed too. The folder keeps its name. Refused for "No project" |
+| `SetProjectSteering{project_id, text}` | `Ok` | `ProjectUpdated`. Sets `Project.steering` (trimmed, at most `MAX_STEERING` = 8000 characters, empty removes it); the server puts it before every prompt of the project's threads but slash commands (the harness must see the `/` first), not in the timeline. Refused for "No project" |
 | `GetGitSettings` | `GitSettings` | Server-wide: `worktree_dir`, `branch_prefix`, plus the git `author` the server found |
 | `SetGitSettings{worktree_dir?, branch_prefix?}` | `GitSettings` | `None` leaves a value; an empty `worktree_dir` goes back to `<data>/worktrees`. The folder must be a full path the server can create; the prefix must be 1 to 40 characters git accepts. Applies to new worktrees only. No event |
 | `ListForges` | `Forges` | The hosts of the projects' `origin` remotes, plus every host with an account, and who is signed in to each. `Forge.kind` is `None` when the server could not tell what a self-hosted host runs (it asks the host once and remembers) |
@@ -326,7 +327,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
 | `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. |
 | `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
-| `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`). |
+| `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`, `steering`). |
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
 | `PlanUpdated{thread_id, entries}` | The agent's plan, replacing the last one. |
 | `TurnCompleted{thread_id, turn_id, ok, error, usage}` | The turn ended. |

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_UNSENT, MessageTo, Pairing,
-    PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
+    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MessageTo,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
     Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin, ThreadSetup,
     ThreadStatus, Unsent, Workspace,
 };
@@ -585,6 +585,7 @@ impl Rig {
                 name: String::new(),
                 default_thread_id: ThreadId(String::new()),
                 single_thread: false,
+                steering: String::new(),
                 folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
@@ -7501,6 +7502,117 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
     server.shutdown().await;
 }
 
+/// A project's steering goes before every prompt of its threads, never into the timeline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_projects_steering_reaches_its_threads() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let project_id = rig.project.id.clone();
+    let steer = |text: &str| Request::SetProjectSteering {
+        project_id: project_id.clone(),
+        text: text.into(),
+    };
+    let long = "é".repeat(MAX_STEERING + 1);
+    let refused = rig.try_call(steer(&long)).await.unwrap_err();
+    assert!(refused.message.contains("8000"), "{}", refused.message);
+    rig.call(steer(&long[..long.len() - 'é'.len_utf8()])).await;
+    rig.call(steer("  answer in haiku\n")).await;
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: main.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let told = |log: &str| log.matches("steering for this project").count();
+    for (i, thread) in [&main, &child.id, &main].into_iter().enumerate() {
+        rig.thread = thread.clone();
+        rig.turn("[text]").await;
+        assert_eq!(told(&rig.fake_log()), i + 1);
+        let shown = rig.timeline().await.messages;
+        assert!(shown.iter().all(|m| !m.text.contains("haiku")));
+    }
+    assert!(rig.fake_log().contains("answer in haiku]"));
+
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (tx, rx, w) = welcome(server.pairing(), None).await;
+    let projects = w.snapshot.unwrap().projects;
+    assert_eq!(projects[0].steering, "answer in haiku");
+    (rig.tx, rig.rx) = (tx, rx);
+    rig.turn("[text]").await;
+    assert_eq!(told(&rig.fake_log()), 4);
+    rig.call(steer(" ")).await;
+    rig.turn("[text]").await;
+    assert_eq!(told(&rig.fake_log()), 4);
+    server.shutdown().await;
+}
+
+/// A harness runs a slash command only when the prompt starts with it, so nothing goes before one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slash_command_gets_no_steering() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::SetProjectSteering {
+        project_id: rig.project.id.clone(),
+        text: "answer in haiku".into(),
+    })
+    .await;
+    rig.turn("/something [text]").await;
+    let log = rig.fake_log();
+    assert!(log.contains("/something"), "{log}");
+    assert!(!log.contains("steering for this project"), "{log}");
+    rig.turn("[text]").await;
+    assert!(rig.fake_log().contains("steering for this project"));
+    server.shutdown().await;
+}
+
+/// The global orchestrator's own thread is told to hand work to threads, on every prompt; the
+/// threads it starts are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_orchestrator_is_told_to_delegate() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let Response::Thread(root) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: root.id.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let home = data.join("orchestrator");
+    let log = || std::fs::read_to_string(home.join("fake-claude.log")).unwrap_or_default();
+    let told = |log: String| log.matches("This thread is the orchestrator").count();
+    turn_in(&mut rig, &root.id, &home, "[text]").await;
+    turn_in(&mut rig, &root.id, &home, "[text]").await;
+    assert_eq!(told(log()), 2);
+    turn_in(&mut rig, &child.id, &home, "[text]").await;
+    assert_eq!(told(log()), 2);
+    for (thread, expected) in [(&root.id, true), (&child.id, false)] {
+        let mut mcp = Mcp::start(&data, &mcp_token(&data, thread));
+        let hello = mcp.rpc("initialize", json!({})).await;
+        let text = hello["result"]["instructions"].as_str().unwrap();
+        assert_eq!(text.contains("This thread is the orchestrator"), expected);
+    }
+    server.shutdown().await;
+}
+
 /// Every server lists "No project", last. A thread there works in a folder of its own, which its
 /// sub-threads share and which goes with it.
 #[tokio::test(flavor = "multi_thread")]
@@ -9229,5 +9341,189 @@ async fn files_and_rewind_cover_every_folder_of_a_project() {
     })
     .await;
     assert!(!more.join("css/b.css").exists() && more.join("css/a.css").exists());
+    server.shutdown().await;
+}
+
+/// Make the project's default thread its one main thread.
+async fn one_main_thread(rig: &mut Rig) -> ThreadId {
+    rig.call(Request::SetProjectSingleThread {
+        project_id: rig.project.id.clone(),
+        on: true,
+    })
+    .await;
+    rig.thread.clone()
+}
+
+async fn child_of(rig: &mut Rig, parent: &ThreadId) -> ThreadId {
+    let Response::Thread(t) = rig
+        .call(Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Worker".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    t.id
+}
+
+async fn send(rig: &mut Rig, thread: &ThreadId, text: &str) {
+    rig.call(Request::SendPrompt {
+        thread_id: thread.clone(),
+        text: text.into(),
+    })
+    .await;
+}
+
+async fn turn_of(rig: &mut Rig, thread: &ThreadId) {
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { thread_id, .. } if thread_id == thread))
+        .await;
+}
+
+/// `parent` takes a prompt of the user's while its child works, and then gets the child's
+/// report as a prompt.
+async fn reports_while_the_parent_is_free(rig: &mut Rig, parent: &ThreadId) {
+    assert!(!rig.snapshot_thread(parent).await.auto_continue);
+    let child = child_of(rig, parent).await;
+    rig.events.clear();
+    send(rig, &child, "[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let status = rig.snapshot_thread(parent).await.status;
+    assert_eq!(status, ThreadStatus::Idle);
+    rig.events.clear();
+    send(rig, parent, "meanwhile [text]").await;
+    turn_of(rig, parent).await;
+    rig.events.clear();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    let report = format!(
+        "[Bunshn] Child thread \u{201c}Worker\u{201d} ({}) finished. Its reply:",
+        child.0
+    );
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if thread_id == parent && text.starts_with(&report))
+    })
+    .await;
+    turn_of(rig, parent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_main_thread_is_free_while_its_child_works_and_gets_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    reports_while_the_parent_is_free(&mut rig, &main).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_orchestrator_is_free_while_its_child_works_and_gets_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let Response::Thread(root) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    reports_while_the_parent_is_free(&mut rig, &root.id).await;
+    server.shutdown().await;
+}
+
+/// Have `thread`'s turn end prompt another thread. Automations run after the report, so once
+/// that prompt is there a report would be too.
+async fn after_report(rig: &mut Rig, thread: &ThreadId) -> ThreadId {
+    let watcher = rig.new_thread("Watcher").await;
+    let trigger = bunshn_protocol::Trigger::TurnEnded {
+        source: thread.clone(),
+        children: false,
+        ok: None,
+    };
+    let req = automation(rig, "ended [text]", trigger, watcher.clone());
+    rig.call(req).await;
+    watcher
+}
+
+async fn prompts_of(rig: &mut Rig, thread: &ThreadId) -> Vec<String> {
+    rig.thread = thread.clone();
+    let messages = rig.timeline().await.messages.into_iter();
+    messages
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_parent_gets_no_report_unasked() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    let child = child_of(&mut rig, &parent).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[text]").await;
+    turn_of(&mut rig, &watcher).await;
+    assert!(prompts_of(&mut rig, &parent).await.is_empty());
+    server.shutdown().await;
+}
+
+/// What `wait_thread` returns is not sent to the main thread a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_main_thread_gets_the_reply_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    let args = serde_json::json!({"thread_id": child.0});
+    let interrupt = async {
+        // For the wait to be under way.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), interrupt);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    assert_eq!(prompts_of(&mut rig, &main).await, ["[text]"]);
+    server.shutdown().await;
+}
+
+/// A report that the loop guard refuses leaves a note in the main thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_report_is_noted() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    // Spend the main thread's automatic turns.
+    let trigger = bunshn_protocol::Trigger::TurnEnded {
+        source: main.clone(),
+        children: false,
+        ok: None,
+    };
+    let req = automation(&rig, "again [text]", trigger, main.clone());
+    rig.call(req).await;
+    rig.prompt("go [text]").await;
+    rig.wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.last_error.is_some()))
+        .await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[text]").await;
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::System, text, .. }
+            if *thread_id == main && text.contains("\u{201c}Worker\u{201d}")
+                && text.contains(&child.0) && text.contains("not delivered: 25 automatic"))
+    })
+    .await;
     server.shutdown().await;
 }

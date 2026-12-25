@@ -4,6 +4,7 @@ use bunshn_protocol::{Project, ProjectId, Request};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
+    input::{InputEvent, Textarea, TextareaState},
     radio::{Radio, RadioGroup},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,7 +17,86 @@ use crate::settings::NewOpens;
 use crate::sidebar::{icon, project_tile};
 use crate::theme::{self, Palette};
 
+/// The steering field of the unfolded project.
+pub(crate) struct Steering {
+    input: Entity<TextareaState>,
+    of: Option<ProjectId>,
+    /// What the server last said; the field differs from it once the user typed.
+    shown: String,
+    /// The field was on screen at the last draw.
+    open: bool,
+}
+
+impl Steering {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
+        cx.subscribe_in(&input, window, |app, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Blur => app.save_steering(cx),
+            // The Save button comes and goes with what is typed.
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+        Self {
+            input,
+            of: None,
+            shown: String::new(),
+            open: false,
+        }
+    }
+}
+
 impl BunshnApp {
+    /// Fill the field for the unfolded project. What the user typed stays, whatever arrives.
+    fn sync_steering(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_project.as_ref();
+        let Some(p) = self.projects.iter().find(|p| Some(&p.id) == open) else {
+            return;
+        };
+        let (id, text) = (p.id.clone(), p.steering.clone());
+        let other = self.prefs.steering.of.as_ref() != Some(&id);
+        if other {
+            self.save_steering(cx);
+        } else if self.prefs.steering.shown == text {
+            return;
+        }
+        let st = &mut self.prefs.steering;
+        if other || st.input.read(cx).value().trim() == st.shown {
+            st.input
+                .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+        }
+        st.of = Some(id);
+        st.shown = text;
+    }
+
+    /// Save when the field goes off screen (Settings closed, another page, the project folded):
+    /// it may not lose focus then.
+    pub(crate) fn steering_left(&mut self, cx: &mut Context<Self>) {
+        let open = matches!(self.view, crate::View::Settings)
+            && self.page == Page::Projects
+            && self.open_project == self.prefs.steering.of;
+        if std::mem::replace(&mut self.prefs.steering.open, open) && !open {
+            self.save_steering(cx);
+        }
+    }
+
+    /// The text to save, if the user changed it, and its project.
+    fn steering_edit(&self, cx: &App) -> Option<(ProjectId, String)> {
+        let st = &self.prefs.steering;
+        let p = self
+            .projects
+            .iter()
+            .find(|p| Some(&p.id) == st.of.as_ref())?;
+        let text = st.input.read(cx).value().trim().to_owned();
+        (text != st.shown && text != p.steering).then(|| (p.id.clone(), text))
+    }
+
+    fn save_steering(&mut self, cx: &mut Context<Self>) {
+        if let Some((project_id, text)) = self.steering_edit(cx) {
+            self.fire(Request::SetProjectSteering { project_id, text }, cx);
+        }
+    }
+
     /// The place in the list of the project above or below this one, on the same computer.
     pub(crate) fn project_beside(&self, id: &ProjectId, up: bool) -> Option<usize> {
         let ix = self.projects.iter().position(|p| &p.id == id)?;
@@ -47,7 +127,13 @@ impl BunshnApp {
         self.open_settings(Page::Projects, cx);
     }
 
-    pub(crate) fn page_projects(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn page_projects(
+        &mut self,
+        pal: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_steering(window, cx);
         let mut page = div().child(
             div().flex().justify_end().mt(px(22.)).mb(px(8.)).child(
                 Button::new("settings-add-project")
@@ -189,6 +275,37 @@ impl BunshnApp {
                 ),
                 single,
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(theme::text::MD))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Steering"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text::SM))
+                            .text_color(pal.muted_fg)
+                            .child("Every agent in this project gets this with each prompt"),
+                    )
+                    .child(Textarea::new(&self.prefs.steering.input))
+                    .when(self.steering_edit(cx).is_some(), |d| {
+                        d.child(
+                            div().flex().justify_end().child(
+                                Button::new("project-steering-save")
+                                    .label("Save")
+                                    .small()
+                                    .on_click(cx.listener(|app, _, _, cx| app.save_steering(cx))),
+                            ),
+                        )
+                    }),
+            )
             // One main thread decides it.
             .when(!p.single_thread, |d| {
                 d.child(row(

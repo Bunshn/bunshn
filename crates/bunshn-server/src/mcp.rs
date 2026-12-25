@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::{
     Core,
     limits::{BUILT_IN, ChildSetup, permits},
-    store::lock,
+    store::{Store, lock},
 };
 
 /// The name harnesses list the tools under (`mcp__bunshn__spawn_thread` in Claude Code).
@@ -400,7 +400,7 @@ fn text_of(v: &Value) -> String {
 const INSTRUCTIONS: &str = "Bunshn threads are conversations with coding agents. These tools let \
 you start child threads, give them work, wait for their results and read them, and set up \
 automations (scheduled or event-driven prompts). A thread you spawn runs on its own; call \
-wait_thread to block until it finishes. What you may reach is limited by your thread's access \
+wait_thread to block until it finishes, unless you were told not to wait. What you may reach is limited by your thread's access \
 level. With All access (the orchestrator) list_projects shows every project, add_project, \
 update_project and remove_project manage them, and spawn_thread with a project starts the \
 child in that project. The lsp_* tools ask the project's language \
@@ -419,11 +419,37 @@ your own harness: the agents of all threads then have it. Never ask for a key or
 password in the chat, and never write one: add_mcp_server takes its name, and the user enters it \
 where you do not see it.";
 
-/// Added for the main thread of a project in one-main-thread mode, to the instructions and to
-/// each prompt (`Core::send_prompt`).
-pub(crate) const MAIN_THREAD: &str = " This thread is its project's one main thread. Do not do the work \
-here: for each piece of work call spawn_thread with a clear prompt, call wait_thread for the \
-result, then tell the user what was done. Answer questions and plan here.";
+/// Added for the main thread of a project in one-main-thread mode.
+const MAIN_THREAD: &str = " This thread is its project's one main thread. Do not do the work \
+here: for each piece of work call spawn_thread with a clear prompt, independent pieces in \
+parallel threads. Threads that edit the same repository at the same time each get worktree: \
+true, which starts from the last commit, without uncommitted changes. Send follow-ups to the \
+same work to its thread with send_message. After either, do not call wait_thread unless the \
+user asks you to wait: tell the user briefly what you started and end your turn. Bunshn sends \
+you the thread's reply as a message when it finishes; then check the result and tell the user. \
+Answer questions and plan here.";
+
+/// Added for the global orchestrator's own thread.
+const ORCHESTRATOR: &str = " This thread is the orchestrator. Do not do project work here: find \
+the project with list_projects and start a thread there with spawn_thread and its project \
+argument, one per piece of work and independent ones in parallel. Threads that edit the same \
+repository at the same time each get worktree: true, which starts from the last commit, without \
+uncommitted changes. After spawn_thread, or send_message to a thread you started, do not call \
+wait_thread unless the user asks you to wait: tell the user briefly what you started and end \
+your turn. Bunshn sends you the thread's reply as a message when it finishes; then check the \
+result and report. Answer questions and plan here.";
+
+/// What a thread that hands its work on is told, in the instructions and before each prompt
+/// but slash commands (`Core::send_prompt`).
+pub(crate) fn delegate_rule(store: &Store, thread_id: &ThreadId) -> Option<&'static str> {
+    if store.single_main(thread_id) {
+        Some(MAIN_THREAD)
+    } else if store.orchestrator_root(thread_id) {
+        Some(ORCHESTRATOR)
+    } else {
+        None
+    }
+}
 
 /// Added for a thread with no project.
 const NO_PROJECT: &str = " This thread has no project: you work in a folder of its own, which is \
@@ -434,8 +460,8 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
     let ctx = store.ctx(caller).ok();
     let workspace = ctx.as_ref().map(|c| &c.thread.workspace);
     let folders = ctx.as_ref().map(|c| c.extra_folders()).unwrap_or_default();
-    let more = if store.single_main(caller) {
-        MAIN_THREAD
+    let more = if let Some(rule) = delegate_rule(&store, caller) {
+        rule
     } else if matches!(workspace, Some(Workspace::Folder { .. })) {
         NO_PROJECT
     } else {
@@ -479,6 +505,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         "harness": {"type": "string", "enum": ["claude", "opencode", "codex", "grok"], "description": "Harness of the project's main thread. Another one starts a new session there."},
         "model": {"type": "string", "description": "Model of the main thread; \"default\" for the harness default."},
         "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"], "description": "Reasoning effort of the main thread."},
+        "steering": {"type": "string", "description": "The user's standing instructions, given to every thread of the project before each prompt that is not a slash command. Replaces the old text; \"\" removes it. Set it only when the user asks."},
     });
     let with_settings = |key: &str, what: &str| {
         let mut props = project_settings.clone();
@@ -503,7 +530,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "spawn_thread",
-            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once; use wait_thread for the result. The child works in your workspace unless worktree is true.",
+            "description": "Start a child thread with its own agent and send it a prompt. Returns its id at once. For the result call wait_thread, unless you were told to end your turn and let Bunshn send you the reply. The child works in your workspace unless worktree is true.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": {"type": "string"},
                 "title": {"type": "string"},
@@ -568,7 +595,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "wait_thread",
-            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting.",
+            "description": "Wait until a thread is idle (its turn and queued prompts are done) or needs the user's approval, then return its status and last reply. Returns early with timed_out if it takes longer than timeout_seconds; call again to keep waiting. A main thread or the orchestrator calls it only when the user asks to wait: the reply of a thread it started comes to it as a message.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id,
                 "timeout_seconds": {"type": "integer", "description": "Default 50, max 600."},
@@ -1614,6 +1641,7 @@ struct ProjectSettings {
     /// `Some(None)`: the harness default. So for `effort`.
     model: Option<Option<String>>,
     effort: Option<Option<Effort>>,
+    steering: Option<String>,
 }
 
 impl ProjectSettings {
@@ -1638,6 +1666,10 @@ impl ProjectSettings {
             provider: arg_harness(args)?,
             model: model.map(|m| (!m.is_empty() && m != "default").then(|| m.to_owned())),
             effort,
+            steering: match &args["steering"] {
+                Value::Null => None,
+                v => Some(v.as_str().ok_or("steering is not a string")?.to_owned()),
+            },
         })
     }
 
@@ -1672,6 +1704,12 @@ impl ProjectSettings {
             steps.push(Request::SetProjectSingleThread {
                 project_id: id.clone(),
                 on,
+            });
+        }
+        if let Some(text) = self.steering {
+            steps.push(Request::SetProjectSteering {
+                project_id: id.clone(),
+                text,
             });
         }
         for step in steps {
@@ -1720,6 +1758,7 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
         "folders": p.folders,
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,
+        "steering": p.steering,
         "harness": t.map(|t| harness_str(t.provider)),
         "model": t.and_then(|t| t.model.as_ref()),
         "effort": t.and_then(|t| t.effort).map(|e| format!("{e:?}").to_lowercase()),
@@ -1755,7 +1794,13 @@ async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
             ThreadStatus::Working => false,
         };
         if settled {
-            let reply = lock(&core.store).last_reply(thread);
+            let (turn, reply) = {
+                let st = lock(&core.store);
+                (st.last_finished_turn(thread), st.last_reply(thread))
+            };
+            if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
+                core.auto.collect(thread, turn);
+            }
             return Ok(json!({
                 "thread_id": thread.0,
                 "status": status_str(status),

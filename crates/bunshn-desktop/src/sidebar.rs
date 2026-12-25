@@ -1606,6 +1606,7 @@ mod tests {
             name: id.into(),
             default_thread_id: ThreadId(default.into()),
             single_thread: false,
+            steering: String::new(),
             folders: Vec::new(),
         }
     }

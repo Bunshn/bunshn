@@ -119,6 +119,7 @@ pub struct PrefSelects {
     reply_font: Entity<Choice>,
     dict_mode: Entity<Choice>,
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
+    pub(crate) steering: crate::projects::Steering,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
     /// The server's git settings, once it has answered.
@@ -337,6 +338,7 @@ impl PrefSelects {
             },
         )
         .detach();
+        let steering = crate::projects::Steering::new(window, cx);
         let git_dir = cx.new(|cx| InputState::new(window, cx));
         let git_prefix = cx.new(|cx| InputState::new(window, cx));
         for input in [&git_dir, &git_prefix] {
@@ -357,6 +359,7 @@ impl PrefSelects {
             reply_font,
             dict_mode,
             dict_custom,
+            steering,
             git_dir,
             git_prefix,
             git: None,
@@ -558,7 +561,7 @@ impl BunshnApp {
         let body = match self.page {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
-            Page::Projects => self.page_projects(&pal, cx),
+            Page::Projects => self.page_projects(&pal, window, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
