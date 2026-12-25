@@ -1712,7 +1712,11 @@ impl Render for BunshnApp {
         if let Some(v) = &view {
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
+        // Hidden views are not built: the chat behind Settings or a maximised panel, the
+        // closed panel and the hidden sidebar.
+        let settings = self.view == View::Settings;
         let main: AnyElement = match (title, view) {
+            _ if settings || max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
@@ -1764,12 +1768,13 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
+        let panel = (open && !settings)
+            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(window, cx),
             View::Chat | View::Overview => {
-                let sidebar = self.render_sidebar(cx);
+                let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
                 let range = |min: f32, max: f32| {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
@@ -1795,7 +1800,7 @@ impl Render for BunshnApp {
                     .clone();
                 self.shell_key = key.clone();
                 let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if plan.sidebar {
+                if let Some(sidebar) = sidebar {
                     group = group.child(
                         resizable_panel()
                             .size(px(theme::layout::SIDEBAR))
@@ -1811,16 +1816,16 @@ impl Render for BunshnApp {
                             .child(main),
                     );
                 }
-                match dock {
-                    "dock" => group.child(
+                match panel {
+                    Some(panel) if max => group.child(resizable_panel().child(panel)),
+                    Some(panel) => group.child(
                         resizable_panel()
                             .size(px(dock_w))
                             .size_range(range(PANEL_MIN, PANEL_MAX))
                             .fixed()
                             .child(panel),
                     ),
-                    "max" => group.child(resizable_panel().child(panel)),
-                    _ => group,
+                    None => group,
                 }
                 .into_any_element()
             }
