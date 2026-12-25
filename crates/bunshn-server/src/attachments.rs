@@ -37,7 +37,13 @@ fn safe_name(name: &str) -> String {
     let clean: String = last
         .chars()
         .map(|c| match c {
-            c if c.is_control() || r#"<>:"|?*"#.contains(c) => '_',
+            c if c.is_control() || r#"<>:"|?*[]"#.contains(c) => '_',
+            // Line separators and the characters that change the direction of text.
+            '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '_',
             c => c,
         })
         .collect();
@@ -336,7 +342,10 @@ mod tests {
             ("nul.txt", "_nul.txt"),
             ("com1.tar.gz", "_com1.tar.gz"),
             ("LPT¹", "_LPT¹"),
-            ("a\nb]<>.md", "a_b]__.md"),
+            ("a\nb]<>.md", "a_b___.md"),
+            // What would end the block that names the files, or show a name as another.
+            ("[a]\u{2028}\u{2029}.txt", "_a___.txt"),
+            ("a\u{202e}gpj\u{2066}\u{200f}\u{61c}.exe", "a_gpj___.exe"),
             ("trailing. . ", "trailing"),
             ("stream.txt:hidden", "stream.txt_hidden"),
             (".env", "env"),
