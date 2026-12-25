@@ -36,6 +36,8 @@ pub struct Step {
     /// "Ran", and "Running" while it runs.
     verbs: [&'static str; 2],
     pub target: String,
+    /// The name of the icon for its kind, as the desktop has it.
+    pub icon: &'static str,
     /// `None` while running.
     pub ok: Option<bool>,
     /// A sub-thread's card or the plan shows what it does.
@@ -51,6 +53,7 @@ impl Step {
             summary: summary.to_owned(),
             verbs: [d.verb, d.verb_run],
             target: d.target,
+            icon: d.icon,
             ok: None,
             on_card: match own_tool(name) {
                 // About to be a card.

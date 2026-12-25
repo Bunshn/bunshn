@@ -28,7 +28,7 @@ use bunshn_protocol::{
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
     QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
 };
-use chat::Chat;
+use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
 use list::{ListRow, Menu};
 use log::{Log, Row};
@@ -1205,10 +1205,9 @@ impl Core {
         }
     }
 
-    /// The open thread. Without `show_work`, what the agent does and writes on the way to its
-    /// answer is left out.
-    pub fn chat(&self, show_work: bool) -> Option<Chat> {
-        lock(&self.inner).chat(show_work)
+    /// The open thread, with as much of the agent's work as `detail` says.
+    pub fn chat(&self, detail: Detail) -> Option<Chat> {
+        lock(&self.inner).chat(detail)
     }
 
     /// The open chat is that of this thread, or has its card.
@@ -1452,7 +1451,7 @@ pub fn brand_palette(palette: String, dark: bool) -> HashMap<String, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{Ask, Card, Item};
+    use crate::chat::{Ask, Card, Detail, Item};
     use crate::computers::tests::{folder, pairing};
     use crate::model::tests::{msg, project, thread, tid};
     use bunshn_protocol::{
@@ -1559,7 +1558,7 @@ mod tests {
         }
 
         fn chat(&self) -> Chat {
-            self.core.chat(true).unwrap()
+            self.core.chat(Detail::ShowAll).unwrap()
         }
 
         fn items(&self) -> Vec<Item> {
@@ -2364,11 +2363,11 @@ mod tests {
         assert_eq!(phone.items().last(), Some(&user("go on")));
         assert!(phone.asked().0.is_empty());
         core.leave();
-        assert_eq!(core.chat(true), None);
+        assert_eq!(core.chat(Detail::ShowAll), None);
         // From the list, Back is the list.
         core.open("kid".into());
         core.leave();
-        assert_eq!(core.chat(true), None);
+        assert_eq!(core.chat(Detail::ShowAll), None);
     }
 
     /// A pairing at an address that never answers, so that a test is the only one to speak.

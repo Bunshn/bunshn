@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.pairAddress
 
@@ -108,8 +109,12 @@ private fun Root(app: App) {
     val link = remember(version) { app.core.link() }
     // Also after a first pairing that failed.
     LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
-    val showWork = app.prefs.showWork
-    val chat = remember(version, showWork) { app.core.chat(showWork) }
+    val detail = when (app.prefs.detail) {
+        "all" -> Detail.SHOW_ALL
+        "summarised" -> Detail.SUMMARISED
+        else -> Detail.MINIMAL
+    }
+    val chat = remember(version, detail) { app.core.chat(detail) }
     var settings by rememberSaveable { mutableStateOf(false) }
     // Back from a chat, the list is where it was.
     val screens = rememberSaveableStateHolder()

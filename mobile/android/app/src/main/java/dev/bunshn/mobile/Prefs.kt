@@ -88,8 +88,11 @@ class Prefs(context: Context) {
     /** The mic to record with when it is there: "auto", "phone", "wired" or "bluetooth". */
     var mic by Saved("mic", "auto")
 
-    /** Show tool calls and what the agent writes between them, not only its answers. */
-    var showWork by Saved("showWork", false)
+    /** How much of the agent's work the chat shows: "all", "summarised" or "minimal". */
+    var detail by Saved("detail", "minimal")
+
+    /** The switch that `detail` took the place of. */
+    private var showWork by Saved("showWork", false)
 
     /** The thread list: "none" (one list) or "projects". */
     var group by Saved("group", "none")
@@ -97,6 +100,10 @@ class Prefs(context: Context) {
     init {
         // Sumi took the place of the neutral greys.
         if (palette == "neutral") palette = "sumi"
+        if (showWork) {
+            detail = "all"
+            showWork = false
+        }
     }
 }
 

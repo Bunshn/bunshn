@@ -2,6 +2,7 @@ package dev.bunshn.mobile
 
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -310,13 +311,24 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
 
         is Item.Note -> Text(item.text, color = muted, fontStyle = FontStyle.Italic)
 
-        is Item.Step -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val colour = if (item.failed) MaterialTheme.colorScheme.error else muted
-            Text(item.verb, color = colour, style = small)
-            Text(
-                item.target, color = colour, style = small, fontFamily = LocalCodeFont.current,
-                maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-            )
+        is Item.Step -> StepLine(item.verb, item.target, item.failed)
+
+        // Folded, it still names what failed and what runs.
+        is Item.Run -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            var open by rememberSaveable { mutableStateOf(false) }
+            if (item.summary.isNotEmpty()) Row(
+                Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_right),
+                    if (open) "Fold" else "Show the steps", Modifier.size(14.dp), tint = muted,
+                )
+                Text(item.summary, color = muted, style = small)
+            }
+            for (act in item.acts) {
+                if (open || act.failed || act.running) StepLine(act.verb, act.target, act.failed)
+            }
         }
 
         is Item.SubThread -> SubThread(app, item.card, online)
@@ -330,6 +342,19 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
         }
     }
 }
+
+/** "Ran", "cargo test". */
+@Composable
+private fun StepLine(verb: String, target: String, failed: Boolean) =
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val colour = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        val small = MaterialTheme.typography.bodySmall
+        Text(verb, color = colour, style = small)
+        Text(
+            target, color = colour, style = small, fontFamily = LocalCodeFont.current,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+        )
+    }
 
 /** A sub-thread in its parent's chat: what it does, last said or asks. A tap opens its chat. */
 @Composable

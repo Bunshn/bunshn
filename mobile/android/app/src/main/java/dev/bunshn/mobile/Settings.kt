@@ -58,6 +58,11 @@ private val FONTS = listOf(Option("inter", "Inter"), Option("default", "System")
 private val CODE_FONTS = listOf(Option("jetbrains", "JetBrains Mono"), Option("system", "System"))
 private val SIZES = listOf(Option(0.85f, "Small"), Option(1f, "Normal"), Option(1.15f, "Large"), Option(1.3f, "Huge"))
 private val GROUPS = listOf(Option("none", "None"), Option("projects", "Project"))
+private val DETAILS = listOf(
+    Option("all", "Show all", "Every step"),
+    Option("summarised", "Summarised", "Steps folded into one line, failed ones named"),
+    Option("minimal", "Minimal", "Only the answers, and what needs you"),
+)
 private val POLISH = listOf(
     Option("verbatim", "Off", "The words as heard"),
     Option("clean", "Clean up", "No fillers and false starts, better punctuation"),
@@ -102,7 +107,7 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
             Choice("Code font", CODE_FONTS, prefs.codeFont) { prefs.codeFont = it }
             Choice("Text size", SIZES, prefs.textScale) { prefs.textScale = it }
             Choice("Group threads", GROUPS, prefs.group) { prefs.group = it }
-            Toggle("Show the agent's work", prefs.showWork) { prefs.showWork = it }
+            Choice("Agent's work", DETAILS, prefs.detail) { prefs.detail = it }
 
             Gap()
             Toggle("Notify when a turn ends", prefs.notifyFinished, "Questions always notify") {

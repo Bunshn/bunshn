@@ -8,6 +8,27 @@ use crate::model::{self, State};
 use crate::setup::{Runs, Setup};
 use crate::{Hold, Inner, Status, key, now_ms};
 
+/// How much of an agent's work the chat shows, with the desktop's names.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum Detail {
+    /// Every step.
+    ShowAll,
+    /// Each run of steps is one line, with the failed and running ones named under it.
+    Summarised,
+    /// Only the prompt and the answer of each turn.
+    Minimal,
+}
+
+/// One step of a folded run.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Act {
+    pub icon: String,
+    pub verb: String,
+    pub target: String,
+    pub failed: bool,
+    pub running: bool,
+}
+
 /// One item of the open thread.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum Item {
@@ -37,6 +58,11 @@ pub enum Item {
         verb: String,
         target: String,
         failed: bool,
+    },
+    /// Steps in a row. `summary` says what the finished ones did, "" if none has finished.
+    Run {
+        summary: String,
+        acts: Vec<Act>,
     },
     SubThread {
         card: Card,
@@ -177,10 +203,75 @@ pub enum TaskState {
     Done,
 }
 
+/// Adds `next`, to the run before it if both are steps.
+fn push(items: &mut Vec<Shown>, mut next: Shown) {
+    if let Some(last) = items.last_mut()
+        && last.undone == next.undone
+        && let Item::Run { acts, .. } = &mut last.item
+        && let Item::Run { acts: more, .. } = &mut next.item
+    {
+        acts.append(more);
+        return;
+    }
+    items.push(next);
+}
+
+/// Says what each run did, counting the steps that have finished.
+fn sum_up(items: &mut [Shown]) {
+    for shown in items {
+        if let Item::Run { summary, acts } = &mut shown.item {
+            let done: Vec<&Act> = acts.iter().filter(|a| !a.running).collect();
+            *summary = run_summary(&done);
+        }
+    }
+}
+
+/// `Changed 3 files, ran 2 commands`, worded as on the desktop.
+fn run_summary(acts: &[&Act]) -> String {
+    const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
+    let mut parts = Vec::new();
+    let mut said = 0;
+    for kind in KINDS {
+        let of_kind = acts.iter().filter(|a| a.icon == kind);
+        let mut targets: Vec<&str> = of_kind.map(|a| a.target.as_str()).collect();
+        let n = targets.len();
+        if n == 0 || parts.len() == 2 {
+            continue;
+        }
+        said += n;
+        // Two edits of one file changed one file.
+        targets.sort_unstable();
+        targets.dedup();
+        let files = targets.len();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        parts.push(match kind {
+            "file-pen" => format!("changed {files} file{}", s(files)),
+            "file-text" => format!("read {files} file{}", s(files)),
+            "terminal" => format!("ran {n} command{}", s(n)),
+            "search" if n == 1 => "searched once".into(),
+            "search" => format!("searched {n} times"),
+            _ => format!("fetched {n} page{}", s(n)),
+        });
+    }
+    let rest = acts.len() - said;
+    if rest > 0 {
+        let s = if rest == 1 { "" } else { "s" };
+        parts.push(match said {
+            0 => format!("used {rest} tool{s}"),
+            _ => format!("{rest} other action{s}"),
+        });
+    }
+    let mut out = parts.join(", ");
+    if let Some(first) = out.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    out
+}
+
 impl Inner {
-    /// The open chat. Without `show_work`, steps and what the agent wrote before the last one of a
-    /// turn are left out: each turn is the prompt and its answer.
-    pub fn chat(&self, show_work: bool) -> Option<Chat> {
+    /// The open chat, with as much of the agent's work as `detail` says. [`Detail::Minimal`]
+    /// leaves out steps and what the agent wrote before the last one of a turn.
+    pub fn chat(&self, detail: Detail) -> Option<Chat> {
         let to = self.state.open.as_ref()?;
         let t = self.state.open_thread();
         if t.is_none() && matches!(to, MessageTo::Thread(_)) {
@@ -203,16 +294,27 @@ impl Inner {
                     Item::Asks { ask } => format!("ask {}", ask.id),
                     _ => number.to_string(),
                 };
-                items.push(Shown { key, item, undone });
+                push(&mut items, Shown { key, item, undone });
             }
             number += 1;
         };
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
-            let item = if work && !show_work {
-                None
-            } else {
-                self.state.item(row, log)
+            let item = match row {
+                _ if work && detail == Detail::Minimal => None,
+                Row::Step(s) if detail == Detail::Summarised => {
+                    self.state.item(row, log).map(|_| Item::Run {
+                        summary: String::new(),
+                        acts: vec![Act {
+                            icon: s.icon.to_owned(),
+                            verb: s.verb().to_owned(),
+                            target: s.target.clone(),
+                            failed: s.ok == Some(false),
+                            running: s.ok.is_none(),
+                        }],
+                    })
+                }
+                _ => self.state.item(row, log),
             };
             add(item, undone);
         }
@@ -236,6 +338,7 @@ impl Inner {
             let ask = Ask::new(a, &self.state.place(&a.thread_id));
             last(Item::Asks { ask });
         }
+        sum_up(&mut items);
         let project = self.state.project_of(to);
         let mut projects = self.state.projects.iter();
         let project = projects.find(|p| Some(&p.id) == project);
@@ -534,5 +637,63 @@ mod tests {
         assert_eq!((&*name.text, parts.len()), ("level", 3));
         let parts: String = parts.iter().map(|l| &*l.text).collect();
         assert_eq!(parts, wide);
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    fn step(icon: &str, target: &str, running: bool) -> Shown {
+        let act = Act {
+            icon: icon.into(),
+            verb: "Ran".into(),
+            target: target.into(),
+            failed: false,
+            running,
+        };
+        Shown {
+            key: target.into(),
+            item: Item::Run {
+                summary: String::new(),
+                acts: vec![act],
+            },
+            undone: false,
+        }
+    }
+
+    #[test]
+    fn steps_in_a_row_are_one_run_that_counts_the_finished_ones() {
+        let note = Shown {
+            key: "n".into(),
+            item: Item::Note { text: "n".into() },
+            undone: false,
+        };
+        let mut items = Vec::new();
+        for next in [
+            step("file-text", "a", false),
+            step("terminal", "b", false),
+            step("terminal", "c", true),
+            note,
+            step("terminal", "d", true),
+        ] {
+            push(&mut items, next);
+        }
+        sum_up(&mut items);
+        let runs: Vec<_> = items
+            .iter()
+            .map(|s| match &s.item {
+                Item::Run { summary, acts } => (s.key.as_str(), summary.as_str(), acts.len()),
+                _ => (s.key.as_str(), "-", 0),
+            })
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("a", "Ran 1 command, read 1 file", 3),
+                ("n", "-", 0),
+                ("d", "", 1)
+            ]
+        );
     }
 }
