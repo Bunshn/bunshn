@@ -4,6 +4,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,11 +20,18 @@ fun UpdateLine(app: App, note: UpdateNote) {
     var asked by remember { mutableStateOf<UpdateButton?>(null) }
     fun use(button: UpdateButton) {
         val url = button.url
-        if (url != null) web.openUri(url) else app.core.updateComputer(button.label)
+        if (url != null) web.openUri(url) else app.core.updateComputer(button.label, button.confirm)
     }
     Note(R.drawable.laptop, note.text) {
         for (button in note.buttons) {
             TextButton({ if (button.confirm != null) asked = button else use(button) }) { Text(button.label) }
+        }
+    }
+    // What it would stop changed since the user agreed: ask once more.
+    LaunchedEffect(note.askAgain) {
+        note.askAgain?.let {
+            asked = it
+            app.core.updateAskedAgain()
         }
     }
     asked?.let { button ->

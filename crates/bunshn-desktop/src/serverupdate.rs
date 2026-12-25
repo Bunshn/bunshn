@@ -2,7 +2,7 @@
 //! while it is at it, and the line with its buttons. What it says is
 //! `bunshn_client::server_update`; the server's side is `bunshn-server`'s `update.rs`.
 
-use bunshn_client::server_update::{Act, Choice, Known, again, heard, view};
+use bunshn_client::server_update::{Act, Agreed, Choice, Known, again, agreed, heard, view};
 use bunshn_protocol::UpdateAsk;
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
@@ -89,9 +89,21 @@ impl BunshnApp {
             Act::Open(url) => return cx.open_url(&url),
             Act::Ask(ask) => ask,
         };
-        let Some(confirm) = choice.confirm else {
+        if choice.confirm.is_none() {
             return self.ask_server_update(id, ask, cx);
-        };
+        }
+        self.confirm_server_update(id, choice, ask, window, cx);
+    }
+
+    fn confirm_server_update(
+        &mut self,
+        id: EnvId,
+        choice: Choice,
+        ask: UpdateAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let confirm = choice.confirm.clone().unwrap_or_default();
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, id) = (app.clone(), id.clone());
@@ -101,11 +113,52 @@ impl BunshnApp {
                 .confirm()
                 .ok_text(choice.label)
                 .cancel_text("Not now")
-                .on_ok(move |_, _, cx| {
-                    app.update(cx, |app, cx| app.ask_server_update(id.clone(), ask, cx));
-                    true
+                .on_ok({
+                    let choice = choice.clone();
+                    move |_, window, cx| {
+                        app.update(cx, |app, cx| match ask {
+                            UpdateAsk::Now => {
+                                app.update_now(id.clone(), choice.clone(), window, cx)
+                            }
+                            _ => app.ask_server_update(id.clone(), ask, cx),
+                        });
+                        true
+                    }
                 })
         });
+    }
+
+    /// Look again before "Update now": the user may have read the dialog for a while, and what
+    /// it named is what they agreed to stop.
+    fn update_now(
+        &mut self,
+        id: EnvId,
+        shown: Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self.env(&id).map(|e| e.cfg.kind.clone()) else {
+            return;
+        };
+        let data_dir = self.data_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let fresh = crate::net::ask_update(&kind, &data_dir, UpdateAsk::Look).await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                match agreed(&shown, &fresh, "this app") {
+                    Agreed::Go => app.ask_server_update(id, UpdateAsk::Now, cx),
+                    Agreed::AskAgain(choice) => {
+                        if let Some(remote) = app.server_updates.get_mut(&id) {
+                            remote.known = Some(fresh);
+                        }
+                        app.confirm_server_update(id, choice, UpdateAsk::Now, window, cx);
+                        cx.notify();
+                    }
+                    // Show how it stands now.
+                    Agreed::Moot => app.ask_server_update(id, UpdateAsk::Look, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// The line under a server in Settings > Environments, when there is something to say.

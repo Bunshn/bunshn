@@ -23,7 +23,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use bunshn_client::server_update::{self, Act, Known};
+use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
@@ -89,6 +89,8 @@ pub enum Link {
 pub struct UpdateNote {
     pub text: String,
     pub buttons: Vec<UpdateButton>,
+    /// Ask the user about this one again: what it would stop has changed.
+    pub ask_again: Option<UpdateButton>,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -284,6 +286,8 @@ struct Inner {
     update: Option<Known>,
     /// Counts the asks: an answer to an older one is dropped.
     asks: u64,
+    /// What "Update now" stops changed after the user was shown it.
+    ask_again: Option<Choice>,
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
@@ -308,6 +312,7 @@ impl Inner {
         self.error.clear();
         self.hold = None;
         self.update = None;
+        self.ask_again = None;
     }
 
     fn save_computers(&mut self, dir: &Path) {
@@ -917,6 +922,45 @@ fn ask_update(
     });
 }
 
+/// Look again before "Update now": what it stops may have changed since the user agreed.
+fn update_now(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, me: &Inner, shown: Choice) {
+    let Some(pairing) = me.computers.get(&me.computer).map(|c| c.pairing.clone()) else {
+        return;
+    };
+    let conn = me.conn;
+    let (inner, listener) = (inner.clone(), listener.clone());
+    std::thread::spawn(move || {
+        let fresh = smol::block_on(net::ask_update(&pairing, UpdateAsk::Look));
+        {
+            let mut me = lock(&inner);
+            if me.conn != conn {
+                return;
+            }
+            match server_update::agreed(&shown, &fresh, "this phone") {
+                Agreed::Go => ask_update(&inner, &listener, &mut me, UpdateAsk::Now),
+                Agreed::AskAgain(choice) => {
+                    me.update = Some(fresh);
+                    me.ask_again = Some(choice);
+                }
+                // Show how it stands now.
+                Agreed::Moot => ask_update(&inner, &listener, &mut me, UpdateAsk::Look),
+            }
+        }
+        listener.changed();
+    });
+}
+
+fn update_button(c: Choice) -> UpdateButton {
+    UpdateButton {
+        label: c.label.to_owned(),
+        confirm: c.confirm,
+        url: match c.act {
+            Act::Open(url) => Some(url),
+            Act::Ask(_) => None,
+        },
+    }
+}
+
 /// Look, unless an update is under way and asked about already.
 fn look(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, me: &mut Inner) {
     if me.update.as_ref().and_then(server_update::again).is_none() {
@@ -990,34 +1034,43 @@ impl Core {
             return None;
         }
         let view = server_update::view(known, "this phone")?;
-        let buttons = view.choices.into_iter().map(|c| UpdateButton {
-            label: c.label.to_owned(),
-            confirm: c.confirm,
-            url: match c.act {
-                Act::Open(url) => Some(url),
-                Act::Ask(_) => None,
-            },
-        });
         Some(UpdateNote {
             text: view.text,
-            buttons: buttons.collect(),
+            buttons: view.choices.into_iter().map(update_button).collect(),
+            ask_again: me.ask_again.clone().map(update_button),
         })
     }
 
-    /// The button `label` of `update_note` was used (and agreed to).
-    pub fn update_computer(&self, label: String) {
+    /// The dialog for `UpdateNote::ask_again` is up.
+    pub fn update_asked_again(&self) {
+        lock(&self.inner).ask_again = None;
+    }
+
+    /// The button `label` of `update_note` was used; `agreed` is the `confirm` the user said yes
+    /// to.
+    pub fn update_computer(&self, label: String, agreed: Option<String>) {
         let mut me = lock(&self.inner);
         let view = me
             .update
             .as_ref()
             .and_then(|k| server_update::view(k, "this phone"));
-        let ask = view.and_then(|v| {
-            v.choices.into_iter().find_map(|c| match c.act {
-                Act::Ask(ask) if c.label == label => Some(ask),
-                _ => None,
-            })
-        });
-        if let Some(ask) = ask {
+        let choice = view.and_then(|v| v.choices.into_iter().find(|c| c.label == label));
+        let Some(Choice {
+            label,
+            act: Act::Ask(ask),
+            ..
+        }) = choice
+        else {
+            return;
+        };
+        if ask == UpdateAsk::Now {
+            let shown = Choice {
+                label,
+                act: Act::Ask(ask),
+                confirm: agreed,
+            };
+            update_now(&self.inner, &self.listener, &me, shown);
+        } else {
             ask_update(&self.inner, &self.listener, &mut me, ask);
         }
     }

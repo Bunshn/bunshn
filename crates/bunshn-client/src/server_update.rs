@@ -97,9 +97,9 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
     let behind = state
         .next_protocol
         .is_some_and(|p| p > PROTOCOL_VERSION)
-        .then(|| format!("{app} must update too, or it cannot connect afterwards"));
+        .then(|| format!("{app} must update too, or it cannot connect"));
     let out = match &behind {
-        Some(behind) => format!("{next} is out · {behind}"),
+        Some(behind) => format!("{next} is out · {behind} afterwards"),
         None => format!("{next} is out"),
     };
     let ask = |label, ask, confirm| Choice {
@@ -107,12 +107,15 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
         act: Act::Ask(ask),
         confirm,
     };
-    let now_confirm = [
-        (!words.is_empty()).then(|| format!("This stops what is at work there: {words}.")),
-        behind.as_ref().map(|b| format!("Afterwards {b}.")),
-    ];
-    let now_confirm: Vec<String> = now_confirm.into_iter().flatten().collect();
-    let now_confirm = (!now_confirm.is_empty()).then(|| now_confirm.join(" "));
+    // Always asked: what is at work may change while the user reads.
+    let mut now_confirm = if words.is_empty() {
+        "Bunshn restarts there now and stops what is still at work.".to_owned()
+    } else {
+        format!("This stops what is at work there: {words}.")
+    };
+    if let Some(behind) = &behind {
+        now_confirm += &format!(" Afterwards {behind}.");
+    }
     let warned = behind.as_ref().map(|b| format!("After this update {b}."));
     let (text, choices) = match state.step {
         // Its newest is still too old for this client: only another line helps.
@@ -126,7 +129,7 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
         UpdateStep::Waiting => (
             format!("Waits until this ends: {words}"),
             vec![
-                ask("Update now", UpdateAsk::Now, now_confirm),
+                ask("Update now", UpdateAsk::Now, Some(now_confirm)),
                 ask("Cancel", UpdateAsk::Cancel, None),
             ],
         ),
@@ -157,6 +160,30 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
         UpdateStep::Failed => (words, vec![ask("Try again", UpdateAsk::WhenIdle, warned)]),
     };
     Some(View { text, choices })
+}
+
+/// What to do once the user agreed to `shown`, given a look taken just now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Agreed {
+    /// Nothing has changed: send it.
+    Go,
+    /// What it would stop has changed: ask about this instead.
+    AskAgain(Choice),
+    /// There is nothing to agree to any more.
+    Moot,
+}
+
+/// What "Update now" stops may have changed since the user was shown it.
+pub fn agreed(shown: &Choice, fresh: &Known, app: &str) -> Agreed {
+    let choice = view(fresh, app)
+        .into_iter()
+        .flat_map(|v| v.choices)
+        .find(|c| c.act == shown.act);
+    match choice {
+        None => Agreed::Moot,
+        Some(c) if c.confirm == shown.confirm => Agreed::Go,
+        Some(c) => Agreed::AskAgain(c),
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +225,32 @@ mod tests {
         assert_eq!(labels(&v), ["Update now", "Cancel"]);
         let confirm = v.choices[0].confirm.as_deref().unwrap();
         assert!(confirm.contains("1 agent is working"), "{confirm}");
+    }
+
+    #[test]
+    fn update_now_is_confirmed_on_what_is_at_work_now() {
+        let mut s = state(UpdateStep::Waiting);
+        s.words = String::new();
+        let now = |s: &UpdateState| {
+            let v = view(&Known::Answer(s.clone()), "this app").unwrap();
+            v.choices[0].clone()
+        };
+        // Also with nothing to name.
+        let shown = now(&s);
+        assert!(shown.confirm.is_some());
+        let fresh = Known::Answer(s.clone());
+        assert_eq!(agreed(&shown, &fresh, "this app"), Agreed::Go);
+        s.words = "1 agent is working".into();
+        let fresh = Known::Answer(s.clone());
+        assert_eq!(
+            agreed(&shown, &fresh, "this app"),
+            Agreed::AskAgain(now(&s))
+        );
+        s.step = UpdateStep::Restarting;
+        let fresh = Known::Answer(s);
+        assert_eq!(agreed(&shown, &fresh, "this app"), Agreed::Moot);
+        let failed = Known::Failed("gone".into());
+        assert_eq!(agreed(&shown, &failed, "this app"), Agreed::Moot);
     }
 
     #[test]
