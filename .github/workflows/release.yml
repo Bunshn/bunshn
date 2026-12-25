@@ -207,8 +207,8 @@ jobs:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VERSION: ${{ needs.version.outputs.mobile }}
-          # Of the key every installed phone app has (docs/RELEASING.md "Signing key").
-          CERTIFICATE: 46783b5e875f12beef7e0a25b442b0209ccd2f485b0ef3bab04b2ea120dfd438
+          # Of the key of every phone app from 0.2.0-dev.21 on (docs/RELEASING.md "Signing key").
+          CERTIFICATE: e0d43d5d442dc1f4f562b4bc15879a545814750a92687e541befba20c0954282
         run: |
           echo "${KEYSTORE:?there is no ANDROID_KEYSTORE secret}" | base64 -d > "$RUNNER_TEMP/keystore"
           apksigner="$ANDROID_HOME/build-tools/36.1.0/apksigner"

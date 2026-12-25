@@ -230,11 +230,11 @@ again, add at least 1000, or phones refuse the update.
 Two secrets of the environment `release-mobile` (deployment branches `main` and `dev`):
 `ANDROID_KEYSTORE` (the keystore file in base64) and `ANDROID_KEYSTORE_PASSWORD`. GitHub does not show
 them again, so keep a copy elsewhere: Android updates an app only when the key is the same, and without
-it every phone must uninstall and pair again. Builds up to 0.2.0-dev.13 had other keys, so they must be
-uninstalled first.
+it every phone must uninstall and pair again. Every build before 0.2.0-dev.21 has another key: it must
+be uninstalled first, then the phone paired again.
 
 `apksigner verify --print-certs FILE` shows for every release the certificate with SHA-256
-`46783b5e875f12beef7e0a25b442b0209ccd2f485b0ef3bab04b2ea120dfd438`; `sign-apk` fails on another.
+`e0d43d5d442dc1f4f562b4bc15879a545814750a92687e541befba20c0954282`; `sign-apk` fails on another.
 
 ## The way back
 
