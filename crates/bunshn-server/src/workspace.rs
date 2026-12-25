@@ -421,11 +421,19 @@ impl Core {
 
     /// `StartThread`: steps a client could also take one by one, but all of them or none. One
     /// that goes away half way, or a step that fails, leaves no half-made thread.
-    pub(crate) async fn start_thread(&self, u: Unsent) -> Result<Response, ProtoError> {
+    /// `files` are uploads that go with the message (`Request::WithFiles`).
+    pub(crate) async fn start_thread(
+        &self,
+        u: Unsent,
+        files: Vec<String>,
+    ) -> Result<Response, ProtoError> {
         let setup = u
             .setup
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
-        let title = crate::store::title_from(&u.text);
+        let title = match u.text.trim() {
+            "" if !files.is_empty() => crate::store::title_from("Attached files"),
+            _ => crate::store::title_from(&u.text),
+        };
         let made = |req| match lock(&self.store).handle(req)? {
             Response::Thread(t) => Ok(t.id),
             _ => Err(internal("no thread was made")),
@@ -460,13 +468,20 @@ impl Core {
                 (made(req)?, true)
             }
         };
-        if let Err(e) = self.first_turn(&id, new, setup, u.text.clone()).await {
+        let first = match self.attach(&id, &files, &u.text) {
+            Ok(text) => self.first_turn(&id, new, setup, text).await,
+            Err(e) => Err(e),
+        };
+        let data_dir = lock(&self.store).data_dir().to_path_buf();
+        if let Err(e) = first {
+            crate::attachments::give_back(&data_dir, &id, &files);
             if new {
                 let doomed = lock(&self.store).doom_thread(&id)?;
                 self.delete(doomed).await?;
             }
             return Err(e);
         }
+        crate::attachments::discard(&data_dir, &files);
         let store = lock(&self.store);
         store.sent(u.to, &u.text);
         Ok(Response::Thread(store.ctx(&id)?.thread))

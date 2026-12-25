@@ -314,6 +314,8 @@ impl BunshnApp {
         let working = view.status == ThreadStatus::Working;
         let live = self.connected();
         let busy = view.status != ThreadStatus::Idle;
+        let to = self.unsent.to.clone();
+        let uploading = to.as_ref().is_some_and(|to| self.uploading(to));
         let action = if working {
             Button::new("stop")
                 .primary()
@@ -330,7 +332,7 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
-                .disabled(!live || busy)
+                .disabled(!live || busy || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
         // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
@@ -340,7 +342,7 @@ impl BunshnApp {
                 .icon(icon("list-end"))
                 .rounded(px(999.))
                 .tooltip("Queue prompt")
-                .disabled(!live)
+                .disabled(!live || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         });
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
@@ -557,13 +559,15 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .children(self.render_complete(cx))
+            .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
             .child(
-                Textarea::new(&self.input)
+                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
                     .appearance(false)
                     .bordered(false)
                     .disabled(!live),
             )
             .child(footer);
+        let card = self.drop_area(to, card, cx);
         div()
             .flex()
             .flex_col()
@@ -591,13 +595,15 @@ impl BunshnApp {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
-                    let first = p.text.lines().next().unwrap_or_default();
-                    let label: String = first.chars().take(48).collect();
-                    let label = if label.len() < p.text.len() {
-                        format!("{label}…")
-                    } else {
-                        label
-                    };
+                    let (files, text) = bunshn_protocol::split_attachments(&p.text);
+                    let first = text.lines().next().unwrap_or_default();
+                    let mut label: String = first.chars().take(48).collect();
+                    let cut = label.len() < text.len();
+                    if !files.is_empty() {
+                        let s = if files.len() == 1 { "" } else { "s" };
+                        label = format!("{label} +{} file{s}", files.len());
+                    }
+                    let label = if cut { format!("{label}…") } else { label };
                     let (edit, cancel) = (p.clone(), p.clone());
                     div()
                         .flex()

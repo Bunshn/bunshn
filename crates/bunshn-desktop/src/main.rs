@@ -4,6 +4,7 @@
 mod activity;
 mod add_tool;
 mod ask;
+mod attach;
 mod automations;
 mod cards;
 mod children;
@@ -153,6 +154,8 @@ struct BunshnApp {
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    /// Files attached to message boxes, and thumbnails of sent ones.
+    attached: attach::Attachments,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
     mode_sel: Entity<Choice>,
@@ -551,6 +554,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
             selected: None,
@@ -678,6 +682,9 @@ impl BunshnApp {
 
     /// Route project and thread requests to their environment. Other requests use the current one.
     fn route(&self, req: &Request) -> &env::Env {
+        if let Request::WithFiles { request, .. } = req {
+            return self.route(request);
+        }
         let project = match req {
             Request::CreateThread { project_id, .. }
             | Request::RemoveProject { project_id }
@@ -685,6 +692,10 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
+            | Request::Upload {
+                to: MessageTo::New(project_id),
+                ..
+            }
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
@@ -1073,36 +1084,69 @@ impl BunshnApp {
     fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        if u.text.is_empty() || !self.connected() {
+        let files = self.has_attached(to);
+        if (u.text.is_empty() && !files) || !self.connected() {
             return;
+        }
+        if self.attach_blocks(to, window, cx) {
+            return;
+        }
+        // A box with files alone has nothing typed, so no setup yet.
+        if u.text.is_empty() && self.unsent.to.as_ref() == Some(to) {
+            u.setup = self.setup();
         }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
-        if let (MessageTo::Thread(id), "/mcp") = (to, u.text.as_str()) {
+        if let (MessageTo::Thread(id), "/mcp", false) = (to, u.text.as_str(), files) {
             return self.refresh_tools(id.clone(), cx);
         }
-        self.send_message(u, window, cx);
+        self.send_with(u, true, window, cx);
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(u, false, window, cx);
+    }
+
+    /// [`Self::send_message`], with the files of its box if `attached`.
+    fn send_with(
+        &mut self,
+        u: Unsent,
+        attached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = match attached {
+            true => self.take_attached(&u.to),
+            false => Default::default(),
+        };
+        let mut sent = u.clone();
+        sent.text = files.text(&u.text);
         let req = match (&u.to, &u.setup) {
             (MessageTo::Thread(id), None) => {
                 let mut busy = self
                     .threads
                     .iter()
                     .filter(|t| t.status != ThreadStatus::Idle);
-                prompt_request(busy.any(|t| &t.id == id), id, &u.text)
+                prompt_request(busy.any(|t| &t.id == id), id, &sent.text)
             }
-            _ => Request::StartThread(u.clone()),
+            _ => Request::StartThread(sent),
         };
         let starts = matches!(req, Request::StartThread(_));
+        let req = match files.is_empty() {
+            true => req,
+            false => Request::WithFiles {
+                files: files.ids(),
+                request: Box::new(req),
+            },
+        };
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
-            let shown = timeline::Item::message(Role::User, u.text.clone(), timeline::now_ms());
+            let shown = files.shown(&u.text);
+            let shown = timeline::Item::message(Role::User, shown, timeline::now_ms());
             self.tl.items.push(shown);
         }
         self.unsent.saved.sending(&u.to);
@@ -1126,6 +1170,7 @@ impl BunshnApp {
                 if app.starts_here(&u) {
                     app.tl = TimelineState::default();
                 }
+                app.give_attached(&u.to, files);
                 app.restore(u, window, cx);
             })
             .ok();
@@ -1137,7 +1182,10 @@ impl BunshnApp {
     /// The draft on screen shows this message, on its way.
     fn starts_here(&self, u: &Unsent) -> bool {
         self.draft.as_ref().is_some_and(|d| d.to() == u.to)
-            && self.tl.last_prompt() == Some(u.text.as_str())
+            && self
+                .tl
+                .last_prompt()
+                .is_some_and(|p| bunshn_protocol::split_attachments(p).1 == u.text.as_str())
     }
 
     /// A new thread has its first message: show it, unless the user has moved on.
@@ -1571,6 +1619,7 @@ impl Render for BunshnApp {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
         self.sync_preview(window, cx);
+        self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.

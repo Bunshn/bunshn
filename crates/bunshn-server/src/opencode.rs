@@ -53,7 +53,9 @@ fn env(ctx: &ThreadCtx) -> Vec<(String, String)> {
     vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config.to_string())]
 }
 
-/// Leave to work in the project's other folders (`external_directory`). `*` goes past `/`.
+/// Leave to work in the project's other folders and in the thread's attachments
+/// (`external_directory`; what may be edited there stays with the `edit` permission). `*` goes
+/// past `/`.
 pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
     let rule = |f: String| {
         let f = f.replace('\\', "/");
@@ -61,6 +63,7 @@ pub fn folder_rules(ctx: &ThreadCtx) -> serde_json::Value {
     };
     ctx.extra_folders()
         .into_iter()
+        .chain([ctx.attachments.clone()])
         .map(rule)
         .collect::<serde_json::Map<_, _>>()
         .into()

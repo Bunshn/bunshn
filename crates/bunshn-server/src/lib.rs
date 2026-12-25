@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod attachments;
 mod automation;
 mod checkpoint;
 mod claude;
@@ -51,9 +52,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close, encode,
-    read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
+    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId,
+    ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -253,8 +254,82 @@ impl Core {
         lock(&self.store).clear_context(thread_id, text)
     }
 
+    /// `Request::WithFiles`: name the uploads in the message, then handle it.
+    async fn with_files(&self, files: Vec<String>, req: Request) -> Result<Response, ProtoError> {
+        let (thread_id, text, queue) = match req {
+            Request::StartThread(u) => return self.start_thread(u, files).await,
+            Request::SendPrompt { thread_id, text } => (thread_id, text, false),
+            Request::QueuePrompt { thread_id, text } => (thread_id, text, true),
+            _ => return Err(bad("this request takes no files")),
+        };
+        let full = self.attach(&thread_id, &files, &text)?;
+        let again = thread_id.clone();
+        let req = if queue {
+            Request::QueuePrompt {
+                thread_id,
+                text: full,
+            }
+        } else {
+            Request::SendPrompt {
+                thread_id,
+                text: full,
+            }
+        };
+        let done = Box::pin(self.handle(req)).await;
+        let data_dir = lock(&self.store).data_dir().to_path_buf();
+        match &done {
+            Ok(_) => attachments::discard(&data_dir, &files),
+            Err(_) => attachments::give_back(&data_dir, &again, &files),
+        }
+        done
+    }
+
+    /// `text` with the uploads `files` named in it, which are now `thread_id`'s.
+    pub(crate) fn attach(
+        &self,
+        thread_id: &ThreadId,
+        files: &[String],
+        text: &str,
+    ) -> Result<String, ProtoError> {
+        let (named, rest) = bunshn_protocol::split_attachments(text);
+        if files.is_empty() && named.is_empty() {
+            return Ok(text.to_owned());
+        }
+        if commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp" {
+            return Err(bad(format!("{} takes no files", rest.trim())));
+        }
+        let data_dir = {
+            let store = lock(&self.store);
+            store.ctx(thread_id)?;
+            store.data_dir().to_path_buf()
+        };
+        if named.len() + files.len() > MAX_ATTACHMENTS {
+            return Err(bad(format!(
+                "a prompt takes at most {MAX_ATTACHMENTS} files"
+            )));
+        }
+        let mut paths = attachments::bring(&data_dir, thread_id, &named).map_err(bad)?;
+        paths.extend(attachments::adopt(&data_dir, thread_id, files).map_err(bad)?);
+        Ok(bunshn_protocol::with_attachments(&paths, &rest))
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
+            Request::WithFiles { files, request } => self.with_files(files, *request).await,
+            Request::Upload { to, name, bytes } => {
+                let data_dir = {
+                    let store = lock(&self.store);
+                    if let Some(thread) = to.thread() {
+                        store.ctx(thread)?;
+                    }
+                    store.data_dir().to_path_buf()
+                };
+                tokio::task::spawn_blocking(move || attachments::stage(&data_dir, &name, &bytes))
+                    .await
+                    .map_err(internal)?
+                    .map(Response::Uploaded)
+                    .map_err(bad)
+            }
             Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
                 if text.trim() == "/mcp" =>
             {
@@ -675,7 +750,7 @@ impl Core {
                     .await
             }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
-            Request::StartThread(u) => self.start_thread(u).await,
+            Request::StartThread(u) => self.start_thread(u, Vec::new()).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
@@ -841,6 +916,7 @@ impl Core {
             }
             lock(&store).delete_rows(&doomed)?;
             for id in &doomed.ids {
+                let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
                 let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
             }
             let forgot = match &doomed.project {
@@ -1536,6 +1612,7 @@ fn lane(req: &Request) -> Lane {
         | Request::HarnessDefault { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
+        | Request::Upload { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
         | Request::RemoveProject { .. }
@@ -1557,6 +1634,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
         | Request::DeleteThread { .. } => Lane::Work,
+        Request::WithFiles { request, .. } => lane(request),
         Request::ListForges
         | Request::ForgeSignIn { .. }
         | Request::ForgeSignInPoll { .. }

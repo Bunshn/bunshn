@@ -347,7 +347,11 @@ fn main() {
         return;
     }
     while let Some(msg) = fake.wait_for("user") {
-        let text = msg["message"]["content"].as_str().unwrap_or_default();
+        // With images the content is a list of blocks, the text last.
+        let content = &msg["message"]["content"];
+        let last = content.as_array().and_then(|blocks| blocks.last());
+        let text = content.as_str().or_else(|| last?["text"].as_str());
+        let text = text.unwrap_or_default();
         apply_fs_ops(text);
         match text {
             t if t.contains("[crash]") => {

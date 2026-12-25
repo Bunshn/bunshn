@@ -461,6 +461,48 @@ impl Unsent {
 /// Longest `Request::SetUnsent` text, in bytes.
 pub const MAX_UNSENT: usize = 256 * 1024;
 
+/// The most bytes of one attached file (`Request::Upload`), and the most files of one prompt
+/// (`Request::WithFiles`).
+pub const MAX_ATTACHMENT: usize = 10 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 10;
+
+const ATTACHED: &str = "[Bunshn: Attached files, read them from these paths:\n";
+
+/// A prompt's text with the files at `paths` (on the server) named in it: what the agent gets and
+/// what the timeline keeps. The list stands before the text, but after a slash command, which
+/// only works at the start.
+pub fn with_attachments(paths: &[String], text: &str) -> String {
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let block = format!("{ATTACHED}{}\n]", paths.join("\n"));
+    match text {
+        "" => block,
+        t if t.starts_with('/') => format!("{t}\n\n{block}"),
+        t => format!("{block}\n\n{t}"),
+    }
+}
+
+/// The reverse of [`with_attachments`]: the paths a message names, and its text without them.
+pub fn split_attachments(text: &str) -> (Vec<&str>, std::borrow::Cow<'_, str>) {
+    let none = (Vec::new(), text.into());
+    let Some(start) = text.find(ATTACHED) else {
+        return none;
+    };
+    let list = &text[start + ATTACHED.len()..];
+    let Some(end) = list.find("\n]") else {
+        return none;
+    };
+    let before = text[..start].trim_end_matches('\n');
+    let after = list[end + 2..].trim_start_matches('\n');
+    let rest = match (before, after) {
+        ("", after) => after.into(),
+        (before, "") => before.into(),
+        (before, after) => format!("{before}\n\n{after}").into(),
+    };
+    (list[..end].lines().collect(), rest)
+}
+
 /// A page of a scratchpad: Markdown that the user and a thread's agents write together. A
 /// thread shares its scratchpad with all its sub-threads, and it goes when that top thread is
 /// deleted.
@@ -1058,7 +1100,7 @@ pub enum Request {
     /// token (`BadRequest` otherwise), as it lists every address.
     ListClients,
     /// An image a reply points to, for clients that cannot open the server's files: `path` is
-    /// absolute or relative to the thread's workspace. Image files only, at most 8 MiB.
+    /// absolute or relative to the thread's workspace. Image files only, at most 10 MiB.
     /// Responds `Image`.
     ReadImage {
         thread_id: ThreadId,
@@ -1244,6 +1286,22 @@ pub enum Request {
     SetProjectSteering {
         project_id: ProjectId,
         text: String,
+    },
+    // Attachments.
+    /// Hand the server a file to send with the next message of the box `to`: at most
+    /// `MAX_ATTACHMENT` bytes. Only the last part of `name` counts. Responds `Uploaded` with the
+    /// id that `WithFiles` names; a file that no message named is gone after a day.
+    Upload {
+        to: MessageTo,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// `request` (`SendPrompt`, `QueuePrompt` or `StartThread`) with these uploaded files, at
+    /// most `MAX_ATTACHMENTS`. The message's text then names where the server keeps them (see
+    /// `with_attachments`). Responds as `request` does.
+    WithFiles {
+        files: Vec<String>,
+        request: Box<Request>,
     },
 }
 
@@ -1431,6 +1489,8 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
+            Request::Upload { to, .. } => to.thread(),
+            Request::WithFiles { request, .. } => request.thread_id(),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }
@@ -1582,6 +1642,8 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
+    /// The id of a file taken with `Request::Upload`.
+    Uploaded(String),
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.

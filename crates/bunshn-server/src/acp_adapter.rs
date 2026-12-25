@@ -136,6 +136,8 @@ struct Session {
     /// The thread's picked agent when the session started.
     picked: Option<String>,
     folders: Vec<String>,
+    /// The agent takes images in prompts (`promptCapabilities.image`).
+    images: std::sync::atomic::AtomicBool,
     proc: OnceLock<Arc<AcpProcess>>,
     state: Mutex<SessionState>,
 }
@@ -171,6 +173,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct AcpAdapter(Arc<Inner>);
 
+/// The folders to add to a session's own: the project's, and the thread's attachments once it has
+/// some (a new session then, which loads the old one).
+fn granted(spec: &AcpSpec, ctx: &ThreadCtx) -> Vec<String> {
+    let mut folders = ctx.extra_folders();
+    if spec.folder_arg.is_some() && std::path::Path::new(&ctx.attachments).is_dir() {
+        folders.push(ctx.attachments.clone());
+    }
+    folders
+}
+
 impl AcpAdapter {
     pub fn new(store: Arc<Mutex<Store>>, spec: AcpSpec) -> Self {
         Self(Arc::new(Inner {
@@ -205,7 +217,7 @@ impl AcpAdapter {
             anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
         }
         let mut cmd = Command::new(&spec.bin);
-        let folders = ctx.extra_folders();
+        let folders = granted(spec, ctx);
         if let Some(arg) = spec.folder_arg {
             for f in &folders {
                 cmd.args([arg, f]);
@@ -225,6 +237,7 @@ impl AcpAdapter {
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders,
+            images: Default::default(),
             proc: OnceLock::new(),
             state: Mutex::new(SessionState {
                 mode: ctx.thread.permission_mode,
@@ -248,6 +261,11 @@ impl AcpAdapter {
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+            let images = &init["agentCapabilities"]["promptCapabilities"]["image"];
+            session.images.store(
+                images.as_bool().unwrap_or(false),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let can_load = init["agentCapabilities"]["loadSession"]
                 .as_bool()
                 .unwrap_or(false);
@@ -432,7 +450,7 @@ impl AcpAdapter {
                 && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
-                && s.folders == ctx.extra_folders()
+                && s.folders == granted(&self.0.spec, ctx)
             {
                 return Ok(s);
             }
@@ -468,11 +486,18 @@ impl AcpAdapter {
             st.interrupting = false;
             st.session_id.clone().unwrap_or_default()
         };
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if session.images.load(std::sync::atomic::Ordering::Relaxed) {
+            for i in crate::attachments::images(&ctx.attachments, &text) {
+                let data = crate::http::base64(&i.bytes);
+                prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
+            }
+        }
         let res = session
             .proc()
             .request(
                 "session/prompt",
-                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+                json!({"sessionId": session_id, "prompt": prompt}),
             )
             .await;
         self.finish_turn(&session, res);

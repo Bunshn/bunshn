@@ -114,9 +114,9 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `Upload`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `Push`, `CreatePullRequest`, `GetGitStatus`;
-  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`;
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread` (`WithFiles` as the request it holds);
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -212,6 +212,13 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `ClearContext{thread_id}` | `Ok` | `MessageAppended` (System, the text `CONTEXT_CLEARED`), `ThreadUpdated`. The messages stay; the agent's next turn starts a new session. Idle threads only |
 | `RestartAgent{thread_id}` | `Ok` | none. Ends the agent's process; the next turn starts it again in the same session, with its MCP servers. Idle threads only |
 | `ListToolServers{thread_id, start}` | `ToolServers`: each MCP server with its `state`, number of tools and `error` | none. Empty when no agent runs, unless `start` starts one. Waits up to 15 seconds for servers that are still starting. Always empty for Grok |
+
+| Request | Response | Events |
+|---|---|---|
+| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day |
+| `WithFiles{files, request}` | as `request` | as `request`, which is `SendPrompt`, `QueuePrompt` or `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
+
+The server keeps a message's files in `<data>/attachments/<thread>/` until the thread is deleted, and names them by absolute path in a block in the message's text (`with_attachments`, read back with `split_attachments`): before the text, or after it for a slash command. The agent gets the same text, may read that folder, and gets images as image input too where the harness takes them (PNG, JPEG, GIF, WebP up to about 3.5 MB). Paths a message already names (one edited and sent again) are kept, and copied to the thread when they belong to another. `/clear`, `/compact` and `/mcp` take no files. A client shows the block as attachments and reads images with `ReadImage`.
 
 `SendPrompt` and `QueuePrompt` also take three texts that never reach the agent as a prompt: `/compact` (`COMPACT`; a turn of its own that ends with the System note `COMPACTED`; refused for Grok), `/clear` (as `ClearContext`, and it waits in the queue; see below) and `/mcp` (`RestartAgent`).
 
@@ -310,7 +317,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PairToken` | `Text` | none. The token to present at the next hello: a pairing code is swapped for the device's own token, an old device token for a fresh one; otherwise the one presented. Answered by the connection |
 | `ListClients` | `Clients` (`ClientInfo{addr, local, since, device, connected}`) | none. Connections past their hello, newest first and each paired device once, then the paired devices that are away. `since` is when it connected, or when it was last here. Local token only; a paired device gets `BadRequest` |
 | `RemoveDevice{id}` | `Clients` | none. Unpairs the device with that `ClientInfo.device`: its token stops working and its connections close with `UNAUTHORIZED`. Local token only, as above |
-| `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
+| `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 10 MiB |
 
 ### Events
 

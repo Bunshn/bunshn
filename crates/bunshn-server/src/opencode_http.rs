@@ -814,7 +814,16 @@ impl OpenCodeHttp {
         let (path, body) = if compact {
             (format!("/api/session/{sid}/compact"), json!({}))
         } else {
-            prompt_body(&s, &sid, text).await
+            let images = crate::attachments::images(&ctx.attachments, &text);
+            let (path, mut body) = prompt_body(&s, &sid, text).await;
+            if !images.is_empty() && path.ends_with("/prompt") {
+                let file = |i: &crate::attachments::Image| {
+                    let data = crate::http::base64(&i.bytes);
+                    json!({"uri": format!("data:{};base64,{data}", i.mime), "name": i.name})
+                };
+                body["files"] = json!(images.iter().map(file).collect::<Vec<_>>());
+            }
+            (path, body)
         };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;

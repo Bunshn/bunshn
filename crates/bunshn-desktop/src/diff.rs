@@ -1084,7 +1084,8 @@ impl BunshnApp {
                     app.fork_draft(Some(n), Some(prompt.clone()), window, cx)
                 }))
         });
-        div()
+        let (files, said) = bunshn_protocol::split_attachments(text);
+        let line = div()
             .group(group.clone())
             .flex()
             .items_center()
@@ -1098,15 +1099,26 @@ impl BunshnApp {
                     .group_hover(group.clone(), |s| s.opacity(1.))
                     .child(b)
             }))
-            .child(
-                div()
-                    .max_w(relative(0.85))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(16.))
-                    .bg(pal.message_surface)
-                    .child(text.to_owned()),
-            )
+            .when(!said.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(relative(0.85))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(16.))
+                        .bg(pal.message_surface)
+                        .child(said.to_string()),
+                )
+            });
+        if files.is_empty() {
+            return line.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(self.render_sent_files(&files, cx))
+            .child(line)
             .into_any_element()
     }
 
