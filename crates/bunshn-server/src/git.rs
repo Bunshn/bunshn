@@ -587,6 +587,10 @@ fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
 /// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
 /// is aborted. Nothing is forced, reset or stashed, and no hook runs ([`without_hooks`]).
 pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
+    merge_within(cwd, branch, WORKTREE_ADD)
+}
+
+fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutcome> {
     if git_path_exists(cwd, "MERGE_HEAD")? {
         bail!("the parent's checkout is in the middle of a merge; finish or abort it first");
     }
@@ -625,7 +629,7 @@ pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
         "--no-rerere-autoupdate",
         &full,
     ];
-    let done = run_git(cwd, &[&no_hooks[..], &args].concat(), WORKTREE_ADD);
+    let done = run_git(cwd, &[&no_hooks[..], &args].concat(), timeout);
     let why = match done {
         Ok(out) if out.ok => {
             let commit = ok(cwd, &["rev-parse", "HEAD"])?;
@@ -643,15 +647,28 @@ pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     } else {
         Ok(())
     };
+    // Left by a git that was killed for taking too long. It also stops the abort.
+    let left = if git_path_exists(cwd, "index.lock")? {
+        let path = cwd.join(ok(cwd, &["rev-parse", "--git-path", "index.lock"])?);
+        format!(
+            "\n{} is there and stops git: delete it once no git runs there",
+            path.display()
+        )
+    } else {
+        String::new()
+    };
     if aborted.is_err() || fingerprint(cwd)? != before {
         bail!(
             "the merge failed and the parent's checkout is not as it was before; check \
-             `git status` there. git said: {}",
+             `git status` there. git said: {}{left}",
             why.trim()
         );
     }
     if conflicts.is_empty() {
-        bail!("git did not merge, and nothing was changed: {}", why.trim());
+        bail!(
+            "git did not merge, and nothing was changed: {}{left}",
+            why.trim()
+        );
     }
     Ok(MergeOutcome::Conflicts(conflicts))
 }
@@ -1009,6 +1026,27 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
         ok(&repo, &[&me[..], &commit].concat()).unwrap();
         (dir, repo)
+    }
+
+    /// Git that is killed leaves its lock on the index, which then stops the user's own commands.
+    #[test]
+    fn a_merge_that_takes_too_long_names_the_lock_it_left() {
+        let (_dir, repo) = repo();
+        let run = |args: &[&str]| ok(&repo, args).unwrap();
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "filter.slow.clean", "cat"]);
+        run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
+        let main = current_branch(&repo).unwrap();
+        run(&["checkout", "-qb", "child"]);
+        std::fs::write(repo.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
+        std::fs::write(repo.join("a.slow"), "a\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "slow"]);
+        run(&["checkout", "-q", &main]);
+        let err = merge_within(&repo, "child", Duration::from_secs(2)).unwrap_err();
+        assert!(err.to_string().contains("index.lock"), "{err:#}");
     }
 
     /// A folder and a branch no thread knows of would stay for good. The hook also locks the
