@@ -24,10 +24,12 @@ use tokio::{
 };
 
 use crate::{
+    acp_adapter::effort_words,
     acp_adapter::{
         OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
         summarize, truncate,
     },
+    checkpoint::fail_turn,
     http::{Endpoint, base64},
     limits::{only_reads, permits},
     provider::{
@@ -151,14 +153,7 @@ fn model_ref(id: &str, variant: Option<&str>) -> Option<Value> {
 
 /// The offered variant nearest to `e`.
 fn pick_variant(offered: &[String], e: Effort) -> Option<String> {
-    let wanted: &[&str] = match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
-    };
-    wanted
+    effort_words(e)
         .iter()
         .find(|w| offered.iter().any(|o| o == *w))
         .map(|w| (*w).to_owned())
@@ -780,12 +775,13 @@ impl OpenCodeHttp {
             std::mem::take(&mut t.interrupt_requested)
         });
         if interrupted {
-            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+            return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let s = match started {
             Ok(s) => s,
             Err(e) => {
-                self.fail_turn(
+                fail_turn(
+                    &self.0.store,
                     &thread_id,
                     turn_id,
                     format!("failed to start {NAME}: {e:#}"),
@@ -828,22 +824,8 @@ impl OpenCodeHttp {
         };
         if let Err(e) = s.call("POST", &path, Some(&body)).await {
             s.state().turn = None;
-            self.fail_turn(&thread_id, turn_id, format!("{e:#}"));
+            fail_turn(&self.0.store, &thread_id, turn_id, format!("{e:#}"));
         }
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, st: &mut St, thread_id: &ThreadId) -> Vec<Event> {

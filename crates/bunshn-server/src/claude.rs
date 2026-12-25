@@ -14,13 +14,14 @@ use bunshn_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
 };
 
 use crate::{
     acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate},
+    checkpoint::fail_turn,
     provider::{ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -56,7 +57,6 @@ struct SessionState {
     stream_message: String,
     /// What was streamed of a text whose whole message has not come yet.
     said: String,
-    stderr_tail: String,
     /// The session announced itself (`system`/`init`).
     started: bool,
     /// The current turn's prompt, resent once if a resume fails before the session starts.
@@ -121,6 +121,7 @@ struct Session {
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
+    stderr_tail: Arc<Mutex<String>>,
     state: Mutex<SessionState>,
 }
 
@@ -260,7 +261,7 @@ impl ClaudeAdapter {
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -287,6 +288,7 @@ impl ClaudeAdapter {
             resumed: ctx.session_id.is_some(),
             stdin: tx,
             tree: crate::job::contain(&child),
+            stderr_tail: Arc::default(),
             child: Mutex::new(child),
             state: Mutex::new(SessionState {
                 mode: ctx.thread.permission_mode,
@@ -294,23 +296,7 @@ impl ClaudeAdapter {
             }),
         });
 
-        let s = session.clone();
-        let stderr_done = tokio::spawn(async move {
-            let mut buf = String::new();
-            let mut tail = [0u8; 1024];
-            while let Ok(n) = stderr.read(&mut tail).await {
-                if n == 0 {
-                    break;
-                }
-                buf.push_str(&String::from_utf8_lossy(&tail[..n]));
-                let keep = buf.len().saturating_sub(2048);
-                let keep = (keep..=buf.len())
-                    .find(|&i| buf.is_char_boundary(i))
-                    .unwrap_or(0);
-                buf.drain(..keep);
-                s.state().stderr_tail = buf.clone();
-            }
-        });
+        let stderr_done = crate::acp::keep_stderr_tail(stderr, session.stderr_tail.clone());
 
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
@@ -390,6 +376,7 @@ impl ClaudeAdapter {
                 t.session = None;
             }
         }
+        let stderr = lock(&s.stderr_tail).clone();
         let mut st = s.state();
         st.asks.clear();
         // Claude no longer has the session (its store was wiped or moved): start a new one and
@@ -397,7 +384,7 @@ impl ClaudeAdapter {
         if s.resumed
             && !st.started
             && !st.interrupting
-            && (st.resume_missing || st.stderr_tail.contains("No conversation found"))
+            && (st.resume_missing || stderr.contains("No conversation found"))
             && let Some(turn_id) = st.turn.take()
         {
             // An interrupt between here and the new session's spawn finds no session and is
@@ -417,7 +404,7 @@ impl ClaudeAdapter {
                     ctx.session_id = None;
                     self.start(&ctx, turn_id, text);
                 }
-                Err(e) => self.fail_turn(&s.thread_id, turn_id, e.message),
+                Err(e) => fail_turn(&self.0.store, &s.thread_id, turn_id, e.message),
             }
             return;
         }
@@ -436,7 +423,7 @@ impl ClaudeAdapter {
             self.emit(&s.thread_id, None, ended);
         }
         if st.turn.is_some() {
-            let tail = st.stderr_tail.trim();
+            let tail = stderr.trim();
             let error = if st.interrupting {
                 // Killed after ignoring the interrupt.
                 "interrupted".to_owned()
@@ -1074,26 +1061,13 @@ impl ClaudeAdapter {
                 }
                 begin(&s, ctx, turn_id, text);
             }
-            Err(e) => self.fail_turn(
+            Err(e) => fail_turn(
+                &self.0.store,
                 &ctx.thread.id,
                 turn_id,
                 format!("failed to start claude: {e}"),
             ),
         }
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 }
 

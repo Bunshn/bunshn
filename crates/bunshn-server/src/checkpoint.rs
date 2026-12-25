@@ -1094,6 +1094,20 @@ pub fn emit(
     Ok(())
 }
 
+/// End a turn that never got going: the harness did not start, or refused the prompt.
+pub fn fail_turn(store: &Arc<Mutex<Store>>, thread_id: &ThreadId, turn_id: TurnId, error: String) {
+    let ended = Event::TurnCompleted {
+        thread_id: thread_id.clone(),
+        turn_id,
+        ok: false,
+        error: Some(error),
+        usage: None,
+    };
+    if let Err(e) = emit(store, thread_id, Some(ThreadStatus::Idle), vec![ended]) {
+        eprintln!("checkpoint: recording a failed turn: {}", e.message);
+    }
+}
+
 fn finish_turn(
     store: &Arc<Mutex<Store>>,
     thread_id: &ThreadId,

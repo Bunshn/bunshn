@@ -19,6 +19,7 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
+    checkpoint::fail_turn,
     limits::only_reads,
     provider::{ProviderAdapter, plan_mode, still_running, unused},
     store::{Store, ThreadCtx, bad, lock},
@@ -470,13 +471,13 @@ impl AcpAdapter {
             std::mem::take(&mut t.interrupt_requested)
         });
         if interrupted {
-            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+            return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("failed to start {}: {e}", self.0.spec.name);
-                self.fail_turn(&thread_id, turn_id, msg);
+                fail_turn(&self.0.store, &thread_id, turn_id, msg);
                 return;
             }
         };
@@ -501,20 +502,6 @@ impl AcpAdapter {
             )
             .await;
         self.finish_turn(&session, res);
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
@@ -998,6 +985,17 @@ fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
     (models, opt["currentValue"].as_str().map(str::to_owned))
 }
 
+/// The words a harness may use for `e`, best first.
+pub(crate) fn effort_words(e: Effort) -> &'static [&'static str] {
+    match e {
+        Effort::Low => &["low", "minimal", "none"],
+        Effort::Medium => &["medium", "default", "low"],
+        Effort::High => &["high", "medium"],
+        Effort::XHigh => &["xhigh", "high", "max"],
+        Effort::Max => &["max", "xhigh", "high"],
+    }
+}
+
 /// The effort option (`thought_level` category: OpenCode `effort`, Grok `reasoning_effort`) and
 /// its offered value nearest to `e`, as `(configId, value)`.
 fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
@@ -1014,13 +1012,7 @@ fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
         .flatten()
         .filter_map(|v| v["value"].as_str())
         .collect();
-    let wanted: &[&str] = match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
-    };
+    let wanted = effort_words(e);
     let value = wanted.iter().find(|w| offered.contains(w))?;
     Some((opt["id"].as_str()?.to_owned(), (*value).to_owned()))
 }

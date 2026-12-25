@@ -28,6 +28,7 @@ use crate::{
         INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json,
         resolve_program, truncate,
     },
+    checkpoint::fail_turn,
     provider::{ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -408,7 +409,7 @@ impl CodexAdapter {
                 } else {
                     format!("failed to start codex: {e}")
                 };
-                self.fail_turn(&thread_id, turn_id, why);
+                fail_turn(&self.0.store, &thread_id, turn_id, why);
                 return;
             }
         };
@@ -512,20 +513,6 @@ impl CodexAdapter {
                 eprintln!("codex: turn/interrupt failed: {e}");
             }
         });
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, r: &mut Run, thread_id: &ThreadId) -> Vec<Event> {
