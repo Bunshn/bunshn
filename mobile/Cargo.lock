@@ -1099,6 +1099,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "notices"
+version = "0.0.0-dev"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

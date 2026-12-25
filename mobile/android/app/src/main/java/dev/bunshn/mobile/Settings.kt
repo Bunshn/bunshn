@@ -82,6 +82,7 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
     val computers = remember(version) { app.core.computers() }
     var rename by remember { mutableStateOf<ComputerInfo?>(null) }
     var unpair by remember { mutableStateOf<ComputerInfo?>(null) }
+    var licences by remember { mutableStateOf(false) }
     BackHandler(onBack = onBack)
     Scaffold(topBar = {
         TopAppBar(
@@ -147,8 +148,12 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
                 app.addComputer()
                 if (app.pairing) onBack()
             }
+
+            Gap()
+            Setting("Licences", Modifier.clickable { licences = true }) {}
         }
     }
+    if (licences) Licences { licences = false }
     rename?.let { its -> Rename(its.name, { rename = null }, empty = true) { app.core.renameComputer(its.id, it) } }
     unpair?.let { its ->
         AlertDialog(

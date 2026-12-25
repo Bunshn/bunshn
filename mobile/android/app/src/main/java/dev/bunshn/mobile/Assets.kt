@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -246,6 +247,29 @@ fun Peeks(app: App) {
 @Composable
 private fun Full(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) { Titled(title, onClose, content) }
+}
+
+/** The licences of what the app is made of: a list, and the text of the one that was tapped. */
+@Composable
+fun Licences(onClose: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val names = remember { assets.list("licences").orEmpty().toList() }
+    var open by remember { mutableStateOf<String?>(null) }
+    var lines by remember(open) { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(open) {
+        val name = open ?: return@LaunchedEffect
+        lines = withContext(Dispatchers.IO) { assets.open("licences/$name").bufferedReader().use { it.readLines() } }
+    }
+    fun title(name: String) = name.removeSuffix(".txt").replace('-', ' ')
+    Full(open?.let(::title) ?: "Licences", { if (open == null) onClose() else open = null }) {
+        if (open == null) LazyColumn(Modifier.fillMaxSize()) {
+            items(names) {
+                Text(title(it), Modifier.fillMaxWidth().clickable { open = it }.padding(16.dp, 13.dp))
+            }
+        } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+            items(lines) { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
 }
 
 /** `content` over the whole window, under its title. */

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the Android app: the Rust core for each ABI, its Kotlin bindings, then the APK.
+# Build the Android app: the Rust core for each ABI, its Kotlin bindings and licences, then the APK.
 # Needs ANDROID_HOME, ANDROID_NDK_HOME and JAVA_HOME (17); see the README.
 # Output: android/app/build/outputs/apk/debug/app-debug.apk (pass "release" for a release APK).
 set -e
@@ -18,6 +18,9 @@ SRC=android/app/src/main
 cargo build -p bunshn-mobile-core
 cargo run -q -p uniffi-bindgen -- generate --library "target/debug/$LIB" \
     --language kotlin --no-format --out-dir "$SRC/java"
+
+# The licences of the crates in it, which the app shows in its settings.
+cargo run -q -p notices -- "$SRC/assets/licences"
 
 # Panics and logs name source files. The app must not carry the user folder of who built it.
 home=$(cygpath -w "$HOME" 2>/dev/null || echo "$HOME")
