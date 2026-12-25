@@ -236,7 +236,23 @@ impl Core {
         }
         let bad = setup.folder.as_ref().and_then(Folder::bad);
         let next = found.as_ref().ok().and_then(|f| f.map(|(v, _)| v));
+        // Downloaded, but the app could not install it at its start.
+        let stuck = setup
+            .folder
+            .as_ref()
+            .and_then(Folder::stuck)
+            .filter(|(v, _)| setup.current.is_some_and(|c| v.follows(c)));
         let failed = lock(&self.updates.state).failed.clone();
+        if let Some((v, why)) = stuck
+            && next.is_none_or(|n| n == v)
+        {
+            state.step = UpdateStep::Failed;
+            state.words = format!(
+                "{v} could not be installed there, {} stays ({why})",
+                state.version
+            );
+            return state;
+        }
         (state.step, state.words) = match (bad, failed, found) {
             // Unless there is a newer one than the one that did not work.
             (Some((v, why)), _, _) if next.is_none_or(|n| n == v) => (
@@ -275,6 +291,8 @@ impl Core {
                 return;
             }
         };
+        // Asked for again: what stopped it last time may be gone.
+        folder.forget_stuck();
         state.jobs += 1;
         let id = state.jobs;
         state.job = Some(Job {

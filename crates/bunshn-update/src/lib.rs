@@ -526,6 +526,36 @@ impl Folder {
         Some((Version::parse(v)?, why.to_owned()))
     }
 
+    /// A downloaded version that a start could not install, and why. Unlike a `bad` one it stays
+    /// downloaded, and the next start tries it again.
+    pub fn stuck(&self) -> Option<(Version, String)> {
+        let text = fs::read_to_string(self.at("stuck")).ok()?;
+        let (v, why) = text.split_once('\n')?;
+        Some((Version::parse(v)?, why.to_owned()))
+    }
+
+    pub fn forget_stuck(&self) {
+        let _ = fs::remove_file(self.at("stuck"));
+    }
+
+    /// `swap`, keeping the reason when it could not be done, for who asked for it from elsewhere.
+    pub fn install(
+        &self,
+        data: &Path,
+        keys: &str,
+        from: Version,
+        programs: &Programs<'_>,
+    ) -> Result<Swapped> {
+        self.forget_stuck();
+        let to = self.ready_with(keys, from).map(|(v, _)| v);
+        let done = self.swap(data, keys, from, programs);
+        // With a `swap` left the undo failed, and that is told at this computer.
+        if let (Err(e), Some(to), false) = (&done, to, self.on_trial()) {
+            let _ = fs::write(self.at("stuck"), format!("{to}\n{e:#}"));
+        }
+        done
+    }
+
     fn set_bad(&self, v: Version, why: &str) {
         self.discard();
         let _ = fs::write(self.at("bad"), format!("{v}\n{why}"));
@@ -1077,6 +1107,16 @@ mod tests {
             self.here.swap(&self.data, &keys, v("0.5.0"), &programs)
         }
 
+        fn install(&self) -> Result<Swapped> {
+            let programs = Programs {
+                probe: &|_, _| Ok(()),
+                start: &|_| panic!("nothing was swapped"),
+                trial: Duration::from_millis(500),
+            };
+            let keys = self.key.public();
+            self.here.install(&self.data, &keys, v("0.5.0"), &programs)
+        }
+
         /// The new version opens the database, as its server does.
         fn migrate(&self) {
             assert_eq!(self.programs(), "new new new");
@@ -1289,5 +1329,21 @@ mod tests {
         half();
         assert!(!i.here.settle(&i.data, v("0.7.0")).unwrap());
         assert!(i.programs().starts_with("new") && !i.here.at("swap").exists());
+    }
+
+    #[test]
+    fn a_download_that_cannot_be_installed_says_why_and_stays() {
+        let i = Install::new("stuck");
+        i.keep(&i.package).unwrap();
+        // No room for the copy of the data: a file stands where its folder goes.
+        fs::write(i.data.join(BACKUP), "in the way").unwrap();
+        assert!(i.install().is_err());
+        let (to, why) = i.here.stuck().unwrap();
+        assert_eq!(to, v("0.6.0"));
+        assert!(why.starts_with("a copy of the data"), "{why}");
+        // Nothing changed, and the next start tries again.
+        assert!(i.ready() && i.here.bad().is_none() && !i.here.on_trial());
+        i.here.forget_stuck();
+        assert_eq!(i.here.stuck(), None);
     }
 }

@@ -10905,3 +10905,24 @@ async fn until_answer(tx: &mut ClientTx, rx: &mut ClientRx) -> Vec<ServerMsg> {
         }
     }
 }
+
+/// What the app could not install at its start is told to who asked, and nothing restarts by
+/// itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_could_not_be_installed_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("stuck-data"), temp_dir("stuck-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    std::fs::create_dir_all(app.join(".update")).unwrap();
+    std::fs::write(app.join(".update/stuck"), "0.6.0-dev.2\nno room").unwrap();
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Failed);
+    let want = "0.6.0-dev.2 could not be installed there";
+    assert!(state.words.starts_with(want), "{state:?}");
+    assert!(state.words.contains("no room"), "{state:?}");
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}

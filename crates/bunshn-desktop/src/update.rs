@@ -126,7 +126,7 @@ pub fn at_start(data: &Path, log: &dyn Fn(&str)) -> bool {
         start: &|p| start(p, true),
         trial: TRIAL,
     };
-    match here.swap(data, KEYS, current, &programs) {
+    match here.install(data, KEYS, current, &programs) {
         Ok(Swapped::New) => {
             log(&format!("updated from {current} to {to}"));
             true
