@@ -199,6 +199,8 @@ async fn session(
                 }
                 ServerMsg::Response { id, result } => sink(NetMsg::Response(id, result)),
                 ServerMsg::Welcome { .. } => {}
+                // Only answers `ClientMsg::Update`, which this connection never sends.
+                ServerMsg::Update(_) => {}
             }
         }
     };

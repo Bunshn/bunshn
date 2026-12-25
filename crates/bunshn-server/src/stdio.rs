@@ -10,7 +10,8 @@ use std::{net::SocketAddr, path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use bunshn_client::{ClientRx, ClientTx};
 use bunshn_protocol::{
-    ClientMsg, ErrorCode, MAX_FRAME, PROTOCOL_VERSION, ProtoError, ServerMsg, decode, encode,
+    ClientMsg, ErrorCode, MAX_FRAME, PROTOCOL_VERSION, ProtoError, ServerMsg, UpdateAsk, decode,
+    encode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -51,13 +52,14 @@ pub async fn run(config: Config) -> Result<()> {
     let mut frame = prefix.to_vec();
     frame.resize(4 + len, 0);
     stdin.read_exact(&mut frame[4..]).await?;
-    let ClientMsg::Hello {
-        protocol_version,
-        last_seq,
-        ..
-    } = decode::<ClientMsg>(&frame)?
-    else {
-        bail!("expected hello");
+    let (protocol_version, last_seq) = match decode::<ClientMsg>(&frame)? {
+        ClientMsg::Hello {
+            protocol_version,
+            last_seq,
+            ..
+        } => (protocol_version, last_seq),
+        ClientMsg::Update { ask, .. } => return update(&config, &mut stdout, ask).await,
+        ClientMsg::Request { .. } => bail!("expected hello"),
     };
     if protocol_version != PROTOCOL_VERSION {
         let why = bunshn_protocol::version_mismatch(PROTOCOL_VERSION, protocol_version);
@@ -110,6 +112,28 @@ pub async fn run(config: Config) -> Result<()> {
         server.shutdown().await;
     }
     res
+}
+
+/// `ClientMsg::Update` over SSH: the running server answers. Without one, nothing here can
+/// update, and no server is started for the question.
+async fn update(config: &Config, stdout: &mut tokio::io::Stdout, ask: UpdateAsk) -> Result<()> {
+    let state = match dial(&config.data_dir).await {
+        Some((mut tx, mut rx)) => {
+            let token = bunshn_client::load_pairing(&config.data_dir)?.token;
+            match bunshn_client::ask_update(&mut tx, &mut rx, &token, ask).await {
+                Ok(state) => state,
+                // The client reads this: the program on disk is newer than the running one.
+                Err(e) if e.is::<bunshn_client::TooOld>() => bail!("expected hello"),
+                Err(e) => return Err(e),
+            }
+        }
+        None => crate::update::by_hand("Bunshn does not run on that computer just now"),
+    };
+    stdout
+        .write_all(&encode(&ServerMsg::Update(state))?)
+        .await?;
+    stdout.flush().await?;
+    Ok(())
 }
 
 /// Answer the hello with an error reply instead of a Welcome. Clients of every version decode

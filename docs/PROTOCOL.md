@@ -66,6 +66,17 @@ Over `--stdio` there are no close codes. A version mismatch, or an upstream serv
 
 The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cannot decode it, `welcome_protocol()` still reads its version. A version refusal, from any transport, comes back as `bunshn_client::Refused`: retrying cannot help, so the desktop shows the reason and retries every 60 s. A bad token is not `Refused`; re-pairing fixes it.
 
+### Update: the first message that works across versions
+
+`ClientMsg::Update { token, ask }` is sent **instead of** `Hello`, on a connection of its own, and answered by one `ServerMsg::Update` (`UpdateState`). No version is compared: it is how a client and a server of different protocols catch up.
+
+- `ask` is `Look`, `WhenIdle`, `Now` or `Cancel`. There is no field for a URL, a file or a version: the server finds, downloads and verifies the release itself (`bunshn-update`).
+- The token must be the local one (from this machine) or a paired device's. A pairing code is refused and not spent. Otherwise: `UNAUTHORIZED`.
+- Over `--stdio` the proxy puts in the local token and forwards to the running server; with none it answers `ByHand` itself and starts no server.
+- A server released before this closes with `BAD_HELLO`, and its `--stdio` proxy exits with a codec error: `bunshn_client::TooOld`.
+
+**Frozen.** `ClientMsg::Update`, `UpdateAsk`, `ServerMsg::Update`, `UpdateState` and `UpdateStep` never change, not even by appending. `tests/frozen.rs` pins their bytes to `tests/frozen.txt`, and `packaging/release/protocol.mjs` compares that file with each product's last release, also when `PROTOCOL_VERSION` differs.
+
 ### Close codes
 
 | Code | Name | When |
@@ -73,7 +84,7 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 0 | none | Normal close (`bye`, `shutdown`, `probe`). |
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
-| 3 | `BAD_HELLO` | First frame missing, late or not a `Hello`; or a second `Hello`. |
+| 3 | `BAD_HELLO` | First frame missing, late or neither `Hello` nor `Update`; or a second `Hello`. |
 | 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text and scratchpad pages, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
 
 ## Connect and a turn with an approval

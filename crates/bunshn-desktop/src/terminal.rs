@@ -732,7 +732,8 @@ impl BunshnApp {
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
             | EphemeralEvent::RunChanged { .. }
-            | EphemeralEvent::RunRemoved { .. } => return,
+            | EphemeralEvent::RunRemoved { .. }
+            | EphemeralEvent::RestartToUpdate => return,
         }
         cx.notify();
     }

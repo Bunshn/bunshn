@@ -446,6 +446,8 @@ async fn session(
                 }
                 ServerMsg::Ephemeral(ev) => send(NetEvent::Ephemeral(ev)).await?,
                 ServerMsg::Welcome { .. } => {}
+                // Only answers `ClientMsg::Update`, which this connection never sends.
+                ServerMsg::Update(_) => {}
             }
         }
     };

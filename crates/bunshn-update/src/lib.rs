@@ -154,6 +154,14 @@ fn package_folder(v: Version) -> String {
     )
 }
 
+/// The protocol that a version speaks, if its signed list says: a line `protocol N`.
+pub fn signed_protocol(list: &str, keys_text: &str, want: Version) -> Result<Option<u32>> {
+    // Verifies the signature and the version; no file has the empty name.
+    signed_asset(list, keys_text, want, "")?;
+    let mut lines = list.lines().skip(2);
+    Ok(lines.find_map(|l| l.strip_prefix("protocol ")?.parse().ok()))
+}
+
 /// The file `name` in the signed list of `want` (`packaging/release/sign.mjs` writes it): the
 /// Ed25519 signature of all that follows its line, `bunshn VERSION`, then `SHA256 SIZE NAME`
 /// lines. The version is signed too, so an old list is no answer for a new version.
@@ -848,6 +856,24 @@ mod tests {
             assert!(check(&changed, "0.6.0", "a.zip").is_err(), "{changed}");
         }
         assert!(signed_asset(&list, "# none\n", v("0.6.0"), "a.zip").is_err());
+    }
+
+    /// The released updaters' `signed_asset` is this one, unchanged: the line is nothing to it.
+    #[test]
+    fn a_list_names_the_protocol_without_troubling_old_installs() {
+        let key = Key::new();
+        let sha = "0".repeat(64);
+        let body = format!("bunshn 0.6.0\nprotocol 11\n{sha} 4 a.zip\n");
+        let sig = hex(key.0.sign(body.as_bytes()).as_ref());
+        let list = format!("{sig}\n{body}");
+        let to = v("0.6.0");
+        let asset = signed_asset(&list, &key.public(), to, "a.zip").unwrap();
+        assert_eq!(asset.map(|a| a.size), Some(4));
+        assert_eq!(signed_protocol(&list, &key.public(), to).unwrap(), Some(11));
+        let without = key.list("0.6.0", "a.zip", b"data");
+        assert_eq!(signed_protocol(&without, &key.public(), to).unwrap(), None);
+        assert!(signed_protocol(&list, &Key::new().public(), to).is_err());
+        assert!(signed_protocol(&list, &key.public(), v("0.7.0")).is_err());
     }
 
     /// What `packaging/release/sign.mjs` wrote, with a key made for this test.

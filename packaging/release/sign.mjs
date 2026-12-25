@@ -33,7 +33,11 @@ if (what === "new-key") {
     const data = readFileSync(f);
     return `${createHash("sha256").update(data).digest("hex")} ${data.length} ${f}\n`;
   });
-  const body = `bunshn ${what}\n${lines.join("")}`;
+  // What a server tells a client before it updates. Releases before this line read over it.
+  const source = readFileSync(process.env.PROTOCOL_SOURCE ?? new URL("../../crates/bunshn-protocol/src/lib.rs", import.meta.url), "utf8");
+  const protocol = /^pub const PROTOCOL_VERSION: u32 = (\d+);/m.exec(source)?.[1];
+  if (!protocol) throw new Error("no PROTOCOL_VERSION");
+  const body = `bunshn ${what}\nprotocol ${protocol}\n${lines.join("")}`;
   writeFileSync(`bunshn-${what}-update.txt`, `${sign(null, Buffer.from(body), key).toString("hex")}\n${body}`);
   console.log(body);
 }

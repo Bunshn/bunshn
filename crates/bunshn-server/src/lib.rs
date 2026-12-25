@@ -38,6 +38,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
+mod update;
 pub mod vault;
 mod workspace;
 
@@ -148,6 +149,11 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
             .map_err(internal)?
+    }
+
+    /// Whether `token` is a paired device's. Never a pairing code: none is spent here.
+    fn paired(&self, token: &str) -> Result<bool> {
+        Ok(devices::check(lock(&self.store).db(), token, devices::now())?.is_some())
     }
 
     /// `Request::ListClients`: the newest connections first.
@@ -1426,19 +1432,32 @@ async fn serve_connection(
         let msg = read_frame_within::<ClientMsg, _>(&mut recv, MAX_HELLO.into()).await?;
         anyhow::Ok((send, recv, msg))
     };
-    let Ok(Ok((
-        mut send,
-        mut recv,
-        ClientMsg::Hello {
-            protocol_version,
-            token: client_token,
-            last_seq,
-        },
-    ))) = timeout_at(deadline, hello).await
-    else {
-        conn.close(close::BAD_HELLO.into(), b"expected hello");
-        return Ok(());
-    };
+    let (mut send, mut recv, protocol_version, client_token, last_seq) =
+        match timeout_at(deadline, hello).await {
+            Ok(Ok((
+                send,
+                recv,
+                ClientMsg::Hello {
+                    protocol_version,
+                    token,
+                    last_seq,
+                },
+            ))) => (send, recv, protocol_version, token, last_seq),
+            // Whatever the client's protocol: this is how one side catches up with the other.
+            Ok(Ok((send, _, ClientMsg::Update { token: given, ask }))) => {
+                let local = is_local(conn.remote_address(), conn.local_ip());
+                if !(local && same_secret(&given, &token) || core.paired(&given)?) {
+                    conn.close(close::UNAUTHORIZED.into(), b"bad token");
+                    return Ok(());
+                }
+                drop(stranger);
+                return update::answer(&core, &conn, send, ask).await;
+            }
+            _ => {
+                conn.close(close::BAD_HELLO.into(), b"expected hello");
+                return Ok(());
+            }
+        };
     // Version first, as `stdio.rs` does: an old client with a stale token is told to update,
     // not to re-pair.
     if protocol_version != PROTOCOL_VERSION {

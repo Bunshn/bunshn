@@ -63,7 +63,8 @@ commits are called. When a change to a shared crate means nothing to phone users
 CI's `changes` job fails if a line of `crates/bunshn-protocol/tests/golden.txt` of either product's
 last release is gone or changed while `PROTOCOL_VERSION` is the same (`packaging/release/protocol.mjs`).
 It does not see a field added to a list at the very end of a message, which looks like something
-appended.
+appended. Lines of `tests/frozen.txt` (the messages that work across versions) must stay exactly,
+whatever the protocol number.
 
 GitHub's "latest" release is always a desktop one: installed desktops and the install scripts read
 it. `publish` checks it; repair with `gh release edit vX.Y.Z --latest`.
@@ -198,7 +199,8 @@ on other computers: those cannot connect until they are updated too.
 ### Update key
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
-signed with Ed25519 (`packaging/release/sign.mjs`). Bunshn takes only what a key in
+signed with Ed25519 (`packaging/release/sign.mjs`). A line `protocol N` names the protocol of that
+version, so that a client can be warned before it updates a server past what it speaks. Bunshn takes only what a key in
 `crates/bunshn-update/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
 someone who can push to `main` or `dev`, or has the key: they can sign. Nor does it notice when

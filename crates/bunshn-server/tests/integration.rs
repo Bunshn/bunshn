@@ -664,7 +664,10 @@ impl Rig {
                 self.reasoning_events += 1;
                 self.thinking.push_str(&text)
             }
-            ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+            ServerMsg::Ephemeral(_)
+            | ServerMsg::Response { .. }
+            | ServerMsg::Welcome { .. }
+            | ServerMsg::Update(_) => {}
         }
     }
 
@@ -10485,4 +10488,91 @@ async fn an_agent_merges_its_sub_thread_during_its_own_turn() {
     let err = mcp.tool("merge_thread", own).await.unwrap_err();
     assert!(err.contains("your own thread"), "{err}");
     server.shutdown().await;
+}
+
+// ---- `ClientMsg::Update`, the first message that works across protocol versions ----
+
+async fn ask(
+    pairing: &Pairing,
+    token: &str,
+    ask: bunshn_protocol::UpdateAsk,
+) -> anyhow::Result<bunshn_protocol::UpdateState> {
+    let (mut tx, mut rx) = bunshn_client::open_quic(pairing).await?;
+    bunshn_client::ask_update(&mut tx, &mut rx, token, ask).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_local_token_or_a_paired_device_may_ask_for_an_update() {
+    use bunshn_protocol::UpdateAsk::Look;
+    let data = temp_dir("update-auth");
+    let server = start(&data).await;
+    let p = server.pairing().clone();
+    let state = ask(&p, &p.token, Look).await.unwrap();
+    assert_eq!(state.protocol, bunshn_protocol::PROTOCOL_VERSION);
+    assert_eq!(state.version, env!("CARGO_PKG_VERSION"));
+
+    let code = bunshn_client::new_pair_code(&data).unwrap();
+    for token in ["", "wrong", code.as_str()] {
+        let e = ask(&p, token, Look).await.expect_err(token);
+        assert!(e.is::<bunshn_client::Unauthorized>(), "{token}: {e:#}");
+    }
+    // None was spent by asking.
+    let coded = Pairing {
+        token: code,
+        ..p.clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&coded, None).await;
+    let device = bunshn_client::pair_token(&mut tx, &mut rx).await.unwrap();
+    ask(&p, &device, Look).await.unwrap();
+    server.shutdown().await;
+}
+
+/// Over SSH the proxy supplies the token, whether a server runs or not, and starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_is_asked_over_ssh() {
+    for running in [true, false] {
+        let data = temp_dir("update-stdio");
+        let server = if running {
+            Some(start(&data).await)
+        } else {
+            None
+        };
+        let frame = bunshn_protocol::encode(&ClientMsg::Update {
+            token: String::new(),
+            ask: bunshn_protocol::UpdateAsk::Look,
+        })
+        .unwrap();
+        let dir = data.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+                .args(["--stdio", "--data-dir"])
+                .arg(&dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(&frame).unwrap();
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            let _ = child.wait();
+            out
+        })
+        .await
+        .unwrap();
+        let msg: ServerMsg = bunshn_protocol::decode(&reply).unwrap();
+        let ServerMsg::Update(state) = msg else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(state.step, bunshn_protocol::UpdateStep::ByHand);
+        assert_eq!(
+            data.join("pairing.json").exists(),
+            running,
+            "no server started"
+        );
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+    }
 }
