@@ -639,6 +639,7 @@ pub mod tests {
             default_thread_id: tid("d"),
             single_thread: false,
             folders: Vec::new(),
+            steering: String::new(),
         }
     }
 

@@ -14,10 +14,9 @@ crate-type = ["lib", "cdylib", "staticlib"]
 anyhow = "1"
 # Colours shared by every Bunshn app and site.
 bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
-# Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
-# protocol gains something the app needs.
-bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "520fa5083a667b8518fa07bd699e9a0e310998c3", features = ["smol"] }
-bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "520fa5083a667b8518fa07bd699e9a0e310998c3" }
+# Shared with the desktop and server, from the code beside this folder.
+bunshn-client = { path = "../../crates/bunshn-client", features = ["smol"] }
+bunshn-protocol = { path = "../../crates/bunshn-protocol" }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = "0.49"
 # Reads the pairing QR code from camera frames.
