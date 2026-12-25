@@ -200,7 +200,7 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (ctx, turn_id) = if compact {
+        let (mut ctx, turn_id) = if compact {
             lock(&self.store).begin_own_turn(&thread_id, &text)?
         } else {
             lock(&self.store).begin_turn(&thread_id, &text)?
@@ -208,6 +208,7 @@ impl Core {
         self.snapshot_before(&ctx, &turn_id).await;
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
+        ctx.asked = text.clone();
         let text = match &ctx.rewind_note {
             Some(note) if !compact => format!("{note}\n\n{text}"),
             _ => text,

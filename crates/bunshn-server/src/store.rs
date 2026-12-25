@@ -70,6 +70,9 @@ pub struct ThreadCtx {
     pub folders: Vec<String>,
     /// The provider's own session id, once the first turn has started.
     pub session_id: Option<String>,
+    /// The prompt as the user wrote it, without what the server puts before it: only the files it
+    /// names go along as images.
+    pub asked: String,
     /// Set by `begin_turn` when the workspace was rewound since the last prompt.
     pub rewind_note: Option<String>,
 }
@@ -1854,6 +1857,7 @@ impl Store {
                         project_path,
                         folders: folder_list(&r.get::<_, String>(28)?),
                         session_id: r.get(26)?,
+                        asked: String::new(),
                         rewind_note: r.get(27)?,
                     })
                 },

@@ -1053,7 +1053,7 @@ impl ClaudeAdapter {
                 if let Some(before) = before {
                     before.kill();
                 }
-                begin(&s, &ctx.attachments, turn_id, text);
+                begin(&s, ctx, turn_id, text);
             }
             Err(e) => self.fail_turn(
                 &ctx.thread.id,
@@ -1169,7 +1169,7 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders() =>
             {
-                begin(&s, &ctx.attachments, turn_id, text);
+                begin(&s, &ctx, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {
@@ -1267,11 +1267,11 @@ impl ProviderAdapter for ClaudeAdapter {
 
 /// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
 /// says what became of it (`command_lifecycle`).
-fn begin(s: &Session, attachments: &str, turn_id: TurnId, text: String) {
+fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
     // Attached images go along as image blocks. A slash command only works as plain text.
     let images = match text.starts_with('/') {
         true => Vec::new(),
-        false => crate::attachments::images(attachments, &text),
+        false => crate::attachments::images(&ctx.attachments, &ctx.asked),
     };
     let content = if images.is_empty() {
         json!(text)

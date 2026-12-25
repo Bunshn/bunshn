@@ -9598,6 +9598,37 @@ async fn send_files(rig: &mut Rig, text: &str) -> (Vec<String>, String) {
     (paths, user.text.clone())
 }
 
+/// A fork's first prompt carries the earlier messages, file lists and all, before the user's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forks_first_image_goes_along() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    send_files(&mut rig, "[text] look").await;
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: rig.thread.clone(),
+            before_user_message: Some(1),
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id;
+    let images = |rig: &Rig| {
+        rig.fake_log()
+            .matches(r#""media_type":"image/png""#)
+            .count()
+    };
+    let before = images(&rig);
+    send_files(&mut rig, "[text] and this").await;
+    assert_eq!(images(&rig), before + 1, "{}", rig.fake_log());
+    server.shutdown().await;
+}
+
 /// A log as the harness got it, with JSON's doubled backslashes undone.
 fn plain(log: String) -> String {
     log.replace("\\\\", "\\")

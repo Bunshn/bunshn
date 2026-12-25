@@ -444,7 +444,7 @@ impl CodexAdapter {
         });
         let mut input = vec![json!({"type": "text", "text": text, "text_elements": []})];
         // Codex reads files anywhere in every sandbox, so attachments need no grant.
-        for image in crate::attachments::images(&ctx.attachments, &text) {
+        for image in crate::attachments::images(&ctx.attachments, &ctx.asked) {
             input.push(json!({"type": "localImage", "path": image.path}));
         }
         // `$name` mentions of known skills go along as skill inputs, as the Codex TUI sends them.

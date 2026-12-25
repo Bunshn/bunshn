@@ -488,7 +488,7 @@ impl AcpAdapter {
         };
         let mut prompt = vec![json!({"type": "text", "text": text})];
         if session.images.load(std::sync::atomic::Ordering::Relaxed) {
-            for i in crate::attachments::images(&ctx.attachments, &text) {
+            for i in crate::attachments::images(&ctx.attachments, &ctx.asked) {
                 let data = crate::http::base64(&i.bytes);
                 prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
             }
