@@ -31,7 +31,7 @@ portable-pty = "0.9.0"
 # The screen of a command that an agent runs, as text (runs.rs). Already in the tree via the desktop.
 alacritty_terminal = { version = "0.26.0", default-features = false }
 # The pairing QR code that `bunshn-server pair` prints for the phone app.
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
 # Code map and outlines (code.rs): tree-sitter with tag queries for a handful of grammars

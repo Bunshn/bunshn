@@ -28,7 +28,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 # The QR code that pairs a phone (Settings > Environments).
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 markdown = "1"
 percent-encoding = "2"
