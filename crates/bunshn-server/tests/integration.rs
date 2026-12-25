@@ -7825,13 +7825,22 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     let said = ask(&mut rig, "echo two; sleep 60", always).await;
     // No number comes back after a restart of the server: steps in old chats name them.
     assert!(run_id(&said) >= seen);
+    let other = ask(&mut rig, "echo two; sleep 61", None).await;
+    assert!(other.contains("did not run: your turn ended"), "{other}");
+    rig.wait_idle_after_turn().await;
+    // The shell may take longer to start than the call waited: read on until it has printed.
+    let mut said = said;
+    for _ in 0..600 {
+        if said.ends_with("\n\ntwo") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        said = mcp.say("read_command", json!({"id": run_id(&said)})).await;
+    }
     assert!(
         said.contains(" runs, since ") && said.ends_with("\n\ntwo"),
         "{said}"
     );
-    let other = ask(&mut rig, "echo two; sleep 61", None).await;
-    assert!(other.contains("did not run: your turn ended"), "{other}");
-    rig.wait_idle_after_turn().await;
 
     // No question from here on. One that runs already is not started twice.
     rig.events.clear();
