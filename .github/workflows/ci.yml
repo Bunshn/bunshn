@@ -115,6 +115,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # "Re-run failed jobs" makes a run green that was red: say so, as a test may be flaky.
+      - if: github.run_attempt > 1
+        run: echo "::warning title=Re-run::This is attempt $GITHUB_RUN_ATTEMPT. A check that failed before and passes now is flaky until shown otherwise."
       - run: |
           jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
             .changes.outputs as $o | .changes.result == "success" and .deps.result == "success"

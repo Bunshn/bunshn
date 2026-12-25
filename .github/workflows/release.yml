@@ -320,3 +320,21 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/merges" -f base=dev -f head=main -f commit_message="chore: merge main into dev"
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # The published desktop version, proven as its users get it: the version before it updates itself
+  # (scripts/update-test.ps1). No environment and no secret. A failure turns the run red; what was
+  # published stays (docs/RELEASING.md "Taking back a test build").
+  update-test:
+    needs: [version, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.version.outputs.desktop }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/update-test.ps1 -Version $env:VERSION
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.desktop }}
+          GH_TOKEN: ${{ github.token }}

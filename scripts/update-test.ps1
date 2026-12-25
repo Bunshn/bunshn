@@ -1,0 +1,109 @@
+# Proves a published update on Windows: installs the version before it, lets that one's own updater
+# find, check and install the new one, and waits until the new one has reached its server.
+#   pwsh -File scripts/update-test.ps1 -Version 0.5.0-dev.14
+# Needs gh. In CI it runs the installer; elsewhere it unpacks the zip into a temporary folder, as
+# the installer would take the place of your Bunshn in Settings > Apps. Either way it runs as the
+# instance `updatetest`, with its own data, which is removed at the end.
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [string]$Repo = 'Bunshn/bunshn'
+)
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'Windows only' }
+
+function ConvertTo-Order($v) {
+    if ($v -notmatch '^(\d+\.\d+\.\d+)(-dev\.(\d+))?$') { return $null }
+    [pscustomobject]@{ Text = $v; Dev = [bool]$Matches[2]; Number = [version]$Matches[1]; N = [int]$Matches[3] }
+}
+function Skip($why) { Write-Host "::warning::Update not tested: $why"; exit 0 }
+
+$new = ConvertTo-Order $Version
+if (-not $new) { throw "not a version: $Version" }
+$releases = gh api "repos/$Repo/releases?per_page=100" | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'gh could not list the releases' }
+# A publish that found its branch moved on released nothing.
+if (-not ($releases | Where-Object { $_.tag_name -eq "v$Version" -and -not $_.draft })) { Skip "v$Version is not published" }
+$old = $releases | Where-Object { -not $_.draft } | ForEach-Object {
+    $v = ConvertTo-Order ($_.tag_name -replace '^v', '')
+    # Only a release with a signed list has an updater to test.
+    if ($v -and $v.Dev -eq $new.Dev -and ($_.assets.name -contains "bunshn-$($v.Text)-update.txt") -and
+        ($v.Number -lt $new.Number -or ($v.Number -eq $new.Number -and $v.N -lt $new.N))) { $v }
+} | Sort-Object Number, N | Select-Object -Last 1
+if (-not $old) { Skip "no earlier release of this line can update itself" }
+$old = $old.Text
+
+$work = Join-Path ($env:RUNNER_TEMP ?? [IO.Path]::GetTempPath()) "bunshn-update-test-$PID"
+$data = Join-Path $env:APPDATA 'bunshn-updatetest'
+if (Test-Path $data) { throw "$data is there already; an earlier test may still run" }
+New-Item -ItemType Directory $work | Out-Null
+$name = "bunshn-$old-windows-x86_64"
+$file = if ($env:CI) { "$name-setup.exe" } else { "$name.zip" }
+gh release download "v$old" -R $Repo -p $file -D $work
+if ($LASTEXITCODE) { throw "could not download $file" }
+# What is started below gets no token.
+Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction Ignore
+
+if ($env:CI) {
+    $dir = Join-Path $work 'app'
+    # /D must be last, and takes no quotes.
+    $setup = Start-Process (Join-Path $work $file) "/S /D=$dir" -PassThru -Wait
+    if ($setup.ExitCode) { throw "the installer of $old failed ($($setup.ExitCode))" }
+} else {
+    tar -xf (Join-Path $work $file) -C $work
+    if ($LASTEXITCODE) { throw "could not unpack $file" }
+    $dir = Join-Path $work $name
+}
+$desktop = Join-Path $dir 'bunshn-desktop.exe'
+$server = Join-Path $dir 'bunshn-server.exe'
+$log = Join-Path $data 'desktop.log'
+
+# Only what runs from the folder of this test, never another Bunshn.
+function Get-Ours { @(Get-Process bunshn-desktop, bunshn-server -ErrorAction Ignore | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') }) }
+function Start-Bunshn { Start-Process $desktop '--instance', 'updatetest' -WorkingDirectory $dir -PassThru }
+function Wait-Until($seconds, $what, [scriptblock]$done) {
+    $end = [DateTime]::UtcNow.AddSeconds($seconds)
+    while (-not (& $done)) {
+        if ([DateTime]::UtcNow -gt $end) { throw "after $seconds s: $what" }
+        Start-Sleep -Seconds 1
+    }
+}
+function Get-Said($program) { "$(& $program --version | Out-String)".Trim().Split(' ')[-1] }
+
+try {
+    if ((Get-Said $desktop) -ne $old) { throw "the installed desktop is not $old" }
+    Write-Host "Installed $old; waiting for it to download $Version"
+    $first = Start-Bunshn
+    $ready = Join-Path $dir '.update\ready'
+    Wait-Until 300 "$old has not downloaded $Version" {
+        if ($first.HasExited) { throw "$old ended by itself ($($first.ExitCode)): no window here?" }
+        (Test-Path $ready) -and (Get-Content $ready -TotalCount 2)[1] -eq "bunshn $Version"
+    }
+    Stop-Process -Id $first.Id -Force
+    # Its server ends by itself.
+    Wait-Until 60 "the server of $old still runs" { -not (Get-Ours) }
+
+    Write-Host "Downloaded and signed; starting again, which installs it"
+    Start-Bunshn | Out-Null
+    # Written by the old version once the new one has reached its server.
+    Wait-Until 240 "$Version was not installed" {
+        $text = Get-Content $log -Raw -ErrorAction Ignore
+        if ($text -match 'does not work here|could not be installed|could not undo') { throw 'the update was refused or undone' }
+        $text -and $text.Contains("updated from $old to $Version")
+    }
+    foreach ($p in $desktop, $server) {
+        if ((Get-Said $p) -ne $Version) { throw "$p is not $Version" }
+    }
+    Wait-Until 30 "$Version does not run" { (Get-Ours).Name -contains 'bunshn-desktop' -and (Get-Ours).Name -contains 'bunshn-server' }
+    Write-Host "Updated from $old to $Version; the new version reached its server"
+} catch {
+    foreach ($f in $log, (Join-Path $data 'server.log')) {
+        if (Test-Path $f) { Write-Host "--- $f"; Get-Content $f -Tail 60 | Write-Host }
+    }
+    throw
+} finally {
+    # The desktop first: its server then ends by itself.
+    Get-Ours | Where-Object Name -eq 'bunshn-desktop' | Stop-Process -Force
+    Get-Ours | ForEach-Object { if (-not $_.WaitForExit(15000)) { $_ | Stop-Process -Force } }
+    Start-Sleep -Seconds 2
+    Remove-Item $data, $work -Recurse -Force -ErrorAction Ignore
+}
