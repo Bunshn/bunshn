@@ -299,6 +299,8 @@ struct Inner {
     pair_error: String,
     error: String,
     hold: Option<Hold>,
+    /// What waits for a connection: dropped when there is one, which wakes it.
+    until_online: Vec<smol::channel::Sender<()>>,
 }
 
 impl Inner {
@@ -314,6 +316,7 @@ impl Inner {
         self.pending.clear();
         self.error.clear();
         self.hold = None;
+        self.until_online.clear();
         self.update = None;
         self.ask_again = None;
     }
@@ -643,7 +646,7 @@ impl Core {
                 Err(e) if e.code == ErrorCode::Downloading => Hold::Download,
                 Err(e) => Hold::Failed { why: e.message },
             };
-            {
+            let (changed, online) = {
                 let mut me = lock(&self.inner);
                 if me.computer != on {
                     return Err(failed(ELSEWHERE));
@@ -653,14 +656,23 @@ impl Core {
                 }
                 // Without a connection, the screen says that already.
                 hold = (me.state.conn == Link::Online).then_some(why);
+                let changed = me.hold != hold;
                 me.hold = hold.clone();
-            }
-            self.listener.changed();
-            let wait = match &hold {
-                None => 1,
-                Some(Hold::Download) => 5,
-                Some(Hold::Failed { .. }) => 30,
+                let online = hold.is_none().then(|| {
+                    let (tx, rx) = smol::channel::bounded::<()>(1);
+                    me.until_online.push(tx);
+                    rx
+                });
+                (changed, online)
             };
+            if changed {
+                self.listener.changed();
+            }
+            if let Some(online) = online {
+                let _ = online.recv().await;
+                continue;
+            }
+            let wait = if hold == Some(Hold::Download) { 5 } else { 30 };
             smol::Timer::after(pause(wait)).await;
         }
     }
@@ -760,6 +772,7 @@ fn on_net(
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
+                me.until_online.clear();
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
                     // It takes the place of the events of a long time away. The first one only
@@ -1700,10 +1713,13 @@ mod tests {
         Mutex<Vec<(String, bool)>>,
         Mutex<Vec<String>>,
         Mutex<Vec<Vec<String>>>,
+        std::sync::atomic::AtomicUsize,
     );
 
     impl Listener for Told {
-        fn changed(&self) {}
+        fn changed(&self) {
+            self.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         fn attention(&self, computer: String, id: String, _: String, needs_you: bool) {
             self.1.lock().unwrap().push(computer);
             self.0.lock().unwrap().push((id, needs_you));
@@ -2217,9 +2233,13 @@ mod tests {
         phone.asked();
         phone.hear(gone());
         let words = core.dictate(vec![0; 4], Polish::Verbatim, String::new(), false);
+        let drawn = || phone.told.3.load(std::sync::atomic::Ordering::Relaxed);
+        let before = drawn();
         let server = async {
             smol::Timer::after(Duration::from_millis(50)).await;
             assert!(phone.asked().0.is_empty());
+            // It waits quietly: nothing is tried or drawn again until there is a connection.
+            assert_eq!(drawn(), before);
             phone.hear(NetMsg::Online(None, vec![]));
             let id = loop {
                 let (id, req) = phone.requests.recv().await.unwrap();
