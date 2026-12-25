@@ -162,7 +162,10 @@ impl Core {
         let idle = {
             let st = lock(&self.store);
             st.charge_auto(thread)?;
-            st.ctx(thread)?.thread.status == ThreadStatus::Idle && !st.has_queued(thread)
+            // Restarting: queued here, or `send_prompt` would keep it as the user's own.
+            !st.restarting
+                && st.ctx(thread)?.thread.status == ThreadStatus::Idle
+                && !st.has_queued(thread)
         };
         if idle {
             match self.send_prompt(thread.clone(), text.clone()).await {

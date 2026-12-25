@@ -1947,6 +1947,50 @@ mod tests {
         server.shutdown().await;
     }
 
+    /// A report that arrives while an update restarts the server is kept as what it is, not as a
+    /// prompt of the user's, which a failed turn would hold back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_report_during_an_update_restart_is_not_the_users() {
+        let dir = temp::temp_dir("restart-report");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let parent = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            st.restarting = true;
+            p.default_thread_id
+        };
+        server
+            .core
+            .deliver(&parent, "[Bunshn] report".into())
+            .await
+            .unwrap();
+        let user: bool = lock(&server.core.store)
+            .db()
+            .query_row("SELECT user FROM prompt_queue", [], |r| r.get(0))
+            .unwrap();
+        assert!(!user);
+        server.shutdown().await;
+    }
+
     /// Uploads wait in the connection, not decoded in memory.
     #[test]
     fn uploads_run_in_order() {
