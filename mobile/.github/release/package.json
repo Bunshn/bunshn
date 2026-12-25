@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "description": "semantic-release for .github/workflows/release.yml. No part of the app itself.",
+  "type": "module",
+  "devDependencies": {
+    "@semantic-release/npm": "file:no-npm",
+    "conventional-changelog-conventionalcommits": "9.3.1",
+    "semantic-release": "25.0.9"
+  },
+  "overrides": {
+    "@semantic-release/npm": "$@semantic-release/npm"
+  }
+}

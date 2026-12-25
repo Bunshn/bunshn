@@ -1,0 +1,73 @@
+# Bunshn mobile
+
+Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer what the agents ask.
+
+```
+android/  Kotlin + Jetpack Compose screens ──┐
+(ios/     SwiftUI, later)                    ├─ UniFFI ─▶ core/  Rust: pairing, QUIC link, state
+                                             ┘            (bunshn-client, bunshn-protocol)
+```
+
+The Rust core holds everything but the screens, so the wire format has one implementation. No webview and no JS. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
+
+## What works
+
+- Pair by scanning the QR code in the desktop's Settings > Environments (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it. Pairing a computer again replaces its token.
+- Several computers: pair more, name them and switch between them from the thread list or the settings. Only the one in use is connected, so notifications come from that one.
+- Threads with live status in one list, or by project, in the desktop's order: pinned ones on top, sub-threads under their parent while one of them is busy. Hold a thread to pin, settle, rename, archive or delete it. Settled threads leave the list, unless a sub-thread of theirs is not settled; they are under Settled near the end of it, where you can reopen them. Archived threads are at the end of the list, where you can restore them. Reconnects by itself and replays missed events.
+- Chat: messages, streaming text, markdown and Mermaid diagrams. The settings say how much of the agent's work shows: Show all, Summarised (steps folded, failed and running ones named) or Minimal (the default). A long chat loads its earlier messages as you scroll up. Turns that were rewound on the desktop are greyed.
+- Sub-threads are cards in the chat of their parent, each where its latest turn began. A card shows that turn: its number and time, what was asked, what was done, then the running step, the reply (with the question it ends with) or why it failed, and what it asks. Tap a card to open its thread; Back returns to the same place.
+- Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.
+- Allow, always allow or deny what an agent asks to do, and answer its questions. If a tool needs a key, enter it on the card: it goes to the computer, and the agent does not see it.
+- New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
+- Projects: add one from the project list of a new thread, by choosing a folder on the computer. The folder button beside a project shows the folders its agents work in, to add to or take from.
+- A thread's text box shows the model and effort it runs on. Tap them to change either, or the thread's permissions, or to hand the thread to another agent, which will not know what was said so far. A shield marks a thread with other permissions than the default, and the sheet names the only tools it may use, if it is limited. A long list of models has a search.
+- Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
+- Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
+- Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in. If the computer cannot write them down yet (no connection, or it is still downloading the speech model), the phone keeps the recording and tries again.
+- When something is wrong, one note says what to do: update the phone, update the computer or pair again. The technical reason is in the settings, under the computer's address.
+- Read aloud: the speaker button reads each finished reply (the server speaks, `Request::Speak`).
+- Settings: the desktop's themes and palettes, fonts (agent replies in Noto Serif), text size, grouping, notifications and voice.
+
+The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
+
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 9: it needs Bunshn 0.5.0-dev.4 or a later one with that protocol, not the stable 0.4.0. If they differ, the app says which side to update.
+
+## Build for Android
+
+One-time setup: JDK 17, an Android SDK with platform 36, build-tools 36.1.0 and an NDK, and
+
+```sh
+echo "sdk.dir=/path/to/android/sdk" > android/local.properties
+export ANDROID_NDK_HOME=/path/to/android/sdk/ndk/<version> JAVA_HOME=/path/to/jdk17
+```
+
+Then (Git Bash on Windows):
+
+```sh
+sh scripts/android.sh release
+adb install -r android/app/build/outputs/apk/release/app-arm64-v8a-release.apk   # x86_64 for the emulator
+```
+
+The script builds the core for each ABI, writes its Kotlin bindings (`tools/uniffi-bindgen`) and the licences of its crates (`tools/notices`), and runs Gradle. All three outputs are generated, not committed.
+
+## Work on the core
+
+```sh
+git config core.hooksPath .githooks   # once: refuses a commit that names your user folder
+cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Known limits
+
+- Android only so far. The core builds as a `staticlib` for iOS; there is no SwiftUI app yet.
+- An APK you build yourself is signed with your debug key, so it cannot update a released one.
+- The connection service always runs while paired; there is no setting to turn it off.
+- The read-aloud voice is fixed.
+
+## More
+
+[Contributing](CONTRIBUTING.md) · [Getting help](SUPPORT.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+Licence: `MIT OR Apache-2.0`. The licences of what the app contains are in its settings, under Licences.

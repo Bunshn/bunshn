@@ -1,0 +1,46 @@
+# cargo-deny: licence and source policy (CLAUDE.md "Rules"), as in Bunshn/bunshn.
+#   cargo deny check licenses bans sources
+
+[graph]
+targets = ["aarch64-linux-android", "x86_64-linux-android"]
+exclude-dev = true
+
+[licenses]
+# Permissive only. A crate passes if one side of an OR is on this list.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+# MPL-2.0, and linked into the app: the one exception to the rule. Its copyleft covers only UniFFI's
+# own files. Use it unmodified, and ship its notice with a link to the source of the version used.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "uniffi" },
+    { allow = ["MPL-2.0"], crate = "uniffi_bindgen" },
+    { allow = ["MPL-2.0"], crate = "uniffi_core" },
+    { allow = ["MPL-2.0"], crate = "uniffi_internal_macros" },
+    { allow = ["MPL-2.0"], crate = "uniffi_macros" },
+    { allow = ["MPL-2.0"], crate = "uniffi_meta" },
+    { allow = ["MPL-2.0"], crate = "uniffi_pipeline" },
+    { allow = ["MPL-2.0"], crate = "uniffi_udl" },
+]
+# Not checked here: data a crate embeds (fonts, themes, icons), and the Gradle dependencies.
+
+[licenses.private]
+# Our own crates (publish = false); their licence is the workspace's.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/Bunshn/brand", "https://github.com/Bunshn/bunshn"]

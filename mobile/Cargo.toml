@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["core", "tools/notices", "tools/uniffi-bindgen"]
+
+[workspace.package]
+version = "0.0.0-dev"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+uniffi = "0.29"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

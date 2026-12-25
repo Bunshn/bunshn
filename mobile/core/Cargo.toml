@@ -1,0 +1,32 @@
+[package]
+name = "bunshn-mobile-core"
+description = "Bunshn phone companion: everything but the screens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# `cdylib` is what Android loads; `staticlib` is for iOS.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+anyhow = "1"
+# Colours shared by every Bunshn app and site.
+bunshn-brand = { git = "https://github.com/Bunshn/brand", tag = "v0.2.0" }
+# Shared with the desktop and server. Pinned to a commit of Bunshn/bunshn; bump it when the
+# protocol gains something the app needs.
+bunshn-client = { git = "https://github.com/Bunshn/bunshn", rev = "520fa5083a667b8518fa07bd699e9a0e310998c3", features = ["smol"] }
+bunshn-protocol = { git = "https://github.com/Bunshn/bunshn", rev = "520fa5083a667b8518fa07bd699e9a0e310998c3" }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+resvg = "0.49"
+# Reads the pairing QR code from camera frames.
+rqrr = { version = "0.10", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+uniffi.workspace = true
+
+[dev-dependencies]
+# Draws the QR code the scanner test reads.
+qrcode = { version = "0.14.1", default-features = false }
