@@ -304,6 +304,12 @@ impl CodexAdapter {
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
+        // Open already: nothing to work out, or to ask Codex for.
+        if let Some(id) = &ctx.session_id
+            && lock(&proc.loaded).contains(id)
+        {
+            return Ok(id.clone());
+        }
         let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
             "cwd": ctx.cwd,
@@ -353,9 +359,6 @@ impl CodexAdapter {
             p["model"] = json!(m);
         }
         if let Some(id) = &ctx.session_id {
-            if lock(&proc.loaded).contains(id) {
-                return Ok(id.clone());
-            }
             let mut r = p.clone();
             r["threadId"] = json!(id);
             r["excludeTurns"] = json!(true);

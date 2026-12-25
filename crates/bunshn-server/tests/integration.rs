@@ -8938,9 +8938,13 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
         share(&mut rig, name, &data.join("fake-mcp.log")).await;
     }
     rig.turn("hello").await;
+    rig.turn("again").await;
     let log = std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
     assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
     assert!(!log.contains(r#""new":"#), "{log}");
+    // Only for opening the thread, not for the turn in one that is open.
+    let asked = log.lines().filter(|l| *l == "config/read").count();
+    assert_eq!(asked, 1, "{log}");
     server.shutdown().await;
 }
 

@@ -199,6 +199,7 @@ fn main() {
                 }
             }
             "config/read" => {
+                log(p["cwd"].as_str().unwrap_or("."), "config/read");
                 let known = json!({"good": {"command": "x"}});
                 fake.reply(&id, json!({"config": {"mcp_servers": known}}))
             }
