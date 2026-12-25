@@ -22,6 +22,22 @@ const mine = (context) => ({
     .map((c) => ({ ...c, message: c.message.replace(SCOPE, "$1$3") })),
 });
 
+// Lines the notes leave out, by commit: fixes of what no release had yet, and features the phone has
+// no part in. Versions still count them.
+// The list can go once v0.5.0 and mobile-v0.2.0 are out from main: no later release has these commits.
+const hidden = {
+  desktop: "1232585 91772e5 220d5d2 2004b33 7d98262 55c507a 20da588 c182356 76fa080 d0ca8c8 9bbc4c3 35bff0a 3c141d2 d58c99e f071d17 c01af0b",
+  mobile: "1232585 8a291a4 a1a4e91 bfc1b1e",
+}[product].split(" ");
+
+const shown = (context) => ({
+  ...context,
+  commits: context.commits
+    .filter((c) => !hidden.some((hash) => c.hash.startsWith(hash)))
+    // A BREAKING CHANGE ends with its paragraph, not with whatever a squash put after it.
+    .map((c) => ({ ...c, message: c.message.replace(/^(BREAKING[ -]CHANGE:(?:.|\n(?!\n))*)[\s\S]*/m, "$1") })),
+});
+
 const bunshn = {
   // Runs in a dry run too: that is how the workflow learns the version to build.
   verifyRelease(_, { env, nextRelease: { version } }) {
@@ -74,7 +90,7 @@ export default {
       { ...preset, releaseRules: [{ breaking: true, release: "minor" }] },
     ],
     bunshn,
-    [{ generateNotes: (config, context) => notes.generateNotes(config, mine(context)) }, preset],
+    [{ generateNotes: (config, context) => notes.generateNotes(config, shown(mine(context))) }, preset],
     [
       publisher,
       // No comments or labels on issues and PRs: the token may not write there.
