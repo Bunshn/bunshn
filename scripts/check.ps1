@@ -17,7 +17,7 @@ function Step($name, [scriptblock]$run) {
     if ($LASTEXITCODE) { Write-Host "FAILED: $name" -ForegroundColor Red; exit 1 }
 }
 
-Step 'release scripts' { node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs }
+Step 'release scripts' { node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs }
 Step 'protocol' { node packaging/release/protocol.mjs }
 # Git's own sh; another one on PATH may be WSL's.
 $sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin/sh.exe'

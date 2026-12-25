@@ -72,9 +72,7 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      # Dev builds only: whatever got into a cache would ship, so a release starts from nothing.
-      - if: github.ref == 'refs/heads/dev'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # No build cache, on dev either: whatever got into one would be signed and shipped.
       - name: Version
         run: |
           $toml = Get-Content -Raw Cargo.toml
@@ -317,14 +315,14 @@ jobs:
   # Without the new tag, dev would go on numbering builds of the version that is now out. Only admins
   # and a deploy key may update dev, so this pushes with that key: a job of its own, with no action
   # and no code but git, as whatever runs beside the key could read it. If it fails, the release
-  # stands. A push with a deploy key starts a run on dev, which releases only what dev has and no
+  # stands. Its environment, `merge-back`, is for main only. A push with a deploy key starts a run on dev, which releases only what dev has and no
   # release yet: the merge itself changes no version, and only main merges, so there is no loop.
   merge-back:
     needs: publish
     if: ${{ !cancelled() && needs.publish.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: release
+    environment: merge-back
     permissions: {}
     steps:
       - name: Merge main back into dev
@@ -359,6 +357,10 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' && needs.version.outputs.desktop }}
     runs-on: windows-latest
     timeout-minutes: 20
+    # To read the releases and their attestations; nothing to write.
+    permissions:
+      contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

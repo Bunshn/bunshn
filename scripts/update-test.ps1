@@ -1,7 +1,7 @@
 # Proves a published update on Windows: installs the version before it, lets that one's own updater
 # find, check and install the new one, and waits until the new one has reached its server.
 #   pwsh -File scripts/update-test.ps1 -Version 0.5.0-dev.14
-# Needs gh. In CI it runs the installer; elsewhere it unpacks the zip into a temporary folder, as
+# Needs gh, and runs nothing that the release workflow did not attest. In CI it runs the installer; elsewhere it unpacks the zip into a temporary folder, as
 # the installer would take the place of your Bunshn in Settings > Apps. Either way it runs as the
 # instance `updatetest`, with its own data, which is removed at the end.
 param(
@@ -40,6 +40,11 @@ $name = "bunshn-$old-windows-x86_64"
 $file = if ($env:CI) { "$name-setup.exe" } else { "$name.zip" }
 gh release download "v$old" -R $Repo -p $file -D $work
 if ($LASTEXITCODE) { throw "could not download $file" }
+# Before it runs: built by the release workflow for the branch of its line. A release's files can be
+# changed by who may write to the repository; an attestation cannot be made for them.
+$branch = if ($new.Dev) { 'dev' } else { 'main' }
+gh attestation verify (Join-Path $work $file) -R $Repo --signer-workflow "$Repo/.github/workflows/release.yml" --source-ref "refs/heads/$branch"
+if ($LASTEXITCODE) { throw "$file of $old is not what the release workflow built from $branch" }
 # What is started below gets no token.
 Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction Ignore
 
