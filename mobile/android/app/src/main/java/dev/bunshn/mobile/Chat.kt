@@ -347,17 +347,26 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
             Offer("HTML page", "Open") { openPage(context, item.src) }
         }
 
-        is Item.Diagram -> Frame(Modifier.fillMaxWidth()) {
-            when (val picture = remember(version, item.src) { app.core.picture(item.src) }) {
-                is Picture.Ready -> {
-                    val bitmap = remember(item.src) {
-                        BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
+        is Item.Diagram -> {
+            // Each ask copies the whole PNG: none once it is drawn.
+            val drawn = remember(item.src) { arrayOf<Picture>(Picture.Pending) }
+            // Out here: the frame's content is drawn again only when what it uses changes.
+            val picture = remember(version, drawn) {
+                if (drawn[0] == Picture.Pending) drawn[0] = app.core.picture(item.src)
+                drawn[0]
+            }
+            Frame(Modifier.fillMaxWidth()) {
+                when (picture) {
+                    is Picture.Ready -> {
+                        val bitmap = remember(item.src) {
+                            BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
+                        }
+                        Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
                     }
-                    Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
-                }
 
-                is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
-                Picture.Pending -> FrameNote("Drawing the diagram…")
+                    is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
+                    Picture.Pending -> FrameNote("Drawing the diagram…")
+                }
             }
         }
 
