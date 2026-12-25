@@ -190,8 +190,13 @@ pub struct Image {
 /// files.
 pub fn images(dir: &str, text: &str) -> Vec<Image> {
     let (paths, _) = split_attachments(text);
+    // Any text can name files, an agent's too: each goes once, and no more than a prompt takes,
+    // or a short message could hold a gigabyte.
+    let mut seen = std::collections::HashSet::new();
     paths
         .into_iter()
+        .filter(|path| seen.insert(*path))
+        .take(MAX_ATTACHMENTS)
         .filter_map(|path| {
             let p = Path::new(path);
             let up = p.components().any(|c| c == Component::ParentDir);
@@ -299,6 +304,31 @@ mod tests {
         assert_eq!(
             (found[0].name.as_str(), found[0].mime),
             ("a.png", "image/png")
+        );
+    }
+
+    #[test]
+    fn a_message_cannot_name_one_image_many_times() {
+        let d = crate::temp::temp_dir("attach");
+        let t = ThreadId("t".into());
+        let png = [0x89, b'P', b'N', b'G', 1];
+        let ids: Vec<_> = (0..MAX_ATTACHMENTS)
+            .map(|n| stage(&d, &format!("{n}.png"), &png).unwrap())
+            .collect();
+        let paths = adopt(&d, &t, &ids).unwrap();
+        let dir = thread_dir(&d, &t).to_string_lossy().into_owned();
+        let one = vec![paths[0].clone(); 200];
+        assert_eq!(images(&dir, &with_attachments(&one, "")).len(), 1);
+        // Ten different ones at most.
+        let mut many = paths.clone();
+        for n in 0..5 {
+            let extra = format!("{}.more{n}.png", paths[0]);
+            std::fs::write(&extra, png).unwrap();
+            many.push(extra);
+        }
+        assert_eq!(
+            images(&dir, &with_attachments(&many, "")).len(),
+            MAX_ATTACHMENTS
         );
     }
 

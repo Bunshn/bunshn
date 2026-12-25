@@ -10,7 +10,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, ThreadId, split_attachments,
+    MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, Role, ThreadId,
+    split_attachments,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -64,6 +65,22 @@ fn is_image_name(name: &str) -> bool {
         ext.as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
     )
+}
+
+/// The files of a message to show thumbnails of. Only of the user's messages: an agent's reply
+/// that looks like a list would make this client read what it names. Each once, and no more than a
+/// prompt takes.
+fn thumb_paths(role: Role, text: &str) -> Vec<&str> {
+    let mut paths = match role {
+        Role::User => split_attachments(text).0,
+        _ => Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|p| seen.insert(*p));
+    paths.truncate(MAX_ATTACHMENTS);
+    // Not a name standing in for a path while a message is on its way.
+    paths.retain(|p| (p.starts_with('/') || p.contains(":\\")) && is_image_name(p));
+    paths
 }
 
 fn thumbnail(bytes: &[u8]) -> Option<Arc<Image>> {
@@ -532,13 +549,13 @@ impl BunshnApp {
         let mut wanted: Vec<(ThreadId, String)> = Vec::new();
         for (id, tl) in open.into_iter().chain(panel) {
             for item in &tl.items {
-                let Item::Msg { text, .. } = item else {
+                let Item::Msg { role, text, .. } = item else {
                     continue;
                 };
-                for path in split_attachments(text).0 {
-                    // Not a name standing in for a path while a message is on its way.
-                    let server = path.starts_with('/') || path.contains(":\\");
-                    if server && is_image_name(path) && !self.attached.thumbs.contains_key(path) {
+                for path in thumb_paths(*role, text) {
+                    let known = self.attached.thumbs.contains_key(path)
+                        || wanted.iter().any(|(_, p)| p == path);
+                    if !known {
                         wanted.push((id.clone(), path.to_owned()));
                     }
                 }
@@ -580,6 +597,16 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn thumbnails_only_for_the_users_files_each_once() {
+        let paths: Vec<String> = (0..30).map(|n| format!("/a/{}.png", n / 2)).collect();
+        let text = bunshn_protocol::with_attachments(&paths, "look");
+        assert_eq!(thumb_paths(Role::User, &text).len(), MAX_ATTACHMENTS);
+        assert!(thumb_paths(Role::Assistant, &text).is_empty());
+        let twice = bunshn_protocol::with_attachments(&paths[..2], "");
+        assert_eq!(thumb_paths(Role::User, &twice), ["/a/0.png"]);
+    }
 
     fn clipboard(entries: Vec<ClipboardEntry>) -> ClipboardItem {
         let mut item = ClipboardItem::new_string(String::new());
