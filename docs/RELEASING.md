@@ -21,7 +21,7 @@ The phone app does not update itself: its "Update" button, shown when the comput
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
       └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
-                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ merge main into dev
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ merge main into dev ─ update-test
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -77,9 +77,11 @@ merge that brought `mobile/` in: never rebase or squash it.
 
 1. Work on `dev`, or merge a pull request into it. A push during a run waits for it to end; the older
    run then publishes nothing and the newest one releases everything.
+   Before a push, `pwsh -File scripts/check.ps1` runs what CI will check.
 2. Download the newest `-dev.N` build from the releases page and try it.
-3. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide the
-   single commits from semantic-release.
+3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
+   with draft notes for both products. Merging it is the one manual step of a release: use a **merge
+   commit**, as a squash would hide the single commits from semantic-release.
 
 If a run fails before `publish`, nothing was published: fix it with a new push, or re-run the failed
 jobs.
@@ -101,25 +103,16 @@ The ruleset "release tags" lets only an admin delete a tag. Then:
 - **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
 - **Its newest commit is the merge of `main` back into `dev`:** that commit has no run. Push a new one.
 
-## Approving a release
+## Who can publish
 
-The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), may each
-require a reviewer. Leave "Prevent self-review" off, or a sole reviewer cannot approve their own
-pushes.
+Nothing waits for approval: a push to `dev` publishes signed test builds, a merge into `main` a
+release. So whoever can change those two branches can have anything signed, and only admins should be
+able to. The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), are
+limited to `dev` and `main`, so a workflow on another branch or a pull request does not get them.
 
-- `sign` waits once the desktop is built, `sign-apk` once CI and the APK are done: one approval for
-  each product with a new version, on `dev` too. `publish` waits for both, so rejecting one publishes
-  neither.
-- Waiting does not count against a job's `timeout-minutes`. GitHub fails it after 30 days.
-- A run that waits holds up its branch: newer pushes wait behind it. Approving a run whose commit is
-  no longer the newest publishes nothing: reject it, and approve the newer one.
-
-Before you approve, check that:
-
-- the run's commit is the newest of its branch, and the other jobs so far passed;
-- you know what changed since the last release, above all in `.github/` and `packaging/release/` (the workflow and `sign.mjs`
-  of that commit are what get the key), new or updated dependencies in either `Cargo.lock`, `build.rs`
-  files and the Gradle files under `mobile/android`.
+Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
+workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
+`Cargo.lock`, `build.rs` files and the Gradle files under `mobile/android`.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
@@ -207,6 +200,26 @@ To set it up, once:
 To change the key, first release a version that lists both, signed with the old one. With no key in
 the file releases are not signed; with one but no secret the `sign` job fails, and nothing is
 published.
+
+## The update test
+
+After a desktop version is published, the job `update-test` installs the version before it of the
+same line on a Windows runner, lets its own updater find, check and install the new one, and waits
+until that has reached its server (`scripts/update-test.ps1`; it also runs on your computer). If it
+fails the run is red, and nothing is deleted: take the build back. It does not try the Linux update,
+"Restart to update", the undo of a version that does not work, or the phone app.
+
+It asks GitHub without a token, as installs do, so GitHub's limit per address can fail it on a shared
+runner; the log then says so. A run that only passes when run again is marked with a warning.
+
+## Taking back a test build
+
+- **Still running:** `gh run cancel RUN` before `publish` starts. Not during it: that leaves a tag
+  without a release ("If publish fails").
+- **Published:** `gh release edit TAG --draft=true` hides it: installs that have not downloaded it
+  never see it. Keep the tag, so that its number is not used again. `--draft=false` brings it back.
+- **Already downloaded or installed:** installs never go back. Revert or fix on `dev` and push: the
+  next `-dev.N` replaces it. A build that cannot update itself has to be installed by hand.
 
 ## Phone app
 

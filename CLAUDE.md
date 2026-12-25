@@ -9,7 +9,11 @@ Alignment
 - Before you start, state the goal and what "done" means. If the request can be read in ways that lead to different work, ask.
 - Do what was asked and nothing more. Report other problems you find; don't fix them.
 - Say what you tested, what you didn't, and what you're unsure of.
-- Ask before you push, publish, delete or change GitHub settings, unless the user has approved that step.
+- The user has approved pushing finished, checked work to `dev` (`pwsh -File scripts/check.ps1`). Changes
+  to pairing, access, updates, signing or release workflows need their second-thread review first.
+- Publishing a stable release, deleting, changing GitHub settings and everything else public need the
+  user's own yes.
+- A check that fails once and passes on a second run is a fault: report it, don't just run it again.
 
 Performance
 - Low memory and CPU use are product goals. Nothing may block the UI thread, poll when idle or grow without limit.
@@ -50,6 +54,7 @@ cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
 cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
+pwsh -File scripts/check.ps1                       # before a push: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
 gh release list                                    # releases and dev builds; pushes make them (docs/RELEASING.md)
 ```
@@ -81,7 +86,7 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 Commit types publish software (`docs/RELEASING.md`), so choose them by what a user notices.
 
 - Branch from `dev`, and push or open PRs to `dev`. Each push there with a `feat:`, `fix:` or `perf:` publishes a test build.
-- `main` is what users download: a merge there publishes at once, with no draft. Push or merge to `main` only when the user asks for a release. "Commit and push" means `dev`.
+- `main` is what users download: a merge there publishes at once, with no draft. The user merges it themselves; when they ask for a release, prepare the pull request (`node packaging/release/stable-pr.mjs`). "Commit and push" means `dev`.
 - Merge `dev` into `main` with a merge commit, never a squash: semantic-release needs the single commits.
 - `feat:` and `fix:` only for what a user of Bunshn notices; pipelines, tooling and tests are `ci:`, `chore:`, `test:`. The first line becomes the release note, so write it for users.
 - Mark a breaking change (`PROTOCOL_VERSION` bump, dropped data or settings) with `!`, as in `feat!:`.
