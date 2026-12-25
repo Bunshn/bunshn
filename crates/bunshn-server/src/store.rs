@@ -2018,14 +2018,19 @@ impl Store {
             return Err(bad("Bunshn is restarting to update"));
         }
         let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
+        self.keep_rewind_note(thread_id, ctx.rewind_note.as_deref());
+        Ok((ctx, turn_id))
+    }
+
+    /// Put back the note `begin_turn` took for a turn whose prompt the agent does not get.
+    pub fn keep_rewind_note(&self, thread_id: &ThreadId, note: Option<&str>) {
         let kept = self.db.execute(
             "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
-            params![thread_id.0, ctx.rewind_note],
+            params![thread_id.0, note],
         );
         if let Err(e) = kept {
             eprintln!("keeping the note about a rewind: {e}");
         }
-        Ok((ctx, turn_id))
     }
 
     /// Persist and broadcast provider events for a thread, optionally changing its status,

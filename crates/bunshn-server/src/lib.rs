@@ -146,6 +146,8 @@ struct Core {
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
     timeouts: Timeouts,
+    /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
+    starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
@@ -243,13 +245,21 @@ impl Core {
             if store.restarting {
                 return store.queue_prompt(&thread_id, &text, true);
             }
-            if compact {
+            let begun = if compact {
                 store.begin_own_turn(&thread_id, &text)?
             } else {
                 store.begin_turn(&thread_id, &text)?
-            }
+            };
+            // Under the store lock: whoever sees the thread working finds it here.
+            lock(&self.starting).insert(thread_id.clone(), false);
+            begun
         };
         self.snapshot_before(&ctx, &turn_id).await;
+        if lock(&self.starting).get(&thread_id) == Some(&true) {
+            lock(&self.starting).remove(&thread_id);
+            self.end_before_start(&ctx, turn_id);
+            return Ok(());
+        }
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
         ctx.asked = text.clone();
@@ -285,13 +295,46 @@ impl Core {
             }
             before + &text
         };
-        match ctx.thread.provider {
+        let provider = ctx.thread.provider;
+        match provider {
             Provider::ClaudeCode => self.claude.send_turn(ctx, turn_id, text).await,
             Provider::OpenCode => self.opencode.send_turn(ctx, turn_id, text).await,
             Provider::Codex => self.codex.send_turn(ctx, turn_id, text).await,
             Provider::Grok => self.grok.send_turn(ctx, turn_id, text).await,
         }
+        // Stop came while the harness took the prompt: now it can be told.
+        let stopped = lock(&self.starting).remove(&thread_id);
+        if stopped == Some(true) {
+            self.interrupt(&thread_id, provider).await?;
+        }
         Ok(())
+    }
+
+    /// Stop was pressed before the agent had the prompt: it does not get it.
+    fn end_before_start(&self, ctx: &store::ThreadCtx, turn_id: bunshn_protocol::TurnId) {
+        let thread_id = &ctx.thread.id;
+        // What that prompt would have told the agent waits for the next one.
+        lock(&self.store).keep_rewind_note(thread_id, ctx.rewind_note.as_deref());
+        let ended = bunshn_protocol::Event::TurnCompleted {
+            thread_id: thread_id.clone(),
+            turn_id,
+            ok: false,
+            error: Some("interrupted".to_owned()),
+            usage: None,
+        };
+        let idle = Some(bunshn_protocol::ThreadStatus::Idle);
+        if let Err(e) = checkpoint::emit(&self.store, thread_id, idle, vec![ended]) {
+            eprintln!("stop: failed to record it: {}", e.message);
+        }
+    }
+
+    async fn interrupt(&self, thread_id: &ThreadId, provider: Provider) -> Result<(), ProtoError> {
+        match provider {
+            Provider::ClaudeCode => self.claude.interrupt(thread_id).await,
+            Provider::OpenCode => self.opencode.interrupt(thread_id).await,
+            Provider::Codex => self.codex.interrupt(thread_id).await,
+            Provider::Grok => self.grok.interrupt(thread_id).await,
+        }
     }
 
     /// `/clear`: end the thread's agent and forget its session. No turn: the next prompt starts
@@ -496,12 +539,11 @@ impl Core {
             }
             Request::Interrupt { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                match ctx.thread.provider {
-                    Provider::ClaudeCode => self.claude.interrupt(&thread_id).await?,
-                    Provider::OpenCode => self.opencode.interrupt(&thread_id).await?,
-                    Provider::Codex => self.codex.interrupt(&thread_id).await?,
-                    Provider::Grok => self.grok.interrupt(&thread_id).await?,
+                if let Some(stopped) = lock(&self.starting).get_mut(&thread_id) {
+                    *stopped = true;
+                    return Ok(Response::Ok);
                 }
+                self.interrupt(&thread_id, ctx.thread.provider).await?;
                 Ok(Response::Ok)
             }
             Request::AnswerApproval {
@@ -1267,6 +1309,7 @@ impl Server {
             },
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             timeouts: config.timeouts,
+            starting: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),

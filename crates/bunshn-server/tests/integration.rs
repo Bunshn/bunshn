@@ -9767,6 +9767,34 @@ async fn a_long_reply_can_be_read_to_its_end() {
     server.shutdown().await;
 }
 
+/// Stop while the thread's files are still being snapshotted: the agent never gets the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_the_first_snapshot_is_not_lost() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // Enough files that the snapshot takes a while.
+    for i in 0..2000 {
+        std::fs::write(dir.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
+    }
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    // Another client: one client's Stop waits for its own prompt to be sent.
+    let (mut tx, _rx, _) = welcome(server.pairing(), None).await;
+    let req = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: "[slow]".into(),
+    };
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap_or_default();
+    assert!(!log.contains("[slow]"), "{log}");
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {
