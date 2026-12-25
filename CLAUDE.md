@@ -33,6 +33,7 @@ bunshn-desktop ──QUIC (or SSH stdio) / postcard frames──▶ bunshn-serve
 | `crates/bunshn-client` | runtime-agnostic QUIC client (quinn), cert pinned by SHA-256, token hello. Feature `smol` (desktop) or `tokio` (server, tests) |
 | `crates/bunshn-server` | tokio + quinn server; SQLite state and event log; owns and spawns agent processes. Providers: `claude.rs`, `codex.rs`, `acp_adapter.rs` (ACP), `opencode_http.rs` |
 | `crates/bunshn-dictate` | local speech to text (Parakeet in plain Rust) |
+| `crates/bunshn-speak` | local text to speech (Kokoro in plain Rust) |
 | `crates/bunshn-desktop` | native UI on GPUI via `gpui-kit`; own rules in `crates/bunshn-desktop/CLAUDE.md` |
 | `mobile/` | Android phone app over a Rust core; a Cargo workspace of its own, rules in `mobile/CLAUDE.md` |
 
