@@ -1756,6 +1756,8 @@ fn lane(req: &Request) -> Lane {
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        // Only reads, and git can take long.
+        | Request::GetDiff { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
         | Request::StartWithFiles { .. }
@@ -1781,7 +1783,13 @@ fn lane(req: &Request) -> Lane {
         | Request::RewindToTurn { .. }
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
-        | Request::DeleteThread { .. } => Lane::Work,
+        | Request::DeleteThread { .. }
+        // In order with the prompts they apply to, and they can wait for an agent to end.
+        | Request::SetThreadOptions { .. }
+        | Request::SetThreadProvider { .. }
+        | Request::SetThreadAgent { .. }
+        | Request::SetThreadEffort { .. }
+        | Request::SetAgentAccess { .. } => Lane::Work,
         Request::ListForges
         | Request::ForgeSignIn { .. }
         | Request::ForgeSignInPoll { .. }
@@ -1804,6 +1812,27 @@ mod tests {
             bytes: Vec::new(),
         };
         assert!(matches!(lane(&upload), Lane::Line));
+    }
+
+    /// A diff holds up nothing; options keep their order against prompts.
+    #[test]
+    fn slow_requests_leave_the_line() {
+        let thread_id = ThreadId("t".into());
+        let diff = Request::GetDiff {
+            thread_id: thread_id.clone(),
+            scope: bunshn_protocol::DiffScope::Thread,
+        };
+        assert!(matches!(lane(&diff), Lane::Free));
+        let effort = Request::SetThreadEffort {
+            thread_id: thread_id.clone(),
+            effort: None,
+        };
+        let prompt = Request::SendPrompt {
+            thread_id,
+            text: String::new(),
+        };
+        assert!(matches!(lane(&effort), Lane::Work) && matches!(lane(&prompt), Lane::Work));
+        assert!(effort.thread_id() == prompt.thread_id());
     }
 
     #[test]
