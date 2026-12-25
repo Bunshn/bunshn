@@ -5,4 +5,6 @@ if ! cargo deny --version >/dev/null 2>&1; then
     echo "cargo-deny is not installed: cargo install cargo-deny --locked" >&2
     exit 1
 fi
-exec cargo deny --log-level warn check licenses bans sources
+cargo deny --log-level warn check licenses bans sources || exit 1
+# The phone app has its own workspace and deny.toml.
+exec cargo deny --manifest-path mobile/Cargo.toml --log-level warn check licenses bans sources

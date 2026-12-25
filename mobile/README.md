@@ -1,6 +1,6 @@
 # Bunshn mobile
 
-Phone companion for [Bunshn](https://github.com/Bunshn/bunshn): read your agent threads, send prompts by text or voice, stop turns and answer what the agents ask.
+Phone companion for [Bunshn](../README.md): read your agent threads, send prompts by text or voice, stop turns and answer what the agents ask.
 
 ```
 android/  Kotlin + Jetpack Compose screens ──┐
@@ -31,7 +31,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 9: it needs Bunshn 0.5.0-dev.4 or a later one with that protocol, not the stable 0.4.0. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 10: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
 
 ## Build for Android
 
@@ -42,7 +42,7 @@ echo "sdk.dir=/path/to/android/sdk" > android/local.properties
 export ANDROID_NDK_HOME=/path/to/android/sdk/ndk/<version> JAVA_HOME=/path/to/jdk17
 ```
 
-Then (Git Bash on Windows):
+Then, in this folder (Git Bash on Windows):
 
 ```sh
 sh scripts/android.sh release
@@ -54,8 +54,8 @@ The script builds the core for each ABI, writes its Kotlin bindings (`tools/unif
 ## Work on the core
 
 ```sh
-git config core.hooksPath .githooks   # once: refuses a commit that names your user folder
-cargo test
+git config core.hooksPath .githooks   # once, at the repo's root: checks user paths and licences
+cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -68,6 +68,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## More
 
-[Contributing](CONTRIBUTING.md) · [Getting help](SUPPORT.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+[Contributing](../CONTRIBUTING.md) · [Getting help](../SUPPORT.md) · [Security](../SECURITY.md) · [Code of conduct](../CODE_OF_CONDUCT.md)
 
 Licence: `MIT OR Apache-2.0`. The licences of what the app contains are in its settings, under Licences.

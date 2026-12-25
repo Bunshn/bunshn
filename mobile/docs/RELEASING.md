@@ -1,6 +1,9 @@
 # Releasing
 
-As in [Bunshn](https://github.com/Bunshn/bunshn/blob/dev/docs/RELEASING.md), you never pick a number or
+> This is how the former `Bunshn/mobile` repository released. Its workflows, in `mobile/.github`,
+> do not run here: releases of the app from this repository are not set up yet.
+
+As in [Bunshn](../../docs/RELEASING.md), you never pick a number or
 make a tag. [semantic-release](https://semantic-release.gitbook.io) reads the commit messages and does
 both; `.github/workflows/release.yml` runs it for every push to two branches:
 

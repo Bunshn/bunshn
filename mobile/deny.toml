@@ -1,4 +1,5 @@
-# cargo-deny: licence and source policy (CLAUDE.md "Rules"), as in Bunshn/bunshn.
+# cargo-deny: licence and source policy of the phone app (CLAUDE.md). Apart from the root
+# deny.toml, so that the exception below stays here.
 #   cargo deny check licenses bans sources
 
 [graph]
@@ -43,4 +44,4 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/Bunshn/brand", "https://github.com/Bunshn/bunshn"]
+allow-git = ["https://github.com/Bunshn/brand"]

@@ -5,7 +5,7 @@ Android first. No webview. A Rust core with native screens (Kotlin and Compose o
 ## Shape
 
 ```
- phone (Bunshn/mobile)                          your machine (Bunshn/bunshn)
+ phone (mobile/)                                your machine (crates/)
 ┌──────────────────────────┐                   ┌──────────────────────────┐
 │ Kotlin + Compose screens │                   │ bunshn-server            │
 │   ▲ UniFFI               │   QUIC, pinned    │   --addr 0.0.0.0:7878    │
@@ -13,10 +13,10 @@ Android first. No webview. A Rust core with native screens (Kotlin and Compose o
 │   bunshn-client          │  LAN / Tailscale  │ bunshn-dictate (speech)  │
 │   bunshn-protocol        │                   │                          │
 └──────────────────────────┘                   └──────────────────────────┘
-        git dependency on a Bunshn/bunshn commit
+          path dependencies on the crates beside it
 ```
 
-The phone is one more thin client. The server holds all state, unsent text included. `bunshn-client` (`connect`, `Saved`, the `smol` feature) and `bunshn-protocol` are used as they are, through a git dependency pinned to a commit of `Bunshn/bunshn`.
+The phone is one more thin client. The server holds all state, unsent text included. `bunshn-client` (`connect`, `Saved`, the `smol` feature) and `bunshn-protocol` are used as they are, as path dependencies on `crates/`.
 
 ## Scope
 
