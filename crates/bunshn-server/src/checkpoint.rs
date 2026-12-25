@@ -93,8 +93,8 @@ struct Repo {
     git_dir: PathBuf,
     work_tree: PathBuf,
     index: PathBuf,
-    /// No hook runs for a snapshot or a rewind ([`crate::git::without_hooks`]).
-    quiet: Vec<String>,
+    /// No hook runs for a snapshot or a rewind.
+    quiet: crate::git::Quiet,
 }
 
 impl Repo {
@@ -118,7 +118,7 @@ impl Repo {
             "-c",
             "gc.auto=0",
         ])
-        .args(self.quiet.iter().flat_map(|c| ["-c", c.as_str()]))
+        .args(self.quiet.args())
         .args(args)
         .current_dir(&self.work_tree)
         .env("GIT_DIR", &self.git_dir)
@@ -128,6 +128,8 @@ impl Repo {
         // Paths are file names, not globs: `[id].tsx` must not also match `i.tsx`.
         .env("GIT_LITERAL_PATHSPECS", "1")
         .envs(IDENT);
+        self.quiet
+            .env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
         cmd
     }
 
@@ -396,7 +398,7 @@ impl Checkpoints {
             index: git_dir.join(format!("bunshn-index-{}", target.thread_id)),
             git_dir,
             work_tree: target.path.clone(),
-            quiet: crate::git::without_hooks(&target.path)?,
+            quiet: crate::git::Quiet::of(&target.path)?,
         };
         if !repo.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.root)?;
@@ -447,7 +449,7 @@ impl Checkpoints {
         Some(Repo {
             index: git_dir.join(format!("bunshn-index-{thread_id}")),
             work_tree: git_dir.clone(),
-            quiet: crate::git::without_hooks(&git_dir).ok()?,
+            quiet: crate::git::Quiet::of(&git_dir).ok()?,
             git_dir,
         })
     }

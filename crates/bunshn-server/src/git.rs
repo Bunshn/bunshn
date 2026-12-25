@@ -39,7 +39,7 @@ fn command(cwd: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-/// Run git with no hook ([`without_hooks`]): the files a hook would come from are an agent's or
+/// Run git with no hook ([`Quiet`]): the files a hook would come from are an agent's or
 /// another branch's. Only the user's Commit and Push run them ([`run_hooked`]).
 pub fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     // These write no file, so no hook can start.
@@ -56,10 +56,10 @@ pub fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
     if args.first().is_some_and(|a| inert.contains(a)) {
         return run_hooked(cwd, args, timeout);
     }
-    let quiet = without_hooks(cwd)?;
-    let quiet = quiet.iter().flat_map(|c| ["-c", c.as_str()]);
-    let args: Vec<&str> = quiet.chain(args.iter().copied()).collect();
-    run_hooked(cwd, &args, timeout)
+    let quiet = Quiet::of(cwd)?;
+    let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
+    quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+    run_with(cmd, None, timeout)
 }
 
 /// Run git with the user's hooks.
@@ -593,32 +593,56 @@ fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The `-c` settings under which git runs no hook. A hook in a tracked folder
-/// (`core.hooksPath`) is whatever the checkout holds, such as a merged branch's own, and would
-/// run with the server's rights.
-pub(crate) fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
-    // A path below a file exists on no system. An empty value would mean the root folder, and
-    // `/dev/null` is an ordinary path on Windows.
-    let exe = std::env::current_exe()?;
-    let mut settings = vec![format!("core.hooksPath={}/none", exe.display())];
-    // Hooks named in the configuration (git 2.54) do not look at `core.hooksPath`.
-    let named = [
-        "config",
-        "--name-only",
-        "--get-regexp",
-        r"^hook\..*\.event$",
-    ];
-    for key in run_git(cwd, &named, LOCAL)?.text().lines() {
-        let name = key.strip_suffix(".event").unwrap_or(key);
-        // `-c` would read the rest of such a name as the value.
-        if name.contains('=') {
-            bail!(
-                "git's configuration has a hook with `=` in its name, which cannot be turned off"
-            );
-        }
-        settings.push(format!("{name}.enabled=false"));
+/// The settings under which git runs no hook. A hook in a tracked folder (`core.hooksPath`) is
+/// whatever the checkout holds, such as a merged branch's own, and would run with the server's
+/// rights.
+#[derive(Clone)]
+pub(crate) struct Quiet {
+    /// `core.hooksPath=…`, for `-c`.
+    hooks_path: String,
+    /// The hooks the configuration names (git 2.54), which do not look at `core.hooksPath`.
+    named: Vec<String>,
+}
+
+impl Quiet {
+    pub(crate) fn of(cwd: &Path) -> Result<Self> {
+        // A path below a file exists on no system. An empty value would mean the root folder,
+        // and `/dev/null` is an ordinary path on Windows.
+        let exe = std::env::current_exe()?;
+        let listed = [
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^hook\..*\.event$",
+        ];
+        let named = run_git(cwd, &listed, LOCAL)?
+            .text()
+            .lines()
+            .map(|key| key.strip_suffix(".event").unwrap_or(key).to_owned())
+            .collect();
+        Ok(Self {
+            hooks_path: format!("core.hooksPath={}/none", exe.display()),
+            named,
+        })
     }
-    Ok(settings)
+
+    /// What goes before git's command.
+    pub(crate) fn args(&self) -> [&str; 2] {
+        ["-c", &self.hooks_path]
+    }
+
+    /// Turn the named hooks off. Not with `-c`, which would read a name from its first `=` on as
+    /// the value. `count` is what the environment holds already, and stays.
+    pub(crate) fn env(&self, cmd: &mut Command, count: Option<String>) {
+        let had: usize = count.and_then(|n| n.parse().ok()).unwrap_or(0);
+        for (n, name) in (had..).zip(&self.named) {
+            cmd.env(format!("GIT_CONFIG_KEY_{n}"), format!("{name}.enabled"))
+                .env(format!("GIT_CONFIG_VALUE_{n}"), "false");
+        }
+        if !self.named.is_empty() {
+            cmd.env("GIT_CONFIG_COUNT", (had + self.named.len()).to_string());
+        }
+    }
 }
 
 /// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
@@ -1061,6 +1085,28 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
         ok(&repo, &[&me[..], &commit].concat()).unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn hooks_are_turned_off_beside_the_environments_own_settings() {
+        let quiet = Quiet {
+            hooks_path: String::new(),
+            named: vec!["hook.a=b".into()],
+        };
+        let mut cmd = Command::new("git");
+        quiet.env(&mut cmd, Some("2".into()));
+        let set: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.unwrap().to_string_lossy()))
+            .collect();
+        assert_eq!(
+            set,
+            [
+                "GIT_CONFIG_COUNT=3",
+                "GIT_CONFIG_KEY_2=hook.a=b.enabled",
+                "GIT_CONFIG_VALUE_2=false",
+            ]
+        );
     }
 
     /// Git that is killed leaves its lock on the index, which then stops the user's own commands.

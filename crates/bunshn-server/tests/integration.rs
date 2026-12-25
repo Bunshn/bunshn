@@ -10259,6 +10259,8 @@ async fn a_merge_runs_no_hook() {
     }
     git_in(&dir, &["config", "hook.named.command", &mark("named")]);
     git_in(&dir, &["config", "hook.named.event", "post-merge"]);
+    git_in(&dir, &["config", "hook.a=b.command", &mark("equals")]);
+    git_in(&dir, &["config", "hook.a=b.event", "post-merge"]);
     let none = || {
         std::fs::read_dir(&ran)
             .unwrap()
