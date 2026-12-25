@@ -99,6 +99,26 @@ The ruleset "release tags" lets only an admin delete a tag. Then:
 - **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
 - **Its newest commit is the merge of `main` back into `dev`:** that commit has no run. Push a new one.
 
+## Approving a release
+
+The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), may each
+require a reviewer. Leave "Prevent self-review" off, or a sole reviewer cannot approve their own
+pushes.
+
+- `sign` waits once the desktop is built, `sign-apk` once CI and the APK are done: one approval for
+  each product with a new version, on `dev` too. `publish` waits for both, so rejecting one publishes
+  neither.
+- Waiting does not count against a job's `timeout-minutes`. GitHub fails it after 30 days.
+- A run that waits holds up its branch: newer pushes wait behind it. Approving a run whose commit is
+  no longer the newest publishes nothing: reject it, and approve the newer one.
+
+Before you approve, check that:
+
+- the run's commit is the newest of its branch, and the other jobs so far passed;
+- you know what changed since the last release, above all in `.github/` (the workflow and `sign.mjs`
+  of that commit are what get the key), new or updated dependencies in either `Cargo.lock`, `build.rs`
+  files and the Gradle files under `mobile/android`.
+
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
 before it builds. A dependency change in a shared crate needs both lock files.
