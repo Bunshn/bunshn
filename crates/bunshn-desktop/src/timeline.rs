@@ -146,6 +146,17 @@ impl Item {
     }
 
     /// The item's identity, which survives older pages being put in front of it.
+    /// A message of the user: where a turn starts.
+    pub(crate) fn is_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Msg {
+                role: Role::User,
+                ..
+            }
+        )
+    }
+
     pub fn key(&self) -> u64 {
         match self {
             Self::Msg { key, .. } => *key,
@@ -495,17 +506,8 @@ fn pared(
         }
         // On the line of the changed files, which end the turn.
         let from = user.map_or(0, |(a, _)| a.ix + 1);
-        let user_msg = |i: &Item| {
-            matches!(
-                i,
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
         let after = tl.items.get(from..).unwrap_or_default();
-        let end = from + after.iter().position(user_msg).unwrap_or(after.len());
+        let end = from + after.iter().position(Item::is_user).unwrap_or(after.len());
         if from < end && leads(from..end) {
             let at = |ix: usize| At {
                 ix,
@@ -748,7 +750,15 @@ impl TimelineState {
         }
     }
 
-    /// Apply a live event for this thread. Returns the token usage of a completed turn.
+    /// Drop the streamed copy of a reply, and what was parsed for it.
+    fn drop_live(&mut self) {
+        if let Some(l) = self.live.take() {
+            let tail = format!("-live-{}", l.message_id);
+            self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
+        }
+    }
+
+    /// Apply a live event for this thread.
     pub fn apply(&mut self, ev: Event) {
         if matches!(
             ev,
@@ -771,11 +781,8 @@ impl TimelineState {
                     .as_ref()
                     .is_some_and(|l| message_id.as_ref().is_none_or(|m| m == &l.message_id))
                 {
-                    // The final message is parsed under its own key: drop the streamed copy.
-                    if let Some(l) = self.live.take() {
-                        let tail = format!("-live-{}", l.message_id);
-                        self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
-                    }
+                    // The final message is parsed under its own key.
+                    self.drop_live();
                 }
                 self.items.push(Item::message(role, text, now_ms()));
             }
@@ -857,7 +864,8 @@ impl TimelineState {
                 }
             }
             Event::TurnCompleted { ok, error, .. } => {
-                self.live = None;
+                // Also of a turn that ends without a final message.
+                self.drop_live();
                 for t in &mut self.thinking {
                     t.open = false;
                 }
@@ -970,23 +978,16 @@ impl TimelineState {
 
     /// The agent knows of no conversation: nothing was said since it was cleared.
     pub fn cleared(&self) -> bool {
-        let told =
-            |i: &&Item| is_cleared(i) || matches!(i, Item::Msg { role, .. } if *role == Role::User);
+        let told = |i: &&Item| is_cleared(i) || i.is_user();
         self.items.iter().rev().find(told).is_some_and(is_cleared)
     }
 
     /// Where the turn holding item `ix` starts: at its user message.
     pub(crate) fn turn_start(&self, ix: usize) -> usize {
-        let user = |i: &Item| {
-            matches!(
-                i,
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
-        self.items[..ix].iter().rposition(user).unwrap_or(0)
+        self.items[..ix]
+            .iter()
+            .rposition(Item::is_user)
+            .unwrap_or(0)
     }
 
     /// The user opened the run of steps that starts at item `ix`.
@@ -1437,17 +1438,8 @@ impl BunshnApp {
         let open = fold == Fold::Open;
         let mut failed = 0;
         if !open {
-            let user = |i: &Item| {
-                matches!(
-                    i,
-                    Item::Msg {
-                        role: Role::User,
-                        ..
-                    }
-                )
-            };
             let after = self.tl.items.get(a.ix + 1..).unwrap_or_default();
-            let end = a.ix + 1 + after.iter().position(user).unwrap_or(after.len());
+            let end = a.ix + 1 + after.iter().position(Item::is_user).unwrap_or(after.len());
             let kids = self.kid_cards();
             let steps = self.tl.steps(a.ix + 1..end, a.ix, &kids);
             failed = steps.filter(|(_, t)| t.ok == Some(false)).count();

@@ -380,8 +380,7 @@ async fn download(url: &Url) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use smol::process::windows::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
+        curl.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     let mut child = curl
         .spawn()

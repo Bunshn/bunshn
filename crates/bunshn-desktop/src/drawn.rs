@@ -73,6 +73,155 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
 }
 
 #[gpui_kit::test]
+fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    app.update(cx, |app, cx| {
+        app.on_reply(None, cx);
+        // Taken before a render: the notice needs a part of the window that tests lack.
+        assert!(std::mem::take(&mut app.reply_lost));
+        assert_eq!(app.error, None, "the reconnect would clear it");
+    });
+}
+
+#[gpui_kit::test]
+fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded();
+    let thread = ThreadId("t1".into());
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1)];
+        app.selected = Some(thread.clone());
+        app.open_terminal(thread.clone(), cx);
+    });
+    // Its reply is lost.
+    drop(sent.try_recv().unwrap());
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        app.term_open = true;
+        let env = app.envs[0].cfg.id.clone();
+        app.terminals_back(&env, cx);
+        app.term_open = false;
+    });
+    let again = sent.try_recv().expect("attached again").req;
+    assert!(matches!(
+        again,
+        bunshn_protocol::Request::OpenTerminal { .. }
+    ));
+}
+
+#[gpui_kit::test]
+fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
+    use bunshn_protocol::{Event, Request};
+
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded();
+    let asked = move || -> usize {
+        let reqs = std::iter::from_fn(|| sent.try_recv().ok().map(|c: crate::net::Cmd| c.req));
+        reqs.filter(|r| matches!(r, Request::ListDir { .. } | Request::CodeMap { .. }))
+            .count()
+    };
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env.clone(), project("p", "t1"));
+        app.threads = vec![working(1)];
+        let id = app.threads[0].id.clone();
+        app.selected = Some(id.clone());
+        app.files.thread = Some(id.clone());
+        app.code.thread = Some(id.clone());
+        app.settings.details_open = false;
+        let reverted = Event::FilesReverted {
+            thread_id: id,
+            paths: Vec::new(),
+        };
+        app.apply(env, crate::net::NetEvent::Event(reverted), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(asked(), 0, "hidden tabs ask for nothing");
+    for tab in [PanelTab::Files, PanelTab::Code] {
+        app.update_in(cx, |app, window, cx| app.set_panel_tab(tab, window, cx));
+        cx.run_until_parked();
+        assert!(asked() > 0, "{tab:?} reloads when shown");
+    }
+}
+
+#[gpui_kit::test]
+fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
+    use bunshn_protocol::{FileText, Request, Response};
+
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    let text = format!(
+        "![a](https://example.com/a.png)\n{}",
+        "word\n".repeat(20_000)
+    );
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1)];
+        app.selected = Some(app.threads[0].id.clone());
+        app.files.thread = app.selected.clone();
+        app.open_file("big.md".into(), window, cx);
+    });
+    while let Ok(cmd) = sent.try_recv() {
+        if let Request::ReadFile { path, .. } = cmd.req {
+            let file = FileText {
+                path,
+                size: text.len() as u64,
+                text: Some(text.clone()),
+                truncated: false,
+            };
+            cmd.reply.try_send(Ok(Response::File(file))).unwrap();
+        }
+    }
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let page = app.files.page_text().expect("a page");
+        assert!(page.starts_with("[a]("), "labelled: {}", &page[..40]);
+    });
+}
+
+#[gpui_kit::test]
+fn a_dropped_dictation_still_lets_go_of_the_model(cx: &mut TestAppContext) {
+    use crate::dictate::Phase;
+
+    let (app, cx) = app(cx);
+    app.update(cx, |app, cx| {
+        app.dictation.phase = Phase::Polishing {
+            heard: String::new(),
+            _task: gpui_kit::Task::ready(()),
+        };
+        app.drop_dictation(cx);
+        assert!(app.dictation.used(), "the unload counts from here");
+    });
+}
+
+#[gpui_kit::test]
+fn a_sub_thread_that_failed_to_load_is_asked_for_again(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1), working(2)];
+        app.threads[1].parent_id = Some(app.threads[0].id.clone());
+        app.selected = Some(app.threads[0].id.clone());
+        app.load_kids(cx);
+    });
+    let first = sent.try_recv().unwrap();
+    first.reply.try_send(Err("busy".into())).unwrap();
+    cx.run_until_parked();
+    assert!(sent.try_recv().is_err(), "no retry at once");
+    app.update(cx, |app, cx| app.load_kids(cx));
+    assert!(sent.try_recv().is_ok());
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {

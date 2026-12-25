@@ -183,6 +183,8 @@ struct BunshnApp {
     /// was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
+    /// A reply was lost with its connection; said in a notice at the next render.
+    reply_lost: bool,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
@@ -241,8 +243,8 @@ struct BunshnApp {
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
     sidebar_shown: bool,
-    /// Resizable shell panels, kept to read the sidebar width.
-    /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
+    /// The resizable shell panels, read for the widths the user dragged the sidebar and the tool
+    /// panel to. One per layout (sidebar shown x dock), so each layout keeps its own sizes.
     /// The resizable group does not apply `visible` changes reliably, so a layout only ever
     /// holds the panels it shows.
     shells: HashMap<String, Entity<ResizableState>>,
@@ -534,6 +536,7 @@ impl BunshnApp {
             updates: Default::default(),
             server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
+            reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
                     "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
@@ -1228,10 +1231,13 @@ impl BunshnApp {
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
-        if let Some(Err(e)) = reply {
-            self.error = Some(e);
-            cx.notify();
+        match reply {
+            Some(Ok(_)) => return,
+            Some(Err(e)) => self.error = Some(e),
+            // Not `error`: the reconnect clears that.
+            None => self.reply_lost = true,
         }
+        cx.notify();
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -1449,12 +1455,9 @@ impl BunshnApp {
                     }
                     self.fetch_turns(window, cx);
                     // A turn, revert or rewind changed files on disk.
-                    if self.files.thread.as_ref() == Some(thread_id) {
-                        self.files_refresh(window, cx);
-                    }
-                    if self.code.thread.as_ref() == Some(thread_id) {
-                        self.code_refresh(cx);
-                    }
+                    self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
+                    self.reload_stale(window, cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -1633,12 +1636,25 @@ impl Render for BunshnApp {
                 );
             });
         }
+        if std::mem::take(&mut self.reply_lost) {
+            cx.defer_in(window, |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(
+                        "Connection lost, this may not have been done",
+                    )
+                    .autohide(false),
+                    cx,
+                );
+            });
+        }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
         // Only when nothing has focus: a select's open list lives in an overlay outside the root,
         // and pulling focus from it closed the select at once.
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
+        // Back from Settings or the Overview, with a tab that changed meanwhile.
+        self.reload_stale(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
@@ -1695,7 +1711,11 @@ impl Render for BunshnApp {
         if let Some(v) = &view {
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
+        // Hidden views are not built: the chat behind Settings or a maximised panel, the
+        // closed panel and the hidden sidebar.
+        let settings = self.view == View::Settings;
         let main: AnyElement = match (title, view) {
+            _ if settings || max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(cx),
             (Some(title), Some(view)) => div()
                 .flex()
@@ -1747,12 +1767,13 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
+        let panel = (open && !settings)
+            .then(|| self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx));
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = match self.view {
             View::Settings => self.render_settings(window, cx),
             View::Chat | View::Overview => {
-                let sidebar = self.render_sidebar(cx);
+                let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
                 let range = |min: f32, max: f32| {
                     let top = plan.dock_max.min(max);
                     px(min.min(top))..px(top)
@@ -1778,7 +1799,7 @@ impl Render for BunshnApp {
                     .clone();
                 self.shell_key = key.clone();
                 let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if plan.sidebar {
+                if let Some(sidebar) = sidebar {
                     group = group.child(
                         resizable_panel()
                             .size(px(theme::layout::SIDEBAR))
@@ -1794,16 +1815,16 @@ impl Render for BunshnApp {
                             .child(main),
                     );
                 }
-                match dock {
-                    "dock" => group.child(
+                match panel {
+                    Some(panel) if max => group.child(resizable_panel().child(panel)),
+                    Some(panel) => group.child(
                         resizable_panel()
                             .size(px(dock_w))
                             .size_range(range(PANEL_MIN, PANEL_MAX))
                             .fixed()
                             .child(panel),
                     ),
-                    "max" => group.child(resizable_panel().child(panel)),
-                    _ => group,
+                    None => group,
                 }
                 .into_any_element()
             }

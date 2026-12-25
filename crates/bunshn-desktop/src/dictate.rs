@@ -53,6 +53,15 @@ pub struct Dictation {
     pub phase: Phase,
     cache: Cache,
     last_used: Option<Instant>,
+    /// The weights are on disk, once looked up: the composer asks on every redraw.
+    have_model: std::cell::Cell<Option<bool>>,
+}
+
+#[cfg(test)]
+impl Dictation {
+    pub(crate) fn used(&self) -> bool {
+        self.last_used.is_some()
+    }
 }
 
 /// The weights path: `BUNSHN_DICTATE_MODEL`, else `<data>/models/<file>`.
@@ -123,9 +132,12 @@ impl BunshnApp {
     }
 
     /// Give up a dictation whose thread is gone.
-    pub(crate) fn drop_dictation(&mut self) {
+    pub(crate) fn drop_dictation(&mut self, cx: &mut Context<Self>) {
         if self.dictating() {
             self.dictation.phase = Phase::Idle;
+            // The model may be loading for it: it goes like after any other use.
+            self.dictation.last_used = Some(Instant::now());
+            self.schedule_unload(cx);
         }
     }
 
@@ -159,7 +171,9 @@ impl BunshnApp {
             return;
         }
         let path = model_path(&self.data_dir);
-        if !path.exists() {
+        let have = path.exists();
+        self.dictation.have_model.set(Some(have));
+        if !have {
             self.download_model(path, cx);
             return;
         }
@@ -352,6 +366,7 @@ impl BunshnApp {
             let _ = this.update(cx, |app, cx| {
                 app.error = error;
                 app.dictation.phase = Phase::Idle;
+                app.dictation.have_model.set(None);
                 cx.notify();
             });
         })
@@ -366,7 +381,10 @@ impl BunshnApp {
         let base = Button::new("dictate").small().rounded(px(999.));
         match &self.dictation.phase {
             Phase::Idle => {
-                let tip = if model_path(&self.data_dir).exists() {
+                let have = self.dictation.have_model.get();
+                let have = have.unwrap_or_else(|| model_ready(&self.data_dir));
+                self.dictation.have_model.set(Some(have));
+                let tip = if have {
                     format!("Dictate ({key})")
                 } else {
                     format!(

@@ -53,13 +53,7 @@ impl Default for Kids {
 /// Where the latest turn's items begin. `None`: its prompt is older than the loaded page.
 fn turn_at(tl: &TimelineState) -> Option<usize> {
     let start = tl.turn_start(tl.items.len());
-    let asked = matches!(
-        tl.items.get(start),
-        Some(Item::Msg {
-            role: Role::User,
-            ..
-        })
-    );
+    let asked = tl.items.get(start).is_some_and(Item::is_user);
     (asked || !tl.more).then_some(start)
 }
 
@@ -256,20 +250,25 @@ impl BunshnApp {
                     limit: TIMELINE_PAGE,
                 },
                 cx,
-                move |app, reply, cx| {
-                    if let Some(Ok(Response::TimelinePage {
+                move |app, reply, cx| match reply {
+                    Some(Ok(Response::TimelinePage {
                         timeline,
                         more,
                         users_before,
-                    })) = reply
-                        && app.kids.tl.contains_key(&id)
-                    {
+                    })) if app.kids.tl.contains_key(&id) => {
                         let tl = TimelineState::from_page(timeline, more, users_before);
                         app.kids.tl.insert(id.clone(), tl);
                         app.sync_kid_list();
                         app.load_kid_turns(id, cx);
                         cx.notify();
                     }
+                    // Without the placeholder, the next `load_kids` asks again.
+                    Some(Err(_)) => {
+                        app.kids.tl.remove(&id);
+                        app.sync_kid_list();
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             );
         }
