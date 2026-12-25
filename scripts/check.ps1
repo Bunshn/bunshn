@@ -1,0 +1,40 @@
+# What CI checks, on this computer, before a push:
+#   pwsh -File scripts/check.ps1
+# Windows as CI's lint, test and deps jobs; then, if there is WSL, the Linux lint and tests
+# (scripts/check-linux.sh) of the last commit. Stops at the first failure and retries nothing.
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'Windows only' }
+Set-Location (Join-Path $PSScriptRoot '..')
+# Leave the computer usable.
+(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+$env:CARGO_BUILD_JOBS ??= '8'
+$cargo = Join-Path $HOME '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
+
+function Step($name, [scriptblock]$run) {
+    Write-Host "== $name" -ForegroundColor Cyan
+    $global:LASTEXITCODE = 0
+    & $run
+    if ($LASTEXITCODE) { Write-Host "FAILED: $name" -ForegroundColor Red; exit 1 }
+}
+
+Step 'release scripts' { node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs }
+Step 'protocol' { node packaging/release/protocol.mjs }
+# Git's own sh; another one on PATH may be WSL's.
+$sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin/sh.exe'
+Step 'licences and sources' { & $sh .githooks/check-deps }
+Step 'format' { & $cargo fmt --all --check }
+Step 'clippy (Windows)' { & $cargo clippy --workspace --all-targets --locked -- -D warnings }
+Step 'tests (Windows)' { & $cargo test --workspace --locked --no-fail-fast }
+
+$distro = if (Get-Command wsl -ErrorAction Ignore) { wsl -- uname -s 2>$null }
+if ($distro -ne 'Linux') { Write-Host 'No WSL: the Linux checks and the phone app are left to CI.' -ForegroundColor Yellow; exit 0 }
+if (git status --porcelain) { Write-Host 'Uncommitted changes are not in the Linux checks.' -ForegroundColor Yellow }
+$tar = Join-Path ([IO.Path]::GetTempPath()) "bunshn-check-$PID.tar"
+try {
+    Step 'export' { git -c core.autocrlf=false -c core.eol=lf archive -o $tar HEAD }
+    $in = wsl -- wslpath -a $tar.Replace('\', '/')
+    Step 'Linux (WSL)' { wsl -- bash -lc "src=`$HOME/.cache/bunshn-check/src && rm -rf `$src && mkdir -p `$src && tar -xf '$in' -C `$src && sh `$src/scripts/check-linux.sh" }
+} finally {
+    Remove-Item $tar -ErrorAction Ignore
+}
+Write-Host 'All checks passed.' -ForegroundColor Green
