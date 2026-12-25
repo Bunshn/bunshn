@@ -137,6 +137,8 @@ pub enum ListItem {
         /// Sub-threads that are not listed, as none of them is busy.
         folded: u32,
     },
+    /// Heads the settled threads, which come after the rest.
+    Settled,
     /// Heads the archived threads, which end the list.
     Archived,
 }
@@ -1006,16 +1008,17 @@ impl Core {
         self.listener.changed();
     }
 
-    /// The thread list; the archived ones only if `archived`.
-    pub fn threads(&self, by_project: bool, archived: bool) -> Vec<ListItem> {
+    /// The thread list; the settled and the archived ones only if `settled` and `archived`.
+    pub fn threads(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListItem> {
         let now = now_ms();
         let me = lock(&self.inner);
-        let rows = me.state.list(by_project, archived);
+        let rows = me.state.list(by_project, settled, archived);
         let rows = rows.into_iter().map(|row| match row {
             ListRow::Project(p) => ListItem::Project {
                 id: p.id.0.clone(),
                 name: p.name.clone(),
             },
+            ListRow::Settled => ListItem::Settled,
             ListRow::Archived => ListItem::Archived,
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
@@ -1608,7 +1611,7 @@ mod tests {
         };
         let phone = Phone::new(vec![begun("fix the")]);
         let core = &phone.core;
-        let key = match &core.threads(false, false)[0] {
+        let key = match &core.threads(false, false, false)[0] {
             ListItem::Unsent { key, text } if text == "fix the" => key.clone(),
             other => panic!("{other:?}"),
         };
@@ -1664,7 +1667,7 @@ mod tests {
         assert_eq!(phone.items(), [user("fix the tests")]);
         assert_eq!(core.text(), "and the docs");
         let unsent = |i: &ListItem| matches!(i, ListItem::Unsent { .. });
-        assert!(!core.threads(false, false).iter().any(unsent));
+        assert!(!core.threads(false, false, false).iter().any(unsent));
         let (asked, _) = phone.asked();
         let emptied = Unsent::nothing(begun("").to);
         for u in [text(to("new"), "and the docs"), emptied] {
@@ -2418,7 +2421,7 @@ mod tests {
         // What was typed goes to the computer left, and nothing of it stays.
         let typed = Request::SetUnsent(text(to("a"), "for aa"));
         assert!(phone.asked().0.contains(&typed));
-        assert!(core.threads(false, false).is_empty());
+        assert!(core.threads(false, false, false).is_empty());
         let current: Vec<_> = core.computers().into_iter().map(|c| c.current).collect();
         assert_eq!(current, [false, true]);
 
@@ -2430,7 +2433,7 @@ mod tests {
         };
         phone.hear_of(old, &a, NetMsg::Online(Some(snapshot), vec![]));
         phone.hear_of(old, &a, gone());
-        assert!(core.threads(false, false).is_empty());
+        assert!(core.threads(false, false, false).is_empty());
         assert_eq!(core.link(), Link::Connecting);
         let rotated = silent("aa", "rotated");
         phone.hear_of(old, &a, NetMsg::Paired(rotated.clone()));
@@ -2466,7 +2469,7 @@ mod tests {
         core.forget(a);
         assert_eq!(saved(&phone), [row("bb", "t", true)]);
         assert_eq!(lock(&core.inner).computer, b);
-        assert!(core.threads(false, false).is_empty());
+        assert!(core.threads(false, false, false).is_empty());
         core.forget(b);
         assert_eq!((core.link(), core.computers()), (Link::Unpaired, vec![]));
         assert!(saved(&phone).is_empty());

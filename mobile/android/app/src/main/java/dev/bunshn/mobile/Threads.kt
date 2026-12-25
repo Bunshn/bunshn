@@ -83,8 +83,11 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
             value += 1
         }
     }
+    var settled by rememberSaveable { mutableStateOf(false) }
     var archived by rememberSaveable { mutableStateOf(false) }
-    val rows = remember(version, minute, grouped, archived) { app.core.threads(grouped, archived) }
+    val rows = remember(version, minute, grouped, settled, archived) {
+        app.core.threads(grouped, settled, archived)
+    }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val canStart = remember(version) { app.core.canStart() }
@@ -146,15 +149,15 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                         )
                     }
 
-                    ListItem.Archived -> Line(0, {
-                        archived = !archived
+                    ListItem.Settled -> Fold(R.drawable.circle_check, "Settled", settled) {
+                        settled = !settled
                         // They come below, where there may be no room left on the screen.
+                        if (settled) scope.launch { list.animateScrollToItem(rows.indexOf(row)) }
+                    }
+
+                    ListItem.Archived -> Fold(R.drawable.archive, "Archived", archived) {
+                        archived = !archived
                         if (archived) scope.launch { list.animateScrollToItem(rows.lastIndex) }
-                    }) {
-                        Icon(painterResource(R.drawable.archive), null, Modifier.size(18.dp), tint = muted)
-                        Text("Archived", Modifier.weight(1f), muted)
-                        val chevron = if (archived) R.drawable.chevron_up else R.drawable.chevron_down
-                        Icon(painterResource(chevron), null, Modifier.size(16.dp), tint = muted)
                     }
 
                     is ListItem.Thread -> Box {
@@ -283,6 +286,16 @@ private fun ProjectRow(row: ListItem.Project, onFolders: () -> Unit, onNew: () -
             Icon(painterResource(R.drawable.plus), "New thread in ${row.name}", Modifier.size(18.dp), tint = muted)
         }
     }
+}
+
+/** Heads threads at the end of the list, which show when it is tapped. */
+@Composable
+private fun Fold(icon: Int, text: String, open: Boolean, onClick: () -> Unit) = Line(0, onClick) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Icon(painterResource(icon), null, Modifier.size(18.dp), tint = muted)
+    Text(text, Modifier.weight(1f), muted)
+    val chevron = if (open) R.drawable.chevron_up else R.drawable.chevron_down
+    Icon(painterResource(chevron), null, Modifier.size(16.dp), tint = muted)
 }
 
 /** A row of the list; one under another thread hangs from a line. */

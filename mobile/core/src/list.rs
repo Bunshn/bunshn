@@ -22,6 +22,8 @@ pub enum ListRow<'a> {
         /// Threads under it that are left out, as none of them is busy.
         folded: u32,
     },
+    /// Heads the settled threads, which come after the rest.
+    Settled,
     /// Heads the archived threads, which end the list.
     Archived,
 }
@@ -69,6 +71,13 @@ impl<'a> Forest<'a> {
         roots
     }
 
+    /// All that sits under it.
+    fn desc(&self, t: &Thread) -> Vec<&'a Thread> {
+        let kids = self.under(t).into_iter();
+        kids.flat_map(|k| std::iter::once(k).chain(self.desc(k)))
+            .collect()
+    }
+
     fn busy(&self, t: &Thread) -> bool {
         t.status != ThreadStatus::Idle || self.under(t).into_iter().any(|k| self.busy(k))
     }
@@ -96,10 +105,16 @@ impl State {
     /// The threads that keep their place at the top, the new ones that are not sent yet, then the
     /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
     /// otherwise only counted. With `by_project`, all of that for each project that has threads.
-    /// The archived ones come last, only with `archived`: without it, their heading says that
-    /// there are any.
-    pub fn list(&self, by_project: bool, archived: bool) -> Vec<ListRow<'_>> {
-        let forest = self.listed();
+    /// Settled threads leave the list, unless one under them is not settled. They and then the
+    /// archived ones come last, only with `settled` and `archived`: without it, their heading says
+    /// that there are any.
+    pub fn list(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListRow<'_>> {
+        let all = self.listed();
+        let open = |t: &&Thread| {
+            t.settled_at.is_none() || all.desc(t).iter().any(|k| k.settled_at.is_none())
+        };
+        let (kept, done): (Vec<_>, Vec<_>) = all.0.iter().copied().partition(open);
+        let forest = Forest(kept);
         let roots = forest.roots();
         let new = |u: &&Unsent| !matches!(u.to, MessageTo::Thread(_)) && !u.text.trim().is_empty();
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
@@ -136,12 +151,19 @@ impl State {
             rows = part(None);
         }
         let old = Forest(self.threads.iter().filter(|t| t.archived).collect());
-        if !old.0.is_empty() {
-            rows.push(ListRow::Archived);
-        }
-        if archived {
-            let roots = old.roots().into_iter();
-            roots.for_each(|t| old.tree(t, 0, &mut rows));
+        let ends = [
+            (ListRow::Settled, Forest(done), settled),
+            (ListRow::Archived, old, archived),
+        ];
+        for (head, its, shown) in ends {
+            if its.0.is_empty() {
+                continue;
+            }
+            rows.push(head);
+            if shown {
+                let roots = its.roots().into_iter();
+                roots.for_each(|t| its.tree(t, 0, &mut rows));
+            }
         }
         rows
     }
@@ -203,13 +225,14 @@ mod tests {
 
     /// "[project]", "(unsent)", and threads as "  title +folded".
     fn lines(s: &State, by_project: bool) -> Vec<String> {
-        words(s.list(by_project, false))
+        words(s.list(by_project, false, false))
     }
 
     fn words(rows: Vec<ListRow>) -> Vec<String> {
         let line = |row| match row {
             ListRow::Project(p) => format!("[{}]", p.name),
             ListRow::Unsent(u) => format!("({})", u.text),
+            ListRow::Settled => "[settled]".to_owned(),
             ListRow::Archived => "[archived]".to_owned(),
             ListRow::Thread {
                 thread,
@@ -355,12 +378,65 @@ mod tests {
                 thread("here", "p", 1),
             ],
         );
-        let all = |s: &State| words(s.list(false, true));
+        let all = |s: &State| words(s.list(false, false, true));
         assert_eq!(lines(&s, false), ["here", "[archived]"]);
         assert_eq!(all(&s), ["here", "[archived]", "done", "old +1"]);
         let gone = ["old", "kid", "done"].map(|id| Event::ThreadDeleted { thread_id: tid(id) });
         gone.into_iter().for_each(|e| s.apply_event(e));
         assert_eq!(all(&s), ["here"]);
+    }
+
+    fn settled(t: Thread) -> Thread {
+        let settled_at = Some(3);
+        Thread { settled_at, ..t }
+    }
+
+    #[test]
+    fn settled_threads_leave_the_list_and_can_be_viewed() {
+        let mut s = state(
+            vec![project("p", "P"), project("q", "Q")],
+            vec![
+                thread("here", "p", 9),
+                settled(pinned("done", "p", 8, 1)),
+                settled(under("here", thread("kid", "p", 7))),
+                settled(thread("only", "q", 6)),
+                Thread {
+                    archived: true,
+                    ..settled(thread("old", "p", 5))
+                },
+            ],
+        );
+        let all = |s: &State| words(s.list(false, true, false));
+        assert_eq!(lines(&s, false), ["here", "[settled]", "[archived]"]);
+        // A project with only settled threads has no heading.
+        let grouped = ["[P]", "here", "[settled]", "[archived]"];
+        assert_eq!(lines(&s, true), grouped);
+        let viewed = ["here", "[settled]", "done", "kid", "only", "[archived]"];
+        assert_eq!(all(&s), viewed);
+        // Reopened.
+        s.apply_event(Event::ThreadUpdated(thread("only", "q", 6)));
+        assert_eq!(
+            lines(&s, false),
+            ["here", "only", "[settled]", "[archived]"]
+        );
+    }
+
+    #[test]
+    fn a_settled_parent_stays_while_one_under_it_is_not() {
+        let s = state(
+            vec![project("p", "P")],
+            vec![
+                settled(thread("a", "p", 9)),
+                settled(under("a", thread("a1", "p", 2))),
+                under("a1", thread("deep", "p", 1)),
+                settled(under("a", thread("a2", "p", 3))),
+            ],
+        );
+        assert_eq!(lines(&s, false), ["a +2", "[settled]"]);
+        assert_eq!(
+            words(s.list(false, true, false)),
+            ["a +2", "[settled]", "a2"]
+        );
     }
 
     #[test]
