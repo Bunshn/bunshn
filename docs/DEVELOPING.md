@@ -8,6 +8,7 @@ bunshn-desktop ──QUIC or SSH stdio, postcard frames──▶ bunshn-server �
 |---|---|
 | `bunshn-protocol` | wire types and `postcard` framing, shared by both sides |
 | `bunshn-client` | QUIC client: fingerprint-pinned TLS, token hello |
+| `bunshn-update` | update checks, download, swap and undo, shared by desktop and server |
 | `bunshn-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
 | `bunshn-desktop` | the GPUI app (gpui-kit) |
 | `bunshn-dictate` | local speech to text (Parakeet TDT, plain Rust) |
