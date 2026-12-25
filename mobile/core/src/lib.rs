@@ -1267,7 +1267,11 @@ impl Core {
 
     /// Show a thread: `chat` is its timeline from now on.
     pub fn open(&self, thread_id: String) {
-        lock(&self.inner).open(MessageTo::Thread(ThreadId(thread_id)));
+        let mut me = lock(&self.inner);
+        me.open(MessageTo::Thread(ThreadId(thread_id)));
+        // Of a sub-thread that was loaded before: nothing else comes to start them.
+        draw_new_diagrams(&mut me, &self.inner, &self.listener);
+        drop(me);
         self.listener.changed();
     }
 
@@ -1340,6 +1344,7 @@ impl Core {
         me.state.back();
         me.error.clear();
         me.load(false);
+        draw_new_diagrams(&mut me, &self.inner, &self.listener);
         me.save();
     }
 
@@ -2701,6 +2706,41 @@ mod tests {
         core.open("kid".into());
         core.leave();
         assert_eq!(core.chat(Detail::ShowAll), None);
+    }
+
+    #[test]
+    fn a_diagram_that_came_while_its_chat_was_not_open_is_drawn() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let mut kid = thread("kid", "p", 3);
+        kid.parent_id = Some(tid("a"));
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        core.open("a".into());
+        let say = |thread: &str, graph: &str| {
+            phone.hear(NetMsg::Event(Event::MessageAppended {
+                thread_id: tid(thread),
+                role: Role::Assistant,
+                text: format!("```mermaid\ngraph TD\n {graph}\n```"),
+                message_id: None,
+            }));
+        };
+        let drawn = || {
+            let src = phone.items().into_iter().find_map(|i| match i {
+                Item::Diagram { src } => Some(src),
+                _ => None,
+            });
+            let src = src.expect("a diagram");
+            (0..600).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                core.picture(src.clone()) != Picture::Pending
+            })
+        };
+        say("kid", "K-->L");
+        core.open("kid".into());
+        assert!(drawn(), "on opening");
+        say("a", "A-->B");
+        core.leave();
+        assert!(drawn(), "on going back");
     }
 
     /// A pairing at an address that never answers, so that a test is the only one to speak.
