@@ -27,6 +27,10 @@ use crate::{
 /// Automatic prompts a thread takes before the user must write to it again.
 pub const MAX_AUTO_TURNS: u32 = 25;
 const TICK: Duration = Duration::from_secs(20);
+/// How often a held report looks at its thread, and how often in a row it must find it done:
+/// Claude is briefly idle between the end of a command and its reply to it.
+const HELD_POLL: Duration = Duration::from_millis(500);
+const HELD_QUIET: u32 = 4;
 /// How long an agent nobody uses stays.
 const UNUSED: Duration = Duration::from_secs(30 * 60);
 const REPORT_MAX: usize = 8000;
@@ -344,7 +348,7 @@ impl Core {
     /// A turn of `thread` ended: send its next queued prompt, report to a parent that asked
     /// for it, and fire matching automations.
     async fn turn_ended(
-        &self,
+        self: &Arc<Self>,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         ok: bool,
@@ -380,29 +384,22 @@ impl Core {
                 crate::mcp::delegate_rule(&st, pid).is_some() || st.owes_reply(thread_id)
             }
             && (owed || parent.auto_continue)
-            && !self.auto.waited_on(&self.waiter(pid), thread_id, turn_id)
         {
-            let reply = lock(&self.store).last_reply(thread_id);
-            let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));
-            let text = ChildReport {
-                title: &t.title,
-                id: &t.id.0,
-                ok,
-                reply: clipped.as_deref(),
-            }
-            .to_string();
-            if let Err(e) = self.deliver(pid, text).await {
-                eprintln!("auto-continue: {}", e.message);
-                // Nothing else would tell the user that the report is gone.
-                if owed {
-                    let note = format!(
-                        "The report of child thread \u{201c}{}\u{201d} ({}) was not delivered: {}",
-                        t.title, t.id.0, e.message
-                    );
-                    if let Err(e) = lock(&self.store).note(pid, note) {
-                        eprintln!("auto-continue: {}", e.message);
+            // Claude replies again once its background work is done: that reply is the report.
+            // Not with another turn open already (a queued prompt): that one has its own report.
+            if ok
+                && self.claude.has_background(thread_id)
+                && lock(&self.store).open_turn(thread_id).is_none()
+            {
+                let (core, t, turn) = (self.clone(), t.clone(), turn_id.clone());
+                let pid = pid.clone();
+                tokio::spawn(async move {
+                    if core.background_over(&t.id, &turn).await {
+                        core.report(&pid, &t, &turn, ok, owed).await;
                     }
-                }
+                });
+            } else {
+                self.report(pid, t, turn_id, ok, owed).await;
             }
         }
         for a in autos.into_iter().filter(|a| a.enabled) {
@@ -418,6 +415,61 @@ impl Core {
                 continue;
             }
             self.run_automation(a, Some(t)).await;
+        }
+    }
+
+    /// Wait until `thread`, after `turn`, has nothing in the background any more, or has had it
+    /// for too long. False once it has another turn, whose end reports instead.
+    async fn background_over(&self, thread: &ThreadId, turn: &TurnId) -> bool {
+        let until = tokio::time::Instant::now() + self.timeouts.report_hold;
+        let mut quiet = 0;
+        loop {
+            tokio::time::sleep(HELD_POLL).await;
+            {
+                let st = lock(&self.store);
+                if st.open_turn(thread).is_some()
+                    || st.last_finished_turn(thread).as_ref() != Some(turn)
+                {
+                    return false;
+                }
+            }
+            quiet = if self.claude.busy(thread) {
+                0
+            } else {
+                quiet + 1
+            };
+            if quiet >= HELD_QUIET || tokio::time::Instant::now() >= until {
+                return true;
+            }
+        }
+    }
+
+    /// Prompt `parent` with the reply of `child`'s `turn`, unless it has it from `wait_thread`.
+    async fn report(&self, parent: &ThreadId, child: &Thread, turn: &TurnId, ok: bool, owed: bool) {
+        if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
+            return;
+        }
+        let reply = lock(&self.store).last_reply(&child.id);
+        let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));
+        let text = ChildReport {
+            title: &child.title,
+            id: &child.id.0,
+            ok,
+            reply: clipped.as_deref(),
+        }
+        .to_string();
+        if let Err(e) = self.deliver(parent, text).await {
+            eprintln!("auto-continue: {}", e.message);
+            // Nothing else would tell the user that the report is gone.
+            if owed {
+                let note = format!(
+                    "The report of child thread \u{201c}{}\u{201d} ({}) was not delivered: {}",
+                    child.title, child.id.0, e.message
+                );
+                if let Err(e) = lock(&self.store).note(parent, note) {
+                    eprintln!("auto-continue: {}", e.message);
+                }
+            }
         }
     }
 

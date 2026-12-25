@@ -518,6 +518,25 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Whether something runs in the background of the thread, which Claude replies to later.
+    pub fn has_background(&self, thread_id: &ThreadId) -> bool {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| s.state().background)
+    }
+
+    /// Whether Claude is at work or has something in the background that it replies to later.
+    pub fn busy(&self, thread_id: &ThreadId) -> bool {
+        lock(&self.0.threads)
+            .get(thread_id)
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| {
+                let st = s.state();
+                st.background || st.replying || st.turn.is_some()
+            })
+    }
+
     /// Whether agents work in the background of the thread. They can be quiet for long.
     pub fn has_agents(&self, thread_id: &ThreadId) -> bool {
         lock(&self.0.threads)

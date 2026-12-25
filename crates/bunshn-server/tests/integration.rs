@@ -28,6 +28,7 @@ fn config(data_dir: &Path) -> Config {
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        timeouts: Default::default(),
     }
 }
 
@@ -9625,6 +9626,80 @@ async fn a_stopped_wait_does_not_keep_the_report_from_the_parent() {
         prompts[1].starts_with("[Bunshn] Child thread"),
         "{prompts:?}"
     );
+    server.shutdown().await;
+}
+
+/// A turn that ends while a command still runs in the background is not the reply yet: the
+/// parent gets the one Claude gives when the command has ended, and only that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parent_gets_the_reply_after_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[command then]").await;
+    turn_of(&mut rig, &watcher).await;
+    // Longer than a held report waits for a thread that is done.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(prompts_of(&mut rig, &main).await.is_empty());
+    rig.events.clear();
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].ends_with("BUILT"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// A queued prompt starts its turn as the first one ends: both are reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_prompt_does_not_swallow_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::QueuePrompt {
+        thread_id: child.clone(),
+        text: "[slow]".into(),
+    })
+    .await;
+    rig.events.clear();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    // The first turn's report, while the second still runs.
+    let report = rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == main && text.starts_with("[Bunshn] Child thread"))
+    });
+    let report = tokio::time::timeout(Duration::from_secs(10), report).await;
+    assert!(report.is_ok(), "no report of the first turn");
+    server.shutdown().await;
+}
+
+/// A command that never ends (a development server) does not keep the report for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_runs_on_does_not_keep_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
+    let mut config = fake_config(&data, claude);
+    config.timeouts.report_hold = Duration::from_secs(1);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[command]").await;
+    turn_of(&mut rig, &main).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert!(prompts[0].ends_with("pong"), "{prompts:?}");
     server.shutdown().await;
 }
 

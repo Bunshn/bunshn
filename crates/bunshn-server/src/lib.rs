@@ -102,6 +102,23 @@ pub struct Config {
     pub mcp_bin: Option<PathBuf>,
     /// One executable for every language server (tests); otherwise `BUNSHN_LSP_<LANG>`, then `PATH`.
     pub lsp_bin: Option<PathBuf>,
+    pub timeouts: Timeouts,
+}
+
+/// Waits that tests make shorter.
+#[derive(Clone, Copy)]
+pub struct Timeouts {
+    /// How long a sub-thread's report is held back while its agent still has work in the
+    /// background (which it may never finish: a development server).
+    pub report_hold: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            report_hold: Duration::from_secs(10 * 60),
+        }
+    }
 }
 
 pub struct Server {
@@ -128,6 +145,7 @@ struct Core {
     ruled: std::sync::Mutex<std::collections::HashSet<ThreadId>>,
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
+    timeouts: Timeouts,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
@@ -1248,6 +1266,7 @@ impl Server {
                 shared::Shared::new(store.clone(), config.data_dir.clone())
             },
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
+            timeouts: config.timeouts,
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),

@@ -76,6 +76,7 @@ async fn run() -> Result<()> {
         github_api: None,
         mcp_bin: None,
         lsp_bin: None,
+        timeouts: Default::default(),
     };
     bunshn_server::vault::use_keychain();
     if stdio {
