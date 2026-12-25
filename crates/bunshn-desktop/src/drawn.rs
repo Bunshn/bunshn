@@ -110,6 +110,42 @@ fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
+    use bunshn_protocol::{Event, Request};
+
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded();
+    let asked = move || -> usize {
+        let reqs = std::iter::from_fn(|| sent.try_recv().ok().map(|c: crate::net::Cmd| c.req));
+        reqs.filter(|r| matches!(r, Request::ListDir { .. } | Request::CodeMap { .. }))
+            .count()
+    };
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env.clone(), project("p", "t1"));
+        app.threads = vec![working(1)];
+        let id = app.threads[0].id.clone();
+        app.selected = Some(id.clone());
+        app.files.thread = Some(id.clone());
+        app.code.thread = Some(id.clone());
+        app.settings.details_open = false;
+        let reverted = Event::FilesReverted {
+            thread_id: id,
+            paths: Vec::new(),
+        };
+        app.apply(env, crate::net::NetEvent::Event(reverted), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(asked(), 0, "hidden tabs ask for nothing");
+    for tab in [PanelTab::Files, PanelTab::Code] {
+        app.update_in(cx, |app, window, cx| app.set_panel_tab(tab, window, cx));
+        cx.run_until_parked();
+        assert!(asked() > 0, "{tab:?} reloads when shown");
+    }
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {

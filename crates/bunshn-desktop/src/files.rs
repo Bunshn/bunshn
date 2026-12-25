@@ -236,6 +236,8 @@ pub(crate) fn scroll_to_heading(
 
 #[derive(Default)]
 pub(crate) struct FilesState {
+    /// Files changed on disk while the tab was hidden; reloaded when it is shown.
+    pub stale: bool,
     /// The thread the tree belongs to; another selection reloads it.
     pub(crate) thread: Option<ThreadId>,
     /// Loaded folders by path ("" is the root).
@@ -405,6 +407,22 @@ impl BunshnApp {
         // Also retries a root that never arrived (asked before the connection was up).
         if !self.files.dirs.contains_key("") {
             self.files_fetch(String::new(), cx);
+        }
+        if std::mem::take(&mut self.files.stale) {
+            self.files_refresh(window, cx);
+        }
+    }
+
+    /// Reload what changed on disk in the Files or Code tab, if it is on screen.
+    pub(crate) fn reload_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != crate::View::Chat {
+            return;
+        }
+        if self.files.stale {
+            self.files_sync(window, cx);
+        }
+        if self.code.stale {
+            self.code_sync(cx);
         }
     }
 

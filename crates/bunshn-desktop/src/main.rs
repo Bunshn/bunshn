@@ -1455,12 +1455,9 @@ impl BunshnApp {
                     }
                     self.fetch_turns(window, cx);
                     // A turn, revert or rewind changed files on disk.
-                    if self.files.thread.as_ref() == Some(thread_id) {
-                        self.files_refresh(window, cx);
-                    }
-                    if self.code.thread.as_ref() == Some(thread_id) {
-                        self.code_refresh(cx);
-                    }
+                    self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
+                    self.reload_stale(window, cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -1656,6 +1653,8 @@ impl Render for BunshnApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
         }
+        // Back from Settings or the Overview, with a tab that changed meanwhile.
+        self.reload_stale(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
