@@ -469,9 +469,18 @@ impl BunshnApp {
 
     /// Scroll the chat to a step picked in the Activity tab.
     fn reveal(&mut self, to: Target) {
-        // What the chat leaves out, since a card shows it, is found at the row before it.
+        // What the chat leaves out (a card shows it, or its turn is pared) is found at the row
+        // before it, which is in the same turn: its user message always shows.
+        let shown = |t| self.tl_rows.iter().any(|r| r.row == Row::Thinking(t));
+        let to = match to {
+            Target::Thinking(t) if !shown(t) => match self.tl.thinking.get(t) {
+                Some(t) => Target::Item(t.at.saturating_sub(1)),
+                None => return,
+            },
+            to => to,
+        };
         let row = self.tl_rows.iter().rposition(|r| match (r.row, to) {
-            (Row::User(a, _) | Row::Item(a) | Row::Work(a, _), Target::Item(ix)) => a.ix <= ix,
+            (Row::User(a, _) | Row::Item(a) | Row::Work(a, ..), Target::Item(ix)) => a.ix <= ix,
             (Row::Thinking(i), Target::Thinking(t)) => i == t,
             _ => false,
         });

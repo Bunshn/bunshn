@@ -239,9 +239,22 @@ denies.
 
 ## The chat
 
-- Replies stream in. Tool calls are grouped into a work log ("3 steps 12s"); click a row to see
-  input and output. What a card beside them shows, such as the plan or a sub-thread, is not
-  listed again; the Activity tab lists every step.
+- Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,
+  ran 2 commands"); click it for the steps, and a step for its
+  input and output. What a card beside them shows, such as the plan or a sub-thread, is not listed
+  again; the Activity tab lists every step.
+- **Turns:** while the agent works, a "Working for" line below it names the current step; click it for
+  the steps. When the turn ends, the work folds under "Worked for", at the top of the turn;
+  click it to open. A stopped turn stays open until the next one.
+  Settings > Appearance > Chat sets what shows:
+  - Show all: everything, with turns open and every step listed. "Working for" shows only while
+    no step runs.
+  - Summarised: each run of steps is one line, with failed steps named under it; the running
+    step is on the "Working for" line.
+  - Minimal: only the final reply of each turn.
+
+  What needs you, questions, errors, changed files and sub-thread cards always show, as do the
+  buttons at the end of a turn for what the agent showed, wrote on a page or started.
 - **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
@@ -444,7 +457,7 @@ Ctrl+, opens settings. Esc closes them.
 | Page | Contains |
 |---|---|
 | General | sidebar, details panel, close button and notifications (Windows), archive settled threads, [updates](#updates) |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Full, Little, Only failed, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
+| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |

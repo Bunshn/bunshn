@@ -177,18 +177,41 @@ pub enum Row {
     Thinking(usize),
     Plan,
     /// A run of tool calls: first and last.
-    Work(At, At),
+    Work(At, At, Run),
     /// A user message and its turn number (index into the turns).
     User(At, usize),
     /// Any other message, or an approval.
     Item(At),
+    /// The header of a turn with agent work: its user message and turn number.
+    Turn(At, usize, Fold),
+    /// What a turn made or showed, to open: its first and last item, and the turn whose changed
+    /// files go on the same line.
+    Links(At, At, Option<usize>),
     /// "Changed N files" for the turn at this index.
     Changed(usize),
     Live,
-    Working,
+    /// The line of the turn that runs, with the run of steps that is going on.
+    Working(Option<(At, At)>),
     Error,
     /// A sub-thread's card, by the hash of its thread id.
     Kid(u64),
+}
+
+/// How a run of steps is listed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Run {
+    /// One line that says what was done; it opens to the steps.
+    Summary,
+    /// Its steps, with no line over them: every run in full detail, else the only run of an
+    /// opened turn.
+    Only,
+}
+
+/// Whether an ended turn shows its work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fold {
+    Open,
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -247,7 +270,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
             turn = a.ix;
         }
         let on_card = match r.row {
-            Row::Work(a, b) => tl.steps(a.ix..b.ix + 1, turn, kids).next().is_none(),
+            Row::Work(a, b, _) => tl.steps(a.ix..b.ix + 1, turn, kids).next().is_none(),
             Row::Item(a) if tl.allowed(a.ix) => {
                 tl.steps(a.ix - 1..a.ix, turn, kids).next().is_none()
             }
@@ -257,13 +280,13 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
             continue;
         }
         // A streaming reply is newer than every card, as it will be once it is a message.
-        let tail = matches!(r.row, Row::Live | Row::Working | Row::Error);
+        let tail = matches!(r.row, Row::Live | Row::Working(_) | Row::Error);
         while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].created_at)) {
             out.push(card(&kids[next]));
             next += 1;
         }
         // The steps on both sides of what went are one run.
-        if let (Some(Row::Work(_, end)), Row::Work(_, last)) =
+        if let (Some(Row::Work(_, end, _)), Row::Work(_, last, _)) =
             (out.last_mut().map(|r| &mut r.row), r.row)
         {
             *end = last;
@@ -275,49 +298,217 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     out
 }
 
-/// `rows` without what `detail` leaves out. `leads(first, last)` says whether that run of steps
-/// has links to show. What waits for the user always stays.
+/// `rows` as `detail` shows them, turn by turn. Once a turn with agent work has ended, its work
+/// folds under a header below its user message. While it runs, the run of steps going on is part
+/// of its "Working" line. [`ChatDetail::ShowAll`] is complete: turns start open and every step is
+/// listed. What waits for the
+/// user, questions, the reply right before either, the final reply and all that is not the
+/// agent's work stay. [`ChatDetail::Minimal`] has no
+/// headers and no work. A turn whose items `leads` somewhere ends with a row of those places.
 fn pared(
     rows: Vec<TlRow>,
     tl: &TimelineState,
     detail: ChatDetail,
     working: bool,
-    leads: impl Fn(usize, usize) -> bool,
+    kids: &[Kid],
+    turns: &[TurnInfo],
+    leads: impl Fn(Range<usize>) -> bool,
 ) -> Vec<TlRow> {
-    let minimal = match detail {
-        ChatDetail::Full | ChatDetail::Little => return rows,
-        ChatDetail::Failed => false,
-        ChatDetail::Minimal => true,
-    };
-    // From the end up: whether the next reply above is one to keep. It ends its turn, or comes
-    // right before a question, which may be about it.
-    let mut reply = !working;
-    let mut keep = |r: &TlRow| match r.row {
-        Row::Work(a, b) => {
-            let failed = |i: &Item| matches!(i, Item::Tool(t) if t.ok == Some(false));
-            !minimal && (tl.items[a.ix..=b.ix].iter().any(failed) || leads(a.ix, b.ix))
-        }
-        Row::Thinking(_) | Row::Plan | Row::Live => !minimal,
-        Row::User(..) => {
-            reply = true;
-            true
-        }
+    let approval = |r: &TlRow| match r.row {
         Row::Item(a) => match &tl.items[a.ix] {
-            Item::Approval(ask) if ask.resolved.is_none() => {
-                reply = true;
-                true
-            }
-            Item::Approval(_) => !minimal && !tl.allowed(a.ix),
-            Item::Msg {
-                role: Role::Assistant,
-                ..
-            } => !minimal || std::mem::take(&mut reply),
-            _ => true,
+            Item::Approval(ask) => Some(ask),
+            _ => None,
         },
-        _ => true,
+        _ => None,
     };
-    let mut out: Vec<TlRow> = rows.into_iter().rev().filter(|r| keep(r)).collect();
-    out.reverse();
+    let minimal = detail == ChatDetail::Minimal;
+    let mut out = Vec::with_capacity(rows.len() + 8);
+    let mut chunks = rows
+        .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
+        .peekable();
+    while let Some(chunk) = chunks.next() {
+        let user = match chunk[0].row {
+            Row::User(a, n) => Some((a, n)),
+            _ => None,
+        };
+        let turn = user.map_or(0, |(a, _)| a.ix);
+        let last = chunks.peek().is_none();
+        let asks = chunk
+            .iter()
+            .any(|r| approval(r).is_some_and(|a| a.resolved.is_none()));
+        let running = last && (working || asks);
+        // Which rows are agent work. From the end up: whether the next reply above is one to
+        // keep. It ends its turn, or comes right before a question or what waits for the user.
+        let mut reply = !running;
+        let mut body = vec![false; chunk.len()];
+        for (i, r) in chunk.iter().enumerate().rev() {
+            body[i] = match r.row {
+                Row::Work(..) | Row::Thinking(_) | Row::Plan => true,
+                Row::Item(a) => match &tl.items[a.ix] {
+                    Item::Approval(ask) => {
+                        let stays = ask.resolved.is_none() || !ask.questions.is_empty();
+                        reply |= stays;
+                        !stays
+                    }
+                    Item::Msg {
+                        role: Role::Assistant,
+                        ..
+                    } => !std::mem::take(&mut reply),
+                    _ => false,
+                },
+                _ => false,
+            };
+        }
+        // A turn that was stopped or failed stays open until the next one starts.
+        let fold = match user {
+            _ if running => Fold::Open,
+            Some((a, n)) => {
+                let stopped = last && turns.get(n).is_some_and(|t| t.ok == Some(false));
+                let open = stopped || detail == ChatDetail::ShowAll;
+                if tl.turn_open.get(&a.key).copied().unwrap_or(open) {
+                    Fold::Open
+                } else {
+                    Fold::Closed
+                }
+            }
+            None => Fold::Open,
+        };
+        // Whether the option lists this piece of work at all.
+        let lists = |r: &TlRow| match (r.row, approval(r)) {
+            _ if minimal => false,
+            (_, Some(ask)) => {
+                detail == ChatDetail::ShowAll
+                    || detail == ChatDetail::Summarised
+                        && ask.resolved == Some(ApprovalDecision::Deny)
+            }
+            _ => true,
+        };
+        let header = user.filter(|_| {
+            !minimal && !running && chunk.iter().zip(&body).any(|(r, &b)| b && lists(r))
+        });
+        let start = out.len();
+        for (i, r) in chunk.iter().enumerate() {
+            let r = *r;
+            let keep = if !body[i] {
+                // Minimal shows a reply only once its turn has ended.
+                !(r.row == Row::Live && minimal && running)
+            } else {
+                fold != Fold::Closed && lists(&r)
+            };
+            if keep {
+                out.push(r);
+            }
+            if i == 0
+                && let Some((a, n)) = header
+            {
+                out.push(TlRow {
+                    row: Row::Turn(a, n, fold),
+                    muted: r.muted,
+                });
+            }
+        }
+        let complete = detail == ChatDetail::ShowAll;
+        if complete {
+            for r in &mut out[start..] {
+                if let Row::Work(.., run) = &mut r.row {
+                    *run = Run::Only;
+                }
+            }
+        }
+        // Opening a turn with one run is asking for its steps.
+        let mut runs = out[start..].iter_mut().filter_map(|r| match &mut r.row {
+            Row::Work(.., run) => Some(run),
+            _ => None,
+        });
+        if fold == Fold::Open
+            && !running
+            && user.is_some()
+            && let (Some(run), None) = (runs.next(), runs.next())
+        {
+            *run = Run::Only;
+        }
+        let runs = |a: At, b: At| {
+            tl.steps(a.ix..b.ix + 1, turn, kids)
+                .any(|(_, t)| t.ok.is_none())
+        };
+        // A step that runs in the list says that the turn does.
+        let in_sight = |r: &TlRow| {
+            matches!(r.row, Row::Work(a, b, _)
+                if (complete || tl.run_open(a.ix)) && runs(a, b))
+        };
+        if running
+            && detail.lists_steps()
+            && out[start..].iter().any(in_sight)
+            && let Some(line) = out[start..]
+                .iter()
+                .position(|r| matches!(r.row, Row::Working(_)))
+        {
+            out.remove(start + line);
+        }
+        // A folded run that nothing came after names its running step on the "Working" line.
+        // Until a step of it has finished, that line is all of it.
+        let working_at = out[start..]
+            .iter()
+            .position(|r| matches!(r.row, Row::Working(_)))
+            .map(|i| start + i);
+        let tail = out[start..].iter().rposition(|r| {
+            !matches!(
+                r.row,
+                Row::Changed(_) | Row::Working(_) | Row::Error | Row::Kid(_)
+            )
+        });
+        if running
+            && !asks
+            && !complete
+            && let Some(line) = working_at
+            && let Some(at) = tail.map(|i| start + i)
+            && let Row::Work(a, b, _) = out[at].row
+            && runs(a, b)
+        {
+            out[line].row = Row::Working(Some((a, b)));
+            if tl
+                .steps(a.ix..b.ix + 1, turn, kids)
+                .all(|(_, t)| t.ok.is_none())
+            {
+                out.remove(at);
+            }
+        }
+        // On the line of the changed files, which end the turn.
+        let from = user.map_or(0, |(a, _)| a.ix + 1);
+        let user_msg = |i: &Item| {
+            matches!(
+                i,
+                Item::Msg {
+                    role: Role::User,
+                    ..
+                }
+            )
+        };
+        let after = tl.items.get(from..).unwrap_or_default();
+        let end = from + after.iter().position(user_msg).unwrap_or(after.len());
+        if from < end && leads(from..end) {
+            let at = |ix: usize| At {
+                ix,
+                key: tl.items[ix].key(),
+            };
+            let links = |changed| Row::Links(at(from), at(end - 1), changed);
+            let muted = chunk[0].muted;
+            let tail = out[start..]
+                .iter()
+                .position(|r| matches!(r.row, Row::Changed(_) | Row::Working(_) | Row::Error))
+                .map(|i| start + i);
+            match tail.map(|i| (i, out[i].row)) {
+                Some((i, Row::Changed(t))) => out[i].row = links(Some(t)),
+                found => out.insert(
+                    found.map_or(out.len(), |(i, _)| i),
+                    TlRow {
+                        row: links(None),
+                        muted,
+                    },
+                ),
+            }
+        }
+    }
     out
 }
 
@@ -350,8 +541,12 @@ pub struct TimelineState {
     /// Item index where the plan was first emitted (live, or from the server's record of the
     /// message it followed). `None` renders it at the end.
     pub plan_at: Option<usize>,
-    /// Work-log groups the user toggled, by first call id (default: open while a call runs).
+    /// Runs of steps the user toggled, by first call id (default: closed).
     pub group_open: std::collections::HashMap<String, bool>,
+    /// Ended turns the user opened or closed, by the [`Item::key`] of their user message.
+    pub turn_open: std::collections::HashMap<u64, bool>,
+    /// The scroll place of each opened run of steps, by first call id.
+    pub run_scroll: std::cell::RefCell<std::collections::HashMap<String, ScrollHandle>>,
     /// Older messages exist on the server; `first_id` (the oldest loaded) is the cursor for them.
     pub more: bool,
     pub first_id: Option<i64>,
@@ -704,7 +899,7 @@ impl TimelineState {
                     {
                         ix += 1;
                     }
-                    rows.push(Row::Work(at(start), at(ix - 1)));
+                    rows.push(Row::Work(at(start), at(ix - 1), Run::Summary));
                     continue;
                 }
                 Item::Msg {
@@ -739,7 +934,7 @@ impl TimelineState {
         }
         muted.resize(rows.len(), reverted(cur));
         if working {
-            rows.push(Row::Working);
+            rows.push(Row::Working(None));
         }
         if self.turn_error.is_some() {
             rows.push(Row::Error);
@@ -772,6 +967,12 @@ impl TimelineState {
             )
         };
         self.items[..ix].iter().rposition(user).unwrap_or(0)
+    }
+
+    /// The user opened the run of steps that starts at item `ix`.
+    pub(crate) fn run_open(&self, ix: usize) -> bool {
+        matches!(self.items.get(ix), Some(Item::Tool(t))
+            if self.group_open.get(&t.call_id) == Some(&true))
     }
 
     /// The step at `ix` is on the card right below it: it waits for approval, or is a question.
@@ -944,20 +1145,22 @@ impl BunshnApp {
     /// Bring the list in line with the timeline's rows in one splice, so measured heights and
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
-        let rows = with_cards(
-            self.tl.rows(&self.turns, working),
-            &self.tl,
-            &self.kid_cards(),
-        );
+        let kids = self.kid_cards();
+        let rows = with_cards(self.tl.rows(&self.turns, working), &self.tl, &kids);
+        let detail = self.settings.chat_detail;
         let root = self.thread_root();
         let rows = pared(
             rows,
             &self.tl,
-            self.settings.chat_detail,
+            detail,
             working,
-            |a, b| {
+            &kids,
+            &self.turns,
+            |range| {
+                // Only Bunshn's own tools lead anywhere: most turns are not looked into.
                 let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
-                self.tl.items[a..=b].iter().any(own) && !self.places(&(a..b + 1), &root).is_empty()
+                self.tl.items[range.clone()].iter().any(own)
+                    && !self.places(&range, &root).is_empty()
             },
         );
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
@@ -1030,8 +1233,13 @@ impl BunshnApp {
                 Some(p) => self.render_plan(p, working, cx),
                 None => div().into_any_element(),
             },
-            Row::Work(a, b) => {
-                self.render_work_group(a.ix..b.ix + 1, &self.thread_root(), working, cx)
+            Row::Work(a, b, run) => {
+                self.render_work_group(a.ix..b.ix + 1, run, &self.thread_root(), working, cx)
+            }
+            Row::Turn(a, n, fold) => self.render_turn_header(a, n, fold, cx),
+            Row::Links(a, b, changed) => {
+                let changed = changed.and_then(|t| self.turns.get(t));
+                self.render_links(a.ix..b.ix + 1, changed, &self.thread_root(), cx)
             }
             Row::Changed(t) => match self.turns.get(t) {
                 Some(t) => self.render_changed_row(t, cx),
@@ -1132,20 +1340,9 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            Row::Working => {
-                let secs = self
-                    .tl
-                    .working_since()
-                    .map_or(0, |t| (now_ms() - t).max(0) / 1000);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(crate::theme::text::MD))
-                    .text_color(pal.muted_fg)
-                    .child(crate::sidebar::spinner(&pal, 14.))
-                    .child(format!("Working for {}", fmt_secs(secs)))
-                    .into_any_element()
+            Row::Working(run) => {
+                let run = run.map(|(a, b)| a.ix..b.ix + 1);
+                self.render_working(run, &self.thread_root(), cx)
             }
             Row::Error => self.render_turn_error(cx),
             Row::Kid(key) => self.render_kid(key, cx),
@@ -1155,6 +1352,84 @@ impl BunshnApp {
             .when(muted, |d| d.opacity(0.5))
             .child(el)
             .into_any_element()
+    }
+
+    /// The line over an ended turn's work: how long it took. A click opens or folds the work.
+    fn render_turn_header(
+        &self,
+        a: At,
+        n: usize,
+        fold: Fold,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let info = self.turns.get(n);
+        let stopped = info.is_some_and(|t| t.ok == Some(false));
+        let took = info.and_then(|t| {
+            let secs = (t.finished_at? - t.started_at) / 1000;
+            (t.started_at > 0 && secs > 0).then(|| fmt_secs(secs))
+        });
+        let label = match (stopped, took) {
+            (false, Some(t)) => format!("Worked for {t}"),
+            (false, None) => "Worked".into(),
+            (true, Some(t)) => format!("Stopped after {t}"),
+            (true, None) => "Stopped".into(),
+        };
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .text_size(px(theme::text::MD))
+            .font_weight(FontWeight::MEDIUM);
+        let mark =
+            |name: &str, color: Hsla| icon(name).with_size(px(theme::glyph::MD)).text_color(color);
+        let open = fold == Fold::Open;
+        let mut failed = 0;
+        if !open {
+            let user = |i: &Item| {
+                matches!(
+                    i,
+                    Item::Msg {
+                        role: Role::User,
+                        ..
+                    }
+                )
+            };
+            let after = self.tl.items.get(a.ix + 1..).unwrap_or_default();
+            let end = a.ix + 1 + after.iter().position(user).unwrap_or(after.len());
+            let kids = self.kid_cards();
+            let steps = self.tl.steps(a.ix + 1..end, a.ix, &kids);
+            failed = steps.filter(|(_, t)| t.ok == Some(false)).count();
+        }
+        let chevron = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        let lead = if stopped {
+            mark("circle-x", pal.error_fg)
+        } else {
+            mark("circle-check", pal.success_fg)
+        };
+        let line = row
+            .id(("turn", a.key as usize))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.8))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.tl.turn_open.insert(a.key, !open);
+                cx.notify();
+            }))
+            .child(lead)
+            .child(label)
+            .when(failed > 0, |d| {
+                let failed = format!("{failed} failed");
+                d.child("\u{b7}")
+                    .child(div().text_color(pal.error_fg).child(failed))
+            })
+            .child(mark(chevron, pal.muted_fg));
+        // A block around the line, so a click lands only on what it says.
+        div().flex().child(line).into_any_element()
     }
 
     /// An empty chat row, in the font picked for chats.
@@ -1515,12 +1790,22 @@ mod tests {
                     Row::LoadEarlier => "load".to_owned(),
                     Row::Thinking(i) => format!("think{i}"),
                     Row::Plan => "plan".to_owned(),
-                    Row::Work(a, b) => format!("work{}-{}", a.ix, b.ix),
+                    Row::Work(a, b, run) => {
+                        let kind = match run {
+                            Run::Summary => "work",
+                            Run::Only => "only",
+                        };
+                        format!("{kind}{}-{}", a.ix, b.ix)
+                    }
                     Row::User(a, n) => format!("user{}#{n}", a.ix),
                     Row::Item(a) => format!("item{}", a.ix),
+                    Row::Turn(a, n, fold) => format!("{fold:?}{}#{n}", a.ix),
+                    Row::Links(a, b, None) => format!("links{}-{}", a.ix, b.ix),
+                    Row::Links(a, b, Some(t)) => format!("links{}-{}+changed{t}", a.ix, b.ix),
                     Row::Changed(t) => format!("changed{t}"),
                     Row::Live => "live".to_owned(),
-                    Row::Working => "working".to_owned(),
+                    Row::Working(None) => "working".to_owned(),
+                    Row::Working(Some((a, b))) => format!("working{}-{}", a.ix, b.ix),
                     Row::Error => "error".to_owned(),
                     Row::Kid(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
@@ -1608,54 +1893,178 @@ mod tests {
         );
     }
 
-    #[core::prelude::v1::test]
-    fn less_detail_keeps_failures_final_replies_and_questions() {
+    /// The rows `detail` shows of `st`, with no changed files and no sub-threads.
+    fn view(st: &TimelineState, detail: ChatDetail, working: bool) -> Vec<String> {
+        shape(&pared(
+            st.rows(&[], working),
+            st,
+            detail,
+            working,
+            &[],
+            &[],
+            |_| false,
+        ))
+    }
+
+    /// Two turns. Items: u0 m1 a2(failed) m3 b4(ok) m5 | u6 m7 c8(ok) d9(running).
+    fn two_turns() -> TimelineState {
         let mut st = TimelineState::from_timeline(Timeline {
-            messages: vec![user(1), msg(2), msg(3), user(4), msg(5), msg(6)],
-            tool_calls: vec![call("a", 2), call("b", 3), call("c", 5)],
+            messages: vec![user(1), msg(2), msg(3), msg(4), user(5), msg(6)],
+            tool_calls: vec![call("a", 2), call("b", 3), call("c", 6), call("d", 6)],
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
         });
-        // Items: u0 m1 a2 m3 b4 u5 m6 c7 m8.
-        let Item::Tool(a) = &mut st.items[2] else {
-            panic!("a step")
-        };
-        a.ok = Some(false);
-        st.live = Some(Live {
-            message_id: "9".into(),
-            text: "and".into(),
+        for (ix, ok) in [(2, false), (4, true), (8, true)] {
+            let Item::Tool(t) = &mut st.items[ix] else {
+                panic!("a step")
+            };
+            t.ok = Some(ok);
+        }
+        st.thinking.push(Thinking {
+            at: 3,
+            text: "t".into(),
+            started: 0,
+            ended: Some(1),
+            open: false,
         });
-        let pared = |st: &TimelineState, detail, working, leads: usize| {
-            shape(&super::pared(
-                st.rows(&[], working),
-                st,
-                detail,
-                working,
-                |a, _| a == leads,
-            ))
-        };
+        st
+    }
+
+    #[core::prelude::v1::test]
+    fn ended_turns_fold_and_the_running_one_shows_its_work() {
         use ChatDetail::*;
-        assert_eq!(pared(&st, Little, true, 0), shape(&st.rows(&[], true)));
-        // The failed step stays, and one that leads somewhere.
+        let st = two_turns();
+        let ended = ["user0#0", "Closed0#0", "item5"];
+        let all = [
+            "user0#0", "Open0#0", "item1", "only2-2", "think0", "item3", "only4-4", "item5",
+        ];
+        let cases: [(ChatDetail, &[&str], &[&str]); 3] = [
+            (ShowAll, &all, &["user6#1", "item7", "only8-9"]),
+            (
+                Summarised,
+                &ended,
+                &["user6#1", "item7", "work8-9", "working8-9"],
+            ),
+            (Minimal, &["user0#0", "item5"], &["user6#1", "working"]),
+        ];
+        for (detail, first, second) in cases {
+            assert_eq!(view(&st, detail, true), [first, second].concat());
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn full_detail_says_working_only_while_no_step_runs() {
+        let mut st = two_turns();
+        let last = |st: &TimelineState| view(st, ChatDetail::ShowAll, true).pop().unwrap();
+        assert_eq!(last(&st), "only8-9");
+        if let Item::Tool(t) = &mut st.items[9] {
+            t.ok = Some(true);
+        }
+        assert_eq!(last(&st), "working");
+    }
+
+    #[core::prelude::v1::test]
+    fn the_live_line_gives_way_to_newer_text_and_to_failures() {
+        let mut st = two_turns();
+        let last = |st: &TimelineState| view(st, ChatDetail::Summarised, true).split_off(5);
+        // Once clicked open, the run shows the running step itself.
+        st.group_open.insert("c".into(), true);
+        assert_eq!(last(&st), ["work8-9"]);
+        st.group_open.clear();
+        assert_eq!(last(&st), ["work8-9", "working8-9"]);
+        st.delta("m", "and");
+        assert_eq!(last(&st), ["work8-9", "live", "working"]);
+        // Minimal shows that reply only once its turn has ended.
         assert_eq!(
-            pared(&st, Failed, true, 7),
-            [
-                "user0#0", "item1", "work2-2", "item3", "user5#1", "item6", "work7-7", "item8",
-                "live", "working"
-            ]
-        );
-        // The turn that goes on has no final reply yet.
-        assert_eq!(
-            pared(&st, Minimal, true, 7),
-            ["user0#0", "item3", "user5#1", "working"]
+            view(&st, ChatDetail::Minimal, true)[2..],
+            ["user6#1", "working"]
         );
         st.live = None;
+        if let Item::Tool(t) = &mut st.items[9] {
+            t.ok = Some(false);
+        }
+        assert_eq!(last(&st), ["work8-9", "working"]);
+        // With nothing finished yet, the line is all there is of the run.
+        for ix in [8, 9] {
+            if let Item::Tool(t) = &mut st.items[ix] {
+                t.ok = None;
+            }
+        }
+        assert_eq!(last(&st), ["working8-9"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn an_ended_turn_opens_by_a_click_or_when_it_was_stopped() {
+        use ChatDetail::*;
+        let mut st = two_turns();
+        let opened = [
+            "user0#0", "Open0#0", "item1", "only2-2", "think0", "item3", "only4-4", "item5",
+        ];
+        st.turn_open.insert(st.items[0].key(), true);
+        assert_eq!(view(&st, ShowAll, false)[..8], opened);
         assert_eq!(
-            pared(&st, Minimal, false, 7),
-            ["user0#0", "item3", "user5#1", "item8"]
+            view(&st, Summarised, false)[..6],
+            ["user0#0", "Open0#0", "item1", "work2-2", "think0", "item3"]
         );
-        // A question stays, with the text right before it.
+        // Stopped: open while it is the latest turn, unless the user folds it.
+        let turns = [
+            turn(0, false),
+            TurnInfo {
+                ok: Some(false),
+                ..turn(0, false)
+            },
+        ];
+        let second = |st: &TimelineState| {
+            let rows = pared(
+                st.rows(&turns, false),
+                st,
+                ShowAll,
+                false,
+                &[],
+                &turns,
+                |_| false,
+            );
+            shape(&rows)[8..].to_vec()
+        };
+        assert_eq!(second(&st), ["user6#1", "Open6#1", "item7", "only8-9"]);
+        st.turn_open.insert(st.items[6].key(), false);
+        assert_eq!(second(&st), ["user6#1", "Closed6#1", "item7"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn what_a_turn_led_to_ends_it_in_every_option() {
+        let st = two_turns();
+        for detail in ChatDetail::ALL {
+            let turns = [turn(1, false), turn(1, false)];
+            let rows = st.rows(&turns, false);
+            // The first turn led somewhere.
+            let rows = pared(rows, &st, detail, false, &[], &turns, |r| r.start == 1);
+            let rows = shape(&rows);
+            let at = rows.iter().position(|r| r == "links1-5+changed0").unwrap();
+            assert_eq!(rows[at - 1], "item5");
+            assert!(!rows.iter().any(|r| r == "changed0"));
+            assert_eq!(rows.iter().filter(|r| r.starts_with("links")).count(), 1);
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn what_waits_and_what_is_not_work_always_shows() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                user(1),
+                msg(2),
+                msg(3),
+                Message {
+                    role: Role::System,
+                    ..msg(4)
+                },
+            ],
+            tool_calls: vec![call("a", 2)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        });
         st.items.push(Item::Approval(ApprovalItem::new(
             ApprovalId("q".into()),
             None,
@@ -1663,10 +2072,26 @@ mod tests {
             "ls".into(),
             "{}".into(),
         )));
-        assert_eq!(
-            pared(&st, Minimal, true, 7),
-            ["user0#0", "item3", "user5#1", "item8", "item9", "working"]
-        );
+        st.turn_error = Some("failed".into());
+        // The question, the reply before it, notes and errors, in every option.
+        for detail in ChatDetail::ALL {
+            let rows = view(&st, detail, false);
+            assert_eq!(rows[rows.len() - 4..], ["item3", "item4", "item5", "error"]);
+        }
+        // A reply with no work has no header, and a rewound turn's header is muted with it.
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2)],
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+        });
+        assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
+        st.items
+            .insert(1, Item::message(Role::Assistant, "first".into(), 0));
+        let rows = st.rows(&[turn(0, true)], false);
+        let rows = pared(rows, &st, ChatDetail::ShowAll, false, &[], &[], |_| false);
+        assert_eq!(shape(&rows), ["~user0#0", "~Open0#0", "~item1", "~item2"]);
     }
 
     #[core::prelude::v1::test]

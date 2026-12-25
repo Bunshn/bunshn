@@ -243,40 +243,44 @@ impl ChatWidth {
     }
 }
 
-/// How much of an agent's work the chat shows.
+/// How much of an agent's work the chat shows. The aliases load what earlier versions saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatDetail {
-    /// Every step; a run of steps is open while it goes on.
+    /// Complete: every turn open and every step listed.
     #[default]
-    Full,
-    /// One line for a run of steps.
-    Little,
-    /// Of the steps, only those that failed.
-    Failed,
+    #[serde(alias = "full", alias = "little")]
+    ShowAll,
+    /// Each run of steps is one line, with the failed ones named under it.
+    #[serde(alias = "hidesuccessful", alias = "failed")]
+    Summarised,
     /// Only the reply that ends a turn.
+    #[serde(alias = "hideall")]
     Minimal,
 }
 
 impl ChatDetail {
-    pub const ALL: [ChatDetail; 4] = [Self::Full, Self::Little, Self::Failed, Self::Minimal];
+    pub const ALL: [ChatDetail; 3] = [Self::ShowAll, Self::Summarised, Self::Minimal];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Full => "Full",
-            Self::Little => "Little",
-            Self::Failed => "Only failed",
+            Self::ShowAll => "Show all",
+            Self::Summarised => "Summarised",
             Self::Minimal => "Minimal",
         }
     }
 
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Full => "Every step, as it happens",
-            Self::Little => "One line for each run of steps",
-            Self::Failed => "Only the steps that failed",
+            Self::ShowAll => "Every step, unfolded",
+            Self::Summarised => "Steps folded into one line, failed ones named",
             Self::Minimal => "Only the final reply, and what needs you",
         }
+    }
+
+    /// Whether the chat lists steps at all.
+    pub(crate) fn lists_steps(self) -> bool {
+        self != Self::Minimal
     }
 }
 
