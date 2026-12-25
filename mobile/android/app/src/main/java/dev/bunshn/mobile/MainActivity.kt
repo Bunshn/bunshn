@@ -32,7 +32,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,8 +104,11 @@ fun ComponentActivity.show(prefs: Prefs, content: @Composable () -> Unit) = setC
 
 @Composable
 private fun Root(app: App) {
-    val version by app.version.collectAsState()
+    val version = app.changes()
     val link = remember(version) { app.core.link() }
+    // Before the chat below asks for a picture.
+    val dark = app.prefs.isDark()
+    remember(app.prefs.palette, dark) { app.core.diagramLook(app.prefs.palette, dark); dark }
     // Also after a first pairing that failed.
     LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
     val detail = when (app.prefs.detail) {

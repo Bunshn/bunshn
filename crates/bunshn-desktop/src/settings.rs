@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::ProjectId;
 use serde::{Deserialize, Serialize};
 
@@ -352,20 +353,9 @@ impl DictationMode {
     pub fn instruction(self, custom: &str) -> Option<String> {
         Some(match self {
             DictationMode::Verbatim => return None,
-            DictationMode::Clean => {
-                "Clean up this dictated text: remove filler words, false starts \
-                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
-                Keep the speaker's wording, language and meaning; add nothing."
-                    .to_owned()
-            }
-            DictationMode::Prompt => "Turn this dictated request into a clear instruction for a \
-                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
-                technical terms, and use short paragraphs or a list where it helps. Do not invent \
-                requirements or answer the request."
-                .to_owned(),
-            DictationMode::Concise => "Rewrite this dictated text to be concise and direct, \
-                keeping all of its meaning and the speaker's language."
-                .to_owned(),
+            DictationMode::Clean => REWRITE_CLEAN.to_owned(),
+            DictationMode::Prompt => REWRITE_PROMPT.to_owned(),
+            DictationMode::Concise => REWRITE_CONCISE.to_owned(),
             DictationMode::Custom if custom.trim().is_empty() => return None,
             DictationMode::Custom => custom.trim().to_owned(),
         })

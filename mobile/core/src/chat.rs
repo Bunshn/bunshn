@@ -1,6 +1,8 @@
 //! What the chat screen draws.
 
-use bunshn_client::words::{Permit, Text, TextKind, error_text, fmt_secs, permit, shorten};
+use bunshn_client::words::{
+    Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
+};
 use bunshn_protocol::{
     Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, Workspace,
 };
@@ -248,48 +250,6 @@ fn sum_up(items: &mut [Shown]) {
             *summary = run_summary(&done);
         }
     }
-}
-
-/// `Changed 3 files, ran 2 commands`, worded as on the desktop.
-fn run_summary(steps: &[(&str, &str)]) -> String {
-    const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
-    let mut parts = Vec::new();
-    let mut said = 0;
-    for kind in KINDS {
-        let of_kind = steps.iter().filter(|(icon, _)| *icon == kind);
-        let mut targets: Vec<&str> = of_kind.map(|(_, target)| *target).collect();
-        let n = targets.len();
-        if n == 0 || parts.len() == 2 {
-            continue;
-        }
-        said += n;
-        // Two edits of one file changed one file.
-        targets.sort_unstable();
-        targets.dedup();
-        let files = targets.len();
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        parts.push(match kind {
-            "file-pen" => format!("changed {files} file{}", s(files)),
-            "file-text" => format!("read {files} file{}", s(files)),
-            "terminal" => format!("ran {n} command{}", s(n)),
-            "search" if n == 1 => "searched once".into(),
-            "search" => format!("searched {n} times"),
-            _ => format!("fetched {n} page{}", s(n)),
-        });
-    }
-    let rest = steps.len() - said;
-    if rest > 0 {
-        let s = if rest == 1 { "" } else { "s" };
-        parts.push(match said {
-            0 => format!("used {rest} tool{s}"),
-            _ => format!("{rest} other action{s}"),
-        });
-    }
-    let mut out = parts.join(", ");
-    if let Some(first) = out.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    out
 }
 
 impl Inner {

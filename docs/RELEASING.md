@@ -70,21 +70,8 @@ GitHub's "latest" release is always a desktop one: installed desktops and the in
 it. `publish` checks it; repair with `gh release edit vX.Y.Z --latest`.
 
 Never make a `mobile-v*` tag by hand. semantic-release reads which channel a tag is on per commit, so
-both configurations must keep the same `branches`.
-
-## The first release from this repository
-
-Push `release/next`, which has this work and the rest, after the environments and their secrets are
-there. The phone app's two starting tags and the note go with it, in one push. They are on `d0c1417`,
-the merge that brought `mobile/` in, so never rebase or squash it.
-
-```sh
-git tag mobile-v0.1.0 d0c1417
-git tag mobile-v0.2.0-dev.20 d0c1417
-git notes --ref semantic-release-mobile-v0.2.0-dev.20 add -m '{"channels":["dev"]}' d0c1417
-git push --atomic origin release/next:dev mobile-v0.1.0 mobile-v0.2.0-dev.20 \
-  refs/notes/semantic-release-mobile-v0.2.0-dev.20
-```
+both configurations must keep the same `branches`. The phone app's first tags are on `d0c1417`, the
+merge that brought `mobile/` in: never rebase or squash it.
 
 ## Steps
 

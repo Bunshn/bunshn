@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -363,7 +364,36 @@ fn ring_provider() -> CryptoProvider {
     ring::default_provider()
 }
 
-fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> {
+/// How often an idle connection says it is there, and how long without a word means the other
+/// end is gone (the lower of both sides' counts; the server's is QUIC's default, 30s).
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    pub keep_alive: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Patience {
+    /// The desktop's: a server that is gone shows as disconnected within seconds.
+    fn default() -> Self {
+        Patience {
+            keep_alive: Duration::from_secs(2),
+            idle: Duration::from_secs(8),
+        }
+    }
+}
+
+impl Patience {
+    /// The phone's: it spares the battery and outlives a short sleep.
+    pub const PHONE: Patience = Patience {
+        keep_alive: Duration::from_secs(15),
+        idle: Duration::from_secs(30),
+    };
+}
+
+fn client_config(
+    verifier: Arc<dyn ServerCertVerifier>,
+    patience: Patience,
+) -> Result<ClientConfig> {
     let provider = Arc::new(ring_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -372,14 +402,9 @@ fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> 
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    // Keep-alives every 2s hold an idle connection open, and an 8s idle timeout (the
-    // effective one is the lower of both sides') means a server that is gone shows as
-    // disconnected within seconds instead of after QUIC's default 30s.
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(8)).expect("8s fits"),
-    ));
+    transport.keep_alive_interval(Some(patience.keep_alive));
+    transport.max_idle_timeout(Some(patience.idle.try_into()?));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
@@ -424,6 +449,15 @@ impl ClientTx {
         self.send.write_all(bytes).await?;
         self.send.flush().await?;
         Ok(())
+    }
+
+    /// The datagrams that have come in over QUIC, the other end's acknowledgements included;
+    /// 0 over anything else.
+    pub fn received(&self) -> u64 {
+        match &self.keep {
+            Keep::Quic(conn, _) => conn.stats().udp_rx.datagrams,
+            Keep::Other(_) => 0,
+        }
     }
 
     pub fn close(&self) {
@@ -594,12 +628,17 @@ fn endpoint_for(addr: SocketAddr) -> Result<Endpoint> {
 
 /// Open the QUIC stream to a paired server, without the hello.
 pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
+    open_quic_with(pairing, Patience::default()).await
+}
+
+async fn open_quic_with(pairing: &Pairing, patience: Patience) -> Result<(ClientTx, ClientRx)> {
     let addr = resolve(&pairing.addr)?;
     let mut endpoint = endpoint_for(addr)?;
-    endpoint.set_default_client_config(client_config(Arc::new(PinnedCert {
+    let cert = Arc::new(PinnedCert {
         sha256: pairing.cert_sha256.clone(),
         provider: Arc::new(ring_provider()),
-    }))?);
+    });
+    endpoint.set_default_client_config(client_config(cert, patience)?);
     let conn = match endpoint.connect(addr, "bunshn")?.await {
         Err(quinn::ConnectionError::TransportError(e)) if e.reason.contains(OTHER_CERT) => {
             return Err(OtherServer.into());
@@ -752,7 +791,16 @@ pub async fn connect(
     pairing: &Pairing,
     last_seq: Option<u64>,
 ) -> Result<(ClientTx, ClientRx, Welcome)> {
-    let (mut tx, mut rx) = open_quic(pairing).await?;
+    connect_with(pairing, last_seq, Patience::default()).await
+}
+
+/// [`connect`], with other timings than the desktop's.
+pub async fn connect_with(
+    pairing: &Pairing,
+    last_seq: Option<u64>,
+    patience: Patience,
+) -> Result<(ClientTx, ClientRx, Welcome)> {
+    let (mut tx, mut rx) = open_quic_with(pairing, patience).await?;
     let welcome = handshake(&mut tx, &mut rx, &pairing.token, last_seq).await?;
     Ok((tx, rx, welcome))
 }
@@ -767,7 +815,7 @@ pub async fn probe(addr: &str) -> Result<String> {
         seen: Default::default(),
         provider: Arc::new(ring_provider()),
     });
-    endpoint.set_default_client_config(client_config(seen.clone())?);
+    endpoint.set_default_client_config(client_config(seen.clone(), Patience::default())?);
     let conn = endpoint
         .connect(sock, "bunshn")?
         .await

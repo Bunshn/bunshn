@@ -11,6 +11,7 @@ bunshn-desktop ──QUIC or SSH stdio, postcard frames──▶ bunshn-server �
 | `bunshn-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
 | `bunshn-desktop` | the GPUI app (gpui-kit) |
 | `bunshn-dictate` | local speech to text (Parakeet TDT, plain Rust) |
+| `bunshn-speak` | local text to speech (Kokoro, plain Rust) |
 
 ## Run
 

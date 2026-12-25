@@ -3,11 +3,18 @@
 //! reconnects when the link drops (replaying missed events through `last_seq`), more and more
 //! rarely while that fails.
 
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use bunshn_client::{
-    ClientRx, ClientTx, OtherServer, Refused, TooOld, Unauthorized, Welcome, connect, open_quic,
-    server_update::Known,
+    ClientRx, ClientTx, OtherServer, Patience, Refused, TooOld, Unauthorized, Welcome,
+    connect_with, open_quic, server_update::Known,
 };
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
@@ -35,6 +42,23 @@ pub enum NetMsg {
 
 /// The id of the request that swaps a pairing code for the token. The UI's ids start at 1.
 const PAIR_ID: u64 = 0;
+/// The id of the request that only finds out if the other end is still there.
+const PING_ID: u64 = u64::MAX;
+/// How long an attempt to connect may take, and an answer once the user is back.
+const CONNECT: Duration = Duration::from_secs(8);
+const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
+
+/// The other end did not answer: connect again at once.
+#[derive(Debug)]
+struct Silent;
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the computer does not answer")
+    }
+}
+
+impl std::error::Error for Silent {}
 
 /// Handle to the network thread. Dropping it ends the thread.
 pub struct Net {
@@ -44,9 +68,14 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn start(pairing: Pairing, sink: impl Fn(NetMsg) + Send + 'static) -> Self {
+    /// While `down`, the phone has no network and nothing is tried until a `wake`.
+    pub fn start(
+        pairing: Pairing,
+        down: Arc<AtomicBool>,
+        sink: impl Fn(NetMsg) + Send + 'static,
+    ) -> Self {
         let (net, rx, woken) = Self::queue();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &sink)));
+        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &down, &sink)));
         net
     }
 
@@ -58,7 +87,8 @@ impl Net {
         (Net { tx, wake, next_id }, rx, woken)
     }
 
-    /// Do not wait any longer with the next attempt to connect.
+    /// Do not wait any longer with the next attempt to connect; if connected, find out if that
+    /// still holds.
     pub fn wake(&self) {
         let _ = self.wake.try_send(());
     }
@@ -76,6 +106,7 @@ async fn run(
     mut pairing: Pairing,
     requests: Receiver<(u64, Request)>,
     woken: Receiver<()>,
+    down: &AtomicBool,
     sink: &dyn Fn(NetMsg),
 ) {
     let mut last_seq = None;
@@ -83,15 +114,21 @@ async fn run(
     let mut tries = 0;
     loop {
         let talk = async {
-            let conn = connect(&pairing, last_seq).await?;
+            // The phone's idle time is too long to wait for a computer that is not there.
+            let late = async {
+                smol::Timer::after(CONNECT).await;
+                Err(anyhow::anyhow!("it did not answer"))
+            };
+            let attempt = connect_with(&pairing, last_seq, Patience::PHONE);
+            let conn = smol::future::or(attempt, late).await?;
             tries = 0;
-            session(conn, &mut pairing, &requests, &mut last_seq, sink).await
+            session(conn, &mut pairing, &requests, &woken, &mut last_seq, sink).await
         };
-        let link = match talk.await {
+        let (link, silent) = match talk.await {
             // The UI dropped its handle, maybe for that of another computer: say no more.
             _ if requests.is_closed() => return,
             Ok(()) => return,
-            Err(e) => lost(&e),
+            Err(e) => (lost(&e), e.is::<Silent>()),
         };
         // A code works once: trying it again cannot succeed.
         if pairing.token.starts_with(PAIR_CODE_PREFIX) {
@@ -106,7 +143,12 @@ async fn run(
         sink(NetMsg::Offline(link));
         // Requests made while offline would be answered out of context later; drop them.
         while requests.try_recv().is_ok() {}
-        match rest(back_off(tries).max(least), &woken).await {
+        let waited = if silent {
+            Ok(true)
+        } else {
+            rest(back_off(tries).max(least), &woken, down).await
+        };
+        match waited {
             Ok(true) => tries = 0,
             Ok(false) => tries += 1,
             // The UI dropped its handle.
@@ -115,9 +157,13 @@ async fn run(
     }
 }
 
-/// Wait before the next attempt. True if the user came back to the app meanwhile.
-async fn rest(secs: u64, woken: &Receiver<()>) -> Result<bool, RecvError> {
+/// Wait before the next attempt, without a network until there is one. True if the user came
+/// back to the app, or the network did, meanwhile.
+async fn rest(secs: u64, woken: &Receiver<()>, down: &AtomicBool) -> Result<bool, RecvError> {
     let over = async {
+        if down.load(Ordering::Relaxed) {
+            smol::future::pending::<()>().await;
+        }
         smol::Timer::after(Duration::from_secs(secs)).await;
         Ok(false)
     };
@@ -166,6 +212,7 @@ async fn session(
     (mut tx, mut rx, welcome): (ClientTx, ClientRx, Welcome),
     pairing: &mut Pairing,
     requests: &Receiver<(u64, Request)>,
+    woken: &Receiver<()>,
     last_seq: &mut Option<u64>,
     sink: &dyn Fn(NetMsg),
 ) -> anyhow::Result<()> {
@@ -182,9 +229,53 @@ async fn session(
     let req = Request::PairToken;
     tx.send(&ClientMsg::Request { id: PAIR_ID, req }).await?;
     let (answer, answered) = bounded(1);
+    // Frames read so far.
+    let heard = Cell::new(0u64);
     let writer = async {
-        while let Ok((id, req)) = requests.recv().await {
-            tx.send(&ClientMsg::Request { id, req }).await?;
+        enum Next {
+            Send(Option<(u64, Request)>),
+            Back,
+            Late,
+        }
+        // While a ping is out: until when, and what had come in when it left.
+        let mut ping: Option<(Instant, u64)> = None;
+        loop {
+            let send = async { Next::Send(requests.recv().await.ok()) };
+            let back = async {
+                match woken.recv().await {
+                    Ok(()) => Next::Back,
+                    // The handle is gone, which `send` says.
+                    Err(_) => smol::future::pending().await,
+                }
+            };
+            let late = async {
+                match ping {
+                    Some((until, _)) => smol::Timer::at(until).await,
+                    None => smol::future::pending().await,
+                };
+                Next::Late
+            };
+            match smol::future::or(send, smol::future::or(back, late)).await {
+                Next::Send(Some((id, req))) => {
+                    tx.send(&ClientMsg::Request { id, req }).await?;
+                }
+                Next::Send(None) => break,
+                Next::Back if ping.is_none() => {
+                    ping = Some((Instant::now() + PING, heard.get() + tx.received()));
+                    let req = Request::ListProjects;
+                    tx.send(&ClientMsg::Request { id: PING_ID, req }).await?;
+                }
+                Next::Back => {}
+                Next::Late => {
+                    if ping
+                        .take()
+                        .is_some_and(|(_, then)| then == heard.get() + tx.received())
+                    {
+                        tx.close();
+                        return Err(Silent.into());
+                    }
+                }
+            }
         }
         // The server swaps the token when it is asked: leaving before the answer is here, as
         // for another computer, would lose the new one.
@@ -200,7 +291,9 @@ async fn session(
     };
     let reader = async {
         loop {
-            match rx.recv().await? {
+            let msg = rx.recv().await?;
+            heard.set(heard.get() + 1);
+            match msg {
                 ServerMsg::Event { seq, event } => {
                     *last_seq = Some(seq);
                     sink(NetMsg::Event(event));
@@ -220,6 +313,7 @@ async fn session(
                     }
                     let _ = answer.try_send(());
                 }
+                ServerMsg::Response { id: PING_ID, .. } => {}
                 ServerMsg::Response { id, result } => sink(NetMsg::Response(id, result)),
                 ServerMsg::Welcome { .. } => {}
                 // Only answers `ClientMsg::Update`, which this connection never sends.
@@ -274,9 +368,9 @@ mod tests {
             snapshot: None,
             unsent: vec![],
         };
-        let (_net, requests, _) = Net::queue();
+        let (_net, requests, woken) = Net::queue();
         let (conn, mut pairing, mut had) = ((tx, rx, welcome), nowhere(), Some(5));
-        let talk = session(conn, &mut pairing, &requests, &mut had, &|_| {});
+        let talk = session(conn, &mut pairing, &requests, &woken, &mut had, &|_| {});
         assert!(smol::block_on(talk).is_err());
         assert_eq!(had, Some(5));
     }
@@ -295,7 +389,7 @@ mod tests {
                 snapshot: None,
                 unsent: vec![],
             };
-            let (mut net, requests, _) = Net::queue();
+            let (mut net, requests, woken) = Net::queue();
             net.send(Request::ListClients);
             // The UI leaves as soon as it is connected.
             let net = Mutex::new(Some(net));
@@ -306,7 +400,8 @@ mod tests {
                 _ => {}
             };
             let (mut pairing, mut had) = (nowhere(), None);
-            let talk = session((tx, rx, welcome), &mut pairing, &requests, &mut had, &sink);
+            let conn = (tx, rx, welcome);
+            let talk = session(conn, &mut pairing, &requests, &woken, &mut had, &sink);
             let server = async {
                 for (id, req) in [(PAIR_ID, Request::PairToken), (1, Request::ListClients)] {
                     let asked: ClientMsg = read_frame(&mut theirs).await.unwrap();
@@ -327,9 +422,77 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_does_not_answer_ends_when_the_user_is_back() {
+        smol::block_on(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ours = smol::net::TcpStream::connect(addr).await.unwrap();
+            let (mut theirs, _) = listener.accept().await.unwrap();
+            let (tx, rx) = from_stream(ours.clone(), ours, ());
+            let welcome = Welcome {
+                server_version: "".into(),
+                seq: 0,
+                snapshot: None,
+                unsent: vec![],
+            };
+            let (net, requests, woken) = Net::queue();
+            let (mut pairing, mut had) = (nowhere(), None);
+            let conn = (tx, rx, welcome);
+            let talk = session(conn, &mut pairing, &requests, &woken, &mut had, &|_| {});
+            // It answers the first ping, and not the second.
+            let server = async {
+                let next = async |theirs: &mut smol::net::TcpStream| {
+                    let msg: ClientMsg = read_frame(theirs).await.unwrap();
+                    let ClientMsg::Request { id, .. } = msg else {
+                        panic!("{msg:?}")
+                    };
+                    id
+                };
+                assert_eq!(next(&mut theirs).await, PAIR_ID);
+                net.wake();
+                assert_eq!(next(&mut theirs).await, PING_ID);
+                let answer = ServerMsg::Response {
+                    id: PING_ID,
+                    result: Ok(Response::Ok),
+                };
+                write_frame(&mut theirs, &answer).await.unwrap();
+                // Past the time it had.
+                smol::Timer::after(PING * 2).await;
+                net.wake();
+                assert_eq!(next(&mut theirs).await, PING_ID);
+                smol::future::pending::<anyhow::Result<()>>().await
+            };
+            let late = async {
+                smol::Timer::after(PING * 8).await;
+                Ok(())
+            };
+            let started = Instant::now();
+            let end = smol::future::or(talk, smol::future::or(server, late)).await;
+            assert!(end.unwrap_err().is::<Silent>());
+            assert!(started.elapsed() >= PING * 3);
+        });
+    }
+
+    #[test]
+    fn nothing_is_tried_without_a_network() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let down = Arc::new(AtomicBool::new(true));
+        let net = Net::start(nowhere(), down.clone(), move |msg| tx.send(msg).unwrap());
+        let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
+        assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
+        // Past the two seconds to the second attempt.
+        assert!(next(3).is_err());
+        down.store(false, Ordering::Relaxed);
+        net.wake();
+        assert!(matches!(next(1), Ok(NetMsg::Offline(_))));
+    }
+
+    #[test]
     fn a_wait_ends_when_the_user_or_the_handle_says_so() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let net = Net::start(nowhere(), move |msg| tx.send(msg).unwrap());
+        let net = Net::start(nowhere(), Default::default(), move |msg| {
+            tx.send(msg).unwrap()
+        });
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // The next attempt is two seconds away.

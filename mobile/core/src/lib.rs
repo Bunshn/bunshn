@@ -19,11 +19,15 @@ mod unsent;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
+use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
@@ -52,6 +56,9 @@ pub trait Listener: Send + Sync {
     /// ended). Worth a notification unless it is `Core::on_screen`. `computer`: the id of the
     /// computer it is on.
     fn attention(&self, computer: String, thread_id: String, title: String, needs_you: bool);
+    /// The threads of `computer` that wait for the user, each time that may have changed: a
+    /// notification that says so of any other one is out of date.
+    fn waiting(&self, computer: String, thread_ids: Vec<String>);
 }
 
 /// A computer the phone is paired with.
@@ -191,22 +198,12 @@ pub enum Polish {
 
 impl Polish {
     /// The rewrite instruction; `None` keeps the transcript as is.
-    // The desktop's wording (`bunshn-desktop` `settings.rs`): keep the two the same.
     fn instruction(self, custom: &str) -> Option<String> {
         Some(match self {
             Polish::Verbatim => return None,
-            Polish::Clean => "Clean up this dictated text: remove filler words, false starts \
-                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
-                Keep the speaker's wording, language and meaning; add nothing."
-                .to_owned(),
-            Polish::Prompt => "Turn this dictated request into a clear instruction for a \
-                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
-                technical terms, and use short paragraphs or a list where it helps. Do not invent \
-                requirements or answer the request."
-                .to_owned(),
-            Polish::Concise => "Rewrite this dictated text to be concise and direct, \
-                keeping all of its meaning and the speaker's language."
-                .to_owned(),
+            Polish::Clean => REWRITE_CLEAN.to_owned(),
+            Polish::Prompt => REWRITE_PROMPT.to_owned(),
+            Polish::Concise => REWRITE_CONCISE.to_owned(),
             Polish::Custom if custom.trim().is_empty() => return None,
             Polish::Custom => custom.trim().to_owned(),
         })
@@ -296,6 +293,12 @@ struct Inner {
     pair_error: String,
     error: String,
     hold: Option<Hold>,
+    /// The phone has no network.
+    down: Arc<AtomicBool>,
+    /// How diagrams are drawn.
+    look: diagram::Look,
+    /// What waits for a connection: dropped when there is one, which wakes it.
+    until_online: Vec<smol::channel::Sender<()>>,
 }
 
 impl Inner {
@@ -311,6 +314,7 @@ impl Inner {
         self.pending.clear();
         self.error.clear();
         self.hold = None;
+        self.until_online.clear();
         self.update = None;
         self.ask_again = None;
     }
@@ -562,7 +566,7 @@ fn connect(
     me.address = computers::host(&pairing.addr).to_owned();
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
-    me.net = Some(Net::start(pairing, move |msg| {
+    me.net = Some(Net::start(pairing, me.down.clone(), move |msg| {
         on_net(&inner, &listener, &dir, conn, &computer, msg)
     }));
 }
@@ -640,7 +644,7 @@ impl Core {
                 Err(e) if e.code == ErrorCode::Downloading => Hold::Download,
                 Err(e) => Hold::Failed { why: e.message },
             };
-            {
+            let (changed, online) = {
                 let mut me = lock(&self.inner);
                 if me.computer != on {
                     return Err(failed(ELSEWHERE));
@@ -650,14 +654,23 @@ impl Core {
                 }
                 // Without a connection, the screen says that already.
                 hold = (me.state.conn == Link::Online).then_some(why);
+                let changed = me.hold != hold;
                 me.hold = hold.clone();
-            }
-            self.listener.changed();
-            let wait = match &hold {
-                None => 1,
-                Some(Hold::Download) => 5,
-                Some(Hold::Failed { .. }) => 30,
+                let online = hold.is_none().then(|| {
+                    let (tx, rx) = smol::channel::bounded::<()>(1);
+                    me.until_online.push(tx);
+                    rx
+                });
+                (changed, online)
             };
+            if changed {
+                self.listener.changed();
+            }
+            if let Some(online) = online {
+                let _ = online.recv().await;
+                continue;
+            }
+            let wait = if hold == Some(Hold::Download) { 5 } else { 30 };
             smol::Timer::after(pause(wait)).await;
         }
     }
@@ -719,6 +732,13 @@ fn news(state: &State, t: &Thread) -> Option<(String, String, bool)> {
     (was != t.status && (needs_you || ended)).then(|| (t.id.0.clone(), t.title.clone(), needs_you))
 }
 
+/// The threads that ask the user something.
+fn waiting(state: &State) -> Vec<String> {
+    let asks = |t: &&Thread| t.status == ThreadStatus::NeedsYou;
+    let ids = state.threads.iter().filter(asks).map(|t| t.id.0.clone());
+    ids.collect()
+}
+
 /// Apply what the network thread says, then tell the app.
 fn on_net(
     inner: &Arc<Mutex<Inner>>,
@@ -729,6 +749,7 @@ fn on_net(
     msg: NetMsg,
 ) {
     let mut attention = Vec::new();
+    let asking;
     {
         let mut guard = lock(inner);
         let me = &mut *guard;
@@ -743,9 +764,13 @@ fn on_net(
             }
             return;
         }
+        let before = waiting(&me.state);
+        // A whole list may end what was asked before this app was started.
+        let listed = matches!(msg, NetMsg::Online(Some(_), _));
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
+                me.until_online.clear();
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
                     // It takes the place of the events of a long time away. The first one only
@@ -877,8 +902,14 @@ fn on_net(
             }
         }
         draw_new_diagrams(me, inner, listener);
+        let now = waiting(&me.state);
+        asking = (listed || now != before).then_some(now);
     }
     listener.changed();
+    // First: a turn that has ended puts its own notification in that one's place.
+    if let Some(threads) = asking {
+        listener.waiting(computer.to_owned(), threads);
+    }
     for (id, title, needs_you) in attention {
         listener.attention(computer.to_owned(), id, title, needs_you);
     }
@@ -979,16 +1010,20 @@ fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<d
     });
     for (kind, src) in new.collect::<Vec<_>>() {
         me.state.diagrams.insert(src.clone(), Diagram::Pending);
-        let (inner, listener) = (inner.clone(), listener.clone());
+        let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
         std::thread::spawn(move || {
-            let image = match diagram::render(kind, &src) {
+            let image = match diagram::render(kind, &src, &look) {
                 Ok(png) => Diagram::Ready(png),
                 Err(e) => Diagram::Failed(e),
             };
-            // Only if its chat is still open.
-            if let Some(slot) = lock(&inner).state.diagrams.get_mut(&src) {
+            // Only if its chat is still open, and the theme is the same.
+            let mut me = lock(&inner);
+            if me.look == look
+                && let Some(slot) = me.state.diagrams.get_mut(&src)
+            {
                 *slot = image;
             }
+            drop(me);
             listener.changed();
         });
     }
@@ -1123,6 +1158,16 @@ impl Core {
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
         if let Some(net) = &lock(&self.inner).net {
+            net.wake();
+        }
+    }
+
+    /// The phone has a network (`up`), or has lost the last one.
+    pub fn network(&self, up: bool) {
+        let me = lock(&self.inner);
+        me.down.store(!up, Ordering::Relaxed);
+        // Also when it is lost: the link is checked at once, not when its idle time is over.
+        if let Some(net) = &me.net {
             net.wake();
         }
     }
@@ -1267,7 +1312,11 @@ impl Core {
 
     /// Show a thread: `chat` is its timeline from now on.
     pub fn open(&self, thread_id: String) {
-        lock(&self.inner).open(MessageTo::Thread(ThreadId(thread_id)));
+        let mut me = lock(&self.inner);
+        me.open(MessageTo::Thread(ThreadId(thread_id)));
+        // Of a sub-thread that was loaded before: nothing else comes to start them.
+        draw_new_diagrams(&mut me, &self.inner, &self.listener);
+        drop(me);
         self.listener.changed();
     }
 
@@ -1340,6 +1389,7 @@ impl Core {
         me.state.back();
         me.error.clear();
         me.load(false);
+        draw_new_diagrams(&mut me, &self.inner, &self.listener);
         me.save();
     }
 
@@ -1411,6 +1461,17 @@ impl Core {
     pub fn turn_time(&self, thread_id: String) -> String {
         let me = lock(&self.inner);
         me.state.turn_time(&ThreadId(thread_id))
+    }
+
+    /// The app's theme, as for `brand_palette`: diagrams are drawn in it.
+    pub fn diagram_look(&self, palette: String, dark: bool) {
+        let look = diagram::Look { palette, dark };
+        let mut me = lock(&self.inner);
+        if me.look != look {
+            me.look = look;
+            me.state.diagrams.clear();
+            draw_new_diagrams(&mut me, &self.inner, &self.listener);
+        }
     }
 
     /// The image of a diagram in the open thread.
@@ -1544,8 +1605,11 @@ impl Core {
         match self.ask(req).await? {
             Response::Image(bytes) if svg => {
                 // The app polls this on its UI thread.
-                let draw =
-                    move || diagram::render(DiagramKind::Svg, &String::from_utf8_lossy(&bytes));
+                // A file has its own colours.
+                let draw = move || {
+                    let text = String::from_utf8_lossy(&bytes);
+                    diagram::render(DiagramKind::Svg, &text, &Default::default())
+                };
                 smol::unblock(draw).await.map_err(failed)
             }
             Response::Image(bytes) => Ok(bytes),
@@ -1671,13 +1735,23 @@ mod tests {
 
     /// Keeps what is worth a notification.
     #[derive(Default)]
-    struct Told(Mutex<Vec<(String, bool)>>, Mutex<Vec<String>>);
+    struct Told(
+        Mutex<Vec<(String, bool)>>,
+        Mutex<Vec<String>>,
+        Mutex<Vec<Vec<String>>>,
+        std::sync::atomic::AtomicUsize,
+    );
 
     impl Listener for Told {
-        fn changed(&self) {}
+        fn changed(&self) {
+            self.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         fn attention(&self, computer: String, id: String, _: String, needs_you: bool) {
             self.1.lock().unwrap().push(computer);
             self.0.lock().unwrap().push((id, needs_you));
+        }
+        fn waiting(&self, _: String, threads: Vec<String>) {
+            self.2.lock().unwrap().push(threads);
         }
     }
 
@@ -2082,6 +2156,28 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_no_longer_asks_is_told() {
+        let phone = Phone::new(vec![]);
+        let told = || std::mem::take(&mut *phone.told.2.lock().unwrap());
+        // The first list, though nothing waits: an earlier run of the app may have said so.
+        assert_eq!(told(), [Vec::<String>::new()]);
+        let is = |status| {
+            let t = Thread {
+                status,
+                ..thread("a", "p", 3)
+            };
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+        };
+        is(ThreadStatus::NeedsYou);
+        assert_eq!(told(), [vec!["a".to_owned()]]);
+        is(ThreadStatus::NeedsYou);
+        assert_eq!(told(), Vec::<Vec<String>>::new());
+        // Answered on the computer.
+        is(ThreadStatus::Working);
+        assert_eq!(told(), [Vec::<String>::new()]);
+    }
+
+    #[test]
     fn typing_on_the_computer_shows_here() {
         let phone = Phone::new(vec![text(to("a"), "half")]);
         phone.core.open("a".into());
@@ -2163,9 +2259,13 @@ mod tests {
         phone.asked();
         phone.hear(gone());
         let words = core.dictate(vec![0; 4], Polish::Verbatim, String::new(), false);
+        let drawn = || phone.told.3.load(std::sync::atomic::Ordering::Relaxed);
+        let before = drawn();
         let server = async {
             smol::Timer::after(Duration::from_millis(50)).await;
             assert!(phone.asked().0.is_empty());
+            // It waits quietly: nothing is tried or drawn again until there is a connection.
+            assert_eq!(drawn(), before);
             phone.hear(NetMsg::Online(None, vec![]));
             let id = loop {
                 let (id, req) = phone.requests.recv().await.unwrap();
@@ -2701,6 +2801,41 @@ mod tests {
         core.open("kid".into());
         core.leave();
         assert_eq!(core.chat(Detail::ShowAll), None);
+    }
+
+    #[test]
+    fn a_diagram_that_came_while_its_chat_was_not_open_is_drawn() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let mut kid = thread("kid", "p", 3);
+        kid.parent_id = Some(tid("a"));
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        core.open("a".into());
+        let say = |thread: &str, graph: &str| {
+            phone.hear(NetMsg::Event(Event::MessageAppended {
+                thread_id: tid(thread),
+                role: Role::Assistant,
+                text: format!("```mermaid\ngraph TD\n {graph}\n```"),
+                message_id: None,
+            }));
+        };
+        let drawn = || {
+            let src = phone.items().into_iter().find_map(|i| match i {
+                Item::Diagram { src } => Some(src),
+                _ => None,
+            });
+            let src = src.expect("a diagram");
+            (0..600).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                core.picture(src.clone()) != Picture::Pending
+            })
+        };
+        say("kid", "K-->L");
+        core.open("kid".into());
+        assert!(drawn(), "on opening");
+        say("a", "A-->B");
+        core.leave();
+        assert!(drawn(), "on going back");
     }
 
     /// A pairing at an address that never answers, so that a test is the only one to speak.
