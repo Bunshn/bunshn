@@ -1739,12 +1739,13 @@ mod tests {
         Mutex<Vec<(String, bool)>>,
         Mutex<Vec<String>>,
         Mutex<Vec<Vec<String>>>,
-        std::sync::atomic::AtomicUsize,
+        // The thread of each redraw: background asks redraw from their own, at any time.
+        Mutex<Vec<std::thread::ThreadId>>,
     );
 
     impl Listener for Told {
         fn changed(&self) {
-            self.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.3.lock().unwrap().push(std::thread::current().id());
         }
         fn attention(&self, computer: String, id: String, _: String, needs_you: bool) {
             self.1.lock().unwrap().push(computer);
@@ -2259,7 +2260,12 @@ mod tests {
         phone.asked();
         phone.hear(gone());
         let words = core.dictate(vec![0; 4], Polish::Verbatim, String::new(), false);
-        let drawn = || phone.told.3.load(std::sync::atomic::Ordering::Relaxed);
+        // The recording runs on this thread alone.
+        let here = std::thread::current().id();
+        let drawn = || {
+            let all = phone.told.3.lock().unwrap();
+            all.iter().filter(|by| **by == here).count()
+        };
         let before = drawn();
         let server = async {
             smol::Timer::after(Duration::from_millis(50)).await;
