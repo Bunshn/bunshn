@@ -1846,11 +1846,19 @@ impl Store {
                 |r| {
                     let thread = thread_row(r)?;
                     let project_path: String = r.get(25)?;
-                    let parent_attachments = thread.parent_id.as_ref().map(|parent| {
-                        crate::attachments::thread_dir(&self.data_dir, parent)
-                            .to_string_lossy()
-                            .into_owned()
-                    });
+                    // Not across projects: a thread that may reach them all, such as the
+                    // orchestrator, starts threads that see only their own project.
+                    let beside = |parent: &&ThreadId| {
+                        let sql = "SELECT 1 FROM threads WHERE id = ?1 AND project_id = ?2";
+                        let ids = params![parent.0, thread.project_id.0];
+                        self.db.query_row(sql, ids, |_| Ok(())).is_ok()
+                    };
+                    let parent_attachments =
+                        thread.parent_id.as_ref().filter(beside).map(|parent| {
+                            crate::attachments::thread_dir(&self.data_dir, parent)
+                                .to_string_lossy()
+                                .into_owned()
+                        });
                     Ok(ThreadCtx {
                         parent_attachments,
                         cwd: match &thread.workspace {

@@ -208,8 +208,8 @@ sub-threads in any project. It cannot be archived or deleted.
   wait to be sent; beyond that the oldest are dropped, and a message that had one says so and
   keeps your text. Attached files that
   you have not sent are gone when you close the app. They are deleted with their thread. A
-  sub-thread may also read the files of the thread that started it (Claude Code and Codex;
-  OpenCode and Grok ask first).
+  sub-thread may also read the files of the thread that started it, if that is in the same
+  project (Claude Code and Codex; OpenCode and Grok ask first).
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that

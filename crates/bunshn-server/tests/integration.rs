@@ -9721,6 +9721,37 @@ async fn a_sub_thread_may_read_its_parents_files_only() {
             );
         }
     }
+
+    // The orchestrator starts threads in any project: its files stay with it.
+    let elsewhere = temp_dir("other");
+    let Response::Project(other) = rig
+        .call(Request::AddProject {
+            path: elsewhere.to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project")
+    };
+    let Response::Thread(orchestrator) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    let home = data.join("orchestrator");
+    turn_in(&mut rig, &orchestrator.id, &home, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &orchestrator.id));
+    let args = serde_json::json!({"prompt": "[text]", "project": other.id.0});
+    let made = mcp.tool("spawn_thread", args).await.unwrap();
+    let far = ThreadId(made["thread_id"].as_str().unwrap().into());
+    rig.wait_event(|e| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == far))
+        .await;
+    assert_eq!(
+        rig.snapshot_thread(&far).await.parent_id,
+        Some(orchestrator.id.clone())
+    );
+    rig.dir = elsewhere;
+    let log = rig.fake_log();
+    assert!(log.contains(&format!("attachments/{}/**)", far.0)), "{log}");
+    let parents = format!("attachments/{}/**)", orchestrator.id.0);
+    assert!(!log.contains(&parents), "{log}");
     server.shutdown().await;
 }
 
