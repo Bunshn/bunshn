@@ -20,7 +20,7 @@ android {
     }
     buildTypes {
         release {
-            // Releases are signed again, with the app's own key, by .github/workflows/ci.yml.
+            // Releases are signed again, with the app's own key, by .github/workflows/release.yml.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

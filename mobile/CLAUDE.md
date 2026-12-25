@@ -11,7 +11,8 @@ Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native 
 - Logic goes in the Rust core with a test; Kotlin only draws and calls the platform.
 - One exception to the licence rule: the `uniffi` crates (MPL-2.0), unmodified and with their
   notice in the app. `deny.toml` holds the list; the exception is for the phone app only.
-- Releases from this repo are not set up yet; `docs/RELEASING.md` describes those of the former
-  `Bunshn/mobile`.
+- Releases are made by pushes (`../docs/RELEASING.md`). A commit that changes only this folder
+  releases the app; one that also touches the shared crates or the desktop takes `(mobile)` in its
+  scope if only phone users notice it. Never make a `mobile-v*` tag by hand.
 - Before a commit: `cargo fmt --all`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`.

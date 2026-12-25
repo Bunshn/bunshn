@@ -106,7 +106,7 @@ fun LinkNote(app: App, link: Link) {
         Link.OldApp -> {
             val web = LocalUriHandler.current
             Note(R.drawable.smartphone, "Your computer has a newer Bunshn") {
-                Primary("Update", true) { web.openUri("https://github.com/Bunshn/mobile/releases") }
+                Primary("Update", true) { web.openUri("https://bunshn.dev/#mobile") }
             }
         }
 

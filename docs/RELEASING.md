@@ -1,22 +1,36 @@
 # Releasing
 
 You never pick a number or make a tag. [semantic-release](https://semantic-release.gitbook.io) reads the
-commit messages and does both; `.github/workflows/release.yml` runs it for every push to two branches:
+commit messages and does both; `.github/workflows/release.yml` runs it for every push to two branches.
+
+Two products come from this repository, each with its own version, tags and notes:
+
+| Product | Tags |
+|---|---|
+| desktop and server | `v0.5.0`, `v0.5.0-dev.1` |
+| phone app (`mobile/`) | `mobile-v0.2.0`, `mobile-v0.2.0-dev.21` |
 
 | Branch | What a push publishes | Who gets it |
 |---|---|---|
-| `dev` | a test build, `0.5.0-dev.1`, `0.5.0-dev.2`, … (a GitHub pre-release) | installs of a test build, by themselves |
-| `main` | a release, `0.5.0` | everyone, at once, and installs of a release by themselves: there is no draft |
+| `dev` | test builds, `-dev.N` (GitHub pre-releases) | desktop installs of a test build, by themselves |
+| `main` | releases | everyone, at once, and desktop installs of a release by themselves: there is no draft |
+
+The phone app does not update itself: its "Update" button, shown when the computer is newer, opens
+<https://bunshn.dev/#mobile>, and the APK is installed by hand.
 
 ```
-push ─┬─ CI (lint, test, deps) ────────────┐
-      └─ version ── build Windows + Linux ─┴─ attest ── sign ── publish ── (main only) merge main into dev
+push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
+      └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ merge main into dev
 ```
+
+`publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
+published. So a broken phone build stops a desktop release too.
 
 ## Which commits release
 
-Bunshn follows [Semantic Versioning](https://semver.org), with one version for every crate. The
-largest change since the last release decides:
+Bunshn follows [Semantic Versioning](https://semver.org), with one version for every crate of a
+product. The largest change to the product since its last release decides:
 
 | Commit | Bump while `0.x` | From `1.0.0` |
 |---|---|---|
@@ -25,9 +39,37 @@ largest change since the last release decides:
 | `feat!:`, or a `BREAKING CHANGE:` footer | minor | major |
 | `docs:`, `test:`, `ci:`, `chore:`, `refactor:` | no release | no release |
 
-Breaking means a `PROTOCOL_VERSION` bump, or anything that drops data or settings. Append-only protocol
+Breaking means a `PROTOCOL_VERSION` bump (old phones and servers stop working), or anything that drops data or settings. Append-only protocol
 additions are not breaking. The commit's first line becomes a line of the release notes, so write it
 for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs`.
+
+## Which product a commit releases
+
+`.github/release/products.mjs` decides by the files a commit changes, unless its scope says:
+
+| Commit touches | Releases |
+|---|---|
+| only `mobile/` | phone app |
+| anything else, not shared | desktop |
+| `mobile/` and desktop files | both, with the same line; split the commit if it should differ |
+| `crates/bunshn-protocol`, `crates/bunshn-client` | both |
+| any, with scope `(desktop)` or `(mobile)` | only that one; the scope is left out of the note |
+| a shared crate and breaking (`!`) | both, whatever the scope |
+
+A product whose last tag has another `PROTOCOL_VERSION` gets at least a minor release, whatever the
+commits are called. When a change to a shared crate means nothing to phone users, write
+`feat(desktop):`.
+
+CI's `changes` job fails if a line of `crates/bunshn-protocol/tests/golden.txt` of either product's
+last release is gone or changed while `PROTOCOL_VERSION` is the same (`.github/release/protocol.mjs`).
+It does not see a field added to a list at the very end of a message, which looks like something
+appended.
+
+GitHub's "latest" release is always a desktop one: installed desktops and the install scripts read
+it. `publish` checks it; repair with `gh release edit vX.Y.Z --latest`.
+
+Never make a `mobile-v*` tag by hand. semantic-release reads which channel a tag is on per commit, so
+both configurations must keep the same `branches`.
 
 ## Steps
 
@@ -36,10 +78,25 @@ for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs
 3. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide the
    single commits from semantic-release.
 
-If a run fails, nothing was published: fix it with a new push, or re-run the failed jobs.
+If a run fails before `publish`, nothing was published: fix it with a new push, or re-run the failed
+jobs.
+
+### If publish fails
+
+The phone app may be out already, and the failed release may have left its tag behind. A re-run then
+releases nothing for that tag, and fails at "Check that the releases are out". Remove what is left of
+it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`), then re-run the failed jobs:
+
+```sh
+gh release delete TAG --yes   # the draft, if there is one
+git push --delete origin TAG refs/notes/semantic-release-TAG
+```
+
+The ruleset "release tags" lets only an admin delete a tag.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
-`Cargo.toml` always says `0.0.0-dev`; the workflow puts the real version in before it builds.
+Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
+before it builds. A dependency change in a shared crate needs both lock files.
 Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
@@ -51,6 +108,7 @@ Anyone can check that a download came from this workflow: `gh attestation verify
 |---|---|
 | `bunshn-X.Y.Z-windows-x86_64.zip`, `-setup.exe` | `packaging/windows/package.ps1` (NSIS, `bunshn.nsi`; the runner installs it with choco) |
 | `bunshn-X.Y.Z-linux-x86_64.tar.gz`, `.deb` | `packaging/linux/package.sh` (`dpkg-deb`) |
+| `bunshn-mobile-X.Y.Z-arm64.apk` | `mobile/scripts/android.sh`, signed in `sign-apk` |
 
 Both take a folder with the two programs and `licences/`, so they also run on your machine. A test
 installer beside a real Bunshn: `package.ps1 -Product BunshnTest`, then `...-setup.exe /S /D=FOLDER`.
@@ -115,6 +173,28 @@ To set it up, once:
 To change the key, first release a version that lists both, signed with the old one. With no key in
 the file releases are not signed; with one but no secret the `sign` job fails, and nothing is
 published.
+
+## Phone app
+
+Android refuses an update whose `versionCode` is not higher, so that is the number of commits of the
+whole repository. Never count only those of `mobile/`. Should the app move to a repository of its own
+again, add at least 1000, or phones refuse the update.
+
+### Signing key
+
+Two secrets of the environment `release-mobile` (deployment branches `main` and `dev`):
+`ANDROID_KEYSTORE` (the keystore file in base64) and `ANDROID_KEYSTORE_PASSWORD`. GitHub does not show
+them again, so keep a copy elsewhere: Android updates an app only when the key is the same, and without
+it every phone must uninstall and pair again. Builds up to 0.2.0-dev.13 had other keys, so they must be
+uninstalled first.
+
+`apksigner verify --print-certs FILE` shows for every release the certificate with SHA-256
+`46783b5e875f12beef7e0a25b442b0209ccd2f485b0ef3bab04b2ea120dfd438`; `sign-apk` fails on another.
+
+## The way back
+
+Revert the workflow change. Desktop tags, the updater and its key are untouched; delete `mobile-v*`
+releases and tags if needed.
 
 ## Licence notices
 

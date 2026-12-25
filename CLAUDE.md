@@ -83,7 +83,9 @@ Commit types publish software (`docs/RELEASING.md`), so choose them by what a us
 - Merge `dev` into `main` with a merge commit, never a squash: semantic-release needs the single commits.
 - `feat:` and `fix:` only for what a user of Bunshn notices; pipelines, tooling and tests are `ci:`, `chore:`, `test:`. The first line becomes the release note, so write it for users.
 - Mark a breaking change (`PROTOCOL_VERSION` bump, dropped data or settings) with `!`, as in `feat!:`.
-- Never set a version, make a `v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
+- Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
+- A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
+- Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
 - In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a `main` release.
 
 ## Where to look

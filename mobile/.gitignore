@@ -12,4 +12,3 @@ local.properties
 /android/app/src/main/jniLibs
 /android/app/src/main/java/uniffi
 /android/app/src/main/assets/licences/Rust-*.txt
-/.github/release/node_modules/

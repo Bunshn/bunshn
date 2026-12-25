@@ -274,7 +274,7 @@ pub async fn find(current: Version) -> Result<Option<Version>> {
     let api = feed().unwrap_or_else(|| API.to_owned());
     // GitHub's "latest" is never a pre-release, and `newest` would not take one either.
     let url = if current.is_dev() {
-        format!("{api}/releases?per_page=30")
+        format!("{api}/releases?per_page=100")
     } else {
         format!("{api}/releases/latest")
     };
@@ -973,7 +973,8 @@ mod tests {
     #[test]
     fn the_newest_of_the_line_is_picked() {
         let list = br#"[{"tag_name":"v0.6.0"},{"tag_name":"v0.6.0-dev.9","prerelease":false},
-            {"tag_name":"v0.6.0-dev.10"},{"tag_name":"v0.7.0-rc.1"},{"tag_name":"nightly"},{}]"#;
+            {"tag_name":"v0.6.0-dev.10"},{"tag_name":"v0.7.0-rc.1"},{"tag_name":"nightly"},{},
+            {"tag_name":"mobile-v9.9.9"},{"tag_name":"mobile-v9.9.9-dev.9"}]"#;
         let pick = |from: &str, answer: &[u8]| {
             let found = newest(v(from), answer).unwrap();
             found.map(|v| v.to_string())
