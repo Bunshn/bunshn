@@ -264,6 +264,13 @@ impl FilesState {
     fn view_mut(&mut self) -> Option<&mut Viewing> {
         self.views.get_mut(self.shown)
     }
+
+    /// The shown page's text, once it is made.
+    #[cfg(test)]
+    pub(crate) fn page_text(&self) -> Option<&str> {
+        let v = self.view()?;
+        v.page.as_ref().map(|_| v.text.as_ref())
+    }
 }
 
 #[derive(Default)]
@@ -277,6 +284,8 @@ struct Viewing {
     text: SharedString,
     /// A Markdown file's page.
     page: Option<Entity<TextViewState>>,
+    /// The file's text that `page` is, or is being, made from.
+    page_from: Option<SharedString>,
     /// Shown as source though it could be drawn.
     source: bool,
     binary: bool,
@@ -302,6 +311,9 @@ impl Viewing {
         (!self.source && !self.text.is_empty() && whole).then_some(markup)
     }
 }
+
+/// A Markdown file up to this long is made into its page at once (a few ms).
+const PAGE_AT_ONCE: usize = 16 * 1024;
 
 /// Put the cursor at a line and column, and the keyboard too if `focus`. The line is marked
 /// either way, unless it is the first: that is the whole file.
@@ -534,7 +546,7 @@ impl BunshnApp {
                     .cmds
                     .clone();
                 let wrap = app.settings.wrap_code;
-                let root = app.image_workspace();
+                let mut changed = None;
                 // The user may be typing while an agent shows a file.
                 let focus = !app.offers.by_agent;
                 let Some(v) = app.viewing(&id, &path) else {
@@ -548,22 +560,11 @@ impl BunshnApp {
                         v.binary = f.text.is_none();
                         if let Some(text) = f.text {
                             if markup == Some(Markup::Page) {
-                                // shortcut: on the window's thread, 60 ms for 200 KB, 0.8 s for the
-                                // 1 MB limit; in the background if such pages are common.
-                                let page = label_pictures(&text, |url| {
-                                    linked_image::drawn(
-                                        &linked_image::from_root(url, folder(&path)),
-                                        root.as_deref(),
-                                    )
-                                });
-                                match &v.page {
-                                    Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
-                                    None => {
-                                        v.page =
-                                            Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
-                                    }
+                                if v.page_from.as_ref().is_none_or(|old| old.as_ref() != text) {
+                                    let source = SharedString::from(text.clone());
+                                    v.page_from = Some(source.clone());
+                                    changed = Some(source);
                                 }
-                                v.text = page.into_owned().into();
                             } else if let Some(Markup::Picture(kind)) = markup {
                                 v.text = text.clone().into();
                                 // A drawn page runs no scripts, so one that needs them may be empty.
@@ -612,6 +613,9 @@ impl BunshnApp {
                             if let (Some(e), Some(at)) = (&v.editor, v.goto) {
                                 put_cursor(e, at, focus, window, cx);
                             }
+                            if let Some(source) = changed {
+                                app.page_make(id.clone(), path.clone(), source, cx);
+                            }
                             app.outline_fetch(id.clone(), path.clone(), cx);
                             app.check_file(id, path, window, cx);
                         }
@@ -622,6 +626,58 @@ impl BunshnApp {
                 cx.notify();
             },
         );
+    }
+
+    /// Make a Markdown file's page. Finding the pictures parses the whole text (0.8 s for 1 MB),
+    /// so a long one is prepared in the background.
+    fn page_make(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        source: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.image_workspace();
+        let (dir, text) = (folder(&path).to_owned(), source.clone());
+        let label = move || {
+            let drawn = |url: &str| {
+                linked_image::drawn(&linked_image::from_root(url, &dir), root.as_deref())
+            };
+            SharedString::from(label_pictures(&text, drawn).into_owned())
+        };
+        if source.len() <= PAGE_AT_ONCE {
+            return self.page_put(&id, &path, &source, label(), cx);
+        }
+        let page = cx.background_spawn(async move { label() });
+        cx.spawn(async move |this, cx| {
+            let page = page.await;
+            this.update(cx, |app, cx| app.page_put(&id, &path, &source, page, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn page_put(
+        &mut self,
+        id: &ThreadId,
+        path: &str,
+        source: &SharedString,
+        page: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        // A newer text may be on its way.
+        let Some(v) = self
+            .viewing(id, path)
+            .filter(|v| v.page_from.as_ref() == Some(source))
+        else {
+            return;
+        };
+        match &v.page {
+            Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
+            None => v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx))),
+        }
+        v.text = page;
+        cx.notify();
     }
 
     /// Ask the server's language server about the viewed file.
@@ -1213,6 +1269,8 @@ impl BunshnApp {
             (_, Some(e)) => note(e.clone()),
             _ if v.binary => note("Binary file, not shown.".into()),
             _ if v.drawn().is_some() => self.render_drawn(v, pal, cx),
+            // A page still being made: not its source in the meantime.
+            _ if v.page_from.is_some() && v.page.is_none() && !v.source => note("Loading…".into()),
             (Some(ed), None) => div()
                 .flex_1()
                 .min_h_0()

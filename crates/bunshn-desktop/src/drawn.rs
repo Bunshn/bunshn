@@ -106,7 +106,10 @@ fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppC
         app.term_open = false;
     });
     let again = sent.try_recv().expect("attached again").req;
-    assert!(matches!(again, bunshn_protocol::Request::OpenTerminal { .. }));
+    assert!(matches!(
+        again,
+        bunshn_protocol::Request::OpenTerminal { .. }
+    ));
 }
 
 #[gpui_kit::test]
@@ -143,6 +146,43 @@ fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert!(asked() > 0, "{tab:?} reloads when shown");
     }
+}
+
+#[gpui_kit::test]
+fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
+    use bunshn_protocol::{FileText, Request, Response};
+
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    let text = format!(
+        "![a](https://example.com/a.png)\n{}",
+        "word\n".repeat(20_000)
+    );
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1)];
+        app.selected = Some(app.threads[0].id.clone());
+        app.files.thread = app.selected.clone();
+        app.open_file("big.md".into(), window, cx);
+    });
+    while let Ok(cmd) = sent.try_recv() {
+        if let Request::ReadFile { path, .. } = cmd.req {
+            let file = FileText {
+                path,
+                size: text.len() as u64,
+                text: Some(text.clone()),
+                truncated: false,
+            };
+            cmd.reply.try_send(Ok(Response::File(file))).unwrap();
+        }
+    }
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let page = app.files.page_text().expect("a page");
+        assert!(page.starts_with("[a]("), "labelled: {}", &page[..40]);
+    });
 }
 
 #[gpui_kit::test]
