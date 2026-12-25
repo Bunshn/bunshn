@@ -3,7 +3,7 @@
 //! that started it restart, which installs the download as it does its own.
 
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,10 @@ use bunshn_protocol::{
 };
 use bunshn_update::{Folder, Got, Source, Version, at_work};
 
-use crate::{Core, store::lock};
+use crate::{
+    Core,
+    store::{Store, lock},
+};
 
 /// How long a look at the releases is good for.
 const LOOK: Duration = Duration::from_secs(60);
@@ -68,6 +71,8 @@ impl Setup {
 type Newest = Result<Option<(Version, Option<u32>)>, String>;
 
 struct Job {
+    /// Tells this job from one asked for after it was cancelled.
+    id: u64,
     to: Version,
     protocol: Option<u32>,
     step: UpdateStep,
@@ -81,6 +86,8 @@ struct State {
     setup: Option<Setup>,
     looked: Option<(Instant, Newest)>,
     job: Option<Job>,
+    /// The `id` of the last job.
+    jobs: u64,
     /// Why the last try did not work.
     failed: Option<String>,
 }
@@ -90,6 +97,36 @@ pub(crate) struct Updates {
     state: Mutex<State>,
     /// One look at a time.
     looking: tokio::sync::Mutex<()>,
+}
+
+/// Commit job `id` to its restart: that it was not cancelled, the last look at the threads and
+/// `restarting` in one step. The state stays locked throughout, so a cancel comes before all of
+/// it or finds the job `Restarting`. `None`: cancelled. `Some(false)`: a turn has begun, wait on.
+fn commit(state: &Mutex<State>, store: &Mutex<Store>, id: u64) -> Option<bool> {
+    let mut state = lock(state);
+    let job = state.job.as_mut().filter(|j| j.id == id)?;
+    // The lock that starts a turn: none begins between the look and `restarting`.
+    let mut store = lock(store);
+    let idle = store
+        .threads()
+        .is_ok_and(|t| t.iter().all(|t| t.status == ThreadStatus::Idle));
+    if !job.now && !idle {
+        return Some(false);
+    }
+    store.restarting = true;
+    job.step = UpdateStep::Restarting;
+    // Not to be lost among streaming output. Only this machine's own client gets it.
+    store.kept(EphemeralEvent::RestartToUpdate);
+    Some(true)
+}
+
+/// Lets prompts run again however the wait for the restart ends.
+struct Restarting(Arc<Mutex<Store>>);
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        lock(&self.0).restarting = false;
+    }
 }
 
 /// Nothing here can update; `why` says so to the user.
@@ -141,7 +178,7 @@ impl Core {
     }
 
     /// Answer one ask.
-    pub(crate) async fn update(self: &std::sync::Arc<Self>, ask: UpdateAsk) -> UpdateState {
+    pub(crate) async fn update(self: &Arc<Self>, ask: UpdateAsk) -> UpdateState {
         let Some(setup) = lock(&self.updates.state).setup.clone() else {
             return by_hand(NOT_HERE);
         };
@@ -164,8 +201,12 @@ impl Core {
         let job = lock(&self.updates.state)
             .job
             .as_ref()
-            .map(|j| (j.to, j.protocol, j.step));
-        if let Some((to, protocol, step)) = job {
+            .map(|j| (j.to, j.protocol, j.step, j.now));
+        if let Some((to, protocol, mut step, now)) = job {
+            // "Update now": nothing is waited for any more.
+            if now && step == UpdateStep::Waiting {
+                step = UpdateStep::Restarting;
+            }
             state.next = Some(to.to_string());
             state.next_protocol = protocol;
             state.step = step;
@@ -206,7 +247,7 @@ impl Core {
     }
 
     /// Start the one job, or hurry the one that waits.
-    async fn start(self: &std::sync::Arc<Self>, setup: &Setup, now: bool) {
+    async fn start(self: &Arc<Self>, setup: &Setup, now: bool) {
         let (Some(current), Some(folder), None) = (setup.current, setup.folder.clone(), &setup.why)
         else {
             return;
@@ -228,7 +269,10 @@ impl Core {
                 return;
             }
         };
+        state.jobs += 1;
+        let id = state.jobs;
         state.job = Some(Job {
+            id,
             to,
             protocol,
             step: UpdateStep::Downloading,
@@ -237,8 +281,14 @@ impl Core {
         });
         let (core, source, restart) = (self.clone(), setup.source.clone(), setup.restart);
         let task = tokio::spawn(async move {
-            let done = core.run_job(&folder, &source, current, to, restart).await;
+            let done = core
+                .run_job(id, &folder, &source, current, to, restart)
+                .await;
             let mut state = lock(&core.updates.state);
+            // Cancelled, and perhaps asked for again since: not this one's to end.
+            if state.job.as_ref().is_none_or(|j| j.id != id) {
+                return;
+            }
             state.job = None;
             state.failed = done.err().map(|e| format!("{e:#}"));
         });
@@ -247,14 +297,9 @@ impl Core {
         }
     }
 
-    fn step(&self, step: UpdateStep) {
-        if let Some(job) = &mut lock(&self.updates.state).job {
-            job.step = step;
-        }
-    }
-
     async fn run_job(
         &self,
+        id: u64,
         folder: &Folder,
         source: &Source,
         current: Version,
@@ -265,30 +310,29 @@ impl Core {
             let got = folder.fetch_from(source, to).await?;
             anyhow::ensure!(got == Got::Ready, "this copy cannot replace itself");
         }
-        self.step(UpdateStep::Waiting);
+        if let Some(job) = lock(&self.updates.state).job.as_mut() {
+            job.step = UpdateStep::Waiting;
+        }
         loop {
             let now = lock(&self.updates.state)
                 .job
                 .as_ref()
-                .is_some_and(|j| j.now);
+                .filter(|j| j.id == id)
+                .map(|j| j.now);
+            let Some(now) = now else { return Ok(()) };
             if now || self.at_work().is_none() {
-                // Under the lock that starts a turn: none begins between the look and this.
-                let mut store = lock(&self.store);
-                let idle = store
-                    .threads()
-                    .is_ok_and(|t| t.iter().all(|t| t.status == ThreadStatus::Idle));
-                if now || idle {
-                    store.restarting = true;
-                    break;
+                match commit(&self.updates.state, &self.store, id) {
+                    None => return Ok(()),
+                    Some(true) => break,
+                    Some(false) => {}
                 }
             }
             tokio::time::sleep(WAIT).await;
         }
-        self.step(UpdateStep::Restarting);
-        lock(&self.store).ephemeral(EphemeralEvent::RestartToUpdate);
+        let restarting = Restarting(self.store.clone());
         // The app quits, and this server with it.
         tokio::time::sleep(restart).await;
-        lock(&self.store).restarting = false;
+        drop(restarting);
         self.resync().await;
         anyhow::bail!("the Bunshn app there did not restart")
     }
@@ -328,4 +372,46 @@ pub(crate) async fn answer(
     // The client closes once it has read this.
     let _ = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_cannot_come_between_the_commit_and_restarting() {
+        let dir = std::env::temp_dir().join(format!("bunshn-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Mutex::new(Store::open(&dir.join("t.db")).unwrap());
+        let state = Mutex::new(State::default());
+        // Cancelled: nothing restarts.
+        assert_eq!(commit(&state, &store, 1), None);
+        assert!(!lock(&store).restarting);
+        lock(&state).job = Some(Job {
+            id: 2,
+            to: Version::parse("0.6.0").unwrap(),
+            protocol: None,
+            step: UpdateStep::Waiting,
+            now: false,
+            task: None,
+        });
+        // Cancelled and asked for again: the old job's commit is not the new one's.
+        assert_eq!(commit(&state, &store, 1), None);
+        std::thread::scope(|s| {
+            let held = lock(&store);
+            let committing = s.spawn(|| commit(&state, &store, 2));
+            std::thread::sleep(Duration::from_millis(200));
+            // While it waits for the store, no cancel can take the job.
+            assert!(state.try_lock().is_err());
+            drop(held);
+            assert_eq!(committing.join().unwrap(), Some(true));
+        });
+        assert!(lock(&store).restarting);
+        assert_eq!(
+            lock(&state).job.as_ref().unwrap().step,
+            UpdateStep::Restarting
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
