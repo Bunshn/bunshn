@@ -13,8 +13,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What a pull request has to run, and two checks that need no build. A push runs everything: it may
+  # release changes from an earlier run that was cancelled.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.paths.outputs.desktop || 'true' }}
+      # On a push, release.yml calls mobile.yml itself.
+      mobile: ${{ steps.paths.outputs.mobile || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The protocol check reads the last tags.
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test .github/release/products.test.mjs
+      - run: node .github/release/protocol.mjs
+      - id: paths
+        if: github.event_name == 'pull_request'
+        # HEAD is the merge of the pull request into its base.
+        run: |
+          files=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
+          grep -qv '^mobile/' <<<"$files" && d=true || d=false
+          grep -qE '^(mobile/|crates/bunshn-(protocol|client)/|\.github/|Cargo\.toml$|rust-toolchain\.toml$)' <<<"$files" && m=true || m=false
+          printf 'desktop=%s\nmobile=%s\n' "$d" "$m" >> "$GITHUB_OUTPUT"
+
   # The systems a release is built on (release.yml).
   lint:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +64,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +83,12 @@ jobs:
         run: sh scripts/linux-deps.sh
       - run: cargo test --workspace --locked --no-fail-fast
 
-  # Licences and sources (deny.toml). The git hook checks them too, but not on a Dependabot PR.
+  mobile:
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    uses: ./.github/workflows/mobile.yml
+
+  # Licences and sources (deny.toml), of both workspaces. The git hook checks them too, but not on a Dependabot PR.
   deps:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -73,12 +108,16 @@ jobs:
       - run: sh .githooks/check-deps
 
   # The one check the "main" ruleset requires. It always runs, because GitHub counts a skipped check as passed.
+  # A job may be skipped only where `changes` said it is not needed.
   check:
     if: always()
-    needs: [lint, test, deps]
+    needs: [changes, lint, test, deps, mobile]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success success"
+      - run: |
+          jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
+            .changes.outputs as $o | .changes.result == "success" and .deps.result == "success"
+            and (.lint | ran($o.desktop)) and (.test | ran($o.desktop)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
