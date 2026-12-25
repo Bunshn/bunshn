@@ -6,11 +6,13 @@
 //! or remove.
 
 mod frame;
+mod report;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
     read_payload, response_id, welcome_protocol, write_frame,
 };
+pub use report::ChildReport;
 
 use serde::{Deserialize, Serialize};
 

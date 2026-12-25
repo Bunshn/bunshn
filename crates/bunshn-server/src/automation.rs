@@ -13,8 +13,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Trigger, TurnId,
+    Automation, AutomationTarget, ChildReport, EphemeralEvent, ErrorCode, Event, ProtoError,
+    Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -351,22 +351,14 @@ impl Core {
             && !self.auto.waited_on(thread_id, turn_id)
         {
             let reply = lock(&self.store).last_reply(thread_id);
-            let text = match (ok, reply) {
-                (true, Some(r)) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished. Its reply:\n\n{}",
-                    t.title,
-                    t.id.0,
-                    crate::mcp::clip(&r, REPORT_MAX)
-                ),
-                (true, None) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished.",
-                    t.title, t.id.0
-                ),
-                (false, _) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) stopped without finishing.",
-                    t.title, t.id.0
-                ),
-            };
+            let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));
+            let text = ChildReport {
+                title: &t.title,
+                id: &t.id.0,
+                ok,
+                reply: clipped.as_deref(),
+            }
+            .to_string();
             if let Err(e) = self.deliver(pid, text).await {
                 eprintln!("auto-continue: {}", e.message);
                 // Nothing else would tell the user that the report is gone.

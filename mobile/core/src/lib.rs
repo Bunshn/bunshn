@@ -1792,6 +1792,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_threads_report_is_not_what_the_user_said() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let report = bunshn_protocol::ChildReport {
+            title: "Review",
+            id: "01890a5d-ac96-774b-bcce-b302099a8057",
+            ok: true,
+            reply: Some("**done**"),
+        };
+        phone.hear(NetMsg::Event(Event::MessageAppended {
+            thread_id: tid("a"),
+            role: Role::User,
+            text: report.to_string(),
+            message_id: None,
+        }));
+        let shown = Item::Report {
+            heading: "Review finished".into(),
+            ok: true,
+            text: "**done**".into(),
+            images: vec![],
+            files: vec![],
+            thread_id: None,
+        };
+        assert_eq!(phone.items(), [shown]);
+    }
+
+    #[test]
     fn attached_files_show_by_their_names() {
         let phone = Phone::new(vec![]);
         phone.core.open("a".into());

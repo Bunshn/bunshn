@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, PlanEntry, Question, Role, Timeline,
-    TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, PlanEntry, Question, Role,
+    Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -1286,9 +1286,19 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::User(a, n) => match items.get(a.ix) {
-                Some(Item::Msg { text, at, .. }) => {
-                    self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx)
-                }
+                Some(Item::Msg {
+                    text, at, prepared, ..
+                }) => match ChildReport::parse(text) {
+                    Some(report) => self.render_report(
+                        format!("report-{:?}-{}", self.selected, a.key),
+                        report,
+                        prepared,
+                        *at,
+                        self.turns.get(n).is_some_and(|t| t.reverted),
+                        cx,
+                    ),
+                    None => self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx),
+                },
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
