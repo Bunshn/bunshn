@@ -21,13 +21,24 @@ Step 'release scripts' { node --test packaging/release/products.test.mjs packagi
 Step 'protocol' { node packaging/release/protocol.mjs }
 # Git's own sh; another one on PATH may be WSL's.
 $sh = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'bin/sh.exe'
-Step 'licences and sources' { & $sh .githooks/check-deps }
+$skipped = @()
+& $cargo deny --version *> $null
+if ($LASTEXITCODE) {
+    $skipped += 'licences and sources (cargo install cargo-deny --locked)'
+} else {
+    Step 'licences and sources' { & $sh .githooks/check-deps }
+}
 Step 'format' { & $cargo fmt --all --check }
 Step 'clippy (Windows)' { & $cargo clippy --workspace --all-targets --locked -- -D warnings }
 Step 'tests (Windows)' { & $cargo test --workspace --locked --no-fail-fast }
 
 $distro = if (Get-Command wsl -ErrorAction Ignore) { wsl -- uname -s 2>$null }
-if ($distro -ne 'Linux') { Write-Host 'No WSL: the Linux checks and the phone app are left to CI.' -ForegroundColor Yellow; exit 0 }
+function Done {
+    if ($skipped) { Write-Host "Passed, but NOT checked: $($skipped -join '; ')" -ForegroundColor Yellow }
+    else { Write-Host 'All checks passed.' -ForegroundColor Green }
+    exit 0
+}
+if ($distro -ne 'Linux') { $skipped += 'Linux and the phone app (no WSL)'; Done }
 if (git status --porcelain) { Write-Host 'Uncommitted changes are not in the Linux checks.' -ForegroundColor Yellow }
 $tar = Join-Path ([IO.Path]::GetTempPath()) "bunshn-check-$PID.tar"
 try {
@@ -37,4 +48,4 @@ try {
 } finally {
     Remove-Item $tar -ErrorAction Ignore
 }
-Write-Host 'All checks passed.' -ForegroundColor Green
+Done
