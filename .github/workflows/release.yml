@@ -56,6 +56,10 @@ jobs:
         os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # One per system: the legs of a matrix share the job's outputs.
+    outputs:
+      windows: ${{ steps.artifact.outputs.windows }}
+      linux: ${{ steps.artifact.outputs.linux }}
     defaults:
       run:
         shell: pwsh
@@ -99,6 +103,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.desktop || '0.0.0-test' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-${{ runner.os }}
           path: |
@@ -107,6 +112,10 @@ jobs:
             bunshn-*-setup.exe
             bunshn-*.deb
           if-no-files-found: error
+      - id: artifact
+        run: '"$($env:RUNNER_OS.ToLower())=$env:ID" >> $env:GITHUB_OUTPUT'
+        env:
+          ID: ${{ steps.upload.outputs.artifact-id }}
 
   # Jobs of their own: the build runs the code of hundreds of crates, so it may not write to GitHub,
   # and the npm packages of semantic-release may not sign.
@@ -118,11 +127,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # By name: the phone build runs in this workflow too, and nothing of it may get in here.
+      # By ID, not by name. The jobs of a run share one store of artifacts, where any of them can
+      # replace another's by name, and the phone job runs Gradle and its plugins. An ID is the output
+      # of the job that uploaded it, and stands for content that cannot change. One step each: of
+      # several IDs a missing one is only a warning, and an empty one would download everything.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-{Windows,Linux}
-          merge-multiple: true
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
       # Proof that this workflow built the file: `gh attestation verify FILE -R Bunshn/bunshn`.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -131,27 +145,33 @@ jobs:
   # The list that lets Bunshn check an update (docs/RELEASING.md "Update key"). No npm packages
   # here: the key could be read by them. Only main and dev may use the environment.
   sign:
-    needs: [version, attest]
+    needs: [version, build, attest]
     if: needs.version.outputs.desktop
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
+    outputs:
+      update: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Apart from the checkout: the build could put another sign.mjs in its files.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-{Windows,Linux}
-          # Apart from the checkout: the build could put another sign.mjs in its files.
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
+          path: dist
       - run: node ../.github/release/sign.mjs "$VERSION"
         working-directory: dist
         env:
           VERSION: ${{ needs.version.outputs.desktop }}
           UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-update
           path: dist/bunshn-*-update.txt
@@ -173,10 +193,12 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     environment: release-mobile
+    outputs:
+      signed: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mobile-apk
+          artifact-ids: ${{ needs.mobile.outputs.apk || 'missing' }}
       - name: Sign
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
@@ -191,6 +213,7 @@ jobs:
               --out "bunshn-mobile-$VERSION-arm64.apk" app-arm64-v8a-release.apk
           "$apksigner" verify --print-certs "bunshn-mobile-$VERSION-arm64.apk" | grep -F "certificate SHA-256 digest: $CERTIFICATE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: mobile-signed
           path: bunshn-mobile-*.apk
@@ -206,14 +229,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mobile-signed
+          artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: bunshn-mobile-*.apk
 
   # One job for both, so that both are published or neither: the phone app first.
   publish:
-    needs: [version, ci, mobile, sign, attest-apk]
+    needs: [version, ci, mobile, build, sign, sign-apk, attest-apk]
     if: >-
       !cancelled() && needs.ci.result == 'success' && needs.mobile.result == 'success' && needs.version.result == 'success'
       && (needs.version.outputs.desktop || needs.version.outputs.mobile)
@@ -228,16 +251,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # By name, here too: only what was signed by this run's jobs is published.
+      # By ID, as above. There is no list of signed files while update-keys.txt has no key.
       - if: needs.version.outputs.desktop
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-{Windows,Linux,update}
-          merge-multiple: true
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
+      - if: needs.version.outputs.desktop
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
+      - if: needs.version.outputs.desktop && needs.sign.outputs.update
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.update }}
       - if: needs.version.outputs.mobile
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: mobile-signed
+          artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
       - run: npm ci --ignore-scripts --prefix .github/release
       - name: Publish the phone app
         if: needs.version.outputs.mobile
