@@ -348,8 +348,9 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
         }
 
         is Item.Diagram -> {
-            // Each ask copies the whole PNG: none once it is drawn.
-            val drawn = remember(item.src) { arrayOf<Picture>(Picture.Pending) }
+            // Each ask copies the whole PNG: none once it is drawn, until the theme changes.
+            val dark = app.prefs.isDark()
+            val drawn = remember(item.src, app.prefs.palette, dark) { arrayOf<Picture>(Picture.Pending) }
             // Out here: the frame's content is drawn again only when what it uses changes.
             val picture = remember(version, drawn) {
                 if (drawn[0] == Picture.Pending) drawn[0] = app.core.picture(item.src)
@@ -358,7 +359,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
             Frame(Modifier.fillMaxWidth()) {
                 when (picture) {
                     is Picture.Ready -> {
-                        val bitmap = remember(item.src) {
+                        val bitmap = remember(picture) {
                             BitmapFactory.decodeByteArray(picture.png, 0, picture.png.size).asImageBitmap()
                         }
                         Image(bitmap, "Diagram", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)

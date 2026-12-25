@@ -299,6 +299,8 @@ struct Inner {
     pair_error: String,
     error: String,
     hold: Option<Hold>,
+    /// How diagrams are drawn.
+    look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<smol::channel::Sender<()>>,
 }
@@ -1012,16 +1014,20 @@ fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<d
     });
     for (kind, src) in new.collect::<Vec<_>>() {
         me.state.diagrams.insert(src.clone(), Diagram::Pending);
-        let (inner, listener) = (inner.clone(), listener.clone());
+        let (inner, listener, look) = (inner.clone(), listener.clone(), me.look.clone());
         std::thread::spawn(move || {
-            let image = match diagram::render(kind, &src) {
+            let image = match diagram::render(kind, &src, &look) {
                 Ok(png) => Diagram::Ready(png),
                 Err(e) => Diagram::Failed(e),
             };
-            // Only if its chat is still open.
-            if let Some(slot) = lock(&inner).state.diagrams.get_mut(&src) {
+            // Only if its chat is still open, and the theme is the same.
+            let mut me = lock(&inner);
+            if me.look == look
+                && let Some(slot) = me.state.diagrams.get_mut(&src)
+            {
                 *slot = image;
             }
+            drop(me);
             listener.changed();
         });
     }
@@ -1451,6 +1457,17 @@ impl Core {
         me.state.turn_time(&ThreadId(thread_id))
     }
 
+    /// The app's theme, as for `brand_palette`: diagrams are drawn in it.
+    pub fn diagram_look(&self, palette: String, dark: bool) {
+        let look = diagram::Look { palette, dark };
+        let mut me = lock(&self.inner);
+        if me.look != look {
+            me.look = look;
+            me.state.diagrams.clear();
+            draw_new_diagrams(&mut me, &self.inner, &self.listener);
+        }
+    }
+
     /// The image of a diagram in the open thread.
     pub fn picture(&self, src: String) -> Picture {
         match lock(&self.inner).state.diagrams.get(&src) {
@@ -1582,8 +1599,11 @@ impl Core {
         match self.ask(req).await? {
             Response::Image(bytes) if svg => {
                 // The app polls this on its UI thread.
-                let draw =
-                    move || diagram::render(DiagramKind::Svg, &String::from_utf8_lossy(&bytes));
+                // A file has its own colours.
+                let draw = move || {
+                    let text = String::from_utf8_lossy(&bytes);
+                    diagram::render(DiagramKind::Svg, &text, &Default::default())
+                };
                 smol::unblock(draw).await.map_err(failed)
             }
             Response::Image(bytes) => Ok(bytes),

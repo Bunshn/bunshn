@@ -106,6 +106,9 @@ fun ComponentActivity.show(prefs: Prefs, content: @Composable () -> Unit) = setC
 private fun Root(app: App) {
     val version = app.changes()
     val link = remember(version) { app.core.link() }
+    // Before the chat below asks for a picture.
+    val dark = app.prefs.isDark()
+    remember(app.prefs.palette, dark) { app.core.diagramLook(app.prefs.palette, dark); dark }
     // Also after a first pairing that failed.
     LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
     val detail = when (app.prefs.detail) {

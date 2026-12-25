@@ -7,42 +7,61 @@ use resvg::{tiny_skia, usvg};
 
 use crate::model::DiagramKind;
 
-// Catppuccin Mocha, as in `app.rs`.
-const BASE: &str = "#1e1e2e";
-const SURFACE: &str = "#313244";
-const SURFACE1: &str = "#45475a";
-const TEXT: &str = "#cdd6f4";
-const SUBTEXT: &str = "#a6adc8";
+/// The app's theme, which a diagram is drawn in: see `crate::brand_palette`.
+#[derive(Clone, Default, PartialEq)]
+pub struct Look {
+    pub palette: String,
+    pub dark: bool,
+}
 
 /// Bitmap width: a phone screen's worth of pixels, so the image is sharp at full width.
 const WIDTH: f32 = 1080.;
 /// Tallest bitmap (a 1080 x 4096 RGBA image is 17 MB).
 const MAX_HEIGHT: f32 = 4096.;
 
-pub fn render(kind: DiagramKind, src: &str) -> Result<Vec<u8>, String> {
-    let src = src.to_owned();
+pub fn render(kind: DiagramKind, src: &str, look: &Look) -> Result<Vec<u8>, String> {
+    let (src, look) = (src.to_owned(), look.clone());
     // The renderer is young; a panic on odd input must not take the app down.
-    std::panic::catch_unwind(move || png(&svg(kind, &src)?))
+    std::panic::catch_unwind(move || png(&svg(kind, &src, &look)?))
         .unwrap_or_else(|_| Err("the renderer crashed on this diagram".into()))
 }
 
-fn svg(kind: DiagramKind, src: &str) -> Result<String, String> {
+fn svg(kind: DiagramKind, src: &str, look: &Look) -> Result<String, String> {
     match kind {
         DiagramKind::Mermaid => {
-            let mut t = mermaid_rs_renderer::Theme::dark();
-            let s = str::to_owned;
+            let roles = crate::brand_palette(look.palette.clone(), look.dark);
+            let c = |role: &str| format!("#{:06x}", roles[role]);
+            // The desktop's choice of roles (`bunshn-desktop` `diagram.rs`).
+            let mut t = if look.dark {
+                mermaid_rs_renderer::Theme::dark()
+            } else {
+                mermaid_rs_renderer::Theme::modern()
+            };
+            // Light palettes put the message surface too close to the code background.
+            let node = c(if look.dark {
+                "message-surface"
+            } else {
+                "background"
+            });
             t.font_family = "sans-serif".into();
-            t.background = s(BASE);
-            t.primary_color = s(SURFACE);
-            t.primary_text_color = s(TEXT);
-            t.primary_border_color = s(SURFACE1);
-            t.line_color = s(SUBTEXT);
-            t.secondary_color = s(SURFACE1);
-            t.tertiary_color = s(SURFACE);
-            t.edge_label_background = s(BASE);
-            t.cluster_background = s(BASE);
-            t.cluster_border = s(SURFACE1);
-            t.text_color = s(TEXT);
+            t.background = c("code-bg");
+            t.primary_color = node.clone();
+            t.primary_text_color = c("foreground");
+            t.primary_border_color = c("border");
+            t.line_color = c("muted-fg");
+            t.secondary_color = c("muted");
+            t.tertiary_color = node.clone();
+            t.edge_label_background = c("code-bg");
+            t.cluster_background = c("code-bg");
+            t.cluster_border = c("border");
+            t.text_color = c("foreground");
+            t.sequence_actor_fill = node;
+            t.sequence_actor_border = c("border");
+            t.sequence_actor_line = c("muted-fg");
+            t.sequence_note_fill = c("muted");
+            t.sequence_note_border = c("border");
+            t.sequence_activation_fill = c("muted");
+            t.sequence_activation_border = c("muted-fg");
             let opts = mermaid_rs_renderer::RenderOptions {
                 theme: t,
                 ..Default::default()
@@ -105,10 +124,19 @@ mod tests {
     #[test]
     fn both_kinds_become_pngs() {
         const PNG: &[u8] = b"\x89PNG";
-        let m = render(DiagramKind::Mermaid, "graph TD\n A[Phone] --> B[Server]\n").unwrap();
-        assert!(m.starts_with(PNG));
+        let graph = "graph TD\n A[Phone] --> B[Server]\n";
+        let [dark, light] = [true, false].map(|dark| {
+            let look = Look {
+                dark,
+                ..Default::default()
+            };
+            render(DiagramKind::Mermaid, graph, &look).unwrap()
+        });
+        assert!(dark.starts_with(PNG));
+        assert_ne!(dark, light);
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
-        assert!(render(DiagramKind::Svg, svg).unwrap().starts_with(PNG));
+        let drawn = render(DiagramKind::Svg, svg, &Look::default()).unwrap();
+        assert!(drawn.starts_with(PNG));
     }
 
     #[test]
@@ -120,7 +148,7 @@ mod tests {
         let svg = |body: &str| {
             format!("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'>{body}</svg>")
         };
-        let draw = |body: &str| render(DiagramKind::Svg, &svg(body)).unwrap();
+        let draw = |body: &str| render(DiagramKind::Svg, &svg(body), &Look::default()).unwrap();
         // A drawing in a drawing.
         let with = |body: &str| {
             let data = svg(body).replace('<', "&lt;");
