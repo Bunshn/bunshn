@@ -355,7 +355,8 @@ async fn connect(
         token,
         stderr,
     } = open(kind, data_dir).await?;
-    match handshake(&mut tx, &mut rx, &token, last_seq).await {
+    // `ssh`'s own limits cover a dead link, not a remote command that never answers.
+    match answered(HANDSHAKE, handshake(&mut tx, &mut rx, &token, last_seq)).await {
         Ok(w) => Ok((tx, rx, stderr, w)),
         // The server's own reason beats whatever `ssh` printed.
         Err(e) if e.is::<bunshn_client::Refused>() => Err(e),
@@ -367,6 +368,17 @@ async fn connect(
             }
         }
     }
+}
+
+const HANDSHAKE: Duration = Duration::from_secs(20);
+
+/// `asked`, or an error once `limit` has passed without its answer.
+async fn answered<T>(limit: Duration, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    let late = async {
+        smol::Timer::after(limit).await;
+        Err(anyhow!("it did not answer"))
+    };
+    smol::future::or(asked, late).await
 }
 
 /// `ClientMsg::Update` on a connection of its own.
@@ -505,4 +517,18 @@ async fn session(
 
 fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Sender<Reply>>> {
     p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::answered;
+
+    #[test]
+    fn a_handshake_that_never_answers_is_given_up() {
+        let never = std::future::pending::<anyhow::Result<()>>();
+        let gave_up = smol::block_on(answered(Duration::from_millis(10), never));
+        assert_eq!(gave_up.unwrap_err().to_string(), "it did not answer");
+    }
 }
