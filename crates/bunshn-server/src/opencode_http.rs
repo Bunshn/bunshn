@@ -32,7 +32,7 @@ use crate::{
     http::{Endpoint, base64},
     limits::{only_reads, permits},
     provider::{
-        ProviderAdapter, compacted, is_compact, plan_mode, still_running, tool_state, unused,
+        Left, ProviderAdapter, compacted, is_compact, plan_mode, still_running, tool_state, unused,
     },
     store::{Store, ThreadCtx, bad, internal, lock},
 };
@@ -1417,13 +1417,13 @@ impl ProviderAdapter for OpenCodeHttp {
         }
     }
 
-    fn left_at_work(&self) -> usize {
+    fn left_at_work(&self) -> Vec<Left> {
         let threads = lock(&self.0.threads);
-        let left = threads.iter().filter(|(id, t)| {
-            let session = t.session.as_ref();
-            session.is_some_and(|s| still_running(&self.0.store, id, &s.tree))
+        let left = threads.iter().filter_map(|(id, t)| {
+            let tree = &t.session.as_ref()?.tree;
+            still_running(&self.0.store, id, tree)
         });
-        left.count()
+        left.collect()
     }
 
     async fn end_unused(&self, before: i64) {

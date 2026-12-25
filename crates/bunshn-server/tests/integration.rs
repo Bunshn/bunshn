@@ -10690,14 +10690,20 @@ async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
     assert_eq!(state.step, UpdateStep::Available);
     assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
     assert_eq!(state.next_protocol, Some(99));
-    assert_eq!(state.words, "1 terminal is open", "what Update now stops");
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "what Update now stops: {state:?}"
+    );
 
     // Asked twice: one job, one download.
     for _ in 0..2 {
         ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
     }
     let state = wait_step(&p, UpdateStep::Waiting).await;
-    assert_eq!(state.words, "1 terminal is open");
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "{state:?}"
+    );
     ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -10803,7 +10809,17 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
         };
 
         let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
-        assert_eq!(state.words, "1 command is running", "{provider:?}");
+        // The thread and what it runs are named.
+        let what = if provider == Provider::Codex {
+            " left "
+        } else {
+            " left local_bash running"
+        };
+        assert!(state.words.contains(what), "{provider:?}: {state:?}");
+        assert!(
+            state.words.starts_with(['“', 'a']),
+            "{provider:?}: {state:?}"
+        );
         ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
         wait_step(&p, UpdateStep::Waiting).await;
         // Still waiting after several looks.
@@ -10924,6 +10940,42 @@ async fn an_update_that_could_not_be_installed_says_why() {
     assert!(state.words.contains("no room"), "{state:?}");
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.shutdown().await;
+}
+
+/// A pending wakeup is lost with the process, so an update waits for it. Cron timers come back
+/// with the next prompt: they are told of, not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_waits_for_a_wakeup_and_warns_of_crons() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for tag in ["[wakeup]", "[timer]"] {
+        let (data, dir, app) = (
+            temp_dir("wake-data"),
+            temp_dir("wake-work"),
+            temp_dir("wake-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        rig.turn(tag).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        if tag == "[wakeup]" {
+            assert!(state.words.ends_with(" waits for a wakeup"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+            wait_step(&p, UpdateStep::Waiting).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Waiting);
+            rig.turn("[wakeup off]").await;
+        } else {
+            assert!(state.words.starts_with("Timers in "), "{state:?}");
+            assert!(state.words.ends_with("next prompt"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
 }
 
 /// Cancel deletes what its job downloaded, not what the desktop app downloaded or offers.

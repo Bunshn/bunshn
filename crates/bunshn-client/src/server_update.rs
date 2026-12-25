@@ -38,7 +38,7 @@ pub struct View {
 }
 
 /// A server's words are shown, not trusted: at most this much of them.
-const WORDS: usize = 300;
+const WORDS: usize = 600;
 
 /// The release page of a version that a server named, if it is one.
 fn page(next: &str) -> Option<String> {
@@ -117,6 +117,11 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
         now_confirm += &format!(" Afterwards {behind}.");
     }
     let warned = behind.as_ref().map(|b| format!("After this update {b}."));
+    // What is at work there is told before the update is asked for: some of it, such as timers,
+    // is not waited for.
+    let now_there = (!words.is_empty()).then(|| format!("Now there: {words}."));
+    let told: Vec<String> = now_there.into_iter().chain(warned.clone()).collect();
+    let told = (!told.is_empty()).then(|| told.join(" "));
     let (text, choices) = match state.step {
         // Its newest is still too old for this client: only another line helps.
         UpdateStep::Newest if state.protocol < PROTOCOL_VERSION => {
@@ -125,7 +130,7 @@ pub fn view(known: &Known, app: &str) -> Option<View> {
             );
         }
         UpdateStep::Newest => return None,
-        UpdateStep::Available => (out, vec![ask("Update server", UpdateAsk::WhenIdle, warned)]),
+        UpdateStep::Available => (out, vec![ask("Update server", UpdateAsk::WhenIdle, told)]),
         UpdateStep::Waiting => (
             format!("Waits until this ends: {words}"),
             vec![
@@ -208,6 +213,11 @@ mod tests {
     #[test]
     fn warns_before_an_update_that_would_leave_this_app_behind() {
         let mut s = state(UpdateStep::Available);
+        // Something at work is told before the update is asked for.
+        let v = view(&Known::Answer(s.clone()), "this app").unwrap();
+        let confirm = v.choices[0].confirm.as_deref().unwrap();
+        assert!(confirm.contains("1 agent is working"), "{confirm}");
+        s.words = String::new();
         let v = view(&Known::Answer(s.clone()), "this app").unwrap();
         assert_eq!(
             (v.text.as_str(), v.choices[0].confirm.clone()),

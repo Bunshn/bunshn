@@ -4,7 +4,7 @@
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
 //! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
-//! one for in an hour), `[timer off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
+//! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
@@ -380,6 +380,16 @@ fn main() {
             t if t.contains("[timer]") => fake.timer(),
             t if t.contains("[timer off]") => fake.emit(&text_turn_with(
                 r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"id":"5d794c23"}}"#,
+            )),
+            t if t.contains("[wakeup]") => {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+                fake.emit(&text_turn_with(&format!(
+                    r#"{{"type":"user","message":{{"role":"user","content":[]}},"tool_use_result":{{"scheduledFor":{}}}}}"#,
+                    now + 3_600_000
+                )))
+            }
+            t if t.contains("[wakeup off]") => fake.emit(&text_turn_with(
+                r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"scheduledFor":0}}"#,
             )),
             t if t.contains("[command]") => fake.emit(&text_turn_with(
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,

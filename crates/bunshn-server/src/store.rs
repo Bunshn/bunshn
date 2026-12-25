@@ -2556,6 +2556,21 @@ impl Store {
         Ok(())
     }
 
+    /// The timers the thread's agent has set itself (`set_timer`).
+    pub fn timers(&self, thread_id: &ThreadId) -> Vec<(String, i64)> {
+        let read = || -> rusqlite::Result<Vec<(String, i64)>> {
+            let mut stmt = self.db.prepare(
+                "SELECT j.key, j.value FROM threads t, json_each(t.timers) j WHERE t.id = ?1",
+            )?;
+            let rows = stmt.query_map([&thread_id.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        };
+        read().unwrap_or_else(|e| {
+            eprintln!("reading a thread's timers: {e}");
+            Vec::new()
+        })
+    }
+
     // ---- agent tools and automations ----------------------------------------------------
 
     pub fn set_mcp_launch(&mut self, launch: crate::mcp::Launch) {

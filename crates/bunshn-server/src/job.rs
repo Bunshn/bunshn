@@ -139,30 +139,36 @@ impl Tree {
         }
     }
 
+    /// Whether `left_program` finds one.
+    pub fn left_running(&self, first: i64, shells: bool) -> bool {
+        self.left_program(first, shells).is_some()
+    }
+
     /// Whether something still runs that a command left behind at `first` (Unix ms) or later,
     /// such as a development server: a process whose parent is gone (`&`, `Start-Process`) or,
     /// with `shells`, a shell. What the agent runs for itself is older or neither of the two.
     #[cfg(windows)]
-    pub fn left_running(&self, first: i64, shells: bool) -> bool {
+    pub fn left_program(&self, first: i64, shells: bool) -> Option<String> {
         const SHELLS: [&str; 4] = ["bash.exe", "sh.exe", "pwsh.exe", "powershell.exe"];
         let ours = self.pids();
         let (all, server) = (processes(), std::process::id());
         // The process starts a moment before its tool call is reported.
         let first = first - 1000;
-        ours.iter().any(|id| match all.iter().find(|p| p.0 == *id) {
-            Some((_, parent, name)) => {
-                (shells && SHELLS.iter().any(|s| s.eq_ignore_ascii_case(name))
+        ours.iter()
+            .find_map(|id| match all.iter().find(|p| p.0 == *id) {
+                Some((_, parent, name)) => ((shells
+                    && SHELLS.iter().any(|s| s.eq_ignore_ascii_case(name))
                     || (*parent != server && !ours.contains(parent)))
-                    && started(*id).is_none_or(|at| at >= first)
-            }
-            // The list of processes could not be read: better a kept agent than a lost server.
-            None => all.is_empty(),
-        })
+                    && started(*id).is_none_or(|at| at >= first))
+                .then(|| name.clone()),
+                // The list of processes could not be read: better a kept agent than a lost server.
+                None => all.is_empty().then(|| "a process".to_owned()),
+            })
     }
 
     /// The same for the child's process group.
     #[cfg(unix)]
-    pub fn left_running(&self, first: i64, shells: bool) -> bool {
+    pub fn left_program(&self, first: i64, shells: bool) -> Option<String> {
         const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
         let fields = ["pid=", "ppid=", "pgid=", "etime=", "comm="];
         let list = std::process::Command::new("ps")
@@ -171,7 +177,7 @@ impl Tree {
             .output();
         let (Ok(list), Some(group)) = (list, self.group) else {
             // Better a kept agent than a lost server.
-            return true;
+            return Some("a process".to_owned());
         };
         let list = String::from_utf8_lossy(&list.stdout);
         let ours: Vec<_> = list
@@ -188,10 +194,11 @@ impl Tree {
         let server = std::process::id();
         // `ps` counts whole seconds.
         let first = first - 2000;
-        ours.iter().any(|(_, parent, age, name)| {
-            (shells && SHELLS.contains(name)
+        ours.iter().find_map(|(_, parent, age, name)| {
+            ((shells && SHELLS.contains(name)
                 || (*parent != server && !ours.iter().any(|p| p.0 == *parent)))
-                && age_ms(age).is_none_or(|age| now_ms() - age >= first)
+                && age_ms(age).is_none_or(|age| now_ms() - age >= first))
+            .then(|| (*name).to_owned())
         })
     }
 
@@ -426,6 +433,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(shell.left_running(before, true) && alone.left_running(before, true));
+        let name = shell.left_program(before, true).unwrap();
+        assert!(name.eq_ignore_ascii_case("powershell.exe"), "{name}");
         assert!(!helper.left_running(before, true));
         assert!(!shell.left_running(before, false) && alone.left_running(before, false));
         let later = now_ms() + 5000;

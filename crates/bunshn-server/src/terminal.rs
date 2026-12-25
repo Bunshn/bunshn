@@ -251,8 +251,9 @@ impl Terminals {
     }
 
     /// How many shells are open.
-    pub fn open_count(&self) -> usize {
-        lock(&self.map).len()
+    /// The threads that have a terminal open.
+    pub fn open_threads(&self) -> Vec<ThreadId> {
+        lock(&self.map).keys().cloned().collect()
     }
 
     fn get(&self, thread_id: &ThreadId) -> Result<Arc<Term>> {

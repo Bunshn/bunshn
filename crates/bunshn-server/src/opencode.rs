@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     acp_adapter::{AcpSpec, resolve_program},
-    provider::ProviderAdapter,
+    provider::{Left, ProviderAdapter},
     store::ThreadCtx,
 };
 
@@ -159,7 +159,7 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
-    fn left_at_work(&self) -> usize {
+    fn left_at_work(&self) -> Vec<Left> {
         match self {
             Self::Http(a) => a.left_at_work(),
             Self::Acp(a) => a.left_at_work(),

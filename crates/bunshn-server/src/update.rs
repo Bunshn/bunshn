@@ -9,10 +9,10 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    EphemeralEvent, PROTOCOL_VERSION, ServerMsg, ThreadStatus, UpdateAsk, UpdateState, UpdateStep,
-    write_frame,
+    EphemeralEvent, PROTOCOL_VERSION, ServerMsg, ThreadId, ThreadStatus, UpdateAsk, UpdateState,
+    UpdateStep, write_frame,
 };
-use bunshn_update::{Folder, Got, Source, Version, at_work};
+use bunshn_update::{Folder, Got, Source, Version};
 
 use crate::{
     Core,
@@ -26,6 +26,40 @@ const LOOK: Duration = Duration::from_secs(60);
 const WAIT: Duration = Duration::from_millis(500);
 /// How long the desktop app has to quit once told to.
 pub const RESTART: Duration = Duration::from_secs(60);
+
+/// How much of what is at work is named; the rest is counted.
+const NAMED: usize = 4;
+
+/// What a restart would end.
+struct Work {
+    /// What an update waits for, each in words.
+    holds: Vec<String>,
+    /// What it does not wait for, but the user should know of.
+    stop: Option<String>,
+}
+
+impl Work {
+    fn words(self) -> String {
+        let more = self.holds.len().saturating_sub(NAMED);
+        let mut named: Vec<_> = self.holds.into_iter().take(NAMED).collect();
+        if more > 0 {
+            named.push(format!("and {more} more"));
+        }
+        let named = Some(named.join(", ")).filter(|n| !n.is_empty());
+        let words: Vec<_> = named.into_iter().chain(self.stop).collect();
+        words.join(". ")
+    }
+}
+
+/// The first line of `text`, at most `most` characters.
+fn short(text: &str, most: usize) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let mut short: String = line.chars().take(most).collect();
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    short
+}
 
 const NOT_HERE: &str = "This server does not update itself";
 
@@ -172,17 +206,46 @@ impl Updates {
 }
 
 impl Core {
-    /// What is at work, in words.
-    fn at_work(&self) -> Option<String> {
+    /// What a restart would end.
+    fn at_work(&self) -> Work {
         let threads = lock(&self.store).threads().unwrap_or_default();
-        let agents = threads.iter().filter(|t| t.status != ThreadStatus::Idle);
-        // What harnesses left running after their turns is a command too.
-        let left = self.claude.left_at_work()
-            + self.codex.left_at_work()
-            + self.opencode.left_at_work()
-            + self.grok.left_at_work();
-        let commands = self.terminals.runs.going_count() + left;
-        at_work(agents.count(), commands, self.terminals.open_count())
+        let name = |id: &ThreadId| {
+            let title = threads.iter().find(|t| t.id == *id).map(|t| &*t.title);
+            match title.filter(|t| !t.is_empty()) {
+                Some(title) => format!("“{}”", short(title, 30)),
+                None => "a thread".to_owned(),
+            }
+        };
+        let timers = self.claude.timers();
+        let mut holds = Vec::new();
+        let working = threads.iter().filter(|t| t.status != ThreadStatus::Idle);
+        holds.extend(working.map(|t| format!("{} is working", name(&t.id))));
+        let wakeups = timers.wakeups.iter();
+        holds.extend(wakeups.map(|id| format!("{} waits for a wakeup", name(id))));
+        for (id, command) in self.terminals.runs.going() {
+            holds.push(format!("{} runs {}", name(&id), short(&command, 40)));
+        }
+        let mut left = self.claude.left_at_work();
+        left.extend(self.codex.left_at_work());
+        left.extend(self.opencode.left_at_work());
+        left.extend(self.grok.left_at_work());
+        holds.extend(left.into_iter().map(|l| {
+            let whose = l.thread.map_or_else(|| "Codex".to_owned(), |id| name(&id));
+            format!("{whose} left {} running", short(&l.what, 40))
+        }));
+        let open = self.terminals.open_threads();
+        holds.extend(
+            open.iter()
+                .map(|id| format!("a terminal is open in {}", name(id))),
+        );
+        let stop = (!timers.crons.is_empty()).then(|| {
+            let names: Vec<_> = timers.crons.iter().take(NAMED).map(name).collect();
+            format!(
+                "Timers in {} stop until that thread's next prompt",
+                names.join(" and ")
+            )
+        });
+        Work { holds, stop }
     }
 
     /// Answer one ask.
@@ -219,7 +282,7 @@ impl Core {
             state.next_protocol = protocol;
             state.step = step;
             if step == UpdateStep::Waiting {
-                state.words = self.at_work().unwrap_or_default();
+                state.words = self.at_work().words();
             }
             return state;
         }
@@ -265,7 +328,7 @@ impl Core {
             (_, _, Err(why)) => (UpdateStep::Failed, why),
             (_, _, Ok(None)) => (UpdateStep::Newest, String::new()),
             // What "Update now" would stop.
-            (_, _, Ok(Some(_))) => (UpdateStep::Available, self.at_work().unwrap_or_default()),
+            (_, _, Ok(Some(_))) => (UpdateStep::Available, self.at_work().words()),
         };
         state
     }
@@ -351,7 +414,7 @@ impl Core {
                 .filter(|j| j.id == id)
                 .map(|j| j.now);
             let Some(now) = now else { return Ok(()) };
-            if now || self.at_work().is_none() {
+            if now || self.at_work().holds.is_empty() {
                 match commit(&self.updates.state, &self.store, id) {
                     None => return Ok(()),
                     Some(true) => break,
