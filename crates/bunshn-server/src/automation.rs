@@ -21,7 +21,7 @@ use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
     Core,
-    store::{bad, lock, now_ms, provider_name},
+    store::{bad, files_line, lock, now_ms, provider_name},
 };
 
 /// Automatic prompts a thread takes before the user must write to it again.
@@ -449,8 +449,11 @@ impl Core {
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
-        let reply = lock(&self.store).last_reply(&child.id);
-        let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));
+        let (reply, files) = {
+            let st = lock(&self.store);
+            (st.last_reply(&child.id), st.files_changed(turn))
+        };
+        let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX) + &files_line(files));
         let text = ChildReport {
             title: &child.title,
             id: &child.id.0,

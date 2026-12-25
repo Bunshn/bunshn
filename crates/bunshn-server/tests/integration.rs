@@ -7008,7 +7008,7 @@ async fn automations_auto_continue_and_needs_approval() {
         unreachable!()
     };
     assert!(
-        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.ends_with("pong"),
+        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.contains("pong"),
         "{text}"
     );
     let done = rig
@@ -9650,7 +9650,7 @@ async fn the_parent_gets_the_reply_after_background_work() {
     tokio::time::sleep(Duration::from_secs(4)).await;
     let prompts = prompts_of(&mut rig, &main).await;
     assert_eq!(prompts.len(), 1, "{prompts:?}");
-    assert!(prompts[0].ends_with("BUILT"), "{prompts:?}");
+    assert!(prompts[0].contains("BUILT"), "{prompts:?}");
     server.shutdown().await;
 }
 
@@ -9699,7 +9699,28 @@ async fn a_command_that_runs_on_does_not_keep_the_report() {
     send(&mut rig, &child, "[command]").await;
     turn_of(&mut rig, &main).await;
     let prompts = prompts_of(&mut rig, &main).await;
-    assert!(prompts[0].ends_with("pong"), "{prompts:?}");
+    assert!(prompts[0].contains("pong"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// The report says how many files the turn changed, so that a claim can be checked against it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_says_how_many_files_the_turn_changed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // The fake's own log would count.
+    std::fs::write(dir.join(".gitignore"), "fake-claude.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    for (prompt, files) in [("[fs write a.txt=hi] [text]", 1), ("[text]", 0)] {
+        rig.events.clear();
+        send(&mut rig, &child, prompt).await;
+        turn_of(&mut rig, &main).await;
+        let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+        let line = format!("\n\nFiles changed in this turn: {files}");
+        assert!(report.ends_with(&line), "{report}");
+    }
     server.shutdown().await;
 }
 

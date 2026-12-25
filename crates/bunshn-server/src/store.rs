@@ -344,6 +344,13 @@ const REPORT_MAX: usize = 1_500;
 /// Days a settled thread waits before it is archived, until a client sets it.
 const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 
+/// Added to a sub-thread's reply in its report: a claim of a change can be checked against it.
+pub(crate) fn files_line(files: Option<u32>) -> String {
+    files.map_or_else(String::new, |n| {
+        format!("\n\nFiles changed in this turn: {n}")
+    })
+}
+
 /// `s` cut to at most `max` bytes at a character boundary, with an ellipsis when cut.
 fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -947,6 +954,18 @@ impl Store {
         self.eph.subscribe()
     }
 
+    /// How many files `turn` changed, if it was snapshotted before and after.
+    pub fn files_changed(&self, turn: &TurnId) -> Option<u32> {
+        self.db
+            .query_row(
+                "SELECT files_changed FROM turns WHERE turn_id = ?1
+                 AND before_commit IS NOT NULL AND after_commit IS NOT NULL",
+                [&turn.0],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     /// The turn `thread_id` is in.
     pub fn open_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
         self.db
@@ -1453,11 +1472,15 @@ impl Store {
             .optional()
             .ok()
             .flatten();
+        let files = self
+            .last_finished_turn(thread_id)
+            .and_then(|turn| self.files_changed(&turn));
         let text = match (ok, last) {
             (true, Some(reply)) => format!(
-                "\u{201c}{}\u{201d} finished:\n\n{}",
+                "\u{201c}{}\u{201d} finished:\n\n{}{}",
                 child.title,
-                clip(&reply, REPORT_MAX)
+                clip(&reply, REPORT_MAX),
+                files_line(files)
             ),
             (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
             (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
