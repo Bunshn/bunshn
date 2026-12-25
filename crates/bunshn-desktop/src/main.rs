@@ -1358,6 +1358,12 @@ impl BunshnApp {
                 }
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
+            // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
+                if env_id == self.envs[0].cfg.id && net::owns_server() {
+                    updater::restart(window, cx);
+                }
+            }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
             }

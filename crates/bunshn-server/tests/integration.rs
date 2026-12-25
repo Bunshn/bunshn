@@ -10576,3 +10576,200 @@ async fn an_update_is_asked_over_ssh() {
         }
     }
 }
+
+/// A release feed on this machine: 0.6.0-dev.2, signed with a key made here, speaking
+/// protocol 99. Returns the source and how often the package was fetched.
+fn update_feed() -> (
+    bunshn_update::Source,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use std::io::{BufRead as _, Write as _};
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
+    let sum = bunshn_client::fingerprint(b"package");
+    let body = format!("bunshn 0.6.0-dev.2\nprotocol 99\n{sum} 7 {name}\n");
+    let list = format!("{}\n{body}", hex(key.sign(body.as_bytes()).as_ref()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let feed = format!("http://{}", listener.local_addr().unwrap());
+    let fetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fetched.clone();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut lines = std::io::BufReader::new(&conn).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            let answer = if first.contains("/releases?") {
+                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+            } else if first.contains("-update.txt") {
+                &list
+            } else {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "package"
+            };
+            let len = answer.len();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{answer}"
+            );
+        }
+    });
+    let source = bunshn_update::Source {
+        keys: hex(key.public_key().as_ref()),
+        feed: Some(feed),
+    };
+    (source, fetched)
+}
+
+fn update_setup(app: &Path, source: bunshn_update::Source) -> bunshn_server::update::Setup {
+    for name in ["bunshn-server", "bunshn-desktop"] {
+        std::fs::write(app.join(name), "old").unwrap();
+    }
+    bunshn_server::update::Setup {
+        current: bunshn_update::Version::parse("0.6.0-dev.1"),
+        source,
+        folder: Some(bunshn_update::Folder::at_dir(app.to_path_buf())),
+        why: None,
+        restart: Duration::from_secs(3),
+    }
+}
+
+/// Ask until the answer is at `step`.
+async fn wait_step(
+    pairing: &Pairing,
+    step: bunshn_protocol::UpdateStep,
+) -> bunshn_protocol::UpdateState {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = ask(pairing, &pairing.token, bunshn_protocol::UpdateAsk::Look)
+            .await
+            .unwrap();
+        if state.step == step {
+            return state;
+        }
+        assert!(std::time::Instant::now() < deadline, "{state:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_restart(rig: &mut Rig) {
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate) => return,
+            other => rig.absorb(other),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (temp_dir("up-data"), temp_dir("up-work"), temp_dir("up-app"));
+    let server = start_fake(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let thread = rig.thread.clone();
+    let open = Request::OpenTerminal {
+        thread_id: thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    assert_eq!(state.next_protocol, Some(99));
+    assert_eq!(state.words, "1 terminal is open", "what Update now stops");
+
+    // Asked twice: one job, one download.
+    for _ in 0..2 {
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    }
+    let state = wait_step(&p, UpdateStep::Waiting).await;
+    assert_eq!(state.words, "1 terminal is open");
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    rig.call(Request::CloseTerminal {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_restart(&mut rig).await;
+    let send = Request::SendPrompt {
+        thread_id: thread.clone(),
+        text: "kept [text]".into(),
+    };
+    assert_eq!(rig.call(send).await, Response::Ok);
+    assert!(user_texts(&mut rig).await.is_empty(), "no turn begins now");
+    // Nobody restarted it: the prompt goes after all.
+    wait_users(&mut rig, &["kept [text]"]).await;
+    let state = wait_step(&p, UpdateStep::Failed).await;
+    assert!(state.words.contains("did not restart"), "{state:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_does_not_wait_and_cancel_forgets_the_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (
+        temp_dir("now-data"),
+        temp_dir("now-work"),
+        temp_dir("now-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let open = Request::OpenTerminal {
+        thread_id: rig.thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    wait_step(&p, UpdateStep::Waiting).await;
+    assert!(app.join(".update/ready").exists());
+    let state = ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert!(
+        !app.join(".update/ready").exists(),
+        "not installed at the next start"
+    );
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_update_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("hand-data"), temp_dir("hand-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    let mut setup = update_setup(&app, source);
+    setup.why = Some("why not".into());
+    server.set_up_updates(setup);
+    let p = server.pairing().clone();
+    for what in [UpdateAsk::Look, UpdateAsk::Now] {
+        let state = ask(&p, &p.token, what).await.unwrap();
+        assert_eq!(state.step, UpdateStep::ByHand);
+        assert_eq!(state.words, "why not");
+        assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    }
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}

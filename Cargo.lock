@@ -1048,6 +1048,7 @@ dependencies = [
  "bunshn-dictate",
  "bunshn-protocol",
  "bunshn-speak",
+ "bunshn-update",
  "chrono",
  "futures-lite",
  "keyring",

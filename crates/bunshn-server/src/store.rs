@@ -53,6 +53,8 @@ pub struct Store {
     mcp: Option<crate::mcp::Launch>,
     /// Threads whose checkout is being rewound, removed or merged: no turn starts in it meanwhile.
     held: std::collections::HashSet<ThreadId>,
+    /// An update is about to restart this server: prompts are queued, not sent.
+    pub(crate) restarting: bool,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
 }
@@ -587,6 +589,7 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             mcp: None,
             held: Default::default(),
+            restarting: false,
             held_projects: Default::default(),
         };
         store.recover()?;

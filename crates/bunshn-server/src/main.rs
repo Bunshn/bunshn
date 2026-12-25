@@ -82,6 +82,7 @@ async fn run() -> Result<()> {
         return bunshn_server::stdio::run(config).await;
     }
     let server = Server::start(config).await?;
+    server.set_up_updates(bunshn_server::update::Setup::of_program(owned));
     println!("bunshn-server listening on udp {}", server.local_addr());
     println!("pairing: {}", data_dir.join("pairing.json").display());
     // An owned server lives as long as the desktop holding its stdin.

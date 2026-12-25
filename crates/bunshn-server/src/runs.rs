@@ -544,6 +544,12 @@ impl Runs {
         all.threads.get(thread).cloned().unwrap_or_default()
     }
 
+    /// How many commands still run, of all threads.
+    pub fn going_count(&self) -> usize {
+        let all = lock(&self.all);
+        all.threads.values().flatten().filter(|e| e.going()).count()
+    }
+
     /// `Request::GetRuns`.
     pub fn list(&self, thread: &ThreadId) -> Vec<Run> {
         let mine = self.of(thread);

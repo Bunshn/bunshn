@@ -250,6 +250,11 @@ impl Terminals {
         Ok((Vec::new(), 0, true))
     }
 
+    /// How many shells are open.
+    pub fn open_count(&self) -> usize {
+        lock(&self.map).len()
+    }
+
     fn get(&self, thread_id: &ThreadId) -> Result<Arc<Term>> {
         lock(&self.map)
             .get(thread_id)

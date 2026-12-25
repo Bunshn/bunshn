@@ -38,7 +38,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
-mod update;
+pub mod update;
 pub mod vault;
 mod workspace;
 
@@ -131,6 +131,7 @@ struct Core {
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
+    updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
     /// while there is one.
     clients: Mutex<std::collections::BTreeMap<u64, (ClientInfo, quinn::Connection)>>,
@@ -218,10 +219,17 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (mut ctx, turn_id) = if compact {
-            lock(&self.store).begin_own_turn(&thread_id, &text)?
-        } else {
-            lock(&self.store).begin_turn(&thread_id, &text)?
+        let (mut ctx, turn_id) = {
+            let mut store = lock(&self.store);
+            // Kept for the server that starts after the update.
+            if store.restarting {
+                return store.queue_prompt(&thread_id, &text, true);
+            }
+            if compact {
+                store.begin_own_turn(&thread_id, &text)?
+            } else {
+                store.begin_turn(&thread_id, &text)?
+            }
         };
         self.snapshot_before(&ctx, &turn_id).await;
         // A harness runs a slash command or skill only when the prompt starts with it.
@@ -1243,6 +1251,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
+            updates: Default::default(),
             clients: Default::default(),
             store,
         });
@@ -1287,6 +1296,12 @@ impl Server {
             core,
             dir_lock,
         })
+    }
+
+    /// Let clients update this server (`ClientMsg::Update`); until then they are told to do it
+    /// on this computer.
+    pub fn set_up_updates(&self, setup: update::Setup) {
+        self.core.updates.set_up(setup);
     }
 
     pub fn pairing(&self) -> &Pairing {

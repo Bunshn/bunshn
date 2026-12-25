@@ -273,6 +273,10 @@ impl Core {
             .clone();
         let _one = gate.lock().await;
         loop {
+            // They go once the update has restarted the server.
+            if lock(&self.store).restarting {
+                return;
+            }
             let next = match lock(&self.store).pop_prompt(thread_id) {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
@@ -297,7 +301,7 @@ impl Core {
 
     /// Send the next queued prompt of every idle thread: at start (the queue outlives a
     /// restart) and after missed events, which may have held the turn end that would have.
-    async fn resync(&self) {
+    pub(crate) async fn resync(&self) {
         let ids = lock(&self.store).queued_threads().unwrap_or_default();
         for id in ids {
             let idle = lock(&self.store)

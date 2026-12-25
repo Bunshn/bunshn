@@ -109,6 +109,23 @@ fn newest(current: Version, answer: &[u8]) -> Result<Option<Version>> {
         .max_by_key(|v| (v.number, v.dev)))
 }
 
+/// What a restart ends: "2 agents are working, 1 command is running".
+pub fn at_work(agents: usize, commands: usize, terminals: usize) -> Option<String> {
+    let some = |n: usize, one: &str, more: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let agents = some(agents, "agent is working", "agents are working");
+    let commands = some(commands, "command is running", "commands are running");
+    let terminals = some(terminals, "terminal is open", "terminals are open");
+    let all: Vec<String> = [agents, commands, terminals]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!all.is_empty()).then(|| all.join(", "))
+}
+
 // ---- what is signed ----
 
 /// A file of a release, as its signed list names it.
@@ -225,14 +242,62 @@ fn feed() -> Option<String> {
     std::env::var("BUNSHN_UPDATE_FEED").ok()
 }
 
-fn curl(url: &str) -> Result<async_process::Command> {
+/// Where releases come from, and whose signature counts.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub keys: String,
+    /// Another place than GitHub.
+    pub feed: Option<String>,
+}
+
+impl Source {
+    /// GitHub and the keys built in, unless `BUNSHN_UPDATE_FEED` says another place.
+    pub fn real() -> Self {
+        Self {
+            keys: KEYS.to_owned(),
+            feed: feed(),
+        }
+    }
+
+    fn get(&self, url: &str) -> impl Future<Output = Result<Vec<u8>>> {
+        get(url, self.feed.is_some())
+    }
+
+    /// The newest version of this line, if this install is behind it.
+    pub async fn find(&self, current: Version) -> Result<Option<Version>> {
+        let api = self.feed.clone().unwrap_or_else(|| API.to_owned());
+        // GitHub's "latest" is never a pre-release, and `newest` would not take one either.
+        let url = if current.is_dev() {
+            format!("{api}/releases?per_page=100")
+        } else {
+            format!("{api}/releases/latest")
+        };
+        newest(current, &self.get(&url).await?)
+    }
+
+    /// Where the files of `v` are.
+    fn files(&self, v: Version) -> String {
+        let base = self.feed.clone().unwrap_or_else(|| DOWNLOADS.to_owned());
+        format!("{base}/download/v{v}")
+    }
+
+    async fn list(&self, v: Version) -> Result<String> {
+        let list = self
+            .get(&format!("{}/bunshn-{v}-update.txt", self.files(v)))
+            .await?;
+        String::from_utf8(list).context("the list is not text")
+    }
+
+    /// The protocol of `v`, if its signed list says.
+    pub async fn protocol(&self, v: Version) -> Result<Option<u32>> {
+        signed_protocol(&self.list(v).await?, &self.keys, v)
+    }
+}
+
+fn curl(url: &str, http: bool) -> Result<async_process::Command> {
     let program = system_program("curl")?;
     let mut cmd = async_process::Command::new(&program);
-    let proto = if feed().is_some() {
-        "=http,https"
-    } else {
-        "=https"
-    };
+    let proto = if http { "=http,https" } else { "=https" };
     cmd.args(["-q", "--globoff", "--fail", "--silent", "--show-error"])
         .args(["--location", "--max-redirs", "5", "--connect-timeout", "20"])
         .args(["--proto", proto, "--proto-redir", proto])
@@ -259,9 +324,9 @@ fn curl_failed(stderr: &[u8]) -> anyhow::Error {
 }
 
 /// A small text.
-async fn get(url: &str) -> Result<Vec<u8>> {
+async fn get(url: &str, http: bool) -> Result<Vec<u8>> {
     const MAX: u64 = 4 << 20;
-    let mut child = curl(url)?.stdout(Stdio::piped()).spawn()?;
+    let mut child = curl(url, http)?.stdout(Stdio::piped()).spawn()?;
     let mut body = Vec::new();
     let out = child.stdout.take().context("curl")?;
     out.take(MAX + 1).read_to_end(&mut body).await?;
@@ -273,14 +338,7 @@ async fn get(url: &str) -> Result<Vec<u8>> {
 
 /// The newest version of this line, if this install is behind it.
 pub async fn find(current: Version) -> Result<Option<Version>> {
-    let api = feed().unwrap_or_else(|| API.to_owned());
-    // GitHub's "latest" is never a pre-release, and `newest` would not take one either.
-    let url = if current.is_dev() {
-        format!("{api}/releases?per_page=100")
-    } else {
-        format!("{api}/releases/latest")
-    };
-    newest(current, &get(&url).await?)
+    Source::real().find(current).await
 }
 
 /// Where a person downloads a version.
@@ -343,14 +401,39 @@ fn sync(file: &Path) -> io::Result<()> {
 
 impl Folder {
     pub fn here() -> Option<Self> {
+        Self::of(DESKTOP, SERVER)
+    }
+
+    /// The same folder, asked by the server in it.
+    pub fn beside_server() -> Option<Self> {
+        Self::of(SERVER, DESKTOP)
+    }
+
+    fn of(own: &str, other: &str) -> Option<Self> {
         let exe = program()?;
         let dir = exe.parent()?.to_path_buf();
-        let whole = exe.file_name()? == DESKTOP && dir.join(SERVER).is_file();
+        let whole = exe.file_name()? == own && dir.join(other).is_file();
         whole.then_some(Self { dir })
+    }
+
+    /// The programs in `dir` (tests).
+    pub fn at_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Whether `v` is downloaded and newer than `current`.
+    pub fn has(&self, source: &Source, current: Version, v: Version) -> bool {
+        self.ready_with(&source.keys, current)
+            .is_some_and(|(ready, _)| ready == v)
     }
 
     pub fn at(&self, name: &str) -> PathBuf {
         self.dir.join(".update").join(name)
+    }
+
+    /// A new version has not yet said that it works.
+    pub fn on_trial(&self) -> bool {
+        self.at("swap").exists()
     }
 
     /// The folder of the programs.
@@ -360,7 +443,7 @@ impl Folder {
 
     /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), and
     /// not where the user may not write.
-    fn own(&self) -> bool {
+    pub fn own(&self) -> bool {
         let system = cfg!(unix) && self.dir.starts_with("/usr");
         !system
             && fs::create_dir_all(self.at("")).is_ok()
@@ -375,11 +458,13 @@ impl Folder {
 
     /// Download `v` and check it.
     pub async fn fetch(&self, v: Version) -> Result<Got> {
-        let base = feed().unwrap_or_else(|| DOWNLOADS.to_owned());
-        let base = format!("{base}/download/v{v}");
-        let list = get(&format!("{base}/bunshn-{v}-update.txt")).await?;
-        let list = String::from_utf8(list).context("the list is not text")?;
-        let asset = signed_asset(&list, KEYS, v, &package_name(v))?;
+        self.fetch_from(&Source::real(), v).await
+    }
+
+    pub async fn fetch_from(&self, source: &Source, v: Version) -> Result<Got> {
+        let base = source.files(v);
+        let list = source.list(v).await?;
+        let asset = signed_asset(&list, &source.keys, v, &package_name(v))?;
         let Some(asset) = asset.filter(|_| self.own()) else {
             return Ok(Got::Tell);
         };
@@ -387,7 +472,8 @@ impl Folder {
         ensure!(_lock.is_some(), "another Bunshn is downloading it");
         self.discard();
         let part = self.at("part");
-        let mut cmd = curl(&format!("{base}/{}", package_name(v)))?;
+        let url = format!("{base}/{}", package_name(v));
+        let mut cmd = curl(&url, source.feed.is_some())?;
         cmd.args(["--max-filesize", &asset.size.to_string(), "--output"])
             .arg(&part)
             .stdout(Stdio::null());
@@ -856,6 +942,17 @@ mod tests {
             assert!(check(&changed, "0.6.0", "a.zip").is_err(), "{changed}");
         }
         assert!(signed_asset(&list, "# none\n", v("0.6.0"), "a.zip").is_err());
+    }
+
+    #[test]
+    fn a_restart_names_the_work_it_ends() {
+        assert_eq!(at_work(0, 0, 0), None);
+        assert_eq!(at_work(1, 0, 0).unwrap(), "1 agent is working");
+        assert_eq!(at_work(0, 2, 0).unwrap(), "2 commands are running");
+        assert_eq!(
+            at_work(3, 1, 1).unwrap(),
+            "3 agents are working, 1 command is running, 1 terminal is open"
+        );
     }
 
     /// The released updaters' `signed_asset` is this one, unchanged: the line is nothing to it.
