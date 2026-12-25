@@ -11,6 +11,11 @@ use std::{
 use bunshn_protocol::{MAX_ATTACHMENT, MAX_ATTACHMENTS, ThreadId, split_attachments};
 
 const STAGED: &str = ".staged";
+/// Where it is noted since when a folder's thread is unknown: an empty file of the thread's name.
+const UNKNOWN: &str = ".unknown";
+/// A folder of an unknown thread is deleted this long after it was first missed, so that a database
+/// which was lost or put back from an older copy can still be restored.
+const UNKNOWN_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// An upload that no message named is gone after this.
 const STAGED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most uploads, and the most bytes of them, that may wait for their message.
@@ -147,7 +152,7 @@ pub fn prune(data_dir: &Path, age: Duration) {
 
 /// At the server's start: drop old uploads, and the folders of threads that are gone and whose
 /// delete failed. Only a folder that is certainly such a one: named like a thread that `known`
-/// does not have, and holding nothing but what [`adopt`] makes.
+/// does not have, holding nothing but what [`adopt`] makes, and missed for [`UNKNOWN_FOR`].
 pub fn sweep(data_dir: &Path, known: &HashSet<String>) {
     prune(data_dir, STAGED_FOR);
     let Ok(dirs) = std::fs::read_dir(root(data_dir)) else {
@@ -158,15 +163,28 @@ pub fn sweep(data_dir: &Path, known: &HashSet<String>) {
     let ours = |e: std::io::Result<std::fs::DirEntry>| {
         e.is_ok_and(|e| is_dir(&e) && e.file_name().to_str().is_some_and(is_id))
     };
+    let notes = root(data_dir).join(UNKNOWN);
     for entry in dirs.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if uuid::Uuid::try_parse(name).is_ok()
-            && !known.contains(name)
-            && is_dir(&entry)
-            && std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.all(ours))
-        {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if uuid::Uuid::try_parse(name).is_err() {
+            continue;
+        }
+        let note = notes.join(name);
+        if known.contains(name) {
+            let _ = std::fs::remove_file(note);
+        } else if is_dir(&entry) && std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.all(ours)) {
+            match note.metadata().and_then(|m| m.modified()) {
+                Ok(since) if since.elapsed().is_ok_and(|e| e >= UNKNOWN_FOR) => {
+                    if std::fs::remove_dir_all(entry.path()).is_ok() {
+                        let _ = std::fs::remove_file(note);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = std::fs::create_dir_all(&notes).and_then(|()| std::fs::write(note, ""));
+                }
+            }
         }
     }
 }
@@ -409,8 +427,21 @@ mod tests {
         std::fs::write(file.join(&upload), "mine").unwrap();
         let other = root(&d).join("backup").join(&upload);
         std::fs::create_dir_all(&other).unwrap();
-        sweep(&d, &HashSet::from([ids[0].clone()]));
-        assert!(!gone.exists());
+        let notes = root(&d).join(UNKNOWN);
+        let known_ids = HashSet::from([ids[0].clone()]);
+        sweep(&d, &known_ids);
+        assert!(gone.exists() && notes.join(&ids[1]).is_file());
+        // Known again, as with a database that was put back: the count starts over.
+        sweep(&d, &HashSet::from([ids[0].clone(), ids[1].clone()]));
+        assert!(!notes.join(&ids[1]).exists());
+        sweep(&d, &known_ids);
+        let then = std::time::SystemTime::now() - UNKNOWN_FOR;
+        let note = std::fs::File::options()
+            .write(true)
+            .open(notes.join(&ids[1]));
+        note.unwrap().set_modified(then).unwrap();
+        sweep(&d, &known_ids);
+        assert!(!gone.exists() && !notes.join(&ids[1]).exists());
         assert!([known, odd, file, other].iter().all(|p| p.exists()));
     }
 

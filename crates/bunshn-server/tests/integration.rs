@@ -9610,10 +9610,38 @@ async fn a_start_clears_the_files_of_threads_that_are_gone() {
         .join("attachments/01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536")
         .join("0".repeat(32));
     std::fs::create_dir_all(&gone).unwrap();
+    start_fake(&data).await.shutdown().await;
+    assert!(gone.exists(), "not on the day it is first missed");
+    let missed = data.join("attachments/.unknown/01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536");
+    age(&missed, 8);
     let server = start_fake(&data).await;
-    assert!(!gone.parent().unwrap().exists());
+    assert!(!gone.parent().unwrap().exists() && !missed.exists());
     assert!(Path::new(&paths[0]).is_file());
     server.shutdown().await;
+}
+
+fn age(file: &Path, days: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(then).unwrap();
+}
+
+/// A lost database knows no thread, which says nothing about the files that are there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_database_deletes_no_attachments() {
+    let data = temp_dir("data");
+    let thread = "01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536";
+    let file = data
+        .join("attachments")
+        .join(thread)
+        .join("0".repeat(32))
+        .join("a.txt");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "x").unwrap();
+    for _ in 0..2 {
+        start_fake(&data).await.shutdown().await;
+        assert!(file.is_file());
+    }
 }
 
 /// What a sub-thread is asked to work on may be a file the user gave its parent. No further: not a

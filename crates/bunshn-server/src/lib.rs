@@ -1129,11 +1129,16 @@ impl Server {
             );
         }
         let id = identity::load_or_create(&config.data_dir)?;
-        let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("bunshn.db"))?));
-        // Before anything is accepted, so no thread or upload appears meanwhile.
-        match lock(&store).thread_ids() {
-            Ok(known) => attachments::sweep(&config.data_dir, &known),
-            Err(e) => eprintln!("attachments not cleared: {}", e.message),
+        let db = config.data_dir.join("bunshn.db");
+        let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
+        let store = Arc::new(Mutex::new(Store::open(&db)?));
+        // Before anything is accepted, so no thread or upload appears meanwhile. A database made
+        // just now knows no thread, also when the one before it was lost: nothing goes then.
+        if had_db {
+            match lock(&store).thread_ids() {
+                Ok(known) => attachments::sweep(&config.data_dir, &known),
+                Err(e) => eprintln!("attachments not cleared: {}", e.message),
+            }
         }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
