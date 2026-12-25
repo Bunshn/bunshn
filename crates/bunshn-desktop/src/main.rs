@@ -436,9 +436,14 @@ impl BunshnApp {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
-                    if app
-                        .cview()
-                        .is_some_and(|v| v.status == ThreadStatus::Working)
+                    if app.cview().is_some_and(|v| {
+                        v.status == ThreadStatus::Working
+                            // A sub-thread's card counts its time too.
+                            || app
+                                .kid_threads()
+                                .iter()
+                                .any(|t| t.status == ThreadStatus::Working)
+                    })
                         // The Overview's "now" and running bars move slowly: every 10 s. So do
                         // the minutes of a command.
                         || (tick.is_multiple_of(10)
@@ -965,6 +970,7 @@ impl BunshnApp {
         };
         self.loading = true;
         self.kids.tl.clear();
+        self.kids.turns.clear();
         self.load_kids(cx);
         self.request(
             Request::GetTimelinePage {
@@ -1446,8 +1452,12 @@ impl BunshnApp {
                     }
                     self.tl.apply(ev);
                 } else if let Some(kid) = self.kids.tl.get_mut(&thread_id) {
+                    let ended = matches!(ev, Event::TurnCompleted { .. });
                     kid.apply(ev);
                     self.sync_kid_list();
+                    if started || ended {
+                        self.load_kid_turns(thread_id, cx);
+                    }
                 }
             }
         }

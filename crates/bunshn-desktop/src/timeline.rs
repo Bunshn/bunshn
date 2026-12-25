@@ -237,14 +237,34 @@ pub fn splice<T: PartialEq>(old: &[T], new: &[T]) -> Option<(std::ops::Range<usi
     Some((p..old.len() - s, new.len() - p - s))
 }
 
+/// Where the row at the top of the view went when a splice replaces `range` of `old` and a card is
+/// in it: its index in `new`, and whether it is that same row. A card that was at the top is not
+/// followed; the row after it is.
+fn moved_top(
+    old: &[TlRow],
+    new: &[TlRow],
+    range: &Range<usize>,
+    top: usize,
+) -> Option<(usize, bool)> {
+    let card = |r: &TlRow| matches!(r.row, Row::Kid(_));
+    if !range.contains(&top) || !old[range.clone()].iter().any(card) {
+        return None;
+    }
+    old[top..].iter().enumerate().find_map(|(i, r)| {
+        let found = (!card(r)).then(|| new.iter().position(|n| n.row == r.row))??;
+        Some((found, i == 0))
+    })
+}
+
 /// A sub-thread with a card in the chat.
 pub struct Kid<'a> {
     pub id: &'a str,
-    pub created_at: i64,
+    /// Where in time its card goes.
+    pub at: i64,
     pub title: &'a str,
 }
 
-/// `rows` with one card per sub-thread (oldest first), each put where the sub-thread was started:
+/// `rows` with one card per sub-thread (by [`Kid::at`]), each put where its latest turn began:
 /// before the first message that came after it. What a card shows goes from the list: the steps
 /// [`TimelineState::steps`] leaves out, the "Allowed" notes of those steps, and the server's notes
 /// that a sub-thread ended (`Store::report_to_parent`).
@@ -281,7 +301,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
         }
         // A streaming reply is newer than every card, as it will be once it is a message.
         let tail = matches!(r.row, Row::Live | Row::Working(_) | Row::Error);
-        while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].created_at)) {
+        while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].at)) {
             out.push(card(&kids[next]));
             next += 1;
         }
@@ -1006,10 +1026,17 @@ impl TimelineState {
         turn: usize,
         kids: &'a [Kid],
     ) -> impl Iterator<Item = (usize, &'a ToolItem)> {
-        let since = match self.items.get(turn) {
-            Some(Item::Msg { at, .. }) => *at,
-            _ => 0,
+        let asked_at = |i: &Item| match i {
+            Item::Msg {
+                role: Role::User,
+                at,
+                ..
+            } => Some(*at),
+            _ => None,
         };
+        let since = self.items.get(turn).and_then(asked_at).unwrap_or(0);
+        let next = self.items.iter().skip(turn + 1).find_map(asked_at);
+        let until = next.unwrap_or(i64::MAX);
         let plan = self.plan_at.is_some_and(|at| at >= turn)
             && self.plan.as_ref().is_some_and(|p| !p.is_empty());
         let on_card = move |t: &ToolItem| {
@@ -1027,7 +1054,7 @@ impl TimelineState {
                 _ => return false,
             };
             kids.iter()
-                .any(|k| k.created_at >= since && text.contains(k.id))
+                .any(|k| (since..until).contains(&k.at) && text.contains(k.id))
         };
         range.filter_map(move |ix| match &self.items[ix] {
             Item::Tool(t) if !self.asked(ix) && (t.ok == Some(false) || !on_card(t)) => {
@@ -1164,7 +1191,20 @@ impl BunshnApp {
             },
         );
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
+            // A card that moved takes the rows between with it in the splice, and the list
+            // would jump to the first of them: stay on the row that was at the top.
+            let top = self.tl_list.logical_scroll_top();
+            let keep = (!self.tl_list.is_following_tail())
+                .then(|| moved_top(&self.tl_rows, &rows, &range, top.item_ix))
+                .flatten();
             self.tl_list.splice(range, count);
+            if let Some((item_ix, same)) = keep {
+                let offset_in_item = if same { top.offset_in_item } else { px(0.) };
+                self.tl_list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
         }
         self.tl_rows = rows;
     }
@@ -1627,12 +1667,8 @@ mod tests {
         }
     }
 
-    fn kid<'a>(id: &'a str, created_at: i64, title: &'a str) -> Kid<'a> {
-        Kid {
-            id,
-            created_at,
-            title,
-        }
+    fn kid<'a>(id: &'a str, at: i64, title: &'a str) -> Kid<'a> {
+        Kid { id, at, title }
     }
 
     fn call(id: &str, after: i64) -> ToolCall {
@@ -2143,6 +2179,40 @@ mod tests {
                 "live", "working"
             ]
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn a_card_moves_to_its_latest_turn_and_the_view_stays() {
+        let at = |id: i64, role: Role| Message {
+            role,
+            created_at: id * 10,
+            ..msg(id)
+        };
+        let st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                at(1, Role::User),
+                at(2, Role::Assistant),
+                at(3, Role::User),
+                at(4, Role::Assistant),
+            ],
+            ..Timeline::default()
+        });
+        let rows = |when| with_cards(st.rows(&[], false), &st, &[kid("a", when, "A")]);
+        let (old, new) = (rows(15), rows(35));
+        assert_eq!(
+            shape(&old),
+            ["user0#0", "kid-a", "item1", "user2#1", "item3"]
+        );
+        assert_eq!(
+            shape(&new),
+            ["user0#0", "item1", "user2#1", "kid-a", "item3"]
+        );
+        let (range, _) = splice(&old, &new).unwrap();
+        // Reading at the second prompt, which stays at the top.
+        assert_eq!(moved_top(&old, &new, &range, 3), Some((2, true)));
+        // The card itself was at the top: the view does not go with it.
+        assert_eq!(moved_top(&old, &new, &range, 1), Some((1, false)));
+        assert_eq!(moved_top(&old, &new, &range, 0), None);
     }
 
     #[core::prelude::v1::test]

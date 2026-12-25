@@ -145,9 +145,10 @@ flowchart TD
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
   tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its own
   sub-threads (default), Threads in this project (default for default threads) or All threads.
-- **Cards:** each sub-thread has a card in the parent's chat, where it was started. It says what
-  the sub-thread is doing, then its last reply. When the sub-thread needs you, its card asks, and
-  you answer there. A red cross means its last turn did not finish.
+- **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
+  shows that turn: its number and time, what was asked, what was done, then the running step, the
+  reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
+  cross means its last turn did not finish.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as

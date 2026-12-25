@@ -1,10 +1,13 @@
-//! Sub-threads in their parent's chat: one card per child, where it was started. The card says
-//! what the child is doing or asks its question; a click opens the child's chat in the side panel.
+//! Sub-threads in their parent's chat: one card per child, where its latest turn began. The card
+//! shows that turn (its prompt, its work, then what runs, the reply or why it failed) and asks the
+//! child's question; a click opens the child's chat in the side panel.
 
 use std::collections::HashMap;
 
-use bunshn_client::words::{UNFINISHED, describe, error_text, one_line, shorten};
-use bunshn_protocol::{MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus};
+use bunshn_client::words::{UNFINISHED, describe, error_text, fmt_secs, one_line, shorten};
+use bunshn_protocol::{
+    MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
+};
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -13,17 +16,19 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::{glyph, mono};
+use crate::cards::{glyph, mono, run_summary};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
-use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash};
+use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash, now_ms};
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
 pub(crate) struct Kids {
     /// Each child's loaded chat, kept current by its events.
     pub tl: HashMap<ThreadId, TimelineState>,
+    /// Each child's turns: how many, and when the latest ran.
+    pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
     /// The sub-thread shown in the side panel.
     pub panel: Option<ThreadId>,
     /// A message box per sub-thread opened there, so a draft stays with its sub-thread.
@@ -37,6 +42,7 @@ impl Default for Kids {
     fn default() -> Self {
         Self {
             tl: HashMap::new(),
+            turns: HashMap::new(),
             panel: None,
             inputs: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
@@ -44,25 +50,107 @@ impl Default for Kids {
     }
 }
 
-/// Where a sub-thread stands, in one line. While it works: the step it is on, else the latest
-/// step or message of its turn. Otherwise why its turn failed, else its last reply.
-fn state_line(tl: &TimelineState, working: bool, step: impl Fn(&ToolItem) -> String) -> String {
+/// Where the latest turn's items begin. `None`: its prompt is older than the loaded page.
+fn turn_at(tl: &TimelineState) -> Option<usize> {
+    let start = tl.turn_start(tl.items.len());
+    let asked = matches!(
+        tl.items.get(start),
+        Some(Item::Msg {
+            role: Role::User,
+            ..
+        })
+    );
+    (asked || !tl.more).then_some(start)
+}
+
+/// The prompt that started the latest turn, as one line.
+fn prompt(tl: &TimelineState) -> Option<String> {
+    match tl.items.get(turn_at(tl)?)? {
+        Item::Msg {
+            role: Role::User,
+            text,
+            ..
+        } => Some(
+            text.split_whitespace()
+                .take(60)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
+/// The finished steps of the latest turn; none when part of the turn is not loaded.
+fn work(tl: &TimelineState) -> Vec<&ToolItem> {
+    turn_at(tl).map_or_else(Vec::new, |start| {
+        tl.steps(start..tl.items.len(), start, &[])
+            .map(|(_, t)| t)
+            .filter(|t| t.ok.is_some())
+            .collect()
+    })
+}
+
+/// A reply as running text, without its Markdown marks, code blocks and tables: what comes
+/// before the question it closes on, and that question (empty when it does not end on one).
+fn reply_parts(text: &str) -> (String, String) {
+    let mut code = false;
+    let lines: Vec<_> = text
+        .lines()
+        .filter_map(|l| {
+            if l.trim_start().starts_with("```") {
+                code = !code;
+                return None;
+            }
+            let l = l.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+            (!code && !l.is_empty() && !l.starts_with('|')).then_some(l)
+        })
+        .map(|l| l.replace("**", "").replace('`', ""))
+        .collect();
+    let mut lead = lines.join(" ");
+    let mut question = String::new();
+    if let Some(last) = lines.last().filter(|l| l.ends_with('?')) {
+        // Of a long last paragraph, only its last sentence is sure to fit.
+        let long = last.len() > 160;
+        let ends = [". ", "! ", "? "].iter().filter(|_| long);
+        let cut = ends
+            .filter_map(|e| last.rfind(e))
+            .max()
+            .map_or(0, |i| i + 2);
+        question = last[cut..].to_owned();
+        lead.truncate(lead.len() - question.len());
+        lead.truncate(lead.trim_end().len());
+    }
+    // Three lines never show more.
+    if let Some((end, _)) = lead.char_indices().nth(600) {
+        lead.truncate(end);
+    }
+    (lead, question)
+}
+
+/// The latest turn's outcome. While it works: the step it is on, else its latest step or reply.
+/// Otherwise why it failed, else its last reply, with the question it closes on apart (the second
+/// string). Nothing of an earlier turn.
+fn result_line(
+    tl: &TimelineState,
+    working: bool,
+    step: impl Fn(&ToolItem) -> String,
+) -> (String, String) {
+    if !working && let Some(e) = &tl.turn_error {
+        return (one_line(&error_text(e)), String::new());
+    }
+    // This turn only: a call that an earlier, stopped turn left open is not running.
+    let turn = tl.items[tl.turn_start(tl.items.len())..].iter().rev();
     if !working {
-        if let Some(e) = &tl.turn_error {
-            return one_line(&error_text(e));
-        }
-        let reply = tl.items.iter().rev().find_map(|i| match i {
+        let reply = turn.clone().find_map(|i| match i {
             Item::Msg {
                 role: Role::Assistant,
                 text,
                 ..
-            } => Some(one_line(text)),
+            } => Some(reply_parts(text)),
             _ => None,
         });
         return reply.unwrap_or_default();
     }
-    // This turn only: a call that an earlier, stopped turn left open is not running.
-    let turn = tl.items[tl.turn_start(tl.items.len())..].iter().rev();
     let running = turn.clone().find_map(|i| match i {
         Item::Tool(t) if t.ok.is_none() => Some(step(t)),
         _ => None,
@@ -71,14 +159,45 @@ fn state_line(tl: &TimelineState, working: bool, step: impl Fn(&ToolItem) -> Str
         turn.clone().find_map(|i| match i {
             Item::Tool(t) => Some(step(t)),
             Item::Msg {
-                role: Role::User | Role::Assistant,
+                role: Role::Assistant,
                 text,
                 ..
             } => Some(one_line(text)),
             _ => None,
         })
     };
-    running.or_else(latest).unwrap_or_default()
+    (running.or_else(latest).unwrap_or_default(), String::new())
+}
+
+/// `Turn 2 \u{b7} 1m 12s`: which turn is the latest and how long it took, or has taken so far.
+/// What is not known, and the number of an only turn, is left out.
+fn turn_label(turns: &[TurnInfo], running: bool, now: i64) -> String {
+    let number = (turns.len() > 1).then(|| format!("Turn {}", turns.len()));
+    let took = turns.last().and_then(|t| {
+        // Turns that do not match the thread's state are about to be fetched again.
+        let end = match (running, t.finished_at) {
+            (true, None) => now,
+            (false, Some(end)) => end,
+            _ => return None,
+        };
+        let secs = (end - t.started_at) / 1000;
+        (t.started_at > 0 && secs > 0).then(|| fmt_secs(secs))
+    });
+    let parts: Vec<_> = number.into_iter().chain(took).collect();
+    parts.join(" \u{b7} ")
+}
+
+/// Where in time the card goes: where the latest turn began. A first turn began with the thread.
+fn placed_at(created_at: i64, turns: &[TurnInfo]) -> i64 {
+    match turns {
+        [_, .., last] => last.started_at.max(created_at),
+        _ => created_at,
+    }
+}
+
+/// Text in at most `lines` lines, cut with an ellipsis.
+fn clamped(text: String, lines: usize) -> Div {
+    div().w_full().line_clamp(lines).text_ellipsis().child(text)
 }
 
 impl BunshnApp {
@@ -96,16 +215,22 @@ impl BunshnApp {
         kids
     }
 
-    /// The same, as the chat places their cards.
+    /// The same, as the chat places their cards: in the order their latest turns began.
     pub(crate) fn kid_cards(&self) -> Vec<Kid<'_>> {
-        self.kid_threads()
+        let mut kids: Vec<_> = self
+            .kid_threads()
             .into_iter()
             .map(|t| Kid {
                 id: &t.id.0,
-                created_at: t.created_at,
+                at: placed_at(
+                    t.created_at,
+                    self.kids.turns.get(&t.id).map_or(&[], Vec::as_slice),
+                ),
                 title: &t.title,
             })
-            .collect()
+            .collect();
+        kids.sort_by_key(|k| k.at);
+        kids
     }
 
     /// Ask for the chat of each sub-thread that has none yet.
@@ -139,7 +264,7 @@ impl BunshnApp {
                         let tl = TimelineState::from_page(timeline, more, users_before);
                         app.kids.tl.insert(id.clone(), tl);
                         app.sync_kid_list();
-                        app.load_kid_result(id, cx);
+                        app.load_kid_turns(id, cx);
                         cx.notify();
                     }
                 },
@@ -148,19 +273,20 @@ impl BunshnApp {
         self.sync_kid_list();
     }
 
-    /// Whether a sub-thread's last turn went wrong before its events reached this app: a page
-    /// holds the messages, not how the turn ended.
-    fn load_kid_result(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+    /// A sub-thread's turns, also saying whether the last one went wrong before its events
+    /// reached this app: a page holds the messages, not how the turn ended.
+    pub(crate) fn load_kid_turns(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let req = Request::GetTurns {
             thread_id: id.clone(),
         };
         self.request(req, cx, move |app, reply, cx| {
             if let Some(Ok(Response::Turns(turns))) = reply
-                && turns.last().is_some_and(|t| t.ok == Some(false))
                 && let Some(tl) = app.kids.tl.get_mut(&id)
-                && tl.turn_error.is_none()
             {
-                tl.turn_error = Some(UNFINISHED.into());
+                if tl.turn_error.is_none() && turns.last().is_some_and(|t| t.ok == Some(false)) {
+                    tl.turn_error = Some(UNFINISHED.into());
+                }
+                app.kids.turns.insert(id, turns);
                 app.sync_kid_list();
                 cx.notify();
             }
@@ -288,17 +414,21 @@ impl BunshnApp {
             Some(a) if self.kid_beside(&t.id) => (None, Some(a)),
             a => (a, None),
         };
-        let state = match (t.status, tl) {
+        let step = |tool: &ToolItem| {
+            describe(&tool.name, &tool.summary, &tool.input_json, &root, &|id| {
+                self.thread_label(id)
+            })
+        };
+        let (state, question) = match (t.status, tl) {
             (ThreadStatus::NeedsYou, _) => {
-                beside.map_or_else(String::new, |a| match a.questions.first() {
+                let asks = beside.map_or_else(String::new, |a| match a.questions.first() {
                     Some(q) => one_line(&q.question),
                     None => one_line(&shorten(&a.summary, &root)),
-                })
-            }
-            (status, Some(tl)) => state_line(tl, status == ThreadStatus::Working, |tool| {
-                let d = describe(&tool.name, &tool.summary, &tool.input_json, &root, &|id| {
-                    self.thread_label(id)
                 });
+                (asks, String::new())
+            }
+            (status, Some(tl)) => result_line(tl, status == ThreadStatus::Working, |tool| {
+                let d = step(tool);
                 let verb = if tool.ok.is_none() {
                     d.verb_run
                 } else {
@@ -306,8 +436,20 @@ impl BunshnApp {
                 };
                 format!("{verb} {}", d.target)
             }),
-            (_, None) => String::new(),
+            (_, None) => Default::default(),
         };
+        let said = !state.is_empty() || !question.is_empty();
+        let asked = tl.and_then(prompt).map(|p| format!("Asked: {p}"));
+        let words: Vec<_> = tl
+            .map_or_else(Vec::new, work)
+            .into_iter()
+            .map(step)
+            .collect();
+        let steps: Vec<_> = words.iter().map(|d| (d.icon, d.target.as_str())).collect();
+        let done = run_summary(&steps);
+        let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
+        let when = turn_label(turns, t.status != ThreadStatus::Idle, now_ms());
+        let failed = t.status == ThreadStatus::Idle && tl.is_some_and(|tl| tl.turn_error.is_some());
         let lead = match t.status {
             ThreadStatus::Working => spinner(&pal, 13.),
             ThreadStatus::NeedsYou => div()
@@ -317,9 +459,10 @@ impl BunshnApp {
                 .bg(pal.warning)
                 .into_any_element(),
             ThreadStatus::Idle => {
-                let (name, color) = if tl.is_some_and(|tl| tl.turn_error.is_some()) {
+                let ok = turns.last().is_some_and(|t| t.ok == Some(true));
+                let (name, color) = if failed {
                     ("circle-x", pal.error_fg)
-                } else if state.is_empty() {
+                } else if !said && !ok {
                     ("circle", pal.muted_fg)
                 } else {
                     ("circle-check", pal.success_fg)
@@ -343,6 +486,15 @@ impl BunshnApp {
                     .child(t.title.clone()),
             )
             .child(div().flex_1())
+            .when(!when.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(when),
+                )
+            })
             .child(
                 Button::new(("kid-open", key as usize))
                     .icon(icon("maximize-2"))
@@ -373,15 +525,36 @@ impl BunshnApp {
                 }),
             )
             .child(header)
-            .when(!state.is_empty(), |d| {
+            .when(asked.is_some() || !done.is_empty() || said, |d| {
+                let muted = |text: String| div().truncate().text_color(pal.muted_fg).child(text);
                 d.child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
                         .px_3()
                         .pb(px(10.))
-                        .truncate()
                         .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(state),
+                        .children(asked.map(muted))
+                        .children((!done.is_empty()).then(|| muted(done)))
+                        .when(!state.is_empty(), |d| {
+                            // A reply gets three lines, shared with its closing question,
+                            // which has its own so it is never what gets cut. A step or a
+                            // reason gets one.
+                            let lines = match () {
+                                _ if t.status != ThreadStatus::Idle || failed => 1,
+                                _ if question.is_empty() => 3,
+                                _ if question.len() <= 60 => 2,
+                                _ => 1,
+                            };
+                            d.child(
+                                clamped(state, lines).when(failed, |d| d.text_color(pal.error_fg)),
+                            )
+                        })
+                        .when(!question.is_empty(), |d| {
+                            let lines = if question.len() <= 60 { 1 } else { 2 };
+                            d.child(clamped(question, lines))
+                        }),
                 )
             })
             .when_some(ask, |d, a| {
@@ -504,10 +677,12 @@ impl BunshnApp {
 mod tests {
     use bunshn_protocol::{Event, Role, ThreadId, TurnId};
 
-    use super::{TimelineState, state_line};
+    use bunshn_protocol::{Message, Timeline, TurnInfo};
+
+    use super::{TimelineState, placed_at, prompt, reply_parts, result_line, turn_label, work};
 
     #[core::prelude::v1::test]
-    fn the_state_line_follows_the_turn() {
+    fn the_card_shows_only_the_latest_turn() {
         let id = ThreadId("t".into());
         let say = |role, text: &str| Event::MessageAppended {
             thread_id: id.clone(),
@@ -538,22 +713,103 @@ mod tests {
         let mut tl = TimelineState::default();
         let mut after = |evs: Vec<Event>, working: bool| {
             evs.into_iter().for_each(|e| tl.apply(e));
-            state_line(&tl, working, |t| {
+            let line = result_line(&tl, working, |t| {
                 let verb = if t.ok.is_none() { "Running" } else { "Ran" };
                 format!("{verb} {}", t.summary)
-            })
+            });
+            let steps: Vec<_> = work(&tl).iter().map(|t| t.call_id.clone()).collect();
+            (prompt(&tl).unwrap_or_default(), steps.join(" "), line.0)
         };
-        // The card always has a line while it works, so it does not change height.
-        assert_eq!(after(vec![say(Role::User, "Do it")], true), "Do it");
+        let all = |p: &str, s: &str, l: &str| (p.to_owned(), s.to_owned(), l.to_owned());
+        assert_eq!(
+            after(vec![say(Role::User, "Do\nit")], true),
+            all("Do it", "", "")
+        );
         // Two calls at once: the one still running counts, not the latest.
         let two = vec![start("a"), start("b"), finish("b")];
-        assert_eq!(after(two, true), "Running a");
-        assert_eq!(after(vec![finish("a")], true), "Ran b");
-        assert_eq!(after(vec![say(Role::Assistant, "Done.")], true), "Done.");
-        assert_eq!(after(vec![end(true)], false), "Done.");
+        assert_eq!(after(two, true), all("Do it", "b", "Running a"));
+        assert_eq!(after(vec![finish("a")], true), all("Do it", "a b", "Ran b"));
+        let reply = say(Role::Assistant, "## Done\n\n- all **good**\n```\nx\n```");
+        assert_eq!(after(vec![reply, end(true)], false).2, "Done all good");
+        // The next turn has none of the last one's work or reply.
+        let next = vec![say(Role::User, "More")];
+        assert_eq!(after(next.clone(), true), all("More", "", ""));
+        assert_eq!(after(next, false), all("More", "", ""));
         // A turn that broke off mid-call says so, and its open call does not count later.
-        let broken = vec![say(Role::User, "More"), start("c"), end(false)];
-        assert_eq!(after(broken, false), "Turn failed: no credit");
-        assert_eq!(after(vec![say(Role::User, "Again")], true), "Again");
+        let broken = vec![start("c"), end(false)];
+        assert_eq!(
+            after(broken, false),
+            all("More", "", "Turn failed: no credit")
+        );
+        assert_eq!(
+            after(vec![say(Role::User, "Again")], true),
+            all("Again", "", "")
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn a_turn_cut_by_the_page_has_no_prompt_or_work() {
+        let msg = Message {
+            id: 7,
+            thread_id: ThreadId("t".into()),
+            role: Role::Assistant,
+            text: "Half".into(),
+            created_at: 0,
+            message_id: None,
+        };
+        let page = Timeline {
+            messages: vec![msg],
+            ..Timeline::default()
+        };
+        let tl = TimelineState::from_page(page, true, 1);
+        assert_eq!((prompt(&tl), work(&tl).len()), (None, 0));
+        assert_eq!(result_line(&tl, false, |_| String::new()).0, "Half");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_closing_question_is_kept_apart_from_the_text_it_follows() {
+        let long = "It went through. ".repeat(100);
+        let (lead, question) = reply_parts(&format!("{long}\n\n`dev` or **main**?"));
+        assert_eq!(question, "dev or main?");
+        assert!(lead.starts_with("It went through.") && lead.len() == 600);
+        // In one long paragraph, the question is its last sentence.
+        let (lead, question) = reply_parts(&format!(
+            "{}Shall I push it?",
+            "It went through. ".repeat(20)
+        ));
+        assert_eq!(question, "Shall I push it?");
+        assert!(lead.ends_with("through."));
+        assert_eq!(
+            reply_parts("Why? Because."),
+            ("Why? Because.".into(), "".into())
+        );
+        assert_eq!(reply_parts("Ship it?"), ("".into(), "Ship it?".into()));
+    }
+
+    #[core::prelude::v1::test]
+    fn number_time_and_place_are_the_latest_turns() {
+        let turn = |started_at, finished_at| TurnInfo {
+            turn_id: TurnId("u".into()),
+            thread_id: ThreadId("t".into()),
+            started_at,
+            finished_at,
+            ok: finished_at.map(|_| true),
+            has_checkpoint: false,
+            reverted: false,
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        };
+        let one = [turn(1_000, Some(41_000))];
+        let two = [turn(1_000, Some(41_000)), turn(100_000, None)];
+        assert_eq!(turn_label(&one, false, 0), "40s");
+        assert_eq!(turn_label(&two, true, 172_000), "Turn 2 \u{b7} 1m 12s");
+        // Not known: an ended turn with no end, and nothing at all.
+        assert_eq!(turn_label(&two, false, 172_000), "Turn 2");
+        assert_eq!(turn_label(&[], true, 172_000), "");
+        assert_eq!(placed_at(500, &[]), 500);
+        assert_eq!(placed_at(500, &one), 500);
+        assert_eq!(placed_at(500, &two), 100_000);
     }
 }

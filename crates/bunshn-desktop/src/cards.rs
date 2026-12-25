@@ -55,7 +55,7 @@ pub fn fmt_ms(ms: i64) -> String {
 }
 
 /// `Changed 3 files, ran 2 commands`: what a run of steps did, from the icon and target of each.
-fn run_summary(steps: &[(&str, &str)]) -> String {
+pub(crate) fn run_summary(steps: &[(&str, &str)]) -> String {
     const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
     let mut parts = Vec::new();
     let mut said = 0;
