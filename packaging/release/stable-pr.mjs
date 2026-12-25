@@ -4,14 +4,13 @@
 // The notes are worked out from git alone: semantic-release must not run outside its workflow. The
 // ones on the release pages are made when it publishes. No npm packages; needs gh.
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { bump, filesOf, hidden, products, protocolAt, SCOPE, TAG } from "./products.mjs";
 
 const REPO = "Bunshn/bunshn";
 const NAME = { desktop: "Desktop and server", mobile: "Phone app" };
 const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 1 << 26 });
 const gh = (input, ...a) => execFileSync("gh", [...a, "-R", REPO], { encoding: "utf8", input }).trim();
-
-git("fetch", "--quiet", "--tags", "origin", "main", "dev");
 
 const commits = (range) =>
   git("log", "--no-merges", "--format=%H%x00%B%x01", range)
@@ -55,30 +54,50 @@ function draft(product) {
   return { version, text: [`## ${NAME[product]} ${version} (since ${last})`, ...sections].join("\n\n") };
 }
 
-const drafts = { desktop: draft("desktop"), mobile: draft("mobile") };
-const releases = Object.entries(drafts)
-  .filter(([, d]) => d.version)
-  .map(([product, d]) => `${NAME[product].toLowerCase()} ${d.version}`);
-if (!releases.length) {
-  console.log("Nothing on dev makes a release.");
-  process.exit(0);
-}
-const title = `chore: release ${releases.join(", ")}`;
-let body = [
-  `**Merging this publishes to everyone, at once.** Use **Create a merge commit**, never squash or rebase. Try the newest test builds first. These notes are a draft of dev at ${git("rev-parse", "--short", "origin/dev").trim()}.`,
-  drafts.desktop.text,
-  drafts.mobile.text,
-].join("\n\n");
-// GitHub's limit for the text of a pull request is 65536 characters.
-if (body.length > 60000) body = `${body.slice(0, 60000)}\n\n(cut short)`;
+/**
+ * The pull request of this repository's own dev among those gh lists for `--head dev`, which also
+ * matches the dev of every fork: a stranger's would get these notes, and its code would ship.
+ */
+export const ownPr = (list) =>
+  list.find((p) => p.isCrossRepository === false && p.headRepositoryOwner?.login === REPO.split("/")[0]);
 
-if (process.argv.includes("--print")) {
-  console.log(`${title}\n\n${body}`);
-} else {
-  const open = gh("", "pr", "list", "--base", "main", "--head", "dev", "--json", "number", "--jq", ".[].number");
-  console.log(
-    open
-      ? gh(body, "pr", "edit", open, "--title", title, "--body-file", "-")
-      : gh(body, "pr", "create", "--base", "main", "--head", "dev", "--title", title, "--body-file", "-"),
+const openPr = () =>
+  ownPr(
+    JSON.parse(
+      gh("", "pr", "list", "--base", "main", "--head", "dev", "--limit", "200", "--json",
+        "number,url,headRefOid,isCrossRepository,headRepositoryOwner"),
+    ),
   );
+
+function main() {
+  git("fetch", "--quiet", "--tags", "origin", "main", "dev");
+  const drafts = { desktop: draft("desktop"), mobile: draft("mobile") };
+  const releases = Object.entries(drafts)
+    .filter(([, d]) => d.version)
+    .map(([product, d]) => `${NAME[product].toLowerCase()} ${d.version}`);
+  if (!releases.length) {
+    console.log("Nothing on dev makes a release.");
+    process.exit(0);
+  }
+  const title = `chore: release ${releases.join(", ")}`;
+  let body = [
+    `**Merging this publishes to everyone, at once.** Use **Create a merge commit**, never squash or rebase. Try the newest test builds first. These notes are a draft of dev at ${git("rev-parse", "--short", "origin/dev").trim()}.`,
+    drafts.desktop.text,
+    drafts.mobile.text,
+  ].join("\n\n");
+  // GitHub's limit for the text of a pull request is 65536 characters.
+  if (body.length > 60000) body = `${body.slice(0, 60000)}\n\n(cut short)`;
+
+  if (process.argv.includes("--print")) {
+    console.log(`${title}\n\n${body}`);
+  } else {
+    const open = openPr();
+    if (open) gh(body, "pr", "edit", `${open.number}`, "--title", title, "--body-file", "-");
+    else gh(body, "pr", "create", "--base", "main", "--head", "dev", "--title", title, "--body-file", "-");
+    const pr = openPr();
+    if (!pr) throw new Error("no pull request from this repository's dev is open");
+    console.log(`${pr.url}\nhead ${pr.headRefOid}`);
+  }
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();
