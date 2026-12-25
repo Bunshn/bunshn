@@ -682,9 +682,6 @@ impl BunshnApp {
 
     /// Route project and thread requests to their environment. Other requests use the current one.
     fn route(&self, req: &Request) -> &env::Env {
-        if let Request::WithFiles { request, .. } = req {
-            return self.route(request);
-        }
         let project = match req {
             Request::CreateThread { project_id, .. }
             | Request::RemoveProject { project_id }
@@ -692,6 +689,14 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
+            | Request::StartWithFiles {
+                start:
+                    Unsent {
+                        to: MessageTo::New(project_id),
+                        ..
+                    },
+                ..
+            }
             | Request::Upload {
                 to: MessageTo::New(project_id),
                 ..
@@ -1125,22 +1130,28 @@ impl BunshnApp {
         };
         let mut sent = u.clone();
         sent.text = files.text(&u.text);
+        let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
         let req = match (&u.to, &u.setup) {
             (MessageTo::Thread(id), None) => {
                 let mut busy = self
                     .threads
                     .iter()
                     .filter(|t| t.status != ThreadStatus::Idle);
-                prompt_request(busy.any(|t| &t.id == id), id, &sent.text)
+                let queue = busy.any(|t| &t.id == id);
+                match files.is_empty() {
+                    true => prompt_request(queue, id, &sent.text),
+                    false => Request::SendWithFiles {
+                        files: files.ids(),
+                        thread_id: id.clone(),
+                        text: sent.text,
+                        queue,
+                    },
+                }
             }
-            _ => Request::StartThread(sent),
-        };
-        let starts = matches!(req, Request::StartThread(_));
-        let req = match files.is_empty() {
-            true => req,
-            false => Request::WithFiles {
+            _ if files.is_empty() => Request::StartThread(sent),
+            _ => Request::StartWithFiles {
                 files: files.ids(),
-                request: Box::new(req),
+                start: sent,
             },
         };
         if !matches!(u.to, MessageTo::Thread(_)) {

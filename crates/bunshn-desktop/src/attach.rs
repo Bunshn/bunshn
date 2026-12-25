@@ -1,5 +1,5 @@
 //! Files pasted or dropped on a message box. They are uploaded at once and shown as chips above
-//! the text; the message then names them (`Request::WithFiles`). Chips live as long as the app:
+//! the text; the message then names them (`Request::SendWithFiles`). Chips live as long as the app:
 //! the server keeps only their bytes, not which box they were in.
 
 use std::{

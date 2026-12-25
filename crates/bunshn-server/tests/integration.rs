@@ -9555,9 +9555,17 @@ async fn upload(rig: &mut Rig, thread: &ThreadId, name: &str, bytes: &[u8]) -> S
 }
 
 fn with_files(files: Vec<String>, request: Request) -> Request {
-    Request::WithFiles {
+    let (thread_id, text, queue) = match request {
+        Request::StartThread(start) => return Request::StartWithFiles { files, start },
+        Request::SendPrompt { thread_id, text } => (thread_id, text, false),
+        Request::QueuePrompt { thread_id, text } => (thread_id, text, true),
+        other => panic!("{other:?} takes no files"),
+    };
+    Request::SendWithFiles {
         files,
-        request: Box::new(request),
+        thread_id,
+        text,
+        queue,
     }
 }
 

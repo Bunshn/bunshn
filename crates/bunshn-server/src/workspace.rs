@@ -438,7 +438,7 @@ impl Core {
 
     /// `StartThread`: steps a client could also take one by one, but all of them or none. One
     /// that goes away half way, or a step that fails, leaves no half-made thread.
-    /// `files` are uploads that go with the message (`Request::WithFiles`).
+    /// `files` are uploads that go with the message (`Request::StartWithFiles`).
     pub(crate) async fn start_thread(
         &self,
         u: Unsent,

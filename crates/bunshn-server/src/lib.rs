@@ -254,14 +254,14 @@ impl Core {
         lock(&self.store).clear_context(thread_id, text)
     }
 
-    /// `Request::WithFiles`: name the uploads in the message, then handle it.
-    async fn with_files(&self, files: Vec<String>, req: Request) -> Result<Response, ProtoError> {
-        let (thread_id, text, queue) = match req {
-            Request::StartThread(u) => return self.start_thread(u, files).await,
-            Request::SendPrompt { thread_id, text } => (thread_id, text, false),
-            Request::QueuePrompt { thread_id, text } => (thread_id, text, true),
-            _ => return Err(bad("this request takes no files")),
-        };
+    /// `Request::SendWithFiles`: name the uploads in the message, then send or queue it.
+    async fn send_with_files(
+        &self,
+        files: Vec<String>,
+        thread_id: ThreadId,
+        text: String,
+        queue: bool,
+    ) -> Result<Response, ProtoError> {
         let full = self.attach(&thread_id, &files, &text)?;
         let again = thread_id.clone();
         let req = if queue {
@@ -315,7 +315,13 @@ impl Core {
 
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
-            Request::WithFiles { files, request } => self.with_files(files, *request).await,
+            Request::StartWithFiles { files, start } => self.start_thread(start, files).await,
+            Request::SendWithFiles {
+                files,
+                thread_id,
+                text,
+                queue,
+            } => self.send_with_files(files, thread_id, text, queue).await,
             Request::Upload { to, name, bytes } => {
                 let data_dir = {
                     let store = lock(&self.store);
@@ -1616,6 +1622,7 @@ fn lane(req: &Request) -> Lane {
         | Request::HarnessDefault { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
+        | Request::StartWithFiles { .. }
         | Request::Upload { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
@@ -1631,6 +1638,7 @@ fn lane(req: &Request) -> Lane {
         | Request::GetGitStatus { .. } => Lane::Git,
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }
+        | Request::SendWithFiles { .. }
         | Request::Interrupt { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
@@ -1639,7 +1647,6 @@ fn lane(req: &Request) -> Lane {
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
         | Request::DeleteThread { .. } => Lane::Work,
-        Request::WithFiles { request, .. } => lane(request),
         Request::ListForges
         | Request::ForgeSignIn { .. }
         | Request::ForgeSignInPoll { .. }

@@ -114,9 +114,9 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `Upload`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `Upload`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
-  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread` (`WithFiles` as the request it holds);
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -216,7 +216,8 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | Request | Response | Events |
 |---|---|---|
 | `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day |
-| `WithFiles{files, request}` | as `request` | as `request`, which is `SendPrompt`, `QueuePrompt` or `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
+| `StartWithFiles{files, start}` | as `StartThread` | as `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
+| `SendWithFiles{files, thread_id, text, queue}` | as `SendPrompt` or, if `queue`, `QueuePrompt` | as those; `files` as above. No request holds another request |
 
 The server keeps a message's files in `<data>/attachments/<thread>/` until the thread is deleted, and names them by absolute path in a block in the message's text (`with_attachments`, read back with `split_attachments`): before the text, or after it for a slash command. The agent gets the same text, may read that folder, and gets images as image input too where the harness takes them (PNG, JPEG, GIF, WebP up to about 3.5 MB). Paths a message already names (one edited and sent again) are kept, and copied to the thread when they belong to another. `/clear`, `/compact` and `/mcp` take no files. A client shows the block as attachments and reads images with `ReadImage`.
 

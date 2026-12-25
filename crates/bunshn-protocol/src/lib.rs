@@ -462,7 +462,7 @@ impl Unsent {
 pub const MAX_UNSENT: usize = 256 * 1024;
 
 /// The most bytes of one attached file (`Request::Upload`), and the most files of one prompt
-/// (`Request::WithFiles`).
+/// (`Request::StartWithFiles`, `SendWithFiles`).
 pub const MAX_ATTACHMENT: usize = 10 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 10;
 
@@ -1290,18 +1290,29 @@ pub enum Request {
     // Attachments.
     /// Hand the server a file to send with the next message of the box `to`: at most
     /// `MAX_ATTACHMENT` bytes. Only the last part of `name` counts. Responds `Uploaded` with the
-    /// id that `WithFiles` names; a file that no message named is gone after a day.
+    /// id that `StartWithFiles` and `SendWithFiles` name; a file that no message named is gone after a day.
     Upload {
         to: MessageTo,
         name: String,
         bytes: Vec<u8>,
     },
-    /// `request` (`SendPrompt`, `QueuePrompt` or `StartThread`) with these uploaded files, at
-    /// most `MAX_ATTACHMENTS`. The message's text then names where the server keeps them (see
-    /// `with_attachments`). Responds as `request` does.
-    WithFiles {
+    /// `StartThread` with these uploaded files, at most `MAX_ATTACHMENTS`. The message's text
+    /// then names where the server keeps them (see `with_attachments`). Responds as
+    /// `StartThread` does.
+    ///
+    /// No request holds a request: a type that nests itself lets a small frame overflow the
+    /// stack of whoever decodes it.
+    StartWithFiles {
         files: Vec<String>,
-        request: Box<Request>,
+        start: Unsent,
+    },
+    /// `SendPrompt`, or `QueuePrompt` if `queue`, with these uploaded files, like
+    /// `StartWithFiles`. Responds as those do.
+    SendWithFiles {
+        files: Vec<String>,
+        thread_id: ThreadId,
+        text: String,
+        queue: bool,
     },
     /// Merge the branch of a sub-thread's worktree into the branch checked out in its parent's
     /// checkout (`git merge --no-edit`). Refused while either works, while the sub-thread has
@@ -1457,6 +1468,7 @@ impl Request {
             | Request::ListBranches { thread_id, .. }
             | Request::Commit { thread_id, .. }
             | Request::MergeIntoParent { thread_id }
+            | Request::SendWithFiles { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1498,7 +1510,7 @@ impl Request {
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. } => to.thread(),
-            Request::WithFiles { request, .. } => request.thread_id(),
+            Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
             | Request::CreateThread { .. }

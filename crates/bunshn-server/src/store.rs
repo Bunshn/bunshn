@@ -1141,7 +1141,8 @@ impl Store {
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
             | Request::Upload { .. }
-            | Request::WithFiles { .. }
+            | Request::StartWithFiles { .. }
+            | Request::SendWithFiles { .. }
             | Request::RemoveProject { .. }
             | Request::GetRuns { .. }
             | Request::ClearContext { .. }
