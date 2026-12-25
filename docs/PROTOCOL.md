@@ -115,7 +115,7 @@ sequenceDiagram
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
   - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
-  - in order among themselves in one thread: `Commit`, `Push`, `CreatePullRequest`, `GetGitStatus`;
+  - in order among themselves in one thread: `Commit`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
   - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
@@ -242,6 +242,7 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `CreateWorktree{thread_id, base}` | `Thread` | `ThreadUpdated`, `GitStatusChanged`. Idle threads with no turns only |
 | `RemoveWorktree{thread_id, delete_branch, force}` | `Ok` (error if the branch was kept) | `MessageAppended` (System note), `ThreadUpdated`, `GitStatusChanged` |
 | `Commit{thread_id, message, paths}` | `Ok` | `GitStatusChanged` (`ThreadUpdated` if the branch changed) |
+| `MergeIntoParent{thread_id}` | `Merge(Merged{commit, files} \| NothingToMerge \| Conflicts(files))` | `GitStatusChanged` for the sub-thread and its parent after a merge. `git merge` of the sub-thread's branch into what its parent has checked out. An error when either checkout has a working thread, the sub-thread has uncommitted changes, the parent is detached, merging or rebasing, or git refuses; nothing is changed then (v10) |
 | `Push{thread_id}` | `Ok` | `GitStatusChanged` |
 | `CreatePullRequest{thread_id, title, body, base, draft}` | `PullRequest{url, number}` | `PullRequestCreated`, `ThreadUpdated`; none when the reply is only a compare link to open |
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |

@@ -675,6 +675,10 @@ impl Core {
                     .await
             }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
+            Request::MergeIntoParent { thread_id } => self
+                .merge_into_parent(thread_id, None)
+                .await
+                .map(Response::Merge),
             Request::StartThread(u) => self.start_thread(u).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
@@ -1544,6 +1548,7 @@ fn lane(req: &Request) -> Lane {
         | Request::AnswerQuestion { .. }
         | Request::AllowWithKeys { .. } => Lane::Free,
         Request::Commit { .. }
+        | Request::MergeIntoParent { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
         | Request::GetGitStatus { .. } => Lane::Git,

@@ -1245,6 +1245,13 @@ pub enum Request {
         project_id: ProjectId,
         text: String,
     },
+    /// Merge the branch of a sub-thread's worktree into the branch checked out in its parent's
+    /// checkout (`git merge --no-edit`). Refused while either works, while the sub-thread has
+    /// uncommitted changes, and while the parent is detached, merging or rebasing. A conflict
+    /// is aborted and leaves the parent as it was. Responds `Merge` (appended, v10).
+    MergeIntoParent {
+        thread_id: ThreadId,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1391,6 +1398,7 @@ impl Request {
             | Request::GetGitStatus { thread_id, .. }
             | Request::ListBranches { thread_id, .. }
             | Request::Commit { thread_id, .. }
+            | Request::MergeIntoParent { thread_id }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1582,6 +1590,8 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
+    /// How `MergeIntoParent` ended (appended, v10).
+    Merge(MergeOutcome),
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.
@@ -1674,6 +1684,17 @@ pub struct ToolServer {
     /// How many tools it has, when the harness says so.
     pub tools: Option<u32>,
     pub error: Option<String>,
+}
+
+/// The result of `MergeIntoParent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOutcome {
+    /// The parent's HEAD is now `commit`.
+    Merged { commit: String, files: u32 },
+    /// The parent has every commit of the branch already.
+    NothingToMerge,
+    /// Nothing was merged: these files conflict.
+    Conflicts(Vec<String>),
 }
 
 /// Server-wide git settings, with the git identity the server found.

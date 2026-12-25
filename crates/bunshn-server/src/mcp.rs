@@ -19,8 +19,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
-    PermissionMode, Project, ProjectId, ProtoError, Provider, Request, Response, Role, ScratchPage,
-    ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger, Workspace, page_title,
+    MergeOutcome, PermissionMode, Project, ProjectId, ProtoError, Provider, Request, Response,
+    Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger, Workspace,
+    page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -427,6 +428,7 @@ true, which starts from the last commit, without uncommitted changes. Send follo
 same work to its thread with send_message. After either, do not call wait_thread unless the \
 user asks you to wait: tell the user briefly what you started and end your turn. Bunshn sends \
 you the thread's reply as a message when it finishes; then check the result and tell the user. \
+merge_thread brings a worktree thread's committed work into yours. \
 Answer questions and plan here.";
 
 /// Added for the global orchestrator's own thread.
@@ -437,7 +439,8 @@ repository at the same time each get worktree: true, which starts from the last 
 uncommitted changes. After spawn_thread, or send_message to a thread you started, do not call \
 wait_thread unless the user asks you to wait: tell the user briefly what you started and end \
 your turn. Bunshn sends you the thread's reply as a message when it finishes; then check the \
-result and report. Answer questions and plan here.";
+result and report. merge_thread cannot merge a thread you started in another project. \
+Answer questions and plan here.";
 
 /// What a thread that hands its work on is told, in the instructions and before each prompt
 /// but slash commands (`Core::send_prompt`).
@@ -591,6 +594,11 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         json!({
             "name": "interrupt_thread",
             "description": "Stop a thread's current turn.",
+            "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
+        }),
+        json!({
+            "name": "merge_thread",
+            "description": "Merge the branch of a sub-thread's own worktree into the branch checked out in its parent's checkout, with git merge. The sub-thread must be idle with its work committed. On conflicts nothing is merged and you get the files.",
             "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
         }),
         json!({
@@ -1585,6 +1593,27 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             .await
             .map_err(|e| e.message)?;
             Ok(json!({"thread_id": t.0, "interrupted": true}))
+        }
+        "merge_thread" => {
+            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            let outcome = core
+                .merge_into_parent(t.clone(), Some(caller.clone()))
+                .await
+                .map_err(|e| e.message)?;
+            Ok(match outcome {
+                MergeOutcome::Merged { commit, files } => {
+                    json!({"thread_id": t.0, "result": "merged", "commit": commit, "files_changed": files})
+                }
+                MergeOutcome::NothingToMerge => {
+                    json!({"thread_id": t.0, "result": "nothing_to_merge"})
+                }
+                MergeOutcome::Conflicts(files) => json!({
+                    "thread_id": t.0,
+                    "result": "conflicts",
+                    "files": files,
+                    "next": "Nothing was merged. Have this thread merge its parent's branch into its own, solve the conflicts there and commit, then call merge_thread again.",
+                }),
+            })
         }
         "wait_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();

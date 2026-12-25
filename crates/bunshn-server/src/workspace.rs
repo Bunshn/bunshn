@@ -5,13 +5,14 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use bunshn_protocol::{
-    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MessageTo, PrState, ProtoError,
-    Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace,
+    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MergeOutcome, MessageTo,
+    PrState, ProtoError, Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus,
+    Unsent, Workspace,
 };
 
 use crate::{
@@ -396,6 +397,22 @@ impl Core {
         }
     }
 
+    /// `MergeIntoParent`, for a client or for the agent of thread `caller`.
+    pub(crate) async fn merge_into_parent(
+        &self,
+        thread_id: ThreadId,
+        caller: Option<ThreadId>,
+    ) -> Result<MergeOutcome, ProtoError> {
+        let (outcome, held) = self
+            .blocking_ok(move |store| merge_into_parent(store, &thread_id, caller.as_ref()))
+            .await?;
+        // What was sent to a thread of these checkouts meanwhile is queued: nothing else sends it.
+        for id in held {
+            self.send_queued(&id).await;
+        }
+        outcome
+    }
+
     /// `SpawnThread` with `worktree`: the child, then its worktree.
     pub(crate) async fn spawn_in_worktree(&self, req: Request) -> Result<Response, ProtoError> {
         let Request::SpawnThread {
@@ -626,6 +643,87 @@ pub(crate) fn child_worktree(
         });
     }
     res
+}
+
+/// One lock for each repository (its git directory): its merges run one after the other.
+static MERGES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
+/// How the merge ended, and the threads whose checkouts were held for it.
+type Held = (Result<MergeOutcome, ProtoError>, Vec<ThreadId>);
+
+fn merge_into_parent(
+    store: &Arc<Mutex<Store>>,
+    child_id: &ThreadId,
+    caller: Option<&ThreadId>,
+) -> Result<Held, ProtoError> {
+    let child = ctx(store, child_id)?;
+    let Some(parent_id) = child.thread.parent_id.clone() else {
+        return Err(bad("this thread has no parent to merge into"));
+    };
+    let parent = ctx(store, &parent_id)?;
+    let Workspace::Worktree { branch, .. } = &child.thread.workspace else {
+        return Err(bad("this thread has no worktree of its own"));
+    };
+    if child.thread.workspace == parent.thread.workspace {
+        return Err(bad("this thread works in its parent's checkout already"));
+    }
+    let (from, into) = (Path::new(&child.cwd), Path::new(&parent.cwd));
+    let repo = git::common_dir(into);
+    let Some(repo) = repo.filter(|r| git::common_dir(from).as_ref() == Some(r)) else {
+        return Err(bad(
+            "the thread and its parent are not worktrees of one repository",
+        ));
+    };
+    let turn = lock_merges(&repo);
+    let _turn = lock(&turn);
+    lock(store).hold_merge(child_id, &parent_id, caller)?;
+    let outcome = merge_checked(from, into, branch);
+    let mut held = vec![child_id.clone(), parent_id.clone()];
+    {
+        let mut s = lock(store);
+        for id in &held {
+            s.release(id);
+        }
+    }
+    if matches!(outcome, Ok(MergeOutcome::Merged { .. })) {
+        refresh_quiet(store, &parent_id);
+        refresh_quiet(store, child_id);
+    }
+    // Other threads of the two checkouts were kept waiting too.
+    held.extend(
+        lock(store)
+            .threads()?
+            .into_iter()
+            .filter(|t| {
+                t.id != *child_id
+                    && t.id != parent_id
+                    && t.project_id == child.thread.project_id
+                    && (t.workspace == child.thread.workspace
+                        || t.workspace == parent.thread.workspace)
+            })
+            .map(|t| t.id),
+    );
+    Ok((outcome, held))
+}
+
+fn lock_merges(repo: &Path) -> Arc<Mutex<()>> {
+    lock(&MERGES).entry(repo.to_owned()).or_default().clone()
+}
+
+/// The sub-thread's own checkout must be clean and on its branch; then the merge.
+fn merge_checked(from: &Path, into: &Path, branch: &str) -> Result<MergeOutcome, ProtoError> {
+    if git::current_branch(from).as_deref() != Some(branch) {
+        return Err(bad(format!(
+            "the sub-thread's worktree is not on its branch {branch}; check it out there first"
+        )));
+    }
+    let dirty = git::status(from, true).map_err(git_err)?.dirty_files.len();
+    if dirty > 0 {
+        return Err(bad(format!(
+            "the sub-thread has {dirty} uncommitted change(s); have it commit them first"
+        )));
+    }
+    git::merge(into, branch).map_err(git_err)
 }
 
 /// The worktree of a thread, if it may be removed.
