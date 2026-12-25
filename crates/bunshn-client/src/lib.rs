@@ -4,6 +4,7 @@
 
 pub mod choices;
 pub mod scratch;
+pub mod server_update;
 pub mod unsent;
 pub mod words;
 
