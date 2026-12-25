@@ -41,11 +41,11 @@ product. The largest change to the product since its last release decides:
 
 Breaking means a `PROTOCOL_VERSION` bump (old phones and servers stop working), or anything that drops data or settings. Append-only protocol
 additions are not breaking. The commit's first line becomes a line of the release notes, so write it
-for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs`.
+for users. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.mjs`.
 
 ## Which product a commit releases
 
-`.github/release/products.mjs` decides by the files a commit changes, unless its scope says:
+`packaging/release/products.mjs` decides by the files a commit changes, unless its scope says:
 
 | Commit touches | Releases |
 |---|---|
@@ -61,7 +61,7 @@ commits are called. When a change to a shared crate means nothing to phone users
 `feat(desktop):`.
 
 CI's `changes` job fails if a line of `crates/bunshn-protocol/tests/golden.txt` of either product's
-last release is gone or changed while `PROTOCOL_VERSION` is the same (`.github/release/protocol.mjs`).
+last release is gone or changed while `PROTOCOL_VERSION` is the same (`packaging/release/protocol.mjs`).
 It does not see a field added to a list at the very end of a message, which looks like something
 appended.
 
@@ -129,7 +129,7 @@ pushes.
 Before you approve, check that:
 
 - the run's commit is the newest of its branch, and the other jobs so far passed;
-- you know what changed since the last release, above all in `.github/` (the workflow and `sign.mjs`
+- you know what changed since the last release, above all in `.github/` and `packaging/release/` (the workflow and `sign.mjs`
   of that commit are what get the key), new or updated dependencies in either `Cargo.lock`, `build.rs`
   files and the Gradle files under `mobile/android`.
 
@@ -198,7 +198,7 @@ on other computers: those cannot connect until they are updated too.
 ### Update key
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
-signed with Ed25519 (`.github/release/sign.mjs`). Bunshn takes only what a key in
+signed with Ed25519 (`packaging/release/sign.mjs`). Bunshn takes only what a key in
 `crates/bunshn-desktop/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
 someone who can push to `main` or `dev`, or has the key: they can sign. Nor does it notice when
@@ -206,7 +206,7 @@ someone keeps new versions from being seen.
 
 To set it up, once:
 
-1. `node .github/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
+1. `node packaging/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
    public key: add it as a line to `update-keys.txt`.
 2. On GitHub, Settings > Environments: make `release`, limit its deployment branches to `main` and
    `dev`, and add the environment secret `UPDATE_KEY` with the content of FILE.

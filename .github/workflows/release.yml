@@ -36,14 +36,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: npm ci --ignore-scripts --prefix .github/release
+      - run: npm ci --ignore-scripts --prefix packaging/release
       - id: desktop
-        run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./.github/release/config.mjs
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./packaging/release/config.mjs
         env:
           PRODUCT: desktop
           GITHUB_TOKEN: ${{ github.token }}
       - id: mobile
-        run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./.github/release/config.mjs
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./packaging/release/config.mjs
         env:
           PRODUCT: mobile
           GITHUB_TOKEN: ${{ github.token }}
@@ -168,7 +168,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
           path: dist
-      - run: node ../.github/release/sign.mjs "$VERSION"
+      - run: node ../packaging/release/sign.mjs "$VERSION"
         working-directory: dist
         env:
           VERSION: ${{ needs.version.outputs.desktop }}
@@ -271,17 +271,17 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
-      - run: npm ci --ignore-scripts --prefix .github/release
+      - run: npm ci --ignore-scripts --prefix packaging/release
       - name: Publish the phone app
         if: needs.version.outputs.mobile
-        run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --extends ./.github/release/config.mjs
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --extends ./packaging/release/config.mjs
         env:
           PRODUCT: mobile
           GITHUB_TOKEN: ${{ github.token }}
           BUILT_VERSION: ${{ needs.version.outputs.mobile }}
       - name: Publish the desktop and server
         if: needs.version.outputs.desktop
-        run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --extends ./.github/release/config.mjs
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --extends ./packaging/release/config.mjs
         env:
           PRODUCT: desktop
           GITHUB_TOKEN: ${{ github.token }}

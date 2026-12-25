@@ -160,7 +160,7 @@ fn package_folder(v: Version) -> String {
     )
 }
 
-/// The file `name` in the signed list of `want` (`.github/release/sign.mjs` writes it): the
+/// The file `name` in the signed list of `want` (`packaging/release/sign.mjs` writes it): the
 /// Ed25519 signature of all that follows its line, `bunshn VERSION`, then `SHA256 SIZE NAME`
 /// lines. The version is signed too, so an old list is no answer for a new version.
 fn signed_asset(list: &str, keys_text: &str, want: Version, name: &str) -> Result<Option<Asset>> {
@@ -1032,7 +1032,7 @@ mod tests {
         assert!(signed_asset(&list, "# none\n", v("0.6.0"), "a.zip").is_err());
     }
 
-    /// What `.github/release/sign.mjs` wrote, with a key made for this test.
+    /// What `packaging/release/sign.mjs` wrote, with a key made for this test.
     #[test]
     fn reads_what_the_release_workflow_signs() {
         let key = "54bf36255e395b06db2541e002f6d804a659c7e7b6c700f09c4532733162c440";

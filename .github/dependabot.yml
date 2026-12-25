@@ -31,7 +31,7 @@ updates:
     commit-message: { prefix: ci, include: scope }
   # semantic-release, which only the release workflow runs.
   - package-ecosystem: npm
-    directory: /.github/release
+    directory: /packaging/release
     target-branch: dev
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
