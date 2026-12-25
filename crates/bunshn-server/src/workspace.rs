@@ -485,13 +485,18 @@ impl Core {
                 (made(req)?, true)
             }
         };
+        // Only what this request brought: the same files may be an earlier message's already.
+        let mut brought = Vec::new();
         let first = match self.attach(&id, &files, &u.text) {
-            Ok(text) => self.first_turn(&id, new, setup, text).await,
+            Ok((text, made)) => {
+                brought = made;
+                self.first_turn(&id, new, setup, text).await
+            }
             Err(e) => Err(e),
         };
         let data_dir = lock(&self.store).data_dir().to_path_buf();
         if let Err(e) = first {
-            crate::attachments::give_back(&data_dir, &id, &files);
+            crate::attachments::give_back(&data_dir, &id, &brought);
             if new {
                 let doomed = lock(&self.store).doom_thread(&id)?;
                 self.delete(doomed).await?;

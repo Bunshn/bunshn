@@ -9598,6 +9598,34 @@ async fn send_files(rig: &mut Rig, text: &str) -> (Vec<String>, String) {
     (paths, user.text.clone())
 }
 
+/// A client sends a first message again when the reply to it was lost. The refusal leaves the files
+/// that the message which was taken names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_sent_twice_keeps_the_files() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let files = vec![upload(&mut rig, &thread, "a.txt", b"hello").await];
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Thread(thread),
+        text: "[text] look".into(),
+        setup: Some(ThreadSetup {
+            worktree: false,
+            ..setup()
+        }),
+    });
+    rig.events.clear();
+    rig.call(with_files(files.clone(), start.clone())).await;
+    rig.wait_idle_after_turn().await;
+    assert!(rig.try_call(with_files(files, start)).await.is_err());
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (paths, _) = bunshn_protocol::split_attachments(&user.text);
+    assert!(Path::new(paths[0]).is_file(), "{paths:?}");
+    server.shutdown().await;
+}
+
 /// A fork's first prompt carries the earlier messages, file lists and all, before the user's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forks_first_image_goes_along() {

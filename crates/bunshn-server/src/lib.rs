@@ -263,7 +263,7 @@ impl Core {
         text: String,
         queue: bool,
     ) -> Result<Response, ProtoError> {
-        let full = self.attach(&thread_id, &files, &text)?;
+        let (full, made) = self.attach(&thread_id, &files, &text)?;
         let again = thread_id.clone();
         let req = if queue {
             Request::QueuePrompt {
@@ -280,21 +280,22 @@ impl Core {
         let data_dir = lock(&self.store).data_dir().to_path_buf();
         match &done {
             Ok(_) => attachments::discard(&data_dir, &files),
-            Err(_) => attachments::give_back(&data_dir, &again, &files),
+            Err(_) => attachments::give_back(&data_dir, &again, &made),
         }
         done
     }
 
-    /// `text` with the uploads `files` named in it, which are now `thread_id`'s.
+    /// `text` with the uploads `files` named in it, which are now `thread_id`'s, and those of
+    /// them to give back if the message is refused.
     pub(crate) fn attach(
         &self,
         thread_id: &ThreadId,
         files: &[String],
         text: &str,
-    ) -> Result<String, ProtoError> {
+    ) -> Result<(String, Vec<String>), ProtoError> {
         let (named, rest) = bunshn_protocol::split_attachments(text);
         if files.is_empty() && named.is_empty() {
-            return Ok(text.to_owned());
+            return Ok((text.to_owned(), Vec::new()));
         }
         if commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp" {
             return Err(bad(format!("{} takes no files", rest.trim())));
@@ -310,8 +311,10 @@ impl Core {
             )));
         }
         let mut paths = attachments::bring(&data_dir, thread_id, &named).map_err(bad)?;
-        paths.extend(attachments::adopt(&data_dir, thread_id, files).map_err(bad)?);
-        Ok(bunshn_protocol::with_attachments(&paths, &rest))
+        let adopted = attachments::adopt(&data_dir, thread_id, files).map_err(bad)?;
+        paths.extend(adopted.paths);
+        let full = bunshn_protocol::with_attachments(&paths, &rest);
+        Ok((full, adopted.made))
     }
 
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {

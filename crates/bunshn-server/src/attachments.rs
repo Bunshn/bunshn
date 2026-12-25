@@ -143,14 +143,24 @@ fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Put the uploads `ids` with `thread`'s files and return their paths. The uploads stay staged
-/// (see [`discard`]) until the message is taken.
-pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Vec<String>, String> {
+/// The uploads of a message as its thread's files.
+#[derive(Default)]
+pub struct Adopted {
+    pub paths: Vec<String>,
+    /// The ids that were not with the thread before: what [`give_back`] may take away again.
+    pub made: Vec<String>,
+}
+
+/// Put the uploads `ids` with `thread`'s files. All of them or none; they stay staged (see
+/// [`discard`]) until the message is taken.
+pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Adopted, String> {
     if ids.len() > MAX_ATTACHMENTS {
         return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
     }
     let gone = || "an attached file is gone from the server: attach it again".to_owned();
-    ids.iter()
+    let mut made = Vec::new();
+    let paths = ids
+        .iter()
         .map(|id| {
             if !is_id(id) {
                 return Err(gone());
@@ -163,12 +173,22 @@ pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Vec<S
                 .ok_or_else(gone)?;
             let dir = thread_dir(data_dir, thread).join(id);
             let to = dir.join(file.file_name());
+            if !dir.exists() {
+                made.push(id.clone());
+            }
             std::fs::create_dir_all(&dir)
                 .and_then(|()| std::fs::copy(file.path(), &to))
                 .map_err(|e| format!("keeping the file: {e}"))?;
             Ok(to.to_string_lossy().into_owned())
         })
-        .collect()
+        .collect::<Result<_, String>>();
+    match paths {
+        Ok(paths) => Ok(Adopted { paths, made }),
+        Err(e) => {
+            give_back(data_dir, thread, &made);
+            Err(e)
+        }
+    }
 }
 
 /// The paths a message names already (one that is edited and sent again), as `thread`'s: a fork
@@ -311,12 +331,32 @@ mod tests {
         for bad in ["..", "../../x", "", "zz"] {
             assert!(adopt(&d, &t, &[bad.into()]).is_err(), "{bad}");
         }
-        assert_eq!(adopt(&d, &t, std::slice::from_ref(&id)).unwrap().len(), 1);
+        assert_eq!(
+            adopt(&d, &t, std::slice::from_ref(&id))
+                .unwrap()
+                .paths
+                .len(),
+            1
+        );
         // What no message named goes once it is old.
         prune(&d, STAGED_FOR);
         assert!(adopt(&d, &t, std::slice::from_ref(&id)).is_ok());
         prune(&d, Duration::ZERO);
         assert!(adopt(&d, &t, &[id]).is_err());
+    }
+
+    #[test]
+    fn a_refused_adoption_leaves_no_copies() {
+        let d = crate::temp::temp_dir("attach");
+        let t = ThreadId("t".into());
+        let [first, second] = [(); 2].map(|()| stage(&d, "a", b"x").unwrap());
+        let (kept, gone) = (thread_dir(&d, &t).join(&first), "0".repeat(32));
+        assert!(adopt(&d, &t, &[first.clone(), gone.clone()]).is_err());
+        assert!(!kept.exists());
+        // What an earlier message put there stays.
+        adopt(&d, &t, std::slice::from_ref(&first)).unwrap();
+        assert!(adopt(&d, &t, &[first, second.clone(), gone]).is_err());
+        assert!(kept.exists() && !thread_dir(&d, &t).join(second).exists());
     }
 
     #[test]
@@ -328,7 +368,7 @@ mod tests {
             stage(&d, "a.png", &png).unwrap(),
             stage(&d, "fake.png", b"text").unwrap(),
         ];
-        let mut paths = adopt(&d, &t, &ids).unwrap();
+        let mut paths = adopt(&d, &t, &ids).unwrap().paths;
         let outside = d.join("outside.png");
         std::fs::write(&outside, png).unwrap();
         paths.push(outside.to_string_lossy().into_owned());
@@ -369,7 +409,7 @@ mod tests {
         let ids: Vec<_> = (0..MAX_ATTACHMENTS)
             .map(|n| stage(&d, &format!("{n}.png"), &png).unwrap())
             .collect();
-        let paths = adopt(&d, &t, &ids).unwrap();
+        let paths = adopt(&d, &t, &ids).unwrap().paths;
         let dir = thread_dir(&d, &t).to_string_lossy().into_owned();
         let one = vec![paths[0].clone(); 200];
         assert_eq!(images(&dir, &with_attachments(&one, "")).len(), 1);
