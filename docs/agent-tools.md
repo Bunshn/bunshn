@@ -21,7 +21,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
 | Tool | Does |
 |---|---|
-| `list_threads`, `read_thread` | List and read the threads the caller can see |
+| `list_threads`, `read_thread` | List and read the threads the caller can see. `read_thread` returns the latest messages (`last`: default 10, at most 50), each cut at 8000 characters. With `message` it returns that one message alone, from the character `offset` (default 0); its `next_offset` is where to go on, `null` at the end |
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |

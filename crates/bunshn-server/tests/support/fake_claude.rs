@@ -4,9 +4,12 @@
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
 //! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
-//! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
+//! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`,
+//! `[command]` (leaves one running), `[command ends]`, `[command then]` (leaves one running and
+//! replies again once there is `go-on`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
-//! late), `[plan]` (goes into plan mode by itself) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
+//! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
+//! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
@@ -162,6 +165,26 @@ impl Fake {
                 emit(&session, &rest);
             }
         });
+    }
+
+    /// A reply that leaves a command running; once there is `go-on`, another one about it.
+    fn command_then(&mut self) {
+        let mut lines = text_turn_with(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
+        );
+        lines.push(
+            r#"{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command completed"}"#
+                .to_owned(),
+        );
+        lines.push(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        );
+        lines.extend(
+            fixture("text_turn")
+                .iter()
+                .map(|l| l.replace("pong", "BUILT").replace("msg_011", "msg_022")),
+        );
+        self.goes_on(&lines, false);
     }
 
     fn agent(&mut self, text: &str) {
@@ -391,6 +414,7 @@ fn main() {
             t if t.contains("[wakeup off]") => fake.emit(&text_turn_with(
                 r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"scheduledFor":0}}"#,
             )),
+            t if t.contains("[command then]") => fake.command_then(),
             t if t.contains("[command]") => fake.emit(&text_turn_with(
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
             )),
@@ -398,6 +422,11 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[long]") => {
+                let long = format!("{}END", "x".repeat(17_000));
+                let lines = fixture("text_turn");
+                fake.emit(&lines.iter().map(|l| l.replace("pong", &long)).collect::<Vec<_>>());
+            }
             t if t.contains("[plan]") => {
                 fake.emit(&fixture("text_turn")[..1]);
                 *MODE.lock().unwrap() = "plan".to_owned();

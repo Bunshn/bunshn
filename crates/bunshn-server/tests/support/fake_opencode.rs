@@ -15,7 +15,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ struct Fake {
     /// The permission reply being waited for.
     reply: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
     interrupt: Notify,
+    late_reply: AtomicBool,
 }
 
 impl Fake {
@@ -133,7 +134,11 @@ impl Fake {
             self.emit("session.execution.failed", json!({"sessionID": s}));
             return;
         }
-        if text.contains("[write]") || text.contains("[child]") {
+        // The turn ends before the answer to the permission reply arrives.
+        if text.contains("[write late]") {
+            self.late_reply.store(true, Ordering::Relaxed);
+        }
+        if text.contains("[write]") || text.contains("[write late]") || text.contains("[child]") {
             let (tool_sid, call) = if text.contains("[child]") {
                 self.emit(
                     "session.created",
@@ -334,6 +339,9 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             if let Some(tx) = fake.reply.lock().unwrap().take() {
                 let _ = tx.send(body["decision"].as_str().unwrap_or_default().to_owned());
             }
+            if fake.late_reply.swap(false, Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             respond(&mut s, 200, &json!({"data": true})).await
         }
         _ => {
@@ -396,6 +404,7 @@ async fn main() {
         events: broadcast::channel(256).0,
         next: AtomicU64::new(1),
         reply: Mutex::new(None),
+        late_reply: AtomicBool::new(false),
         interrupt: Notify::new(),
     });
     while let Ok((stream, _)) = listener.accept().await {

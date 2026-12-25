@@ -25,9 +25,10 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
-        changes_input, input_json, resolve_program, truncate,
+        INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json,
+        resolve_program, truncate,
     },
+    checkpoint::fail_turn,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -304,6 +305,12 @@ impl CodexAdapter {
 
     /// Open the thread's Codex thread in `proc`: resume the stored one, else start a new one.
     async fn open_thread(&self, proc: &Proc, ctx: &ThreadCtx) -> anyhow::Result<String> {
+        // Open already: nothing to work out, or to ask Codex for.
+        if let Some(id) = &ctx.session_id
+            && lock(&proc.loaded).contains(id)
+        {
+            return Ok(id.clone());
+        }
         let (approval, reviewer, sandbox, _) = policy_of(&ctx.thread);
         let mut p = json!({
             "cwd": ctx.cwd,
@@ -353,9 +360,6 @@ impl CodexAdapter {
             p["model"] = json!(m);
         }
         if let Some(id) = &ctx.session_id {
-            if lock(&proc.loaded).contains(id) {
-                return Ok(id.clone());
-            }
             let mut r = p.clone();
             r["threadId"] = json!(id);
             r["excludeTurns"] = json!(true);
@@ -405,7 +409,7 @@ impl CodexAdapter {
                 } else {
                     format!("failed to start codex: {e}")
                 };
-                self.fail_turn(&thread_id, turn_id, why);
+                fail_turn(&self.0.store, &thread_id, turn_id, why);
                 return;
             }
         };
@@ -509,20 +513,6 @@ impl CodexAdapter {
                 eprintln!("codex: turn/interrupt failed: {e}");
             }
         });
-    }
-
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
     }
 
     fn deny_all_pending(&self, r: &mut Run, thread_id: &ThreadId) -> Vec<Event> {
@@ -704,12 +694,24 @@ impl CodexAdapter {
                     return;
                 }
                 match (method.as_str(), thread) {
+                    // With no turn open there is nobody to ask, but Codex waits for a reply.
                     (
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
                         Some(t),
-                    ) => self.handle_approval(&t, id, &method, &params),
+                    ) => {
+                        if !self.handle_approval(&t, id.clone(), &method, &params)
+                            && let Some(r) = rpc.get()
+                        {
+                            r.respond(&id, json!({"decision": "decline"}));
+                        }
+                    }
                     ("item/tool/requestUserInput", Some(t)) => {
-                        self.handle_question(&t, id, &params)
+                        if !self.handle_question(&t, id.clone(), &params)
+                            && let Some(r) = rpc.get()
+                        {
+                            let ids = parse_questions(&params).0;
+                            r.respond(&id, json!({"answers": question_answers(&ids, &[])}));
+                        }
                     }
                     _ => {
                         if let Some(r) = rpc.get() {
@@ -920,12 +922,19 @@ impl CodexAdapter {
         self.emit(thread_id, None, events);
     }
 
-    fn handle_approval(&self, thread_id: &ThreadId, rpc_id: Value, method: &str, p: &Value) {
+    /// False when no turn is open to ask in.
+    fn handle_approval(
+        &self,
+        thread_id: &ThreadId,
+        rpc_id: Value,
+        method: &str,
+        p: &Value,
+    ) -> bool {
         let call_id = p["itemId"].as_str().unwrap_or_default().to_owned();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
-            return;
+            return false;
         };
         // A file change's approval names only the item; its paths and diff came with
         // `item/started`.
@@ -961,15 +970,17 @@ impl CodexAdapter {
             call_id: Some(call_id),
         });
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+        true
     }
 
     /// `item/tool/requestUserInput`: questions for the user, shown as a question approval.
-    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) {
+    /// False when no turn is open to ask in.
+    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) -> bool {
         let (ids, questions) = parse_questions(p);
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
-            return;
+            return false;
         };
         let mut events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
@@ -985,6 +996,7 @@ impl CodexAdapter {
             call_id,
         ));
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+        true
     }
 
     /// Answer a question approval. An async question (asked after its turn ended) returns
@@ -1071,13 +1083,13 @@ impl CodexAdapter {
             }}),
         };
         proc.rpc.respond(&rpc_id, reply);
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(if remaining == 0 {
+            if remaining == 0 {
                 ThreadStatus::Working
             } else {
                 ThreadStatus::NeedsYou
-            }),
+            },
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
@@ -1405,8 +1417,9 @@ impl ProviderAdapter for CodexAdapter {
         // Codex may never end the turn; the process serves other threads, so only this turn
         // is given up.
         let (this, thread_id) = (self.clone(), thread_id.clone());
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             this.abandon(&thread_id, &turn_id).await;
         });
         Ok(())

@@ -8,7 +8,7 @@ use bunshn_protocol::{
     Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin,
     ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
-use bunshn_server::{Config, Server};
+use bunshn_server::{Config, Server, Timeouts};
 
 #[path = "support/temp.rs"]
 mod temp;
@@ -28,6 +28,11 @@ fn config(data_dir: &Path) -> Config {
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
+        // Tests of an agent that ignores Stop sit this out.
+        timeouts: Timeouts {
+            stop_grace: Duration::from_secs(1),
+            ..Default::default()
+        },
     }
 }
 
@@ -427,11 +432,13 @@ async fn rejects_bad_credentials() {
     server.shutdown().await;
 }
 
-/// Whoever has not shown a token gets one stream, room for a hello, and ten seconds.
+/// Whoever has not shown a token gets one stream, room for a hello, and a few seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_gets_little() {
     let data = temp_dir("stranger");
-    let server = start(&data).await;
+    let mut short = fake_config(&data, None);
+    short.timeouts.hello = Duration::from_secs(2);
+    let server = Server::start(short).await.unwrap();
     let addr = server.pairing().addr.parse().unwrap();
     let mut roots = rustls::RootCertStore::empty();
     let cert = std::fs::read(data.join("cert.der")).unwrap();
@@ -480,7 +487,7 @@ async fn a_stranger_gets_little() {
     assert!(sent_away(conn.closed().await));
 
     assert!(sent_away(silent.await.unwrap()));
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(8));
     server.shutdown().await;
 }
 
@@ -7007,7 +7014,7 @@ async fn automations_auto_continue_and_needs_approval() {
         unreachable!()
     };
     assert!(
-        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.ends_with("pong"),
+        text.starts_with("[Bunshn] Child thread \u{201c}Worker\u{201d}") && text.contains("pong"),
         "{text}"
     );
     let done = rig
@@ -8937,9 +8944,13 @@ async fn codex_leaves_its_copy_of_a_shared_tool() {
         share(&mut rig, name, &data.join("fake-mcp.log")).await;
     }
     rig.turn("hello").await;
+    rig.turn("again").await;
     let log = std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
     assert!(log.contains(r#""good":{"enabled":false}"#), "{log}");
     assert!(!log.contains(r#""new":"#), "{log}");
+    // Only for opening the thread, not for the turn in one that is open.
+    let asked = log.lines().filter(|l| *l == "config/read").count();
+    assert_eq!(asked, 1, "{log}");
     server.shutdown().await;
 }
 
@@ -9550,6 +9561,314 @@ async fn a_waiting_main_thread_gets_the_reply_once() {
     server.shutdown().await;
 }
 
+/// Another thread's `wait_thread` gives the main thread nothing, so it still gets the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_threads_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let Response::Thread(other) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    send(&mut rig, &other.id, "[text]").await;
+    turn_of(&mut rig, &other.id).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &other.id));
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    let args = serde_json::json!({"thread_id": child.0});
+    let interrupt = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), interrupt);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
+/// A wait whose turn was stopped answers nobody: the report comes as a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    send(&mut rig, &main, "[slow]").await;
+    let token_file = data.join("mcp").join(format!("{}.json", main.0));
+    while !token_file.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let args = serde_json::json!({"thread_id": child.0});
+    let stop_both = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.events.clear();
+        rig.call(Request::Interrupt {
+            thread_id: main.clone(),
+        })
+        .await;
+        turn_of(&mut rig, &main).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), stop_both);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[1].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
+/// A turn that ends while a command still runs in the background is not the reply yet: the
+/// parent gets the one Claude gives when the command has ended, and only that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parent_gets_the_reply_after_background_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[command then]").await;
+    turn_of(&mut rig, &watcher).await;
+    // Longer than a held report waits for a thread that is done.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(prompts_of(&mut rig, &main).await.is_empty());
+    rig.events.clear();
+    std::fs::write(dir.join("go-on"), "").unwrap();
+    turn_of(&mut rig, &main).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("BUILT"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// A queued prompt starts its turn as the first one ends: both are reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_prompt_does_not_swallow_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::QueuePrompt {
+        thread_id: child.clone(),
+        text: "[slow]".into(),
+    })
+    .await;
+    rig.events.clear();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    // The first turn's report, while the second still runs.
+    let report = rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == main && text.starts_with("[Bunshn] Child thread"))
+    });
+    let report = tokio::time::timeout(Duration::from_secs(10), report).await;
+    assert!(report.is_ok(), "no report of the first turn");
+    server.shutdown().await;
+}
+
+/// A turn the server's restart cut off is reported once the server is back, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_lose_a_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[hang]").await;
+    server.shutdown().await;
+    for start in 0..2 {
+        let server = start_fake(&data).await;
+        // Time for the report, and for a second one to show.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, main.clone()).await;
+        let said = rig.timeline().await.messages;
+        let reports = said
+            .iter()
+            .filter(|m| m.role == Role::User && m.text.starts_with("[Bunshn] Child thread"))
+            .count();
+        assert_eq!(reports, 1, "start {start}");
+        server.shutdown().await;
+    }
+}
+
+/// A command that never ends (a development server) does not keep the report for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_runs_on_does_not_keep_the_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let claude = Some(env!("CARGO_BIN_EXE_fake-claude").into());
+    let mut config = fake_config(&data, claude);
+    config.timeouts.report_hold = Duration::from_secs(1);
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[command]").await;
+    turn_of(&mut rig, &main).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert!(prompts[0].contains("pong"), "{prompts:?}");
+    server.shutdown().await;
+}
+
+/// The report says how many files the turn changed, so that a claim can be checked against it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_says_how_many_files_the_turn_changed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // The fake's own log would count.
+    std::fs::write(dir.join(".gitignore"), "fake-claude.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    for (prompt, files) in [("[fs write a.txt=hi] [text]", 1), ("[text]", 0)] {
+        rig.events.clear();
+        send(&mut rig, &child, prompt).await;
+        turn_of(&mut rig, &main).await;
+        let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+        let line = format!("\n\nFiles changed in this turn: {files}");
+        assert!(report.ends_with(&line), "{report}");
+    }
+    server.shutdown().await;
+}
+
+/// A long reply is cut in the report, which says how to read the rest; `read_thread` gives
+/// all of it, in parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_reply_can_be_read_to_its_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[long]").await;
+    turn_of(&mut rig, &main).await;
+    let reply = format!("{}END", "x".repeat(17_000));
+    let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+    let hint = format!("read_thread with thread_id \"{}\", message ", child.0);
+    let at = report.split_once(&hint).expect("says how to read on").1;
+    let (message, at) = at.split_once(", offset ").unwrap();
+    let message: i64 = message.parse().unwrap();
+    let mut offset: u64 = at.split_once(']').unwrap().0.parse().unwrap();
+    let mut whole: String = reply.chars().take(offset as usize).collect();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    loop {
+        let args = serde_json::json!({"thread_id": child.0, "message": message, "offset": offset});
+        let part = mcp.tool("read_thread", args).await.unwrap();
+        let text = part["text"].as_str().unwrap();
+        assert!(text.len() <= 8000);
+        whole.push_str(text);
+        match part["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(whole, reply);
+    let args = serde_json::json!({"thread_id": child.0, "last": 1});
+    let listed = mcp.tool("read_thread", args).await.unwrap();
+    let text = listed["messages"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("message {message}, offset 8000]")),
+        "{text}"
+    );
+    server.shutdown().await;
+}
+
+/// Stop while the thread's files are still being snapshotted: the agent never gets the prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_the_first_snapshot_is_not_lost() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // Enough files that the snapshot takes a while.
+    for i in 0..2000 {
+        std::fs::write(dir.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
+    }
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    // Another client: one client's Stop waits for its own prompt to be sent.
+    let (mut tx, _rx, _) = welcome(server.pairing(), None).await;
+    let req = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: "[slow]".into(),
+    };
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    rig.call(Request::Interrupt { thread_id }).await;
+    let done = rig.wait_idle_after_turn().await;
+    assert_eq!(completed(&done), (false, Some("interrupted".into())));
+    let log = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap_or_default();
+    assert!(!log.contains("[slow]"), "{log}");
+    server.shutdown().await;
+}
+
+/// The turn can end while the agent is still being told of an answered approval: the thread
+/// stays idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_approval_answer_does_not_leave_the_thread_working() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[write late]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
+        .await;
+    let id = rig.thread.clone();
+    assert_eq!(rig.snapshot_thread(&id).await.status, ThreadStatus::Idle);
+    server.shutdown().await;
+}
+
+/// A request of Codex's that comes with no turn open is answered, or it would wait for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_requests_after_the_turn_are_answered() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.turn("[after]").await;
+    let log = || std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
+    let want = [r#"answer after_ask: "decline""#, "answer after_question: {"];
+    let answered = async {
+        while !want.iter().all(|w| log().contains(w)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(10), answered).await;
+    assert!(answered.is_ok(), "{}", log());
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {
@@ -9557,17 +9876,14 @@ async fn a_refused_report_is_noted() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = one_main_thread(&mut rig).await;
-    // Spend the main thread's automatic turns.
-    let trigger = bunshn_protocol::Trigger::TurnEnded {
-        source: main.clone(),
-        children: false,
-        ok: None,
-    };
-    let req = automation(&rig, "again [text]", trigger, main.clone());
-    rig.call(req).await;
-    rig.prompt("go [text]").await;
-    rig.wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.last_error.is_some()))
-        .await;
+    // The main thread's automatic turns are spent (`automation_loop_guard_stops_a_chain` shows
+    // how that comes about).
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.execute(
+        "INSERT INTO auto_turns(thread_id, n) VALUES (?1, ?2)",
+        rusqlite::params![main.0, 25],
+    )
+    .unwrap();
     let child = child_of(&mut rig, &main).await;
     send(&mut rig, &child, "[text]").await;
     rig.wait_event(|e| {

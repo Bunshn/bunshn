@@ -19,7 +19,7 @@ use bunshn_protocol::{
     ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
@@ -47,6 +47,10 @@ pub struct Store {
     /// Changes that are not in the log, but that a client must not miss: unsent text and
     /// scratchpads.
     kept_bus: broadcast::Sender<EphemeralEvent>,
+    /// Turn ends and approval requests again, for the automation runner: it acts on each, and
+    /// `bus` drops events when a receiver lags.
+    ends: mpsc::UnboundedSender<Event>,
+    ends_rx: Option<mpsc::UnboundedReceiver<Event>>,
     checkpoints: Arc<Checkpoints>,
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
@@ -55,6 +59,8 @@ pub struct Store {
     held: std::collections::HashSet<ThreadId>,
     /// An update is about to restart this server: prompts are queued, not sent.
     pub(crate) restarting: bool,
+    /// `Timeouts::stop_grace`, here because every harness has the store.
+    pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
 }
@@ -276,6 +282,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
     // 1 when the parent's agent sent this thread work: its replies go to the parent.
     ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 while a sub-thread's turn has ended and its parent is still to be told; 0 once settled.
+    ("turns", "report_due", "INTEGER"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `Project.steering`.
@@ -343,6 +351,13 @@ const FORK_MESSAGE_MAX: usize = 4_000;
 const REPORT_MAX: usize = 1_500;
 /// Days a settled thread waits before it is archived, until a client sets it.
 const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
+
+/// Added to a sub-thread's reply in its report: a claim of a change can be checked against it.
+pub(crate) fn files_line(files: Option<u32>) -> String {
+    files.map_or_else(String::new, |n| {
+        format!("\n\nFiles changed in this turn: {n}")
+    })
+}
 
 /// `s` cut to at most `max` bytes at a character boundary, with an ellipsis when cut.
 fn clip(s: &str, max: usize) -> String {
@@ -540,6 +555,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // No disk flush for every commit, made under the store's lock. A power cut may lose the
+        // last commits; in WAL mode the database is not corrupted by it.
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         // What is deleted is overwritten, not only marked as free.
         db.pragma_update(None, "secure_delete", "ON")?;
@@ -559,6 +577,7 @@ impl Store {
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
              CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
+             CREATE INDEX IF NOT EXISTS tool_calls_page ON tool_calls(thread_id, after_message_id);
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         let (bus, _) = broadcast::channel(1024);
@@ -579,17 +598,21 @@ impl Store {
                 params![new_id(), folders, i64::MAX],
             )?;
         }
+        let (ends, ends_rx) = mpsc::unbounded_channel();
         let checkpoints = Arc::new(Checkpoints::new(data_dir));
         let mut store = Self {
             db,
             bus,
             eph,
             kept_bus,
+            ends,
+            ends_rx: Some(ends_rx),
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
             held: Default::default(),
             restarting: false,
+            stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
         store.recover()?;
@@ -620,6 +643,13 @@ impl Store {
             tx.execute(
                 "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
                 [now_ms()],
+            )
+            .map_err(internal)?;
+            // The restart cut these off: their parents are still to hear of it.
+            tx.execute(
+                "UPDATE turns SET report_due = 1 WHERE finished_at IS NULL
+                 AND thread_id IN (SELECT id FROM threads WHERE parent_id IS NOT NULL)",
+                [],
             )
             .map_err(internal)?;
             tx.execute(
@@ -708,7 +738,6 @@ impl Store {
         self.bus.subscribe()
     }
 
-    /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
     /// Forget all but the newest [`KEEP_EVENTS`] events: the log only serves replays to
     /// reconnecting clients, and older ones get a snapshot. The newest row stays, so a `seq` is
     /// never reused.
@@ -721,6 +750,7 @@ impl Store {
             .map_err(internal)
     }
 
+    /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
@@ -945,6 +975,30 @@ impl Store {
     /// Live-only events from now on.
     pub fn subscribe_ephemeral(&self) -> broadcast::Receiver<EphemeralEvent> {
         self.eph.subscribe()
+    }
+
+    /// How many files `turn` changed, if it was snapshotted before and after.
+    pub fn files_changed(&self, turn: &TurnId) -> Option<u32> {
+        self.db
+            .query_row(
+                "SELECT files_changed FROM turns WHERE turn_id = ?1
+                 AND before_commit IS NOT NULL AND after_commit IS NOT NULL",
+                [&turn.0],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// The turn `thread_id` is in.
+    pub fn open_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
+        self.db
+            .query_row(
+                "SELECT turn_id FROM turns WHERE thread_id = ?1 AND finished_at IS NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [&thread_id.0],
+                |r| Ok(TurnId(r.get(0)?)),
+            )
+            .ok()
     }
 
     pub fn last_finished_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
@@ -1183,6 +1237,12 @@ impl Store {
         tx.commit().map_err(internal)?;
         for ev in events {
             // No receivers is fine.
+            if matches!(
+                ev.1,
+                Event::TurnCompleted { .. } | Event::ApprovalRequested { .. }
+            ) {
+                let _ = self.ends.send(ev.1.clone());
+            }
             let _ = self.bus.send(ev);
         }
         Ok(out)
@@ -1420,6 +1480,42 @@ impl Store {
             .is_ok()
     }
 
+    /// The automation runner's receiver of turn ends and approval requests; taken once.
+    pub fn take_ends(&mut self) -> Option<mpsc::UnboundedReceiver<Event>> {
+        self.ends_rx.take()
+    }
+
+    /// Settle the report of a sub-thread's turn. True for one caller only, ever: whoever gets it
+    /// sends the report, or decides there is none.
+    pub fn claim_report(&self, turn: &TurnId) -> bool {
+        let claimed = self.db.execute(
+            "UPDATE turns SET report_due = 0 WHERE turn_id = ?1 AND report_due = 1",
+            [&turn.0],
+        );
+        claimed.is_ok_and(|n| n == 1)
+    }
+
+    /// The (thread, turn, ok) of the reports a restart left unsent: of each thread's last turn
+    /// only, since the report carries the thread's last reply.
+    pub fn reports_due(&self) -> Result<Vec<(ThreadId, TurnId, bool)>, ProtoError> {
+        self.db
+            .execute(
+                "UPDATE turns SET report_due = 0 WHERE report_due = 1
+                 AND rowid NOT IN (SELECT max(rowid) FROM turns GROUP BY thread_id)",
+                [],
+            )
+            .map_err(internal)?;
+        self.db
+            .prepare("SELECT thread_id, turn_id, ok FROM turns WHERE report_due = 1")
+            .and_then(|mut q| {
+                q.query_map([], |r| {
+                    Ok((ThreadId(r.get(0)?), TurnId(r.get(1)?), r.get(2)?))
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
     /// When a turn of a spawned child ends, tell its parent.
     pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
         let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
@@ -1441,11 +1537,15 @@ impl Store {
             .optional()
             .ok()
             .flatten();
+        let files = self
+            .last_finished_turn(thread_id)
+            .and_then(|turn| self.files_changed(&turn));
         let text = match (ok, last) {
             (true, Some(reply)) => format!(
-                "\u{201c}{}\u{201d} finished:\n\n{}",
+                "\u{201c}{}\u{201d} finished:\n\n{}{}",
                 child.title,
-                clip(&reply, REPORT_MAX)
+                clip(&reply, REPORT_MAX),
+                files_line(files)
             ),
             (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
             (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
@@ -1983,14 +2083,19 @@ impl Store {
             return Err(bad("Bunshn is restarting to update"));
         }
         let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
+        self.keep_rewind_note(thread_id, ctx.rewind_note.as_deref());
+        Ok((ctx, turn_id))
+    }
+
+    /// Put back the note `begin_turn` took for a turn whose prompt the agent does not get.
+    pub fn keep_rewind_note(&self, thread_id: &ThreadId, note: Option<&str>) {
         let kept = self.db.execute(
             "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
-            params![thread_id.0, ctx.rewind_note],
+            params![thread_id.0, note],
         );
         if let Err(e) = kept {
             eprintln!("keeping the note about a rewind: {e}");
         }
-        Ok((ctx, turn_id))
     }
 
     /// Persist and broadcast provider events for a thread, optionally changing its status,
@@ -2010,6 +2115,22 @@ impl Store {
                 None => Ok(()),
             }
         })
+    }
+
+    /// Record the answer to an approval. It sets `status` only while the thread is in a turn:
+    /// that may have ended while the agent was told.
+    pub fn emit_answer(
+        &mut self,
+        thread_id: &ThreadId,
+        status: ThreadStatus,
+        new_events: Vec<Event>,
+    ) {
+        let busy = self
+            .ctx(thread_id)
+            .is_ok_and(|c| c.thread.status != ThreadStatus::Idle);
+        if let Err(e) = self.emit(thread_id, busy.then_some(status), new_events) {
+            eprintln!("recording an answered approval: {}", e.message);
+        }
     }
 
     pub fn checkpoints(&self) -> Arc<Checkpoints> {
@@ -2071,6 +2192,14 @@ impl Store {
             )
             .map_err(internal)?;
             if changed > 0 {
+                // In the same transaction, so a restart cannot lose it (`claim_report`). NULL:
+                // a second end of the turn does not bring a settled report back.
+                tx.execute(
+                    "UPDATE turns SET report_due = 1 WHERE turn_id = ?1 AND report_due IS NULL
+                     AND thread_id IN (SELECT id FROM threads WHERE parent_id IS NOT NULL)",
+                    [&turn_id.0],
+                )
+                .map_err(internal)?;
                 // An approval still open when the turn ends was dropped with it.
                 tx.execute(
                     "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",
@@ -2652,17 +2781,7 @@ impl Store {
     /// The thread's access level, with the default for its kind filled in.
     pub fn access(&self, thread: &Thread) -> AgentAccess {
         thread.agent_access.unwrap_or_else(|| {
-            let is_default = self
-                .db
-                .query_row(
-                    "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                    [&thread.id.0],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some();
+            let is_default = self.is_default(&thread.id).unwrap_or_default();
             if is_default && thread.projectless() {
                 // The orchestrator manages every project.
                 AgentAccess::All
@@ -2724,17 +2843,7 @@ impl Store {
         archived: bool,
     ) -> Result<Response, ProtoError> {
         let thread = self.ctx(thread_id)?.thread;
-        let is_default = self
-            .db
-            .query_row(
-                "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                [&thread_id.0],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(internal)?
-            .is_some();
-        if archived && is_default {
+        if archived && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be archived"));
         }
         let ids = self.subtree(&thread.id)?;
@@ -2827,22 +2936,10 @@ impl Store {
         for id in &doomed.ids {
             let ctx = self.ctx(id)?;
             let t = &ctx.thread;
-            if doomed.project.is_none() {
-                let is_default = self
-                    .db
-                    .query_row(
-                        "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                        [&id.0],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(internal)?
-                    .is_some();
-                if is_default {
-                    return Err(bad(
-                        "a project's default thread and the orchestrator cannot be deleted",
-                    ));
-                }
+            if doomed.project.is_none() && self.is_default(id)? {
+                return Err(bad(
+                    "a project's default thread and the orchestrator cannot be deleted",
+                ));
             }
             if t.status != ThreadStatus::Idle {
                 return Err(bad("stop the thread (and its sub-threads) before deleting"));
@@ -3033,8 +3130,6 @@ impl Store {
         })
     }
 
-    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
-    /// that is gone must not stand in the way of the others.
     fn rename_project(
         &mut self,
         project_id: &ProjectId,
@@ -3121,6 +3216,8 @@ impl Store {
             .is_ok()
     }
 
+    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
+    /// that is gone must not stand in the way of the others.
     fn set_folders(
         &mut self,
         project_id: &ProjectId,
@@ -3367,14 +3464,26 @@ impl Store {
         Ok(last)
     }
 
-    /// The thread's last assistant message.
-    pub fn last_reply(&self, thread_id: &ThreadId) -> Option<String> {
+    /// Message `id` of the thread.
+    pub fn message(&self, thread_id: &ThreadId, id: i64) -> Option<Message> {
         self.db
             .query_row(
-                "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
-                 ORDER BY id DESC LIMIT 1",
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id.0, id],
+                |r| message_row(r, thread_id),
+            )
+            .ok()
+    }
+
+    /// The thread's last assistant message.
+    pub fn last_reply_message(&self, thread_id: &ThreadId) -> Option<Message> {
+        self.db
+            .query_row(
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 AND role = ?2 ORDER BY id DESC LIMIT 1",
                 params![thread_id.0, role_to_i(Role::Assistant)],
-                |r| r.get(0),
+                |r| message_row(r, thread_id),
             )
             .optional()
             .ok()
@@ -4149,6 +4258,41 @@ mod tests {
         s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
         let (ctx, _) = s.begin_turn(&t, "go").unwrap();
         assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
+    }
+
+    #[test]
+    fn a_commit_does_not_wait_for_the_disk() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let mode: String =
+            s.db.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+        let sync: u32 =
+            s.db.query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+        // 1 is NORMAL, which is safe from corruption only with WAL.
+        assert_eq!((mode.as_str(), sync), ("wal", 1));
+    }
+
+    /// A page of a long thread reads only its own tool calls.
+    #[test]
+    fn a_page_of_tool_calls_uses_an_index() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let plan: Vec<String> =
+            s.db.prepare(
+                "EXPLAIN QUERY PLAN SELECT name FROM tool_calls
+                 WHERE thread_id = ?1 AND after_message_id >= ?2 AND after_message_id < ?3",
+            )
+            .unwrap()
+            .query_map(params!["t", 0, 1], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("tool_calls_page")),
+            "{plan:?}"
+        );
     }
 
     #[test]
