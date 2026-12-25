@@ -41,11 +41,11 @@ product. The largest change to the product since its last release decides:
 
 Breaking means a `PROTOCOL_VERSION` bump (old phones and servers stop working), or anything that drops data or settings. Append-only protocol
 additions are not breaking. The commit's first line becomes a line of the release notes, so write it
-for users. For `1.0.0`, remove the `releaseRules` in `.github/release/config.mjs`.
+for users. For `1.0.0`, remove the `releaseRules` in `packaging/release/config.mjs`.
 
 ## Which product a commit releases
 
-`.github/release/products.mjs` decides by the files a commit changes, unless its scope says:
+`packaging/release/products.mjs` decides by the files a commit changes, unless its scope says:
 
 | Commit touches | Releases |
 |---|---|
@@ -61,7 +61,7 @@ commits are called. When a change to a shared crate means nothing to phone users
 `feat(desktop):`.
 
 CI's `changes` job fails if a line of `crates/bunshn-protocol/tests/golden.txt` of either product's
-last release is gone or changed while `PROTOCOL_VERSION` is the same (`.github/release/protocol.mjs`).
+last release is gone or changed while `PROTOCOL_VERSION` is the same (`packaging/release/protocol.mjs`).
 It does not see a field added to a list at the very end of a message, which looks like something
 appended.
 
@@ -71,9 +71,24 @@ it. `publish` checks it; repair with `gh release edit vX.Y.Z --latest`.
 Never make a `mobile-v*` tag by hand. semantic-release reads which channel a tag is on per commit, so
 both configurations must keep the same `branches`.
 
+## The first release from this repository
+
+Push `release/next`, which has this work and the rest, after the environments and their secrets are
+there. The phone app's two starting tags and the note go with it, in one push. They are on `d0c1417`,
+the merge that brought `mobile/` in, so never rebase or squash it.
+
+```sh
+git tag mobile-v0.1.0 d0c1417
+git tag mobile-v0.2.0-dev.20 d0c1417
+git notes --ref semantic-release-mobile-v0.2.0-dev.20 add -m '{"channels":["dev"]}' d0c1417
+git push --atomic origin release/next:dev mobile-v0.1.0 mobile-v0.2.0-dev.20 \
+  refs/notes/semantic-release-mobile-v0.2.0-dev.20
+```
+
 ## Steps
 
-1. Work on `dev`, or merge a pull request into it. A new push stops the build of the one before.
+1. Work on `dev`, or merge a pull request into it. A push during a run waits for it to end; the older
+   run then publishes nothing and the newest one releases everything.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide the
    single commits from semantic-release.
@@ -84,15 +99,39 @@ jobs.
 ### If publish fails
 
 The phone app may be out already, and the failed release may have left its tag behind. A re-run then
-releases nothing for that tag, and fails at "Check that the releases are out". Remove what is left of
-it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`), then re-run the failed jobs:
+releases nothing for that tag, and fails at "Check that the releases are out". First remove what is
+left of it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`):
 
 ```sh
 gh release delete TAG --yes   # the draft, if there is one
 git push --delete origin TAG refs/notes/semantic-release-TAG
 ```
 
-The ruleset "release tags" lets only an admin delete a tag.
+The ruleset "release tags" lets only an admin delete a tag. Then:
+
+- **The branch has not moved:** re-run the failed jobs.
+- **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
+- **Its newest commit is the merge of `main` back into `dev`:** that commit has no run. Push a new one.
+
+## Approving a release
+
+The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), may each
+require a reviewer. Leave "Prevent self-review" off, or a sole reviewer cannot approve their own
+pushes.
+
+- `sign` waits once the desktop is built, `sign-apk` once CI and the APK are done: one approval for
+  each product with a new version, on `dev` too. `publish` waits for both, so rejecting one publishes
+  neither.
+- Waiting does not count against a job's `timeout-minutes`. GitHub fails it after 30 days.
+- A run that waits holds up its branch: newer pushes wait behind it. Approving a run whose commit is
+  no longer the newest publishes nothing: reject it, and approve the newer one.
+
+Before you approve, check that:
+
+- the run's commit is the newest of its branch, and the other jobs so far passed;
+- you know what changed since the last release, above all in `.github/` and `packaging/release/` (the workflow and `sign.mjs`
+  of that commit are what get the key), new or updated dependencies in either `Cargo.lock`, `build.rs`
+  files and the Gradle files under `mobile/android`.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
@@ -100,7 +139,13 @@ before it builds. A dependency change in a shared crate needs both lock files.
 Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
-Anyone can check that a download came from this workflow: `gh attestation verify FILE -R Bunshn/bunshn`.
+Anyone can check that a download came from this workflow, run for the branch that releases it
+(`refs/heads/dev` for a `-dev.N` build):
+
+```sh
+gh attestation verify FILE -R Bunshn/bunshn \
+  --signer-workflow Bunshn/bunshn/.github/workflows/release.yml --source-ref refs/heads/main
+```
 
 ## Downloads
 
@@ -153,7 +198,7 @@ on other computers: those cannot connect until they are updated too.
 ### Update key
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
-signed with Ed25519 (`.github/release/sign.mjs`). Bunshn takes only what a key in
+signed with Ed25519 (`packaging/release/sign.mjs`). Bunshn takes only what a key in
 `crates/bunshn-desktop/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
 someone who can push to `main` or `dev`, or has the key: they can sign. Nor does it notice when
@@ -161,7 +206,7 @@ someone keeps new versions from being seen.
 
 To set it up, once:
 
-1. `node .github/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
+1. `node packaging/release/sign.mjs new-key FILE`, with FILE outside the repository. It prints the
    public key: add it as a line to `update-keys.txt`.
 2. On GitHub, Settings > Environments: make `release`, limit its deployment branches to `main` and
    `dev`, and add the environment secret `UPDATE_KEY` with the content of FILE.

@@ -28,8 +28,8 @@ jobs:
           # The protocol check reads the last tags.
           fetch-depth: 0
           persist-credentials: false
-      - run: node --test .github/release/products.test.mjs
-      - run: node .github/release/protocol.mjs
+      - run: node --test packaging/release/products.test.mjs
+      - run: node packaging/release/protocol.mjs
       - id: paths
         if: github.event_name == 'pull_request'
         # HEAD is the merge of the pull request into its base.

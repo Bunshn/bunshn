@@ -5,8 +5,9 @@ updates:
     directories: [/, /mobile]
     target-branch: dev
     schedule: { interval: weekly }
-    # A hijacked release is usually found within days. Security updates do not wait.
-    cooldown: { default-days: 7 }
+    # A hijacked release is usually found within days. Security updates do not wait. Not for our own
+    # crate: while its pinned tag was that young, Dependabot tried an older one and failed.
+    cooldown: { default-days: 7, exclude: [bunshn-brand] }
     # One PR, so one CI run, for all updates that should not break anything.
     groups:
       minor: { update-types: [minor, patch] }
@@ -30,7 +31,7 @@ updates:
     commit-message: { prefix: ci, include: scope }
   # semantic-release, which only the release workflow runs.
   - package-ecosystem: npm
-    directory: /.github/release
+    directory: /packaging/release
     target-branch: dev
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
