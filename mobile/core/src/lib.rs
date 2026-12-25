@@ -27,6 +27,7 @@ use std::{
 };
 
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
+use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
@@ -197,22 +198,12 @@ pub enum Polish {
 
 impl Polish {
     /// The rewrite instruction; `None` keeps the transcript as is.
-    // The desktop's wording (`bunshn-desktop` `settings.rs`): keep the two the same.
     fn instruction(self, custom: &str) -> Option<String> {
         Some(match self {
             Polish::Verbatim => return None,
-            Polish::Clean => "Clean up this dictated text: remove filler words, false starts \
-                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
-                Keep the speaker's wording, language and meaning; add nothing."
-                .to_owned(),
-            Polish::Prompt => "Turn this dictated request into a clear instruction for a \
-                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
-                technical terms, and use short paragraphs or a list where it helps. Do not invent \
-                requirements or answer the request."
-                .to_owned(),
-            Polish::Concise => "Rewrite this dictated text to be concise and direct, \
-                keeping all of its meaning and the speaker's language."
-                .to_owned(),
+            Polish::Clean => REWRITE_CLEAN.to_owned(),
+            Polish::Prompt => REWRITE_PROMPT.to_owned(),
+            Polish::Concise => REWRITE_CONCISE.to_owned(),
             Polish::Custom if custom.trim().is_empty() => return None,
             Polish::Custom => custom.trim().to_owned(),
         })

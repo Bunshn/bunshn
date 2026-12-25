@@ -1101,6 +1101,62 @@ pub fn error_text(err: &str) -> String {
     }
 }
 
+/// `Changed 3 files, ran 2 commands`: what a run of steps did, from the icon and target of each.
+pub fn run_summary(steps: &[(&str, &str)]) -> String {
+    const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
+    let mut parts = Vec::new();
+    let mut said = 0;
+    for kind in KINDS {
+        let mut targets: Vec<&str> = steps
+            .iter()
+            .filter(|(icon, _)| *icon == kind)
+            .map(|(_, target)| *target)
+            .collect();
+        let n = targets.len();
+        if n == 0 || parts.len() == 2 {
+            continue;
+        }
+        said += n;
+        // Two edits of one file changed one file.
+        targets.sort_unstable();
+        targets.dedup();
+        let files = targets.len();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        parts.push(match kind {
+            "file-pen" => format!("changed {files} file{}", s(files)),
+            "file-text" => format!("read {files} file{}", s(files)),
+            "terminal" => format!("ran {n} command{}", s(n)),
+            "search" if n == 1 => "searched once".into(),
+            "search" => format!("searched {n} times"),
+            _ => format!("fetched {n} page{}", s(n)),
+        });
+    }
+    let rest = steps.len() - said;
+    if rest > 0 {
+        let s = if rest == 1 { "" } else { "s" };
+        parts.push(match said {
+            0 => format!("used {rest} tool{s}"),
+            _ => format!("{rest} other action{s}"),
+        });
+    }
+    let mut out = parts.join(", ");
+    if let Some(first) = out.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    out
+}
+
+/// The instructions that rewrite dictated text, the same on the desktop and the phone.
+pub const REWRITE_CLEAN: &str = "Clean up this dictated text: remove filler words, false starts \
+    and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
+    Keep the speaker's wording, language and meaning; add nothing.";
+pub const REWRITE_PROMPT: &str = "Turn this dictated request into a clear instruction for a \
+    coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
+    technical terms, and use short paragraphs or a list where it helps. Do not invent \
+    requirements or answer the request.";
+pub const REWRITE_CONCISE: &str = "Rewrite this dictated text to be concise and direct, \
+    keeping all of its meaning and the speaker's language.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1524,5 +1580,21 @@ mod tests {
             "Shall I push?"
         );
         assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn a_run_says_what_it_did() {
+        let edit = ("file-pen", "a.rs");
+        let ran = ("terminal", "cargo test");
+        assert_eq!(
+            run_summary(&[ran, edit, edit, ran]),
+            "Changed 1 file, ran 2 commands"
+        );
+        let read = ("file-text", "b.rs");
+        assert_eq!(
+            run_summary(&[read, edit, ran, ("wrench", "x")]),
+            "Changed 1 file, ran 1 command, 2 other actions"
+        );
+        assert_eq!(run_summary(&[("wrench", "x")]), "Used 1 tool");
     }
 }

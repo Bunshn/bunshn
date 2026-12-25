@@ -16,12 +16,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::{glyph, mono, run_summary};
+use crate::cards::{glyph, mono};
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
 use crate::timeline::{Item, Kid, TimelineState, ToolItem, hash, now_ms};
 use crate::{BunshnApp, TIMELINE_PAGE};
+use bunshn_client::words::run_summary;
 
 /// The selected thread's sub-threads as the chat shows them.
 pub(crate) struct Kids {
