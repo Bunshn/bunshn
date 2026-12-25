@@ -17,6 +17,8 @@ Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native 
 - Wire types come from `bunshn-protocol` (pinned commit of Bunshn/bunshn in `core/Cargo.toml`).
   Never define message types here.
 - Dependencies and bundled assets must be permissive (MIT, Apache-2.0, BSD, OFL). No GPL.
+  One exception: the `uniffi` crates (MPL-2.0), unmodified and with their notice in the app.
+  `deny.toml` holds the list.
 - Never commit personal paths, usernames or hostnames.
 - British English. Before a commit: `cargo fmt --all`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`.
