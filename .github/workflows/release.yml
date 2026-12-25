@@ -313,13 +313,43 @@ jobs:
           [[ $tag =~ ^v[0-9] ]] || { echo "::error::latest is $tag; repair with: gh release edit vX.Y.Z --latest"; exit 1; }
         env:
           GH_TOKEN: ${{ github.token }}
-      # Without the new tag, dev would go on numbering builds of the version that is now out.
+
+  # Without the new tag, dev would go on numbering builds of the version that is now out. Only admins
+  # and a deploy key may update dev, so this pushes with that key: a job of its own, with no action
+  # and no code but git, as whatever runs beside the key could read it. If it fails, the release
+  # stands. A push with a deploy key starts a run on dev, which releases only what dev has and no
+  # release yet: the merge itself changes no version, and only main merges, so there is no loop.
+  merge-back:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {}
+    steps:
       - name: Merge main back into dev
-        if: github.ref == 'refs/heads/main'
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/merges" -f base=dev -f head=main -f commit_message="chore: merge main into dev"
         env:
-          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.DEV_DEPLOY_KEY }}
+        run: |
+          failed() {
+            echo "::error title=main is not merged into dev::The release is published and stays. An admin merges by hand: git fetch origin && git switch dev && git pull && git merge --no-ff origin/main && git push (docs/RELEASING.md \"The merge back into dev\")."
+          }
+          trap failed ERR
+          [[ $DEPLOY_KEY ]] || { echo "there is no DEV_DEPLOY_KEY secret"; false; }
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          # GitHub's host key: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -F none -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o GlobalKnownHostsFile=/dev/null"
+          git clone --quiet --branch dev "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/repo"
+          cd "$RUNNER_TEMP/repo"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # The commit that was released, not what main may have got since.
+          git merge --no-ff -m 'chore: merge main into dev' "$GITHUB_SHA"
+          git push "git@github.com:$GITHUB_REPOSITORY.git" HEAD:dev
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/key"
 
   # The published desktop version, proven as its users get it: the version before it updates itself
   # (scripts/update-test.ps1). No environment and no secret. A failure turns the run red; what was
