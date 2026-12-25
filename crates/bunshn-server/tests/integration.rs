@@ -9845,17 +9845,14 @@ async fn a_refused_report_is_noted() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = one_main_thread(&mut rig).await;
-    // Spend the main thread's automatic turns.
-    let trigger = bunshn_protocol::Trigger::TurnEnded {
-        source: main.clone(),
-        children: false,
-        ok: None,
-    };
-    let req = automation(&rig, "again [text]", trigger, main.clone());
-    rig.call(req).await;
-    rig.prompt("go [text]").await;
-    rig.wait_event(|e| matches!(e, Event::AutomationSaved(x) if x.last_error.is_some()))
-        .await;
+    // The main thread's automatic turns are spent (`automation_loop_guard_stops_a_chain` shows
+    // how that comes about).
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.execute(
+        "INSERT INTO auto_turns(thread_id, n) VALUES (?1, ?2)",
+        rusqlite::params![main.0, 25],
+    )
+    .unwrap();
     let child = child_of(&mut rig, &main).await;
     send(&mut rig, &child, "[text]").await;
     rig.wait_event(|e| {
