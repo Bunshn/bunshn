@@ -694,13 +694,20 @@ impl Rig {
         self.events.iter().filter_map(text).collect()
     }
 
+    /// Wait for the end of a turn of `self.thread`. Not for any turn: another thread may end one
+    /// meanwhile, such as one that an agent's reply began.
     async fn wait_idle_after_turn(&mut self) -> Event {
+        let own = self.thread.clone();
         let done = self
-            .wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
+            .wait_event(
+                |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == own),
+            )
             .await;
         // The status flip to Idle is broadcast with the completion.
-        self.wait_event(|e| matches!(e, Event::ThreadUpdated(t) if t.status == ThreadStatus::Idle))
-            .await;
+        self.wait_event(|e| {
+            matches!(e, Event::ThreadUpdated(t) if t.id == own && t.status == ThreadStatus::Idle)
+        })
+        .await;
         done
     }
 
@@ -3470,17 +3477,8 @@ impl Rig {
     /// Send a prompt and wait for the turn, its checkpoint and the Idle flip.
     async fn turn(&mut self, text: &str) -> bunshn_protocol::TurnInfo {
         self.prompt(text).await;
-        // Only this thread's: another may end a turn meanwhile, such as one that an agent's
-        // reply began.
+        self.wait_idle_after_turn().await;
         let own = self.thread.clone();
-        self.wait_event(
-            |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == own),
-        )
-        .await;
-        self.wait_event(|e| {
-            matches!(e, Event::ThreadUpdated(t) if t.id == own && t.status == ThreadStatus::Idle)
-        })
-        .await;
         let Event::TurnCheckpointed { turn, .. } = self
             .wait_event(
                 |e| matches!(e, Event::TurnCheckpointed { thread_id, .. } if *thread_id == own),
