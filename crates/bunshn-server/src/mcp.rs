@@ -911,8 +911,6 @@ async fn call_code(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> 
     .map_err(|e| e.to_string())?
 }
 
-/// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
-/// access level, the place it shows, and its commands.
 /// The MCP servers that the agents of all threads share (`shared.rs`).
 fn server_tools() -> Vec<Value> {
     let name = json!({"type": "string", "description": "Its name in list_mcp_servers."});
@@ -956,6 +954,8 @@ fn server_tools() -> Vec<Value> {
     ]
 }
 
+/// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
+/// access level, the place it shows, and its commands.
 fn panel_tools() -> Vec<Value> {
     let page = json!({"type": "integer", "description": "Page number (from scratchpad_read)."});
     // Codex asks the user about every other kind of tool. About a command the server asks.

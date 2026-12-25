@@ -715,7 +715,6 @@ impl Store {
         self.bus.subscribe()
     }
 
-    /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
     /// Forget all but the newest [`KEEP_EVENTS`] events: the log only serves replays to
     /// reconnecting clients, and older ones get a snapshot. The newest row stays, so a `seq` is
     /// never reused.
@@ -728,6 +727,7 @@ impl Store {
             .map_err(internal)
     }
 
+    /// Subscribe and read the catch-up data under one lock, so nothing is missed or duplicated.
     pub fn attach(&self, last_seq: Option<u64>) -> Result<Attach> {
         let live = self.bus.subscribe();
         let ephemeral = self.eph.subscribe();
@@ -2693,17 +2693,7 @@ impl Store {
     /// The thread's access level, with the default for its kind filled in.
     pub fn access(&self, thread: &Thread) -> AgentAccess {
         thread.agent_access.unwrap_or_else(|| {
-            let is_default = self
-                .db
-                .query_row(
-                    "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                    [&thread.id.0],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some();
+            let is_default = self.is_default(&thread.id).unwrap_or_default();
             if is_default && thread.projectless() {
                 // The orchestrator manages every project.
                 AgentAccess::All
@@ -2765,17 +2755,7 @@ impl Store {
         archived: bool,
     ) -> Result<Response, ProtoError> {
         let thread = self.ctx(thread_id)?.thread;
-        let is_default = self
-            .db
-            .query_row(
-                "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                [&thread_id.0],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(internal)?
-            .is_some();
-        if archived && is_default {
+        if archived && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be archived"));
         }
         let ids = self.subtree(&thread.id)?;
@@ -2868,22 +2848,10 @@ impl Store {
         for id in &doomed.ids {
             let ctx = self.ctx(id)?;
             let t = &ctx.thread;
-            if doomed.project.is_none() {
-                let is_default = self
-                    .db
-                    .query_row(
-                        "SELECT 1 FROM projects WHERE default_thread_id = ?1",
-                        [&id.0],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(internal)?
-                    .is_some();
-                if is_default {
-                    return Err(bad(
-                        "a project's default thread and the orchestrator cannot be deleted",
-                    ));
-                }
+            if doomed.project.is_none() && self.is_default(id)? {
+                return Err(bad(
+                    "a project's default thread and the orchestrator cannot be deleted",
+                ));
             }
             if t.status != ThreadStatus::Idle {
                 return Err(bad("stop the thread (and its sub-threads) before deleting"));
@@ -3074,8 +3042,6 @@ impl Store {
         })
     }
 
-    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
-    /// that is gone must not stand in the way of the others.
     fn rename_project(
         &mut self,
         project_id: &ProjectId,
@@ -3162,6 +3128,8 @@ impl Store {
             .is_ok()
     }
 
+    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
+    /// that is gone must not stand in the way of the others.
     fn set_folders(
         &mut self,
         project_id: &ProjectId,
