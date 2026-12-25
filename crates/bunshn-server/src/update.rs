@@ -16,6 +16,7 @@ use bunshn_update::{Folder, Got, Source, Version, at_work};
 
 use crate::{
     Core,
+    provider::ProviderAdapter as _,
     store::{Store, lock},
 };
 
@@ -173,7 +174,12 @@ impl Core {
     fn at_work(&self) -> Option<String> {
         let threads = lock(&self.store).threads().unwrap_or_default();
         let agents = threads.iter().filter(|t| t.status != ThreadStatus::Idle);
-        let commands = self.terminals.runs.going_count();
+        // What harnesses left running after their turns is a command too.
+        let left = self.claude.left_at_work()
+            + self.codex.left_at_work()
+            + self.opencode.left_at_work()
+            + self.grok.left_at_work();
+        let commands = self.terminals.runs.going_count() + left;
         at_work(agents.count(), commands, self.terminals.open_count())
     }
 

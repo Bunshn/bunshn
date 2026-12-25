@@ -23,7 +23,7 @@ use crate::{
     acp_adapter::{
         CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
     },
-    provider::{ProviderAdapter, compacted, is_compact, note, tool_state, unused},
+    provider::{ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -1237,6 +1237,20 @@ impl ProviderAdapter for ClaudeAdapter {
         if let Some(s) = session {
             s.kill();
         }
+    }
+
+    fn left_at_work(&self) -> usize {
+        let at_work = |(id, t): (&ThreadId, &ThreadState)| {
+            let Some(s) = &t.session else { return false };
+            // Agents keep the turn open: such a thread is counted as working already.
+            let background = {
+                let st = s.state();
+                st.background && !(st.agents && st.turn.is_some())
+            };
+            background || still_running(&self.0.store, id, &s.tree)
+        };
+        let threads = lock(&self.0.threads);
+        threads.iter().filter(|t| at_work(*t)).count()
     }
 
     async fn end_unused(&self, before: i64) {

@@ -1439,6 +1439,20 @@ impl ProviderAdapter for CodexAdapter {
         }
     }
 
+    fn left_at_work(&self) -> usize {
+        let runs = lock(&self.0.runs);
+        let told = runs.values().filter(|r| !r.left.is_empty()).count();
+        drop(runs);
+        // And what a command started that Codex no longer knows of. The process is only locked
+        // while it starts or ends; nothing of it is at work then.
+        let orphans = told == 0
+            && self.0.proc.try_lock().is_ok_and(|p| {
+                p.as_ref()
+                    .is_some_and(|p| p.rpc.tree().left_running(0, false))
+            });
+        told + usize::from(orphans)
+    }
+
     async fn end_unused(&self, before: i64) {
         let mut slot = self.0.proc.lock().await;
         let Some(p) = slot.clone() else { return };

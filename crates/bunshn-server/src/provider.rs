@@ -42,6 +42,10 @@ pub trait ProviderAdapter {
     /// The next turn resumes them.
     async fn end_unused(&self, before: i64);
 
+    /// How many of its threads left something running after their turn, such as a development
+    /// server. An update waits for it: a restart would end it.
+    fn left_at_work(&self) -> usize;
+
     /// Stop all agent processes.
     async fn shutdown(&self);
 }
@@ -106,6 +110,12 @@ pub async fn start<T>(
         }),
         () = stop => anyhow::bail!("interrupted"),
     }
+}
+
+/// Whether something a command left behind still runs in `tree`, while its thread is idle.
+pub fn still_running(store: &Mutex<Store>, thread: &ThreadId, tree: &Tree) -> bool {
+    let first_tool = lock(store).quiet(thread, i64::MAX, tree.since);
+    first_tool.is_some_and(|at| at != i64::MAX && tree.left_running(at, true))
 }
 
 /// Whether the agent in `tree` can stop until its thread's next prompt: nobody has used it since

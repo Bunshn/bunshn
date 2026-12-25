@@ -159,6 +159,13 @@ impl ProviderAdapter for OpenCode {
         }
     }
 
+    fn left_at_work(&self) -> usize {
+        match self {
+            Self::Http(a) => a.left_at_work(),
+            Self::Acp(a) => a.left_at_work(),
+        }
+    }
+
     async fn end_unused(&self, before: i64) {
         match self {
             Self::Http(a) => a.end_unused(before).await,

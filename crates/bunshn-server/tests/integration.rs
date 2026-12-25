@@ -10773,3 +10773,52 @@ async fn a_server_that_cannot_update_says_why() {
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.shutdown().await;
 }
+
+
+/// Claude's background commands and what Codex leaves running are work: an update waits for them
+/// and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_left_running_after_a_turn_holds_an_update_back() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir, app) = (
+            temp_dir("left-data"),
+            temp_dir("left-work"),
+            temp_dir("left-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = match provider {
+            Provider::Codex => {
+                let mut rig = provider_rig(&p, &dir, provider, "gpt-6-luna").await;
+                rig.turn("[left]").await;
+                rig
+            }
+            _ => {
+                let mut rig = Rig::new(&p, &dir).await;
+                rig.turn("[command]").await;
+                rig
+            }
+        };
+
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        assert_eq!(state.words, "1 command is running", "{provider:?}");
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        // Still waiting after several looks.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        assert_eq!(state.step, UpdateStep::Waiting, "{provider:?}");
+        if provider == Provider::ClaudeCode {
+            rig.turn("[command ends]").await;
+        } else {
+            // "Update now" does not wait, and no longer says that it does.
+            let state = ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Restarting);
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
+}
