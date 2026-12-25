@@ -2,8 +2,8 @@
 //! while it is at it, and the line with its buttons. What it says is
 //! `bunshn_client::server_update`; the server's side is `bunshn-server`'s `update.rs`.
 
-use bunshn_client::server_update::{Act, Choice, Known, again, view};
-use bunshn_protocol::{UpdateAsk, UpdateStep};
+use bunshn_client::server_update::{Act, Choice, Known, again, heard, view};
+use bunshn_protocol::UpdateAsk;
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -14,12 +14,11 @@ use crate::BunshnApp;
 use crate::env::{EnvId, LOCAL};
 use crate::theme::Palette;
 
-/// How many asks in a row may go unanswered while a server restarts.
-const TRIES: u32 = 90;
-
 /// A server's updates, while the window knows of them.
+#[derive(Default)]
 pub(crate) struct Remote {
-    pub(crate) known: Known,
+    /// `None` until it has answered.
+    pub(crate) known: Option<Known>,
     /// Asking it, and asking again. Dropping it ends that.
     pub(crate) task: Option<Task<()>>,
 }
@@ -38,7 +37,7 @@ impl BunshnApp {
             let busy = self
                 .server_updates
                 .get(&id)
-                .is_some_and(|r| again(&r.known).is_some());
+                .is_some_and(|r| r.known.as_ref().and_then(again).is_some());
             if !busy {
                 self.ask_server_update(id, UpdateAsk::Look, cx);
             }
@@ -65,18 +64,8 @@ impl BunshnApp {
                 let known = crate::net::ask_update(&kind, &data_dir, ask).await;
                 let Ok(next) = this.update(cx, |app, cx| {
                     let remote = app.server_updates.get_mut(&env)?;
-                    // Gone for a while is what a restart looks like.
-                    let restarting = matches!(&known, Known::Failed(_))
-                        && again(&remote.known).is_some()
-                        && missed < TRIES;
-                    if restarting {
-                        missed += 1;
-                    } else {
-                        missed = 0;
-                        remote.known = known;
-                    }
                     cx.notify();
-                    again(&remote.known)
+                    heard(&mut remote.known, known, &mut missed)
                 }) else {
                     return;
                 };
@@ -85,18 +74,7 @@ impl BunshnApp {
                 ask = UpdateAsk::Look;
             }
         });
-        let remote = self.server_updates.entry(id).or_insert(Remote {
-            // Nothing to show until it answers.
-            known: Known::Answer(bunshn_protocol::UpdateState {
-                version: String::new(),
-                protocol: bunshn_protocol::PROTOCOL_VERSION,
-                next: None,
-                next_protocol: None,
-                step: UpdateStep::Newest,
-                words: String::new(),
-            }),
-            task: None,
-        });
+        let remote = self.server_updates.entry(id).or_default();
         remote.task = Some(task);
     }
 
@@ -138,7 +116,7 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let view = view(&self.server_updates.get(id)?.known, "this app")?;
+        let view = view(self.server_updates.get(id)?.known.as_ref()?, "this app")?;
         let buttons = view.choices.into_iter().enumerate().map(|(n, choice)| {
             let id = id.to_owned();
             let button = Button::new(("server-update", row * 4 + n)).label(choice.label);

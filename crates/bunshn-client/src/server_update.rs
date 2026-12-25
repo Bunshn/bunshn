@@ -59,6 +59,24 @@ pub fn again(known: &Known) -> Option<Duration> {
     }
 }
 
+/// How many asks in a row may go unanswered while a server restarts.
+const TRIES: u32 = 90;
+
+/// Take in what an ask got. Gone for a while is what a restart looks like: what was known stays,
+/// and `missed` counts. Returns when to ask again.
+pub fn heard(kept: &mut Option<Known>, answer: Known, missed: &mut u32) -> Option<Duration> {
+    let restarting = matches!(answer, Known::Failed(_))
+        && kept.as_ref().and_then(again).is_some()
+        && *missed < TRIES;
+    if restarting {
+        *missed += 1;
+    } else {
+        *missed = 0;
+        *kept = Some(answer);
+    }
+    kept.as_ref().and_then(again)
+}
+
 /// `app` is what to call this client: "this app", "this phone". `None`: nothing to say.
 pub fn view(known: &Known, app: &str) -> Option<View> {
     let say = |text: String| {
@@ -180,6 +198,21 @@ mod tests {
         assert_eq!(labels(&v), ["Update now", "Cancel"]);
         let confirm = v.choices[0].confirm.as_deref().unwrap();
         assert!(confirm.contains("1 agent is working"), "{confirm}");
+    }
+
+    #[test]
+    fn a_restart_that_is_silent_for_a_while_is_waited_out() {
+        let mut kept = None;
+        let mut missed = 0;
+        let gone = || Known::Failed("gone".into());
+        let restarting = Known::Answer(state(UpdateStep::Restarting));
+        assert!(heard(&mut kept, restarting.clone(), &mut missed).is_some());
+        for _ in 0..TRIES {
+            assert!(heard(&mut kept, gone(), &mut missed).is_some());
+            assert_eq!(kept.as_ref(), Some(&restarting));
+        }
+        assert_eq!(heard(&mut kept, gone(), &mut missed), None);
+        assert_eq!(kept, Some(gone()));
     }
 
     #[test]

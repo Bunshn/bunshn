@@ -100,6 +100,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     var folders by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val computers = remember(version) { app.core.computers() }
+    val update = remember(version) { app.core.updateNote() }
     var switching by remember { mutableStateOf(false) }
     // Ask once the phone is paired: approvals arrive as notifications.
     val notify = rememberLauncherForActivityResult(RequestPermission()) {}
@@ -114,6 +115,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                 Arrangement.spacedBy(10.dp),
             ) {
                 LinkNote(app, link)
+                update?.let { UpdateLine(app, it) }
                 ErrorNote(error)
                 Row(
                     Modifier.fillMaxWidth(),

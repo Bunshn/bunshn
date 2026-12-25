@@ -23,10 +23,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use bunshn_client::server_update::{self, Act, Known};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
-    QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
+    QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -81,6 +82,22 @@ pub enum Link {
     OldComputer,
     /// The computer does not know this phone, or no longer: only pairing again helps.
     Unknown,
+}
+
+/// What there is to say about updating the computer, and what can be done about it.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct UpdateNote {
+    pub text: String,
+    pub buttons: Vec<UpdateButton>,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct UpdateButton {
+    pub label: String,
+    /// What the user has to agree to first.
+    pub confirm: Option<String>,
+    /// A page to open instead of asking the computer.
+    pub url: Option<String>,
 }
 
 /// Why what was said is not written down yet. It is kept, and tried again.
@@ -263,6 +280,10 @@ struct Inner {
     trying: bool,
     /// This connection has had a new token.
     renewed: bool,
+    /// What the computer said about updating it.
+    update: Option<Known>,
+    /// Counts the asks: an answer to an older one is dropped.
+    asks: u64,
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
@@ -286,6 +307,7 @@ impl Inner {
         self.pending.clear();
         self.error.clear();
         self.hold = None;
+        self.update = None;
     }
 
     fn save_computers(&mut self, dir: &Path) {
@@ -719,6 +741,7 @@ fn on_net(
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
+                look(inner, listener, me);
                 if let Some(s) = snapshot {
                     // It takes the place of the events of a long time away. The first one only
                     // says how things are.
@@ -736,6 +759,10 @@ fn on_net(
             }
             NetMsg::Offline(link) => {
                 me.state.conn = link;
+                // Too old to talk to is when an update matters most.
+                if me.state.conn == Link::OldComputer {
+                    look(inner, listener, me);
+                }
                 me.hang_up();
             }
             NetMsg::Paired(pairing) => {
@@ -852,6 +879,51 @@ fn on_net(
     }
 }
 
+/// Ask the computer about its update, and again while it is at it.
+fn ask_update(
+    inner: &Arc<Mutex<Inner>>,
+    listener: &Arc<dyn Listener>,
+    me: &mut Inner,
+    mut ask: UpdateAsk,
+) {
+    me.asks += 1;
+    let (conn, asks) = (me.conn, me.asks);
+    let (inner, listener) = (inner.clone(), listener.clone());
+    std::thread::spawn(move || {
+        let mut missed = 0;
+        loop {
+            let pairing = {
+                let me = lock(&inner);
+                // The token rotates: the newest each time.
+                let pairing = me.computers.get(&me.computer).map(|c| c.pairing.clone());
+                match pairing {
+                    Some(p) if me.conn == conn && me.asks == asks => p,
+                    _ => return,
+                }
+            };
+            let answer = smol::block_on(net::ask_update(&pairing, ask));
+            let next = {
+                let mut me = lock(&inner);
+                if me.conn != conn || me.asks != asks {
+                    return;
+                }
+                server_update::heard(&mut me.update, answer, &mut missed)
+            };
+            listener.changed();
+            let Some(next) = next else { return };
+            std::thread::sleep(next);
+            ask = UpdateAsk::Look;
+        }
+    });
+}
+
+/// Look, unless an update is under way and asked about already.
+fn look(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, me: &mut Inner) {
+    if me.update.as_ref().and_then(server_update::again).is_none() {
+        ask_update(inner, listener, me, UpdateAsk::Look);
+    }
+}
+
 /// Start a render thread for each diagram in the timeline that has no image yet.
 fn draw_new_diagrams(me: &mut Inner, inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>) {
     let rows = me.state.log().map_or(&[][..], |log| &log.rows);
@@ -903,6 +975,50 @@ impl Core {
         match &me.net {
             None => Link::Unpaired,
             Some(_) => me.state.conn.clone(),
+        }
+    }
+
+    /// What to say about updating the computer, if anything.
+    pub fn update_note(&self) -> Option<UpdateNote> {
+        let me = lock(&self.inner);
+        let known = me.update.as_ref()?;
+        // It matters only when the two cannot talk.
+        if *known == Known::TooOld && me.state.conn != Link::OldComputer {
+            return None;
+        }
+        if matches!(known, Known::Failed(_)) {
+            return None;
+        }
+        let view = server_update::view(known, "this phone")?;
+        let buttons = view.choices.into_iter().map(|c| UpdateButton {
+            label: c.label.to_owned(),
+            confirm: c.confirm,
+            url: match c.act {
+                Act::Open(url) => Some(url),
+                Act::Ask(_) => None,
+            },
+        });
+        Some(UpdateNote {
+            text: view.text,
+            buttons: buttons.collect(),
+        })
+    }
+
+    /// The button `label` of `update_note` was used (and agreed to).
+    pub fn update_computer(&self, label: String) {
+        let mut me = lock(&self.inner);
+        let view = me
+            .update
+            .as_ref()
+            .and_then(|k| server_update::view(k, "this phone"));
+        let ask = view.and_then(|v| {
+            v.choices.into_iter().find_map(|c| match c.act {
+                Act::Ask(ask) if c.label == label => Some(ask),
+                _ => None,
+            })
+        });
+        if let Some(ask) = ask {
+            ask_update(&self.inner, &self.listener, &mut me, ask);
         }
     }
 
@@ -1563,6 +1679,14 @@ mod tests {
         fn hear_of(&self, conn: u64, computer: &str, msg: NetMsg) {
             let core = &self.core;
             on_net(&core.inner, &core.listener, &core.dir, conn, computer, msg);
+        }
+
+        fn note_in(&self, link: Link, known: Known) -> Option<String> {
+            let mut me = lock(&self.core.inner);
+            me.state.conn = link;
+            me.update = Some(known);
+            drop(me);
+            self.core.update_note().map(|n| n.text)
         }
 
         /// What it asked since the last look, and the id of the last one. How the turns of its
@@ -2680,5 +2804,13 @@ mod tests {
             core.open("a".into());
             assert_eq!(core.text(), "");
         }
+    }
+
+    #[test]
+    fn a_computer_too_old_to_ask_is_only_mentioned_when_it_cannot_be_talked_to() {
+        let phone = Phone::new(Vec::new());
+        assert_eq!(phone.note_in(Link::Online, Known::TooOld), None);
+        let said = phone.note_in(Link::OldComputer, Known::TooOld).unwrap();
+        assert!(said.starts_with("Too old"), "{said}");
     }
 }
