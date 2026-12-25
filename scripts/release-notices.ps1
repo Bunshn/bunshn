@@ -1,6 +1,6 @@
 # Gathers the licence notices a release archive must ship into <Out>/licences (docs/RELEASING.md):
 #   pwsh -File scripts/release-notices.ps1 -Out <release folder>
-# Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate), the harness marks' NOTICE
+# Bunshn's own licences, the bundled fonts' OFL (bunshn-brand crate and desktop assets), the harness marks' NOTICE
 # (Lobe Icons, MIT), the tool marks' NOTICE (Simple Icons, CC0), the vendored gpui-pre-windows licence (Apache-2.0), the Rust standard library's
 # licences, and every linked crate's licence with its text. Fails if a linked crate is not permissive.
 param([Parameter(Mandatory)][string]$Out, [string]$Target = ($IsWindows ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-gnu'))
@@ -25,6 +25,7 @@ $files = [ordered]@{
     'LICENSE-APACHE'                      = Join-Path $repo 'LICENSE-APACHE'
     'fonts-Inter-OFL.txt'                 = Join-Path $brandDir 'fonts/Inter-OFL.txt'
     'fonts-JetBrainsMono-OFL.txt'         = Join-Path $brandDir 'fonts/JetBrainsMono-OFL.txt'
+    'fonts-SourceSerif4-OFL.txt'          = Join-Path $repo 'crates/bunshn-desktop/assets/fonts/SourceSerif4-OFL.txt'
     'harness-icons-NOTICE.txt'            = Join-Path $repo 'crates/bunshn-desktop/assets/harness/NOTICE.txt'
     'tool-icons-NOTICE.txt'               = Join-Path $repo 'crates/bunshn-desktop/assets/tools/NOTICE.txt'
     'gpui-pre-windows-LICENSE-APACHE.txt' = Join-Path $repo 'vendor/gpui-pre-windows/LICENSE-APACHE'

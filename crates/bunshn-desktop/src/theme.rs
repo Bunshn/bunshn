@@ -23,6 +23,15 @@ use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
 use bunshn_brand::{AI_DARK, AI_LIGHT, FONTS, LATTE, MOCHA, Roles, SUMI_DARK, SUMI_LIGHT};
 pub use bunshn_brand::{MONO, SANS};
 
+/// The bundled reading face of agent replies (assets/fonts/SourceSerif4-OFL.txt).
+pub const SERIF: &str = "Source Serif 4";
+const SERIF_FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-It.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-Semibold.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-SemiboldIt.ttf"),
+];
+
 /// Layout scale (px).
 /// Text sizes: every UI text size is one of these (code views and the terminal have their own).
 pub mod text {
@@ -466,10 +475,13 @@ impl AssetSource for Assets {
 /// Register the bundled fonts and the light and dark themes of `family`, then apply `choice`.
 /// Empty font names are the bundled ones. Call after `init`.
 pub fn install(s: &Settings, cx: &mut App) {
-    if let Err(e) = cx
-        .text_system()
-        .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
-    {
+    if let Err(e) = cx.text_system().add_fonts(
+        FONTS
+            .iter()
+            .chain(&SERIF_FONTS)
+            .map(|f| Cow::Borrowed(*f))
+            .collect(),
+    ) {
         eprintln!("font registration failed: {e:#}");
     }
     set_style(s, cx);
@@ -508,10 +520,11 @@ pub fn set_style(s: &Settings, cx: &mut App) {
     apply(choice, cx);
 }
 
-/// Font families installed on this machine, plus the bundled UI font, sorted.
+/// Font families installed on this machine, plus the bundled UI and reply fonts, sorted.
 pub fn ui_fonts(cx: &App) -> Vec<String> {
     let mut v = cx.text_system().all_font_names();
     v.push(SANS.to_owned());
+    v.push(SERIF.to_owned());
     v.sort_unstable();
     v.dedup();
     v

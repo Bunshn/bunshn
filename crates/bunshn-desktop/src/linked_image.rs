@@ -780,7 +780,12 @@ impl BunshnApp {
             .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)))
             .clone();
         state.update(cx, |s, cx| s.set_text(text, cx));
+        let font = match self.settings.reply_font.as_str() {
+            "" => theme::SERIF,
+            name => name,
+        };
         self.linked(TextView::new(&state), None, pal, cx)
+            .font_family(SharedString::from(font.to_owned()))
     }
 
     /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `folder` is that

@@ -458,6 +458,8 @@ pub struct Settings {
     pub chat_font: String,
     pub chat_font_size: f32,
     pub chat_line_height: LineHeight,
+    /// Font of agent replies; empty is the bundled Source Serif 4.
+    pub reply_font: String,
     /// Code blocks and tool output in chat, px.
     pub code_block_size: f32,
     /// Window zoom factor (Ctrl +/-), 1.0 is 100%.
@@ -537,6 +539,7 @@ impl Default for Settings {
             chat_font: String::new(),
             chat_font_size: 14.,
             chat_line_height: LineHeight::default(),
+            reply_font: String::new(),
             code_block_size: 13.,
             zoom: 1.,
             auto_archive_days: 7,

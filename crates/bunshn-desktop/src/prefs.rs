@@ -116,6 +116,7 @@ pub struct PrefSelects {
     syntax_theme: Entity<Choice>,
     ui_font: Entity<Choice>,
     chat_font: Entity<Choice>,
+    reply_font: Entity<Choice>,
     dict_mode: Entity<Choice>,
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
     git_dir: Entity<InputState>,
@@ -274,6 +275,31 @@ impl PrefSelects {
         })
         .detach();
 
+        let reply_font = choice(opts(fonts.iter().map(String::as_str)), window, cx);
+        reply_font.update(cx, |s, cx| {
+            let cur = if app.reply_font.is_empty() {
+                theme::SERIF
+            } else {
+                &app.reply_font
+            };
+            s.set_selected_value(&SharedString::from(cur.to_owned()), window, cx)
+        });
+        cx.subscribe_in(
+            &reply_font,
+            window,
+            |this, _, ev: &SelectEvent<_>, _, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.settings.reply_font = if v.as_ref() == theme::SERIF {
+                        String::new()
+                    } else {
+                        v.to_string()
+                    };
+                    this.apply_style(cx);
+                }
+            },
+        )
+        .detach();
+
         let d = &app.dictation;
         let dict_mode = choice(
             opts(DictationMode::ALL.map(DictationMode::label)),
@@ -328,6 +354,7 @@ impl PrefSelects {
             syntax_theme,
             ui_font,
             chat_font,
+            reply_font,
             dict_mode,
             dict_custom,
             git_dir,
@@ -1770,6 +1797,7 @@ impl BunshnApp {
                         chat_detail,
                     ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
+                    row(pal, "Reply font", None, pick(&self.prefs.reply_font, 220.)),
                     row(pal, "Chat font size", None, chat_size),
                     row(pal, "Line height", None, line_height),
                     row(pal, "Code block size", None, code_size),
