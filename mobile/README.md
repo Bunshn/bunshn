@@ -31,6 +31,8 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 9: it needs Bunshn 0.5.0-dev.4 or a later one with that protocol, not the stable 0.4.0. If they differ, the app says which side to update.
+
 ## Build for Android
 
 One-time setup: JDK 17, an Android SDK with platform 36, build-tools 36.1.0 and an NDK, and
@@ -47,7 +49,7 @@ sh scripts/android.sh release
 adb install -r android/app/build/outputs/apk/release/app-arm64-v8a-release.apk   # x86_64 for the emulator
 ```
 
-The script builds the core for each ABI, writes its Kotlin bindings (`tools/uniffi-bindgen`) and runs Gradle. Both outputs are generated, not committed.
+The script builds the core for each ABI, writes its Kotlin bindings (`tools/uniffi-bindgen`) and the licences of its crates (`tools/notices`), and runs Gradle. All three outputs are generated, not committed.
 
 ## Work on the core
 
@@ -64,4 +66,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - The connection service always runs while paired; there is no setting to turn it off.
 - The read-aloud voice is fixed.
 
-Licence: `MIT OR Apache-2.0`.
+## More
+
+[Contributing](CONTRIBUTING.md) · [Getting help](SUPPORT.md) · [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+Licence: `MIT OR Apache-2.0`. The licences of what the app contains are in its settings, under Licences.

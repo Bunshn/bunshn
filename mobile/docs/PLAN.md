@@ -53,7 +53,7 @@ phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ 
 
 - **No relay server.** The phone reaches the machine directly: same Wi-Fi or Tailscale. Tailscale is the recommended way, as it keeps port 7878 off the open network.
 - **Notifications without push.** Push needs Google's service and a relay. A foreground service keeps the connection instead, at the price of a lasting notification.
-- **Token storage.** App-private storage now; Android Keystore before a public release.
+- **Token storage.** App-private storage, left out of backups. Android Keystore later: it helps only on a rooted or compromised phone.
 
 ## Risks
 
