@@ -8,11 +8,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# One run per branch at a time. On dev a new push stops the run before it, which would not publish
-# any more: semantic-release skips a commit that is no longer the newest.
+# One run per branch at a time, and none is stopped once begun: stopped while it publishes, it would
+# leave a tag without a release. A push that comes meanwhile waits, and a further one takes its place
+# in the queue: nothing is lost, as a run releases every commit since the last release. A run whose
+# branch has moved on publishes nothing. Runs started by hand publish nothing either, and have a queue
+# of their own, or one could take a waiting push's place.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   ci:
     if: github.event_name == 'push'
@@ -283,12 +286,20 @@ jobs:
           PRODUCT: desktop
           GITHUB_TOKEN: ${{ github.token }}
           BUILT_VERSION: ${{ needs.version.outputs.desktop }}
-      # A re-run after a publish failed half way finds the tag there, releases nothing and succeeds.
+      # semantic-release releases nothing, and succeeds, both when the branch has moved on (no tag yet:
+      # fine, a later run releases those commits) and when a publish that failed half way left the tag.
       - name: Check that the releases are out
         run: |
           for tag in ${DESKTOP:+v$DESKTOP} ${MOBILE:+mobile-v$MOBILE}; do
-            [[ $(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]] ||
-              { echo "::error::$tag is not published (docs/RELEASING.md \"If publish fails\")"; exit 1; }
+            [[ $(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]] && continue
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "map(select(.ref == \"refs/tags/$tag\")) | length")
+            if [[ $head != "$GITHUB_SHA" && $tags == 0 ]]; then
+              echo "::warning::$tag was not published: $GITHUB_REF_NAME has moved on. The next run releases these commits; if none is waiting, push again."
+            else
+              echo "::error::$tag is not published (docs/RELEASING.md \"If publish fails\")"
+              exit 1
+            fi
           done
         env:
           DESKTOP: ${{ needs.version.outputs.desktop }}
