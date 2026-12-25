@@ -5,6 +5,10 @@
 
 use std::{
     cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -64,9 +68,14 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn start(pairing: Pairing, sink: impl Fn(NetMsg) + Send + 'static) -> Self {
+    /// While `down`, the phone has no network and nothing is tried until a `wake`.
+    pub fn start(
+        pairing: Pairing,
+        down: Arc<AtomicBool>,
+        sink: impl Fn(NetMsg) + Send + 'static,
+    ) -> Self {
         let (net, rx, woken) = Self::queue();
-        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &sink)));
+        std::thread::spawn(move || smol::block_on(run(pairing, rx, woken, &down, &sink)));
         net
     }
 
@@ -97,6 +106,7 @@ async fn run(
     mut pairing: Pairing,
     requests: Receiver<(u64, Request)>,
     woken: Receiver<()>,
+    down: &AtomicBool,
     sink: &dyn Fn(NetMsg),
 ) {
     let mut last_seq = None;
@@ -136,7 +146,7 @@ async fn run(
         let waited = if silent {
             Ok(true)
         } else {
-            rest(back_off(tries).max(least), &woken).await
+            rest(back_off(tries).max(least), &woken, down).await
         };
         match waited {
             Ok(true) => tries = 0,
@@ -147,9 +157,13 @@ async fn run(
     }
 }
 
-/// Wait before the next attempt. True if the user came back to the app meanwhile.
-async fn rest(secs: u64, woken: &Receiver<()>) -> Result<bool, RecvError> {
+/// Wait before the next attempt, without a network until there is one. True if the user came
+/// back to the app, or the network did, meanwhile.
+async fn rest(secs: u64, woken: &Receiver<()>, down: &AtomicBool) -> Result<bool, RecvError> {
     let over = async {
+        if down.load(Ordering::Relaxed) {
+            smol::future::pending::<()>().await;
+        }
         smol::Timer::after(Duration::from_secs(secs)).await;
         Ok(false)
     };
@@ -460,9 +474,25 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_tried_without_a_network() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let down = Arc::new(AtomicBool::new(true));
+        let net = Net::start(nowhere(), down.clone(), move |msg| tx.send(msg).unwrap());
+        let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
+        assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
+        // Past the two seconds to the second attempt.
+        assert!(next(3).is_err());
+        down.store(false, Ordering::Relaxed);
+        net.wake();
+        assert!(matches!(next(1), Ok(NetMsg::Offline(_))));
+    }
+
+    #[test]
     fn a_wait_ends_when_the_user_or_the_handle_says_so() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let net = Net::start(nowhere(), move |msg| tx.send(msg).unwrap());
+        let net = Net::start(nowhere(), Default::default(), move |msg| {
+            tx.send(msg).unwrap()
+        });
         let next = |secs| rx.recv_timeout(Duration::from_secs(secs));
         assert!(matches!(next(10), Ok(NetMsg::Offline(_))));
         // The next attempt is two seconds away.

@@ -6,6 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.runtime.Composable
@@ -111,6 +113,12 @@ class App : Application(), Listener {
         val old = File(filesDir, "pairing.json")
         if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
         core = Core(noBackupFilesDir.path, this)
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = core.network(true)
+                override fun onLost(network: Network) = core.network(false)
+            },
+        )
         keepLink()
     }
 

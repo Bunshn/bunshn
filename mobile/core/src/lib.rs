@@ -19,7 +19,10 @@ mod unsent;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -299,6 +302,8 @@ struct Inner {
     pair_error: String,
     error: String,
     hold: Option<Hold>,
+    /// The phone has no network.
+    down: Arc<AtomicBool>,
     /// How diagrams are drawn.
     look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
@@ -570,7 +575,7 @@ fn connect(
     me.address = computers::host(&pairing.addr).to_owned();
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
-    me.net = Some(Net::start(pairing, move |msg| {
+    me.net = Some(Net::start(pairing, me.down.clone(), move |msg| {
         on_net(&inner, &listener, &dir, conn, &computer, msg)
     }));
 }
@@ -1162,6 +1167,16 @@ impl Core {
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
         if let Some(net) = &lock(&self.inner).net {
+            net.wake();
+        }
+    }
+
+    /// The phone has a network (`up`), or has lost the last one.
+    pub fn network(&self, up: bool) {
+        let me = lock(&self.inner);
+        me.down.store(!up, Ordering::Relaxed);
+        // Also when it is lost: the link is checked at once, not when its idle time is over.
+        if let Some(net) = &me.net {
             net.wake();
         }
     }
