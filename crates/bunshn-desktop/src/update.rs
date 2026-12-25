@@ -220,11 +220,10 @@ fn name_in_apps(product: &str, dir: &Path, version: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn settings_apps_shows_the_new_version_of_this_install_only() {
         let product = format!("BunshnTest-{}", std::process::id());
