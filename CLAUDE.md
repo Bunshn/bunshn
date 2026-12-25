@@ -1,7 +1,24 @@
 # Bunshn
 
 Rust-only native client/server for coding agents.
-**Goal:** low RAM/CPU, native Rust UI. No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat). It must load lazily, cost nothing when closed, and never host app UI.
+**Goal:** native Rust UI, light on the machine ("How to work"). No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat). It must load lazily, cost nothing when closed, and never host app UI.
+
+## How to work
+
+Alignment
+- Before you start, state the goal and what "done" means. If the request can be read in ways that lead to different work, ask.
+- Do what was asked and nothing more. Report other problems you find; don't fix them.
+- Say what you tested, what you didn't, and what you're unsure of.
+- Ask before you push, publish, delete or change GitHub settings, unless the user has approved that step.
+
+Performance
+- Low memory and CPU use are product goals. Nothing may block the UI thread, poll when idle or grow without limit.
+- If a change touches startup, streaming, long chats or idle use, measure before and after and report both.
+
+Security
+- Treat everything from agents, clients, files and the web as untrusted: check sizes, paths and access on the server.
+- Never put secrets, tokens, personal paths, usernames, hostnames or private emails in code, logs, commits or screenshots.
+- Changes to pairing, access, updates, signing or release workflows need a review by a second thread.
 
 ## Layout
 
@@ -47,7 +64,6 @@ Headless end to end: `cargo run -p bunshn-client --example drive --features smol
 - Kill a harness with its whole process tree (`job::contain`): npm harnesses run behind `cmd.exe` on Windows.
 - `anyhow` in binaries; `thiserror` if a library needs an error type.
 - Keep dependencies minimal; check memory cost first. Licences must be permissive (MIT, Apache-2.0, BSD, ISC, OFL for fonts) for everything linked or bundled, including assets a crate embeds; no GPL, MPL, EPL or other copyleft, no proprietary parts. Build-only crates (proc-macros, build scripts) are exempt. `deny.toml` (cargo-deny, run by the `.githooks` hooks) and `scripts/release-notices.ps1` check crates; neither sees a crate's embedded assets. Bunshn is `MIT OR Apache-2.0`.
-- Never commit personal paths, usernames or hostnames.
 - Windows dev needs MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
 - Build output (it once filled the disk): exactly two target dirs in the main checkout. `target/` for every build, test and clippy run; `target-ui/` only to run the app you use, so rebuilds are not blocked by Windows locking the running exe. A worktree outside the main checkout needs the main `target/`, through a machine-local `.cargo/config.toml` in a parent folder or `CARGO_TARGET_DIR`. Never invent another target dir. After a big build run `pwsh -File scripts/target-cap.ps1`.
 

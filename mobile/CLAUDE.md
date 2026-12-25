@@ -2,7 +2,7 @@
 
 Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native Android app
 (`android/`, Kotlin + Jetpack Compose). Layout, build and environment: `README.md`. Plan:
-`docs/PLAN.md`. The rules in the root `CLAUDE.md` hold here too; only what differs is below.
+`docs/PLAN.md`. The root `CLAUDE.md`, "How to work" included, holds here too; only what differs is below.
 
 - A Cargo workspace of its own, with its own `Cargo.lock` and `deny.toml`: run `cargo` from this
   folder. It builds into the root `target/`; in a worktree set `CARGO_TARGET_DIR`.
