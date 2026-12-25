@@ -9598,6 +9598,24 @@ async fn send_files(rig: &mut Rig, text: &str) -> (Vec<String>, String) {
     (paths, user.text.clone())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_clears_the_files_of_threads_that_are_gone() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    server.shutdown().await;
+    // What a delete that failed leaves behind.
+    let gone = data
+        .join("attachments/01a2ad6f-a1fc-71d4-9a86-0dbe67fe9536")
+        .join("0".repeat(32));
+    std::fs::create_dir_all(&gone).unwrap();
+    let server = start_fake(&data).await;
+    assert!(!gone.parent().unwrap().exists());
+    assert!(Path::new(&paths[0]).is_file());
+    server.shutdown().await;
+}
+
 /// A client sends a first message again when the reply to it was lost. The refusal leaves the files
 /// that the message which was taken names.
 #[tokio::test(flavor = "multi_thread")]

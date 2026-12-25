@@ -2334,6 +2334,16 @@ impl Store {
         &self.db
     }
 
+    /// Every thread there is, archived ones too.
+    pub fn thread_ids(&self) -> Result<std::collections::HashSet<String>, ProtoError> {
+        let mut q = self
+            .db
+            .prepare("SELECT id FROM threads")
+            .map_err(internal)?;
+        let ids = q.query_map([], |r| r.get(0)).map_err(internal)?;
+        ids.collect::<Result<_, _>>().map_err(internal)
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

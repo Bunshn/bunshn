@@ -1130,6 +1130,11 @@ impl Server {
         }
         let id = identity::load_or_create(&config.data_dir)?;
         let store = Arc::new(Mutex::new(Store::open(&config.data_dir.join("bunshn.db"))?));
+        // Before anything is accepted, so no thread or upload appears meanwhile.
+        match lock(&store).thread_ids() {
+            Ok(known) => attachments::sweep(&config.data_dir, &known),
+            Err(e) => eprintln!("attachments not cleared: {}", e.message),
+        }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(

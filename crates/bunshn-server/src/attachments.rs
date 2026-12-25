@@ -3,6 +3,7 @@
 //! deleted.
 
 use std::{
+    collections::HashSet,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -138,6 +139,32 @@ pub fn prune(data_dir: &Path, age: Duration) {
     }
 }
 
+/// At the server's start: drop old uploads, and the folders of threads that are gone and whose
+/// delete failed. Only a folder that is certainly such a one: named like a thread that `known`
+/// does not have, and holding nothing but what [`adopt`] makes.
+pub fn sweep(data_dir: &Path, known: &HashSet<String>) {
+    prune(data_dir, STAGED_FOR);
+    let Ok(dirs) = std::fs::read_dir(root(data_dir)) else {
+        return;
+    };
+    // Not through a link, which `file_type` does not follow.
+    let is_dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
+    let ours = |e: std::io::Result<std::fs::DirEntry>| {
+        e.is_ok_and(|e| is_dir(&e) && e.file_name().to_str().is_some_and(is_id))
+    };
+    for entry in dirs.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if uuid::Uuid::try_parse(name).is_ok()
+            && !known.contains(name)
+            && is_dir(&entry)
+            && std::fs::read_dir(entry.path()).is_ok_and(|mut d| d.all(ours))
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// An id as [`stage`] makes them, so that a client's cannot lead anywhere else.
 fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -246,7 +273,7 @@ pub fn images(dir: &str, text: &str) -> Vec<Image> {
     let (paths, _) = split_attachments(text);
     // Any text can name files, an agent's too: each goes once, and no more than a prompt takes,
     // or a short message could hold a gigabyte.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     paths
         .into_iter()
         .filter(|path| seen.insert(*path))
@@ -357,6 +384,25 @@ mod tests {
         adopt(&d, &t, std::slice::from_ref(&first)).unwrap();
         assert!(adopt(&d, &t, &[first, second.clone(), gone]).is_err());
         assert!(kept.exists() && !thread_dir(&d, &t).join(second).exists());
+    }
+
+    #[test]
+    fn only_folders_of_gone_threads_are_swept() {
+        let d = crate::temp::temp_dir("attach");
+        let ids = [1, 2, 3, 4].map(|n| format!("01a2ad6f-a1fc-71d4-9a86-00000000000{n}"));
+        let [known, gone, odd, file] = ids.each_ref().map(|id| root(&d).join(id));
+        let upload = "0".repeat(32);
+        for dir in [&known, &gone] {
+            std::fs::create_dir_all(dir.join(&upload)).unwrap();
+        }
+        std::fs::create_dir_all(odd.join("notes")).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join(&upload), "mine").unwrap();
+        let other = root(&d).join("backup").join(&upload);
+        std::fs::create_dir_all(&other).unwrap();
+        sweep(&d, &HashSet::from([ids[0].clone()]));
+        assert!(!gone.exists());
+        assert!([known, odd, file, other].iter().all(|p| p.exists()));
     }
 
     #[test]
