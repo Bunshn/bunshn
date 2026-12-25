@@ -10925,3 +10925,42 @@ async fn an_update_that_could_not_be_installed_says_why() {
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.shutdown().await;
 }
+
+/// Cancel deletes what its job downloaded, not what the desktop app downloaded or offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_leaves_the_desktops_own_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for desktop in ["downloaded it", "offers it"] {
+        let (data, dir, app) = (
+            temp_dir("own-data"),
+            temp_dir("own-work"),
+            temp_dir("own-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, fetched) = update_feed();
+        server.set_up_updates(update_setup(&app, source.clone()));
+        let folder = bunshn_update::Folder::at_dir(app.to_path_buf());
+        let to = bunshn_update::Version::parse("0.6.0-dev.2").unwrap();
+        if desktop == "downloaded it" {
+            std::fs::create_dir_all(app.join(".update")).unwrap();
+            folder.fetch_from(&source, to).await.unwrap();
+        }
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        let open = Request::OpenTerminal {
+            thread_id: rig.thread.clone(),
+            cols: 80,
+            rows: 24,
+        };
+        rig.call(open).await;
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        if desktop == "offers it" {
+            folder.claim();
+        }
+        ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+        assert!(app.join(".update/ready").exists(), "{desktop}");
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown().await;
+    }
+}

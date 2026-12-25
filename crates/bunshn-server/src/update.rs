@@ -79,6 +79,8 @@ struct Job {
     step: UpdateStep,
     /// Do not wait for the work to end.
     now: bool,
+    /// The download is this job's: there was none before it.
+    fetched: bool,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -301,6 +303,7 @@ impl Core {
             protocol,
             step: UpdateStep::Downloading,
             now,
+            fetched: false,
             task: None,
         });
         let (core, source, restart) = (self.clone(), setup.source.clone(), setup.restart);
@@ -331,6 +334,10 @@ impl Core {
         restart: Duration,
     ) -> Result<()> {
         if !folder.has(source, current, to) {
+            let none = !folder.holds_a_download();
+            if let Some(job) = lock(&self.updates.state).job.as_mut() {
+                job.fetched = none;
+            }
             let got = folder.fetch_from(source, to).await?;
             anyhow::ensure!(got == Got::Ready, "this copy cannot replace itself");
         }
@@ -376,8 +383,12 @@ impl Core {
         if let Some(task) = job.task {
             task.abort();
         }
-        // Or the next start of the app there installs it all the same.
-        if let Some(folder) = &setup.folder {
+        // Or the next start of the app there installs it all the same. One the app downloaded,
+        // or offers its user to install, is not this job's to delete.
+        if let Some(folder) = &setup.folder
+            && job.fetched
+            && !folder.claimed()
+        {
             folder.discard();
         }
     }
@@ -417,6 +428,7 @@ mod tests {
             protocol: None,
             step: UpdateStep::Waiting,
             now: false,
+            fetched: false,
             task: None,
         });
         // Cancelled and asked for again: the old job's commit is not the new one's.

@@ -500,9 +500,23 @@ impl Folder {
         Ok(())
     }
 
+    pub fn holds_a_download(&self) -> bool {
+        self.at("ready").exists()
+    }
+
+    /// The window offers the download to its user ("Restart to update"): whoever made it, it is
+    /// the desktop's now, until it is forgotten.
+    pub fn claim(&self) {
+        let _ = fs::write(self.at("claimed"), "");
+    }
+
+    pub fn claimed(&self) -> bool {
+        self.at("claimed").exists()
+    }
+
     /// Forget the download.
     pub fn discard(&self) {
-        for f in ["ready", "package", "part"] {
+        for f in ["ready", "package", "part", "claimed"] {
             let _ = fs::remove_file(self.at(f));
         }
     }

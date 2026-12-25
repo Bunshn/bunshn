@@ -70,6 +70,7 @@ impl BunshnApp {
         }
         if let Some(here) = Folder::here() {
             if let Some(v) = here.ready() {
+                here.claim();
                 self.updates.state = State::Ready(v);
             } else if let Some((v, why)) = here.bad() {
                 self.updates.state = State::Failed(format!("{v} did not work here ({why})"));
@@ -133,6 +134,9 @@ impl BunshnApp {
                     .ready()
                     .map_or_else(|| State::Failed(format!("{e:#}")), State::Ready),
             };
+            if matches!(state, State::Ready(_)) {
+                here.claim();
+            }
             set(state, cx);
         }));
     }
