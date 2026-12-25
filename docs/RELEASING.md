@@ -199,7 +199,7 @@ on other computers: those cannot connect until they are updated too.
 
 Every release has a `bunshn-X.Y.Z-update.txt`: the version, and the SHA-256 and size of each file,
 signed with Ed25519 (`packaging/release/sign.mjs`). Bunshn takes only what a key in
-`crates/bunshn-desktop/update-keys.txt` has signed. This protects against files that were changed on
+`crates/bunshn-update/update-keys.txt` has signed. This protects against files that were changed on
 GitHub or on the way, and against an old release under a new number. It does not protect against
 someone who can push to `main` or `dev`, or has the key: they can sign. Nor does it notice when
 someone keeps new versions from being seen.

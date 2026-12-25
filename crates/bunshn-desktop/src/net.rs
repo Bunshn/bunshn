@@ -117,22 +117,6 @@ struct Open {
     stderr: Option<smol::process::ChildStderr>,
 }
 
-/// Whether a server holds the data dir's `SERVER_LOCK`. Only a lock that is free for the
-/// taking counts as "not running"; anything unexpected is treated as running.
-pub(crate) fn server_running(data_dir: &Path) -> bool {
-    let path = data_dir.join(bunshn_protocol::SERVER_LOCK);
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-    else {
-        return true;
-    };
-    // Dropping the file releases the lock at once.
-    !matches!(file.try_lock(), Ok(()))
-}
-
 /// The `ssh` executable: `BUNSHN_SSH_BIN` or `ssh` on `PATH`.
 fn ssh_bin() -> std::ffi::OsString {
     std::env::var_os("BUNSHN_SSH_BIN").unwrap_or_else(|| "ssh".into())
@@ -155,7 +139,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     // holding the lock for that instant could make it fail.
     let local = |check: bool| async move {
         let p = load_pairing(data_dir)?;
-        if check && !server_running(data_dir) {
+        if check && !bunshn_update::server_holds(data_dir) {
             return Err(anyhow!("no local server is running"));
         }
         smol::future::or(quic(p), async {

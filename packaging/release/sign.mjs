@@ -15,7 +15,7 @@ if (what === "new-key") {
   writeFileSync(file, privateKey.export({ type: "pkcs8", format: "pem" }), { flag: "wx", mode: 0o600 });
   console.log(publicHex(privateKey));
 } else {
-  const known = readFileSync(process.env.UPDATE_KEYS ?? new URL("../../crates/bunshn-desktop/update-keys.txt", import.meta.url), "utf8")
+  const known = readFileSync(process.env.UPDATE_KEYS ?? new URL("../../crates/bunshn-update/update-keys.txt", import.meta.url), "utf8")
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
