@@ -32,6 +32,9 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    // The Rust library is most of the APK and compresses to less than half: a smaller download,
+    // and a few MB more once installed, as Android unpacks it.
+    packaging { jniLibs { useLegacyPackaging = true } }
     // One APK per ABI: arm64 for phones, x86_64 for the emulator.
     splits {
         abi {
