@@ -34,29 +34,42 @@ const REPORT_MAX: usize = 8000;
 /// Runner state kept on `Core`. Queued prompts and automatic-turn counts live in the store,
 /// so they survive a restart.
 pub struct Auto {
-    /// Threads an agent is blocked on in `wait_thread`; their reports are not also sent to the
-    /// parent as a prompt.
-    waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
-    /// The turn whose reply `wait_thread` last returned for a thread: it can return before
-    /// `turn_ended` looks at `waits`.
-    collected: Mutex<HashMap<ThreadId, TurnId>>,
+    /// Threads an agent is blocked on in `wait_thread`, and who waits: a parent that gets the
+    /// reply there is not also sent it as a prompt.
+    waits: Waits,
+    /// Who `wait_thread` last returned the reply of a thread to, and of which turn: it can
+    /// return before `turn_ended` looks at `waits`.
+    collected: Mutex<HashMap<ThreadId, (Waiter, TurnId)>>,
     stop: watch::Sender<bool>,
     /// One `send_queued` at a time per thread (resync and a turn end can race).
     sending: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// The thread that called `wait_thread`, and the turn it was in. Once that turn is over (Stop),
+/// the reply reaches nobody there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Waiter {
+    pub thread: ThreadId,
+    pub turn: Option<TurnId>,
+}
+
+type Waits = Arc<Mutex<HashMap<ThreadId, Vec<Waiter>>>>;
+
 /// Held while a `wait_thread` call is waiting.
 pub struct Waiting {
-    waits: Arc<Mutex<HashMap<ThreadId, u32>>>,
+    waits: Waits,
     thread: ThreadId,
+    by: Waiter,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
         let mut w = self.waits.lock().expect("waits");
-        if let Some(n) = w.get_mut(&self.thread) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(by) = w.get_mut(&self.thread) {
+            if let Some(i) = by.iter().position(|b| *b == self.by) {
+                by.swap_remove(i);
+            }
+            if by.is_empty() {
                 w.remove(&self.thread);
             }
         }
@@ -75,30 +88,29 @@ impl Default for Auto {
 }
 
 impl Auto {
-    pub fn waiting(&self, thread: &ThreadId) -> Waiting {
-        *self
-            .waits
-            .lock()
-            .expect("waits")
-            .entry(thread.clone())
-            .or_default() += 1;
+    pub fn waiting(&self, by: Waiter, thread: &ThreadId) -> Waiting {
+        let mut waits = self.waits.lock().expect("waits");
+        waits.entry(thread.clone()).or_default().push(by.clone());
         Waiting {
             waits: self.waits.clone(),
             thread: thread.clone(),
+            by,
         }
     }
 
     /// `wait_thread` returned the reply of `turn`. Call while still [`Self::waiting`].
-    pub fn collect(&self, thread: &ThreadId, turn: TurnId) {
+    pub fn collect(&self, by: Waiter, thread: &ThreadId, turn: TurnId) {
         let mut c = self.collected.lock().expect("collected");
-        c.insert(thread.clone(), turn);
+        c.insert(thread.clone(), (by, turn));
     }
 
-    /// The waiter has, or is about to get, the reply of `turn`.
-    fn waited_on(&self, thread: &ThreadId, turn: &TurnId) -> bool {
+    /// `by` has, or is about to get, the reply of `turn`.
+    fn waited_on(&self, by: &Waiter, thread: &ThreadId, turn: &TurnId) -> bool {
         // In this order: a waiter records the turn before it stops waiting.
-        self.waits.lock().expect("waits").contains_key(thread)
-            || self.collected.lock().expect("collected").get(thread) == Some(turn)
+        let waits = self.waits.lock().expect("waits");
+        waits.get(thread).is_some_and(|w| w.contains(by))
+            || (self.collected.lock().expect("collected").get(thread))
+                .is_some_and(|(w, t)| w == by && t == turn)
     }
 
     pub fn stop(&self) {
@@ -128,6 +140,14 @@ pub fn next_run(trigger: &Trigger, after: i64) -> Option<i64> {
 }
 
 impl Core {
+    /// `thread` as one that calls `wait_thread` now.
+    pub(crate) fn waiter(&self, thread: &ThreadId) -> Waiter {
+        Waiter {
+            thread: thread.clone(),
+            turn: lock(&self.store).open_turn(thread),
+        }
+    }
+
     /// Send `text` to `thread` now if it is idle, else queue it for when its turn ends.
     /// `Ok(true)` when sent now.
     pub(crate) async fn deliver(
@@ -148,7 +168,15 @@ impl Core {
                 Err(e) => return Err(e),
             }
         }
-        lock(&self.store).queue_prompt(thread, &text, false)?;
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_prompt(thread, &text, false)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        if idle {
+            self.send_queued(thread).await;
+        }
         self.claude.make_way(thread);
         Ok(false)
     }
@@ -352,7 +380,7 @@ impl Core {
                 crate::mcp::delegate_rule(&st, pid).is_some() || st.owes_reply(thread_id)
             }
             && (owed || parent.auto_continue)
-            && !self.auto.waited_on(thread_id, turn_id)
+            && !self.auto.waited_on(&self.waiter(pid), thread_id, turn_id)
         {
             let reply = lock(&self.store).last_reply(thread_id);
             let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));

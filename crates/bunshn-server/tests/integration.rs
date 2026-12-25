@@ -9550,6 +9550,84 @@ async fn a_waiting_main_thread_gets_the_reply_once() {
     server.shutdown().await;
 }
 
+/// Another thread's `wait_thread` gives the main thread nothing, so it still gets the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_threads_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let Response::Thread(other) = rig.call(Request::Orchestrator).await else {
+        panic!("expected thread")
+    };
+    send(&mut rig, &other.id, "[text]").await;
+    turn_of(&mut rig, &other.id).await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &other.id));
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    let args = serde_json::json!({"thread_id": child.0});
+    let interrupt = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), interrupt);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
+/// A wait whose turn was stopped answers nobody: the report comes as a prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_wait_does_not_keep_the_report_from_the_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    let watcher = after_report(&mut rig, &child).await;
+    send(&mut rig, &child, "[slow]").await;
+    send(&mut rig, &main, "[slow]").await;
+    let token_file = data.join("mcp").join(format!("{}.json", main.0));
+    while !token_file.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    let args = serde_json::json!({"thread_id": child.0});
+    let stop_both = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.events.clear();
+        rig.call(Request::Interrupt {
+            thread_id: main.clone(),
+        })
+        .await;
+        turn_of(&mut rig, &main).await;
+        rig.call(Request::Interrupt {
+            thread_id: child.clone(),
+        })
+        .await;
+    };
+    let (waited, _) = tokio::join!(mcp.tool("wait_thread", args), stop_both);
+    assert_eq!(waited.unwrap()["timed_out"], false);
+    turn_of(&mut rig, &watcher).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[1].starts_with("[Bunshn] Child thread"),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {

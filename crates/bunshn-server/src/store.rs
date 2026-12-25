@@ -947,6 +947,18 @@ impl Store {
         self.eph.subscribe()
     }
 
+    /// The turn `thread_id` is in.
+    pub fn open_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
+        self.db
+            .query_row(
+                "SELECT turn_id FROM turns WHERE thread_id = ?1 AND finished_at IS NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [&thread_id.0],
+                |r| Ok(TurnId(r.get(0)?)),
+            )
+            .ok()
+    }
+
     pub fn last_finished_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
         self.db
             .query_row(

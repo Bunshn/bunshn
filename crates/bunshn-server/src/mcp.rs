@@ -1645,7 +1645,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 .as_u64()
                 .unwrap_or(WAIT_DEFAULT)
                 .clamp(1, WAIT_MAX);
-            wait(core, &t, Duration::from_secs(secs)).await
+            wait(core, caller, &t, Duration::from_secs(secs)).await
         }
         "create_automation" => {
             let a = automation_from(&scope, args)?;
@@ -1831,9 +1831,10 @@ fn find_project(core: &Core, key: &str) -> Result<ProjectId, String> {
 
 /// Block until `thread` is idle with nothing to send (held prompts aside), or needs approval,
 /// or `limit` passes.
-async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
+async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration) -> ToolResult {
     let mut rx = lock(&core.store).subscribe();
-    let _waiting = core.auto.waiting(thread);
+    let by = core.waiter(caller);
+    let _waiting = core.auto.waiting(by.clone(), thread);
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         let status = lock(&core.store)
@@ -1852,7 +1853,7 @@ async fn wait(core: &Core, thread: &ThreadId, limit: Duration) -> ToolResult {
                 (st.last_finished_turn(thread), st.last_reply(thread))
             };
             if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
-                core.auto.collect(thread, turn);
+                core.auto.collect(by, thread, turn);
             }
             return Ok(json!({
                 "thread_id": thread.0,
