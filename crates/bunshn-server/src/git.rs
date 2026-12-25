@@ -556,8 +556,36 @@ fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The `-c` settings under which git runs no hook. A merge writes the other branch's files and
+/// then runs hooks: from a tracked folder (`core.hooksPath`), those would be that branch's own,
+/// with the server's rights.
+fn without_hooks(cwd: &Path) -> Result<Vec<String>> {
+    // A path below a file exists on no system. An empty value would mean the root folder, and
+    // `/dev/null` is an ordinary path on Windows.
+    let dir = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let mut settings = vec![format!("core.hooksPath={}/HEAD", ok(cwd, &dir)?)];
+    // Hooks named in the configuration (git 2.54) do not look at `core.hooksPath`.
+    let named = [
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^hook\..*\.event$",
+    ];
+    for key in run_git(cwd, &named, LOCAL)?.text().lines() {
+        let name = key.strip_suffix(".event").unwrap_or(key);
+        // `-c` would read the rest of such a name as the value.
+        if name.contains('=') {
+            bail!(
+                "git's configuration has a hook with `=` in its name, which cannot be turned off"
+            );
+        }
+        settings.push(format!("{name}.enabled=false"));
+    }
+    Ok(settings)
+}
+
 /// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
-/// is aborted. Nothing is forced, reset or stashed; the repository's hooks run.
+/// is aborted. Nothing is forced, reset or stashed, and no hook runs ([`without_hooks`]).
 pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     if git_path_exists(cwd, "MERGE_HEAD")? {
         bail!("the parent's checkout is in the middle of a merge; finish or abort it first");
@@ -583,6 +611,8 @@ pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     // The full ref, so that a tag of the same name is not taken; git would put all of it into
     // its message.
     let message = format!("Merge branch '{branch}' into {into}");
+    let no_hooks = without_hooks(cwd)?;
+    let no_hooks: Vec<&str> = no_hooks.iter().flat_map(|c| ["-c", c.as_str()]).collect();
     // The options override what the user's configuration could add to a plain merge.
     let args = [
         "merge",
@@ -595,7 +625,7 @@ pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
         "--no-rerere-autoupdate",
         &full,
     ];
-    let done = run_git(cwd, &args, WORKTREE_ADD);
+    let done = run_git(cwd, &[&no_hooks[..], &args].concat(), WORKTREE_ADD);
     let why = match done {
         Ok(out) if out.ok => {
             let commit = ok(cwd, &["rev-parse", "HEAD"])?;
@@ -609,7 +639,7 @@ pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
     let conflicts = paths(&run_git(cwd, &unmerged, LOCAL)?.stdout);
     let aborted = if git_path_exists(cwd, "MERGE_HEAD")? {
-        ok(cwd, &["merge", "--abort"]).map(drop)
+        ok(cwd, &[&no_hooks[..], &["merge", "--abort"]].concat()).map(drop)
     } else {
         Ok(())
     };

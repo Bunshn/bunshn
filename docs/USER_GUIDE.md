@@ -402,7 +402,9 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 | Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
 | Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
 
-**Merge into parent** runs `git merge`, with the repository's hooks. Both threads must be idle
+**Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
+`post-merge` and the rest): hooks kept in the repository would be those of the branch being
+merged. Run your checks yourself afterwards. Both threads must be idle
 (an agent may merge its own sub-threads during its turn, with `merge_thread`) and the sub-thread
 must have committed its work. Uncommitted changes in the parent stay; git refuses if the merge
 would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread

@@ -598,7 +598,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "merge_thread",
-            "description": "Merge the branch of a sub-thread's own worktree into the branch checked out in its parent's checkout, with git merge. The sub-thread must be idle with its work committed. On conflicts nothing is merged and you get the files.",
+            "description": "Merge the branch of a sub-thread's own worktree into the branch checked out in its parent's checkout, with git merge. No git hook runs. The sub-thread must be idle with its work committed. On conflicts nothing is merged and you get the files.",
             "inputSchema": {"type": "object", "properties": {"thread_id": id}, "required": ["thread_id"]},
         }),
         json!({

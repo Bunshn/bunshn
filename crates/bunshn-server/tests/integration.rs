@@ -9975,22 +9975,108 @@ async fn a_merge_that_cannot_be_made_leaves_the_parent_as_it_was() {
     assert_eq!(exactly(&dir), before);
     assert!(!dir.join(".git/MERGE_HEAD").exists());
 
-    // A hook that rejects the merge commit.
-    git_in(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
-    commit_file(&wt, "b.txt", "b\n");
-    let hook = dir.join(".git/hooks/pre-merge-commit");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho not today >&2\nexit 1\n").unwrap();
+    server.shutdown().await;
+}
+
+/// The hooks of a tracked folder are the merged branch's own: none of them runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_runs_no_hook() {
+    const HOOKS: [&str; 7] = [
+        "pre-merge-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-merge",
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ];
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    std::fs::create_dir(dir.join("hooks")).unwrap();
+    for hook in HOOKS {
+        commit_hook(&dir, hook, "exit 0");
+    }
+    git_in(&dir, &["config", "core.hooksPath", "hooks"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    // The child rewrites every hook to leave a file behind, and so does a hook that the
+    // configuration names (git 2.54).
+    let ran = temp_dir("ran");
+    let mark = |hook: &str| {
+        format!(
+            "echo ran > '{}/{hook}'",
+            ran.to_string_lossy().replace('\\', "/")
+        )
+    };
+    for hook in HOOKS {
+        commit_hook(&wt, hook, &mark(hook));
+    }
+    git_in(&dir, &["config", "hook.named.command", &mark("named")]);
+    git_in(&dir, &["config", "hook.named.event", "post-merge"]);
+    let none = || {
+        std::fs::read_dir(&ran)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>()
+    };
+
+    // Fast forward.
+    let clear = || {
+        for e in std::fs::read_dir(&ran).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    };
+    clear();
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+
+    // A merge commit.
+    commit_file(&dir, "parent.txt", "p\n");
+    commit_file(&wt, "child.txt", "c\n");
+    // Those two commits ran the hooks themselves.
+    clear();
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+    assert_eq!(none(), Vec::<std::ffi::OsString>::new());
+    server.shutdown().await;
+}
+
+/// Commit `hooks/<name>` in the checkout `dir`, running `body`.
+fn commit_hook(dir: &Path, name: &str, body: &str) {
+    let path = dir.join("hooks").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let err = merge(&mut rig, &child).await.unwrap_err();
-    assert!(err.contains("not today"), "{err}");
-    assert_eq!(exactly(&dir), before);
-    assert!(!dir.join(".git/MERGE_HEAD").exists());
-    server.shutdown().await;
+    let off = "core.hooksPath=none";
+    git_in(
+        dir,
+        &["-c", off, "add", "--chmod=+x", &format!("hooks/{name}")],
+    );
+    // Only this file, and past the hooks already there.
+    git_in(
+        dir,
+        &[
+            "-c",
+            "core.hooksPath=none",
+            "commit",
+            "-qm",
+            name,
+            "--allow-empty",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
