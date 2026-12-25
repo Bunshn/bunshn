@@ -1598,6 +1598,8 @@ async fn serve_connection(
             }
             change = kept.recv() => {
                 match change {
+                    // Only the app on this machine restarts: nothing for a paired device.
+                    Ok(bunshn_protocol::EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {

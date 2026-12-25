@@ -10822,3 +10822,86 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
         server.shutdown().await;
     }
 }
+
+/// The restart is for the app beside the server: not for a paired device, nor for a client over
+/// SSH, which the server takes for one of its own machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_machines_own_client_is_told_to_restart() {
+    use bunshn_protocol::UpdateAsk;
+    use futures_lite::io::AssertAsync;
+    use std::process::{Command, Stdio};
+    let (data, dir, app) = (
+        temp_dir("told-data"),
+        temp_dir("told-work"),
+        temp_dir("told-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let coded = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..p.clone()
+    };
+    let (mut device_tx, mut device_rx, _) = welcome(&coded, None).await;
+
+    let mut ssh = Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .args(["--stdio", "--data-dir"])
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut ssh_tx, mut ssh_rx) = bunshn_client::from_stream(
+        AssertAsync::new(ssh.stdout.take().unwrap()),
+        AssertAsync::new(ssh.stdin.take().unwrap()),
+        (),
+    );
+    let (attached_tx, attached_rx) = tokio::sync::oneshot::channel();
+    let (told_tx, told_rx) = std::sync::mpsc::channel();
+    // The pipes block.
+    let over_ssh = tokio::task::spawn_blocking(move || {
+        futures_lite::future::block_on(async {
+            bunshn_client::handshake(&mut ssh_tx, &mut ssh_rx, "", None)
+                .await
+                .unwrap();
+            attached_tx.send(()).unwrap();
+            told_rx.recv().unwrap();
+            until_answer(&mut ssh_tx, &mut ssh_rx).await
+        })
+    });
+    attached_rx.await.unwrap();
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    told_tx.send(()).unwrap();
+    let restart = ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate);
+    assert!(
+        !until_answer(&mut device_tx, &mut device_rx)
+            .await
+            .contains(&restart)
+    );
+    assert!(!over_ssh.await.unwrap().contains(&restart));
+    let _ = ssh.kill();
+    let _ = ssh.wait();
+    server.shutdown().await;
+}
+
+/// Everything that came before the answer to a request sent now.
+async fn until_answer(tx: &mut ClientTx, rx: &mut ClientRx) -> Vec<ServerMsg> {
+    tx.send(&ClientMsg::Request {
+        id: 9,
+        req: Request::ListHarnesses,
+    })
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { id: 9, .. } => return got,
+            other => got.push(other),
+        }
+    }
+}

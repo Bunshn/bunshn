@@ -10,8 +10,8 @@ use std::{net::SocketAddr, path::Path, time::Duration};
 use anyhow::{Context, Result, bail};
 use bunshn_client::{ClientRx, ClientTx};
 use bunshn_protocol::{
-    ClientMsg, ErrorCode, MAX_FRAME, PROTOCOL_VERSION, ProtoError, ServerMsg, UpdateAsk, decode,
-    encode,
+    ClientMsg, EphemeralEvent, ErrorCode, MAX_FRAME, PROTOCOL_VERSION, ProtoError, ServerMsg,
+    UpdateAsk, decode, encode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -86,15 +86,31 @@ pub async fn run(config: Config) -> Result<()> {
         }
     };
     let mut sent = false;
+    // The server takes this proxy for its own machine's client, but the client is elsewhere:
+    // the restart is not for it, and an older one could not read it.
+    let restart = encode(&ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate))?;
     let down = async {
         let mut buf = vec![0u8; 64 * 1024];
+        let mut frames = Vec::new();
         loop {
             let n = rx.read_raw(&mut buf).await?;
             if n == 0 {
                 return Ok::<_, anyhow::Error>(());
             }
-            sent = true;
-            stdout.write_all(&buf[..n]).await?;
+            frames.extend_from_slice(&buf[..n]);
+            let mut done = 0;
+            while let Some(prefix) = frames[done..].first_chunk::<4>() {
+                let end = done + 4 + u32::from_le_bytes(*prefix) as usize;
+                if end > frames.len() {
+                    break;
+                }
+                if frames[done..end] != restart {
+                    sent = true;
+                    stdout.write_all(&frames[done..end]).await?;
+                }
+                done = end;
+            }
+            frames.drain(..done);
             stdout.flush().await?;
         }
     };
