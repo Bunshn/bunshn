@@ -9650,10 +9650,28 @@ async fn a_new_database_deletes_no_attachments() {
         .join("a.txt");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "x").unwrap();
-    for _ in 0..2 {
-        start_fake(&data).await.shutdown().await;
-        assert!(file.is_file());
-    }
+    // The start that makes the database takes no note of what it does not know.
+    start_fake(&data).await.shutdown().await;
+    assert!(file.is_file() && !data.join("attachments/.unknown").exists());
+    start_fake(&data).await.shutdown().await;
+    assert!(file.is_file());
+}
+
+/// The same for a database that was there and is gone: its folders, beside no database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_database_deletes_no_attachments() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    server.shutdown().await;
+    let after = temp_dir("lost");
+    std::fs::rename(data.join("attachments"), after.join("attachments")).unwrap();
+    let file = after.join(Path::new(&paths[0]).strip_prefix(&data).unwrap());
+    start_fake(&after).await.shutdown().await;
+    assert!(file.is_file() && !after.join("attachments/.unknown").exists());
+    start_fake(&after).await.shutdown().await;
+    assert!(file.is_file());
 }
 
 /// What a sub-thread is asked to work on may be a file the user gave its parent. No further: not a
