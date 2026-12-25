@@ -39,8 +39,6 @@ use setup::{Learn, Offers, Part, Pick};
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
 const PAGE: u32 = 100;
-/// The same for a sub-thread that shows as a card.
-const CARD_PAGE: u32 = 20;
 /// Why words are not written down when the phone has moved on.
 const ELSEWHERE: &str = "That was said for another computer";
 
@@ -317,8 +315,9 @@ impl Inner {
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
-        let kids: Vec<_> = kids.map(|k| (k.id.clone(), CARD_PAGE)).collect();
-        for (thread_id, limit) in std::iter::once((open, PAGE)).chain(kids) {
+        let kids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        // A card shows its whole latest turn, so a sub-thread's page is as long.
+        for thread_id in std::iter::once(open).chain(kids) {
             if !again && self.state.logs.contains_key(&thread_id) {
                 continue;
             }
@@ -327,7 +326,7 @@ impl Inner {
             let page = Request::GetTimelinePage {
                 thread_id: thread_id.clone(),
                 before: None,
-                limit,
+                limit: PAGE,
             };
             self.request(page, Pending::Timeline(thread_id.clone()));
             self.ask_turns(thread_id);
@@ -778,6 +777,17 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
+                // A sub-thread's card says which turn it is on and how long it took.
+                if let Event::TurnStarted { thread_id, .. } | Event::TurnCompleted { thread_id, .. } =
+                    &e
+                    && me.state.logs.contains_key(thread_id)
+                    && me
+                        .state
+                        .thread(thread_id)
+                        .is_some_and(|t| t.parent_id.is_some())
+                {
+                    me.ask_turns(thread_id.clone());
+                }
                 me.state.apply_event(e);
                 // Of a sub-thread that has just been started.
                 me.load(false);
@@ -830,6 +840,8 @@ fn on_net(
                     (_, Err(e)) => me.error = e.message,
                     _ => {}
                 }
+                // What came may say where a card goes.
+                me.state.place_cards();
             }
         }
         draw_new_diagrams(me, inner, listener);
@@ -1224,6 +1236,12 @@ impl Core {
     /// "Working for 2m 5s", "" when the open thread does not work.
     pub fn working(&self) -> String {
         lock(&self.inner).working()
+    }
+
+    /// `Card::when` as it is now: a running turn's time goes on.
+    pub fn turn_time(&self, thread_id: String) -> String {
+        let me = lock(&self.inner);
+        me.state.turn_time(&ThreadId(thread_id))
     }
 
     /// The image of a diagram in the open thread.
@@ -2282,6 +2300,76 @@ mod tests {
         assert_eq!(asked, [with_key]);
         assert!(!format!("{asked:?}").contains("s3cret"));
         assert_eq!(phone.card().ask, None);
+    }
+
+    #[test]
+    fn a_card_moves_to_the_turn_its_sub_thread_is_on() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let mut kid = thread("kid", "p", 3);
+        (kid.parent_id, kid.created_at) = (Some(tid("a")), 15);
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        let asked = |thread: &str| {
+            let mut found = None;
+            while let Ok((id, req)) = phone.requests.try_recv() {
+                let its = matches!(&req, Request::GetTurns { thread_id } if thread_id.0 == thread);
+                if its {
+                    found = Some(id);
+                }
+            }
+            found.unwrap()
+        };
+        let turns_of_kid = asked("kid");
+        // The parent's page: the card is where the sub-thread was started.
+        let page = |thread: &str, ids: [i64; 3]| {
+            let mut messages = ids.map(|id| msg(id, Role::User, &id.to_string()));
+            for m in &mut messages {
+                (m.created_at, m.thread_id) = (m.id * 10, tid(thread));
+            }
+            let timeline = Timeline {
+                messages: messages.to_vec(),
+                ..Default::default()
+            };
+            Response::TimelinePage {
+                timeline,
+                more: false,
+                users_before: 0,
+            }
+        };
+        {
+            let mut me = lock(&phone.core.inner);
+            let Response::TimelinePage { timeline, .. } = page("a", [1, 2, 3]) else {
+                unreachable!()
+            };
+            me.state
+                .on_log(&tid("a"), |log, at| log.load(timeline, false, 0, at));
+        }
+        let rows = || -> Vec<String> {
+            let item = |s: crate::chat::Shown| match s.item {
+                Item::User { text } => format!("{text}@{}", s.key),
+                Item::SubThread { .. } => "card".into(),
+                _ => "?".into(),
+            };
+            phone.chat().items.into_iter().map(item).collect()
+        };
+        assert_eq!(rows(), ["1@0", "card", "2@1", "3@2"]);
+        // Its turns say that the latest began after the second message.
+        let turn = |started_at, finished_at| bunshn_protocol::TurnInfo {
+            thread_id: tid("kid"),
+            started_at,
+            finished_at,
+            ..log::tests::turn(finished_at.map(|_| true), false)
+        };
+        let two = vec![turn(15, Some(16)), turn(25, Some(26))];
+        phone.hear(NetMsg::Response(turns_of_kid, Ok(Response::Turns(two))));
+        assert_eq!(rows(), ["1@0", "2@1", "card", "3@2"]);
+        // A third begins: the card goes to the end at once, and the other rows keep their keys.
+        phone.hear(NetMsg::Event(Event::TurnStarted {
+            thread_id: tid("kid"),
+            turn_id: bunshn_protocol::TurnId("y".into()),
+        }));
+        assert_eq!(rows(), ["1@0", "2@1", "3@2", "card"]);
+        asked("kid");
     }
 
     #[test]

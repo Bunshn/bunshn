@@ -147,6 +147,19 @@ impl State {
         }
     }
 
+    /// Put each sub-thread's card where its latest turn began, as far as that is known.
+    pub fn place_cards(&mut self) {
+        for t in &self.threads {
+            let Some(parent) = &t.parent_id else { continue };
+            let when = self.logs.get(&t.id).and_then(Log::moved_to);
+            if let Some(when) = when
+                && let Some(log) = self.logs.get_mut(parent)
+            {
+                log.place(&t.id, when.max(t.created_at));
+            }
+        }
+    }
+
     /// A thread among the others.
     pub fn place<'a>(&'a self, id: &'a ThreadId) -> Place<'a> {
         Place {
@@ -199,6 +212,12 @@ impl State {
                 self.queued.extend(prompts);
             }
             e => {
+                if let Event::TurnStarted { thread_id, .. } = &e {
+                    let parent = self.thread(thread_id).and_then(|t| t.parent_id.clone());
+                    if let Some(log) = parent.and_then(|p| self.logs.get_mut(&p)) {
+                        log.moved_here(thread_id);
+                    }
+                }
                 if let Some(id) = log::of(&e).cloned() {
                     self.on_log(&id, |log, at| log.apply(e, at));
                 }

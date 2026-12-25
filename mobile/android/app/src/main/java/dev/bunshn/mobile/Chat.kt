@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -207,6 +208,18 @@ private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: 
         if (sent != seen) list.scrollToItem(0)
         seen = sent
     }
+    // The list stays with the item at its bottom. A sub-thread's card moves when it starts a turn,
+    // so where one is there, hold on to the next item instead.
+    remember(chat.items) {
+        val shown = Snapshot.withoutReadObservation { list.layoutInfo.visibleItemsInfo }
+        if (shown.firstOrNull()?.key.isCard()) {
+            val keys = chat.items.asReversed().map { it.key }
+            shown.firstOrNull { !it.key.isCard() && it.key in keys }?.let {
+                // The "end" item is before them.
+                list.requestScrollToItem(keys.indexOf(it.key) + 1, -it.offset)
+            }
+        }
+    }
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
         contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
@@ -226,6 +239,8 @@ private fun Messages(app: App, chat: Chat, online: Boolean, version: Int, sent: 
         }
     }
 }
+
+private fun Any?.isCard() = this is String && startsWith("thread ")
 
 @Composable
 private fun Working(app: App) {
@@ -359,7 +374,8 @@ private fun StepLine(verb: String, target: String, failed: Boolean) =
         )
     }
 
-/** A sub-thread in its parent's chat: what it does, last said or asks. A tap opens its chat. */
+/** A sub-thread's latest turn in its parent's chat: what was asked, what was done, then what it
+ * does, its reply or why it failed, and what it asks. A tap opens its chat. */
 @Composable
 private fun SubThread(app: App, card: Card, online: Boolean) {
     val colours = MaterialTheme.colorScheme
@@ -379,23 +395,74 @@ private fun SubThread(app: App, card: Card, online: Boolean) {
                     card.status == Status.WORKING -> Spinner()
                     card.status == Status.NEEDS_YOU -> Dot()
                     card.failed -> mark(R.drawable.circle_x, "Failed", colours.error)
-                    card.line.isEmpty() -> mark(R.drawable.circle, null, colours.onSurfaceVariant)
+                    !card.done -> mark(R.drawable.circle, null, colours.onSurfaceVariant)
                     else -> mark(R.drawable.circle_check, "Done", colours.secondary)
                 }
                 Text(
                     card.title, Modifier.weight(1f), fontWeight = FontWeight.Medium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                TurnTime(app, card)
                 mark(R.drawable.maximize_2, null, colours.onSurfaceVariant)
             }
-            if (card.line.isNotEmpty()) {
-                Text(
-                    card.line, Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
-                    color = colours.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Outcome(card)
             card.ask?.let { AskBox(app, it, online, Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) }
+        }
+    }
+}
+
+/** "Turn 2 · 1m 12s", counting on while the turn runs. */
+@Composable
+private fun TurnTime(app: App, card: Card) {
+    val text by produceState(card.`when`, card) {
+        value = card.`when`
+        while (card.status != Status.IDLE) {
+            delay(1000)
+            value = app.core.turnTime(card.threadId)
+        }
+    }
+    if (text.isNotEmpty()) Text(
+        text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+        maxLines = 1,
+    )
+}
+
+/** Under a card's title. A finished reply has three lines, the question it ends with among them. */
+@Composable
+private fun Outcome(card: Card) {
+    if (card.asked.isEmpty() && card.steps.isEmpty() && card.line.isEmpty() && card.question.isEmpty()) return
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    val body = MaterialTheme.typography.bodyMedium
+    Column(
+        Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (card.asked.isNotEmpty()) Text(
+            "Asked: ${card.asked}", color = muted, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (card.steps.isNotEmpty()) Text(card.steps, color = muted, style = small)
+        // How many of the three lines the question takes.
+        var asks by remember(card.question) { mutableIntStateOf(if (card.question.isEmpty()) 0 else 1) }
+        // A step or a reason gets one line.
+        val lines = if (card.status == Status.IDLE && !card.failed) 3 - asks else 1
+        if (card.line.isNotEmpty() && lines > 0) Text(
+            card.line, color = if (card.failed) colours.error else colours.onSurface, style = body,
+            maxLines = lines, overflow = TextOverflow.Ellipsis,
+        )
+        if (card.question.isNotEmpty()) {
+            // A question of more than three lines loses its start, never its end.
+            var from by remember(card.question) { mutableIntStateOf(0) }
+            Text(
+                if (from == 0) card.question else "…" + card.question.substring(from),
+                color = colours.onSurface, style = body, maxLines = 3,
+                onTextLayout = {
+                    val next = card.question.indexOf(' ', from + 1)
+                    if (it.hasVisualOverflow && next > 0) from = next + 1
+                    else asks = it.lineCount
+                },
+            )
         }
     }
 }

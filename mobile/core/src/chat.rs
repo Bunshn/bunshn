@@ -76,7 +76,7 @@ pub enum Item {
     },
 }
 
-/// A sub-thread, where it was started. `Core::open` opens its chat.
+/// A sub-thread's latest turn, where that turn began. `Core::open` opens its chat.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
 pub struct Card {
     pub thread_id: String,
@@ -84,8 +84,18 @@ pub struct Card {
     pub status: Status,
     /// Its last turn did not end well.
     pub failed: bool,
-    /// What it does or last said, "" if nothing yet.
+    /// It has finished its turn well or said something.
+    pub done: bool,
+    /// "Turn 2 · 1m 12s", or as much of it as is known.
+    pub when: String,
+    /// The prompt that started the turn, "" if not known.
+    pub asked: String,
+    /// What its finished steps did, in one line.
+    pub steps: String,
+    /// What it does, its reply or why it failed, "" if nothing yet.
     pub line: String,
+    /// The question its finished reply ends with, to be shown whole after `line`.
+    pub question: String,
     pub ask: Option<Ask>,
 }
 
@@ -220,20 +230,21 @@ fn push(items: &mut Vec<Shown>, mut next: Shown) {
 fn sum_up(items: &mut [Shown]) {
     for shown in items {
         if let Item::Run { summary, acts } = &mut shown.item {
-            let done: Vec<&Act> = acts.iter().filter(|a| !a.running).collect();
+            let done = acts.iter().filter(|a| !a.running);
+            let done: Vec<_> = done.map(|a| (&*a.icon, &*a.target)).collect();
             *summary = run_summary(&done);
         }
     }
 }
 
 /// `Changed 3 files, ran 2 commands`, worded as on the desktop.
-fn run_summary(acts: &[&Act]) -> String {
+fn run_summary(steps: &[(&str, &str)]) -> String {
     const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
     let mut parts = Vec::new();
     let mut said = 0;
     for kind in KINDS {
-        let of_kind = acts.iter().filter(|a| a.icon == kind);
-        let mut targets: Vec<&str> = of_kind.map(|a| a.target.as_str()).collect();
+        let of_kind = steps.iter().filter(|(icon, _)| *icon == kind);
+        let mut targets: Vec<&str> = of_kind.map(|(_, target)| *target).collect();
         let n = targets.len();
         if n == 0 || parts.len() == 2 {
             continue;
@@ -253,7 +264,7 @@ fn run_summary(acts: &[&Act]) -> String {
             _ => format!("fetched {n} page{}", s(n)),
         });
     }
-    let rest = acts.len() - said;
+    let rest = steps.len() - said;
     if rest > 0 {
         let s = if rest == 1 { "" } else { "s" };
         parts.push(match said {
@@ -287,7 +298,7 @@ impl Inner {
         };
         let mut items = Vec::new();
         let mut number = -log.prepended;
-        let mut add = |item: Option<Item>, undone: bool| {
+        let mut add = |item: Option<Item>, undone: bool, moves: bool| {
             if let Some(item) = item {
                 let key = match &item {
                     Item::SubThread { card } => format!("thread {}", card.thread_id),
@@ -296,7 +307,8 @@ impl Inner {
                 };
                 push(&mut items, Shown { key, item, undone });
             }
-            number += 1;
+            // Cards have no number: they move, and the other rows keep theirs.
+            number += i64::from(!moves);
         };
         let marks = model::work(&log.rows).into_iter().zip(log.undone());
         for (row, (work, undone)) in log.rows.iter().zip(marks) {
@@ -316,9 +328,9 @@ impl Inner {
                 }
                 _ => self.state.item(row, log),
             };
-            add(item, undone);
+            add(item, undone, matches!(row, Row::Kid(_)));
         }
-        let mut last = |item| add(Some(item), false);
+        let mut last = |item| add(Some(item), false, false);
         if let Some(u) = starting {
             let text = u.text.clone();
             last(Item::User { text });
@@ -435,21 +447,36 @@ impl State {
         })
     }
 
+    pub fn turn_time(&self, id: &ThreadId) -> String {
+        let (Some(t), Some(log)) = (self.thread(id), self.logs.get(id)) else {
+            return String::new();
+        };
+        log.when(Status::from(t.status) != Status::Idle, now_ms())
+    }
+
     fn card(&self, id: &ThreadId) -> Option<Card> {
         let t = self.thread(id)?;
         let log = self.logs.get(id);
         let status: Status = t.status.into();
         let ask = log.and_then(|log| log.asks.last());
         let ask = ask.filter(|_| status == Status::NeedsYou);
+        let failed = status == Status::Idle && log.is_some_and(|log| log.failed.is_some());
+        let (line, question) = match log {
+            Some(log) if status != Status::NeedsYou => log.outcome(status == Status::Working),
+            _ => Default::default(),
+        };
+        let replied = !line.is_empty() || !question.is_empty();
         Some(Card {
             thread_id: id.0.clone(),
             title: t.title.clone(),
             status,
-            failed: status == Status::Idle && log.is_some_and(|log| log.failed.is_some()),
-            line: match log {
-                Some(log) if status != Status::NeedsYou => log.line(status == Status::Working),
-                _ => String::new(),
-            },
+            failed,
+            done: replied || log.is_some_and(Log::went_well),
+            when: self.turn_time(id),
+            asked: log.map_or(String::new(), Log::asked),
+            steps: log.map_or(String::new(), |log| run_summary(&log.done())),
+            line,
+            question,
             ask: ask.map(|a| Ask::new(a, &self.place(id))),
         })
     }
