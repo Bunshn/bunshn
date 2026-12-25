@@ -424,6 +424,7 @@ impl Log {
     pub fn asked(&self) -> String {
         match self.turn_at().and_then(|at| self.rows.get(at)) {
             Some(Row::User(text)) => {
+                let text = crate::chat::shown(text, " ");
                 let words: Vec<_> = text.split_whitespace().take(60).collect();
                 words.join(" ")
             }
@@ -837,6 +838,9 @@ pub mod tests {
         assert_eq!(failed, ["More", "", "Turn failed: no credit", ""]);
         let again = after(vec![say(Role::User, "Again")], true);
         assert_eq!(again, ["Again", "", "", ""]);
+        let with = bunshn_protocol::with_attachments(&["/x/1/a.png".into()], "See");
+        let filed = after(vec![end(None), say(Role::User, &with)], true);
+        assert_eq!(filed[0], "\u{1f4ce} a.png See");
     }
 
     #[test]

@@ -1792,6 +1792,44 @@ mod tests {
     }
 
     #[test]
+    fn attached_files_show_by_their_names() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        let files = [
+            r"C:\data\attachments\a\1\shot.png".to_owned(),
+            "/x/2/b.txt".into(),
+        ];
+        let full = bunshn_protocol::with_attachments(&files, "look");
+        phone.hear(NetMsg::Event(Event::MessageAppended {
+            thread_id: tid("a"),
+            role: Role::User,
+            text: full.clone(),
+            message_id: None,
+        }));
+        assert_eq!(phone.items(), [user("\u{1f4ce} shot.png, b.txt\nlook")]);
+        let waits = QueuedPrompt {
+            thread_id: tid("a"),
+            id: 1,
+            text: full.clone(),
+            user: true,
+        };
+        phone.hear(NetMsg::Event(Event::QueueChanged {
+            thread_id: tid("a"),
+            prompts: vec![waits],
+        }));
+        assert_eq!(
+            phone.chat().queued[0].text,
+            "\u{1f4ce} shot.png, b.txt look"
+        );
+        // Taken back to be changed, it is whole again.
+        phone.asked();
+        phone.core.unqueue(1, true);
+        let (_, id) = phone.asked();
+        phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert_eq!(phone.core.text(), full);
+    }
+
+    #[test]
     fn what_happened_while_the_phone_was_away_is_told() {
         let phone = Phone::new(vec![]);
         let told = || std::mem::take(&mut *phone.told.0.lock().unwrap());

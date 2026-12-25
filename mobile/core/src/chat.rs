@@ -332,7 +332,7 @@ impl Inner {
         }
         let mut last = |item| add(Some(item), false, false);
         if let Some(u) = starting {
-            let text = u.text.clone();
+            let text = shown(&u.text, "\n");
             last(Item::User { text });
         }
         for text in log.live_rows() {
@@ -361,7 +361,7 @@ impl Inner {
         let waits = |p: &&QueuedPrompt| t.is_some_and(|t| t.id == p.thread_id);
         let queued = |p: &QueuedPrompt| Queued {
             id: p.id,
-            text: p.text.clone(),
+            text: shown(&p.text, " "),
         };
         let task = |e: &bunshn_protocol::PlanEntry| Task {
             text: e.content.clone(),
@@ -410,11 +410,29 @@ impl Inner {
     }
 }
 
+/// A user's message as read: the names of its files instead of the block that lists their paths,
+/// then `between`, then the words.
+pub(crate) fn shown(text: &str, between: &str) -> String {
+    let (paths, words) = bunshn_protocol::split_attachments(text);
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let name = |p: &&str| p.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+    let names: Vec<_> = paths.iter().map(name).collect();
+    let files = format!("\u{1f4ce} {}", names.join(", "));
+    match &*words {
+        "" => files,
+        words => format!("{files}{between}{words}"),
+    }
+}
+
 impl State {
     /// A row of the open chat, unless something else on screen shows it.
     fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
-            Row::User(text) => Item::User { text: text.clone() },
+            Row::User(text) => Item::User {
+                text: shown(text, "\n"),
+            },
             Row::Assistant(text) => match model::html(text) {
                 Some(src) => Item::Html {
                     src: src.to_owned(),
