@@ -10774,7 +10774,6 @@ async fn a_server_that_cannot_update_says_why() {
     server.shutdown().await;
 }
 
-
 /// Claude's background commands and what Codex leaves running are work: an update waits for them
 /// and names them.
 #[tokio::test(flavor = "multi_thread")]

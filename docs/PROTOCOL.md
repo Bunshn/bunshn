@@ -75,7 +75,7 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 - Over `--stdio` the proxy puts in the local token and forwards to the running server; with none it answers `ByHand` itself and starts no server.
 - A server released before this closes with `BAD_HELLO`, and its `--stdio` proxy exits with a codec error: `bunshn_client::TooOld`.
 
-**Frozen.** `ClientMsg::Update`, `UpdateAsk`, `ServerMsg::Update`, `UpdateState` and `UpdateStep` never change, not even by appending. `tests/frozen.rs` pins their bytes to `tests/frozen.txt`, and `packaging/release/protocol.mjs` compares that file with each product's last release, also when `PROTOCOL_VERSION` differs.
+**Frozen.** `ClientMsg::Update`, `UpdateAsk`, `ServerMsg::Update`, `UpdateState` and `UpdateStep` never change, not even by appending. `tests/frozen.rs` pins their bytes to `tests/frozen.txt`, and `packaging/release/protocol.mjs` compares that file with each product's last release, also when `PROTOCOL_VERSION` differs; it also checks the variants of `UpdateAsk` and `UpdateStep` in the source against the file.
 
 ### Close codes
 

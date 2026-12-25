@@ -10,3 +10,5 @@ ServerMsg::Update>Restarting 160000000405302e352e300a0105302e362e30010b040377687
 ServerMsg::Update>ByHand 160000000405302e352e300a0105302e362e30010b0503776879
 ServerMsg::Update>Failed 160000000405302e352e300a0105302e362e30010b0603776879
 ServerMsg::Update>bare 0c0000000405302e352e300a00000000
+enum UpdateAsk Look,WhenIdle,Now,Cancel
+enum UpdateStep Newest,Available,Waiting,Downloading,Restarting,ByHand,Failed
