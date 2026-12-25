@@ -25,8 +25,8 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
-        changes_input, input_json, resolve_program, truncate,
+        INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json,
+        resolve_program, truncate,
     },
     provider::{ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
@@ -1430,8 +1430,9 @@ impl ProviderAdapter for CodexAdapter {
         // Codex may never end the turn; the process serves other threads, so only this turn
         // is given up.
         let (this, thread_id) = (self.clone(), thread_id.clone());
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             this.abandon(&thread_id, &turn_id).await;
         });
         Ok(())

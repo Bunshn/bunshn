@@ -24,7 +24,6 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::CANCEL_GRACE,
     acp_adapter::{
         OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
         summarize, truncate,
@@ -1322,8 +1321,9 @@ impl ProviderAdapter for OpenCodeHttp {
         let sid = s.sid();
         // The kill timer starts first: a wedged server may never answer the interrupt.
         let killer = s.clone();
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = killer.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
@@ -1331,7 +1331,7 @@ impl ProviderAdapter for OpenCodeHttp {
             }
         });
         let path = format!("/api/session/{sid}/interrupt");
-        match tokio::time::timeout(CANCEL_GRACE, s.call("POST", &path, None)).await {
+        match tokio::time::timeout(grace, s.call("POST", &path, None)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => eprintln!("{NAME}: interrupt: {e:#}"),
             Err(_) => eprintln!("{NAME}: interrupt: no answer"),

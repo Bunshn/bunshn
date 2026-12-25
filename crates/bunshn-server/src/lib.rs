@@ -111,12 +111,18 @@ pub struct Timeouts {
     /// How long a sub-thread's report is held back while its agent still has work in the
     /// background (which it may never finish: a development server).
     pub report_hold: Duration,
+    /// How long an agent may take to end a cancelled turn before its process is killed.
+    pub stop_grace: Duration,
+    /// How long a connection has to say hello.
+    pub hello: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             report_hold: Duration::from_secs(10 * 60),
+            stop_grace: acp_adapter::CANCEL_GRACE,
+            hello: HELLO_TIMEOUT,
         }
     }
 }
@@ -1229,6 +1235,7 @@ impl Server {
         let db = config.data_dir.join("bunshn.db");
         let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
         let store = Arc::new(Mutex::new(Store::open(&db)?));
+        lock(&store).stop_grace = config.timeouts.stop_grace;
         // Before anything is accepted, so no thread or upload appears meanwhile. A database made
         // just now knows no thread, also when the one before it was lost: nothing goes then.
         if had_db {
@@ -1502,7 +1509,7 @@ async fn serve_connection(
     token: Arc<str>,
     stranger: Option<OwnedSemaphorePermit>,
 ) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + core.timeouts.hello;
     let conn = timeout_at(deadline, incoming).await?.context("handshake")?;
     let hello = async {
         let (send, mut recv) = conn.accept_bi().await?;

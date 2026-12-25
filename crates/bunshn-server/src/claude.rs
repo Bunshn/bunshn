@@ -20,9 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{
-        CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
-    },
+    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate},
     provider::{ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
@@ -568,8 +566,9 @@ impl ClaudeAdapter {
         } else if !st.agents && st.only_waits() {
             // Claude replies to what they found at once. Should it ever not, the turn still ends.
             let (this, s, turn) = (self.clone(), s.clone(), st.turn.clone());
+            let grace = lock(&self.0.store).stop_grace;
             tokio::spawn(async move {
-                tokio::time::sleep(CANCEL_GRACE).await;
+                tokio::time::sleep(grace).await;
                 let st = s.state();
                 if st.only_waits() && !st.agents && st.turn == turn {
                     this.end_turn(&s, st, None);
@@ -1224,8 +1223,9 @@ impl ProviderAdapter for ClaudeAdapter {
             "request": {"subtype": "interrupt"}
         }));
         // A process that ignores the interrupt is killed; `on_exit` ends the turn as interrupted.
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = session.state();
             if st.interrupting && st.turn == turn {
                 drop(st);

@@ -55,6 +55,8 @@ pub struct Store {
     held: std::collections::HashSet<ThreadId>,
     /// An update is about to restart this server: prompts are queued, not sent.
     pub(crate) restarting: bool,
+    /// `Timeouts::stop_grace`, here because every harness has the store.
+    pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
 }
@@ -601,6 +603,7 @@ impl Store {
             mcp: None,
             held: Default::default(),
             restarting: false,
+            stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
         store.recover()?;

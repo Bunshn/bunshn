@@ -8,7 +8,7 @@ use bunshn_protocol::{
     Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin,
     ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
-use bunshn_server::{Config, Server};
+use bunshn_server::{Config, Server, Timeouts};
 
 #[path = "support/temp.rs"]
 mod temp;
@@ -28,7 +28,11 @@ fn config(data_dir: &Path) -> Config {
         github_api: None,
         mcp_bin: Some(env!("CARGO_BIN_EXE_bunshn-server").into()),
         lsp_bin: Some(env!("CARGO_BIN_EXE_fake-lsp").into()),
-        timeouts: Default::default(),
+        // Tests of an agent that ignores Stop sit this out.
+        timeouts: Timeouts {
+            stop_grace: Duration::from_secs(1),
+            ..Default::default()
+        },
     }
 }
 
@@ -428,11 +432,13 @@ async fn rejects_bad_credentials() {
     server.shutdown().await;
 }
 
-/// Whoever has not shown a token gets one stream, room for a hello, and ten seconds.
+/// Whoever has not shown a token gets one stream, room for a hello, and a few seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_gets_little() {
     let data = temp_dir("stranger");
-    let server = start(&data).await;
+    let mut short = fake_config(&data, None);
+    short.timeouts.hello = Duration::from_secs(2);
+    let server = Server::start(short).await.unwrap();
     let addr = server.pairing().addr.parse().unwrap();
     let mut roots = rustls::RootCertStore::empty();
     let cert = std::fs::read(data.join("cert.der")).unwrap();
@@ -481,7 +487,7 @@ async fn a_stranger_gets_little() {
     assert!(sent_away(conn.closed().await));
 
     assert!(sent_away(silent.await.unwrap()));
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() < Duration::from_secs(8));
     server.shutdown().await;
 }
 

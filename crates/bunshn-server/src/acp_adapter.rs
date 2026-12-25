@@ -1207,8 +1207,9 @@ impl ProviderAdapter for AcpAdapter {
             .notify("session/cancel", json!({"sessionId": sid}));
         // An agent that ignores the cancel (seen with OpenCode stuck on a failing agent) is
         // killed; the turn then ends as interrupted.
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = session.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
