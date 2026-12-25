@@ -8,10 +8,13 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import java.io.File
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import uniffi.bunshn_mobile_core.Core
 import uniffi.bunshn_mobile_core.Link
@@ -24,6 +27,18 @@ class App : Application(), Listener {
 
     /** Goes up whenever the core has something new to show. */
     val version = MutableStateFlow(0)
+
+    /**
+     * `version` for a screen, at most ten times a second: a reply streams in faster than it is
+     * worth drawing. The last change always arrives.
+     */
+    @Composable
+    fun changes(): Int = produceState(version.value) {
+        version.collect {
+            value = it
+            delay(100)
+        }
+    }.value
 
     /** The activity is on screen. */
     var visible = false

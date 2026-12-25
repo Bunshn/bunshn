@@ -25,7 +25,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +50,7 @@ import uniffi.bunshn_mobile_core.Look
 /** The folders a project works in, to add to or take from. */
 @Composable
 fun ProjectFolders(app: App, id: String, online: Boolean, onClose: () -> Unit) {
-    val version by app.version.collectAsState()
+    val version = app.changes()
     val its = remember(version, id) { app.core.projectFolders(id) }
     LaunchedEffect(its == null) { if (its == null) onClose() }
     if (its == null) return
