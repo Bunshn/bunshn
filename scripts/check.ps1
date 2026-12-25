@@ -43,8 +43,8 @@ if (git status --porcelain) { Write-Host 'Uncommitted changes are not in the Lin
 $tar = Join-Path ([IO.Path]::GetTempPath()) "bunshn-check-$PID.tar"
 try {
     Step 'export' { git -c core.autocrlf=false -c core.eol=lf archive -o $tar HEAD }
-    $in = wsl -- wslpath -a $tar.Replace('\', '/')
-    Step 'Linux (WSL)' { wsl -- bash -lc "src=`$HOME/.cache/bunshn-check/src && rm -rf `$src && mkdir -p `$src && tar -xf '$in' -C `$src && sh `$src/scripts/check-linux.sh" }
+    $in = wsl --exec wslpath -a $tar.Replace('\', '/')
+    Step 'Linux (WSL)' { wsl --exec bash -lc "src=`$HOME/.cache/bunshn-check/src && rm -rf `$src && mkdir -p `$src && tar -xf '$in' -C `$src && sh `$src/scripts/check-linux.sh" }
 } finally {
     Remove-Item $tar -ErrorAction Ignore
 }
