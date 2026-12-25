@@ -18,8 +18,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -63,6 +65,9 @@ class Prefs(context: Context) {
 
     /** Code blocks, tool rows and commands: "jetbrains" or "system". */
     var codeFont by Saved("codeFont", "jetbrains")
+
+    /** The font of agent replies: "noto" or "app", which follows `font`. */
+    var replyFont by Saved("replyFont", "noto")
 
     /** Multiplies the phone's own text size. */
     var textScale by Saved("textScale", 1f)
@@ -163,6 +168,12 @@ private val Inter = FontFamily(
     Font(R.font.inter_medium, FontWeight.Medium),
     Font(R.font.inter_semibold, FontWeight.SemiBold),
 )
+val NotoSerif = FontFamily(
+    Font(R.font.noto_serif_regular, FontWeight.Normal),
+    Font(R.font.noto_serif_italic, FontWeight.Normal, FontStyle.Italic),
+    Font(R.font.noto_serif_semibold, FontWeight.SemiBold),
+    Font(R.font.noto_serif_semibold_italic, FontWeight.SemiBold, FontStyle.Italic),
+)
 private val JetBrainsMono = FontFamily(
     Font(R.font.jetbrainsmono_regular, FontWeight.Normal),
     Font(R.font.jetbrainsmono_semibold, FontWeight.SemiBold),
@@ -180,17 +191,7 @@ fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
         "mono" -> FontFamily.Monospace
         else -> FontFamily.Default
     }
-    val t = Typography()
-    val type = Typography(
-        t.displayLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.displayMedium.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.displaySmall.copy(fontFamily = family, letterSpacing = 0.sp), t.headlineLarge.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.headlineMedium.copy(fontFamily = family, letterSpacing = 0.sp), t.headlineSmall.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.titleLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.titleMedium.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.titleSmall.copy(fontFamily = family, letterSpacing = 0.sp), t.bodyLarge.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.bodyMedium.copy(fontFamily = family, letterSpacing = 0.sp), t.bodySmall.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.labelLarge.copy(fontFamily = family, letterSpacing = 0.sp), t.labelMedium.copy(fontFamily = family, letterSpacing = 0.sp),
-        t.labelSmall.copy(fontFamily = family, letterSpacing = 0.sp),
-    )
+    val type = Typography().inFamily(family)
     val density = LocalDensity.current
     CompositionLocalProvider(
         LocalDensity provides Density(density.density, density.fontScale * prefs.textScale),
@@ -203,4 +204,16 @@ fun BunshnTheme(prefs: Prefs, content: @Composable () -> Unit) {
         )
         MaterialTheme(prefs.colours(), shapes, type, content)
     }
+}
+
+/** Every style in `family`. */
+fun Typography.inFamily(family: FontFamily): Typography {
+    fun TextStyle.set() = copy(fontFamily = family, letterSpacing = 0.sp)
+    return Typography(
+        displayLarge.set(), displayMedium.set(), displaySmall.set(),
+        headlineLarge.set(), headlineMedium.set(), headlineSmall.set(),
+        titleLarge.set(), titleMedium.set(), titleSmall.set(),
+        bodyLarge.set(), bodyMedium.set(), bodySmall.set(),
+        labelLarge.set(), labelMedium.set(), labelSmall.set(),
+    )
 }

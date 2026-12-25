@@ -255,22 +255,25 @@ private fun parsed(text: String): State {
     return state
 }
 
-/** A reply as markdown: text in the text font, code in the code font. */
+/** A reply as markdown: text in the reply font, code in the code font. */
 @Composable
-private fun Reply(text: String) {
-    val type = MaterialTheme.typography
+private fun Reply(text: String, serif: Boolean) {
+    val type = MaterialTheme.typography.let { if (serif) it.inFamily(NotoSerif) else it }
     val code = type.bodyMedium.copy(fontFamily = LocalCodeFont.current)
     val back = MaterialTheme.colorScheme.surfaceContainerLowest
-    Links { Markdown(
-        parsed(text), colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
-        animations = markdownAnimations { this },
-        typography = markdownTypography(
-            h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
-            h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
-            code = code, inlineCode = code,
-            textLink = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary)),
-        ),
-    ) }
+    // The renderer takes its other text styles from the theme.
+    MaterialTheme(typography = type) {
+        Links { Markdown(
+            parsed(text), colors = markdownColor(codeBackground = back, inlineCodeBackground = back),
+            animations = markdownAnimations { this },
+            typography = markdownTypography(
+                h1 = type.headlineSmall, h2 = type.titleLarge, h3 = type.titleMedium,
+                h4 = type.titleMedium, h5 = type.titleMedium, h6 = type.titleMedium,
+                code = code, inlineCode = code,
+                textLink = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary)),
+            ),
+        ) }
+    }
 }
 
 @Composable
@@ -286,7 +289,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
         }
 
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (item.text.isNotBlank()) Reply(item.text)
+            if (item.text.isNotBlank()) Reply(item.text, app.prefs.replyFont == "noto")
             Attached(app, item.images, item.files)
         }
 

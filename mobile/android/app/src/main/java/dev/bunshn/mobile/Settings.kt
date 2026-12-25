@@ -56,6 +56,7 @@ private class Option<T>(val value: T, val name: String, val hint: String = "")
 
 private val FONTS = listOf(Option("inter", "Inter"), Option("default", "System"), Option("serif", "Serif"), Option("mono", "Mono"))
 private val CODE_FONTS = listOf(Option("jetbrains", "JetBrains Mono"), Option("system", "System"))
+private val REPLY_FONTS = listOf(Option("noto", "Noto Serif"), Option("app", "Same as Font"))
 private val SIZES = listOf(Option(0.85f, "Small"), Option(1f, "Normal"), Option(1.15f, "Large"), Option(1.3f, "Huge"))
 private val GROUPS = listOf(Option("none", "None"), Option("projects", "Project"))
 private val DETAILS = listOf(
@@ -104,6 +105,7 @@ fun SettingsScreen(app: App, link: Link, version: Int, onBack: () -> Unit) {
 
             Gap()
             Choice("Font", FONTS, prefs.font) { prefs.font = it }
+            Choice("Reply font", REPLY_FONTS, prefs.replyFont) { prefs.replyFont = it }
             Choice("Code font", CODE_FONTS, prefs.codeFont) { prefs.codeFont = it }
             Choice("Text size", SIZES, prefs.textScale) { prefs.textScale = it }
             Choice("Group threads", GROUPS, prefs.group) { prefs.group = it }
