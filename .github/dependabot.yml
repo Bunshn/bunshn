@@ -1,6 +1,8 @@
 version: 2
 updates:
   # The desktop and server, and the phone app's workspace.
+  # A bump of what `bunshn-client` needs changes only the root `Cargo.lock`, and the phone's CI then
+  # fails with "cannot update the lock file": on that PR run `cargo update -p NAME` in `mobile/`.
   - package-ecosystem: cargo
     directories: [/, /mobile]
     target-branch: dev
