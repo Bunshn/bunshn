@@ -11,6 +11,8 @@ Alignment
 - Say what you tested, what you didn't, and what you're unsure of.
 - The user has approved pushing finished, checked work to `dev` (`pwsh -File scripts/check.ps1`). Changes
   to pairing, access, updates, signing or release workflows need their second-thread review first.
+- That approval does not cover changes to dependencies, `build.rs` or the Gradle build, nor merging
+  another person's pull request: these need the second-thread review or the user's yes.
 - Publishing a stable release, deleting, changing GitHub settings and everything else public need the
   user's own yes.
 - A check that fails once and passes on a second run is a fault: report it, don't just run it again.
@@ -93,7 +95,7 @@ Commit types publish software (`docs/RELEASING.md`), so choose them by what a us
 - Two products release from here, desktop/server and the phone app. A commit's files say which (`docs/RELEASING.md`); the scope `(desktop)` or `(mobile)` picks one. A change to `bunshn-protocol` or `bunshn-client` releases both: write `feat(desktop):` when phone users notice nothing.
 - A dependency change in a shared crate needs both lock files, `Cargo.lock` and `mobile/Cargo.lock`.
 - Never set a version, make a `v*` or `mobile-v*` tag, edit `CHANGELOG.md` or run `cargo release`. `Cargo.toml` stays at `0.0.0-dev`.
-- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a `main` release.
+- In workflows: pin actions by commit hash, give each job the fewest permissions, and never let a build cache into a job whose output is signed or published.
 
 ## Where to look
 

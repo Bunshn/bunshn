@@ -21,7 +21,8 @@ The phone app does not update itself: its "Update" button, shown when the comput
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
       └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
-                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ merge main into dev ─ update-test
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─┬─ update-test (desktop)
+                                                                                              └─ merge main into dev (main only)
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -109,7 +110,7 @@ whose release was once published could not be used again, even after deleting bo
 
 After a release from `main`, the job `merge-back` merges the released commit into `dev`, so that test
 builds are numbered after it. It pushes with a deploy key, the secret `DEV_DEPLOY_KEY` of the
-environment `release`. That push starts a run on `dev`: it publishes only if `dev` has changes that
+environment `merge-back`, limited to `main` (planned, see "Who can publish"). That push starts a run on `dev`: it publishes only if `dev` has changes that
 no release has yet.
 
 If the job fails (a conflict, or `dev` moved while it ran), the release is published and stays. An
@@ -122,17 +123,36 @@ git push
 ```
 
 To change the key: make a new pair with `ssh-keygen -t ed25519 -N "" -f FILE` outside the
-repository, `gh secret set DEV_DEPLOY_KEY --env release < FILE`, add `FILE.pub` as a deploy key with
+repository, `gh secret set DEV_DEPLOY_KEY --env merge-back < FILE`, add `FILE.pub` as a deploy key with
 write access, remove the old deploy key, and delete both files.
 
 ## Who can publish
 
 Nothing waits for approval: a push to `dev` publishes signed test builds, a merge into `main` a
-release. So whoever can change those two branches can have anything signed. A ruleset lets only admins
-and deploy keys update `dev`, and only admins update `main`; everyone else opens a pull request for an
-admin to merge. Any deploy key with write access passes that rule for `dev`: add none but the one of
-"The merge back into dev". The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), are
-limited to `dev` and `main`, so a workflow on another branch or a pull request does not get them.
+release. So whoever can change those two branches can have anything signed. The environments that
+hold the keys, `release` (desktop) and `release-mobile` (phone), are limited to `dev` and `main`, so a
+workflow on another branch or a pull request does not get them.
+
+**Planned, not in force until this line is removed:**
+
+- A ruleset lets only admins and deploy keys update `dev`, and only admins update `main`; everyone
+  else opens a pull request for an admin to merge. Any deploy key with write access passes that rule
+  for `dev`: add none but the one of "The merge back into dev".
+- `main` changes through pull requests only, for admins too.
+- The organisation allows deploy keys, and the merge back's is in an environment of its own,
+  `merge-back`, limited to `main`.
+- Then the reviewers of `release` and `release-mobile` are removed.
+
+Whoever may write to the repository can, whatever these rules say:
+
+- create `v*` and `mobile-v*` tags (only changing and deleting them is restricted), which upsets the
+  numbering;
+- create, edit and delete releases, mark one "latest", and replace the files of a published one;
+- push other branches, open pull requests, and run, cancel or re-run workflows.
+
+They cannot sign. Installed desktops take only what is signed, but a fresh install does not check
+that: `install.ps1` and `install.sh` compare only the SHA-256 that GitHub gives for the file, and a
+download by hand checks nothing. `gh attestation verify` (below) does.
 
 Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
 workflow and `sign.mjs` of that commit are what get the key), new or updated dependencies in either
@@ -141,7 +161,8 @@ workflow and `sign.mjs` of that commit are what get the key), new or updated dep
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
 before it builds. A dependency change in a shared crate needs both lock files.
-Test builds use a build cache to be quick. Releases do not: whatever got into a cache would ship.
+No build that is signed or published uses a build cache, test builds included: whatever got into one
+would ship. CI's lint and test jobs use one.
 To build the programs yourself, use `pwsh -File scripts/release-build.ps1`: those of a plain
 `cargo build --release` name your user folder.
 Anyone can check that a download came from this workflow, run for the branch that releases it
@@ -228,7 +249,8 @@ published.
 ## The update test
 
 After a desktop version is published, the job `update-test` installs the version before it of the
-same line on a Windows runner, lets its own updater find, check and install the new one, and waits
+same line on a Windows runner, once `gh attestation verify` has shown that this workflow built it,
+lets its own updater find, check and install the new one, and waits
 until that has reached its server (`scripts/update-test.ps1`; it also runs on your computer). If it
 fails the run is red, and nothing is deleted: take the build back. It does not try the Linux update,
 "Restart to update", the undo of a version that does not work, or the phone app.
