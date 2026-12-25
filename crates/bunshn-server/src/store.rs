@@ -547,6 +547,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // No disk flush for every commit, made under the store's lock. A power cut may lose the
+        // last commits; in WAL mode the database is not corrupted by it.
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         // What is deleted is overwritten, not only marked as free.
         db.pragma_update(None, "secure_delete", "ON")?;
@@ -4171,6 +4174,20 @@ mod tests {
         s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
         let (ctx, _) = s.begin_turn(&t, "go").unwrap();
         assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
+    }
+
+    #[test]
+    fn a_commit_does_not_wait_for_the_disk() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let mode: String =
+            s.db.query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+        let sync: u32 =
+            s.db.query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+        // 1 is NORMAL, which is safe from corruption only with WAL.
+        assert_eq!((mode.as_str(), sync), ("wal", 1));
     }
 
     /// A page of a long thread reads only its own tool calls.
