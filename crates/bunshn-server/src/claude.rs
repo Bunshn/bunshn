@@ -953,9 +953,9 @@ impl ClaudeAdapter {
                 "response": {"behavior": "deny",
                              "message": message.as_deref().unwrap_or("User denied")}}}),
         });
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(status),
+            status,
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,

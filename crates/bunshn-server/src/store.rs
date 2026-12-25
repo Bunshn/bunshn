@@ -2052,6 +2052,22 @@ impl Store {
         })
     }
 
+    /// Record the answer to an approval. It sets `status` only while the thread is in a turn:
+    /// that may have ended while the agent was told.
+    pub fn emit_answer(
+        &mut self,
+        thread_id: &ThreadId,
+        status: ThreadStatus,
+        new_events: Vec<Event>,
+    ) {
+        let busy = self
+            .ctx(thread_id)
+            .is_ok_and(|c| c.thread.status != ThreadStatus::Idle);
+        if let Err(e) = self.emit(thread_id, busy.then_some(status), new_events) {
+            eprintln!("recording an answered approval: {}", e.message);
+        }
+    }
+
     pub fn checkpoints(&self) -> Arc<Checkpoints> {
         self.checkpoints.clone()
     }

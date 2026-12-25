@@ -9795,6 +9795,26 @@ async fn stop_during_the_first_snapshot_is_not_lost() {
     server.shutdown().await;
 }
 
+/// The turn can end while the agent is still being told of an answered approval: the thread
+/// stays idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_approval_answer_does_not_leave_the_thread_working() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    rig.prompt("[write late]").await;
+    let req = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
+        .await;
+    let id = rig.thread.clone();
+    assert_eq!(rig.snapshot_thread(&id).await.status, ThreadStatus::Idle);
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {

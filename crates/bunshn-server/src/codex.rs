@@ -1071,13 +1071,13 @@ impl CodexAdapter {
             }}),
         };
         proc.rpc.respond(&rpc_id, reply);
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(if remaining == 0 {
+            if remaining == 0 {
                 ThreadStatus::Working
             } else {
                 ThreadStatus::NeedsYou
-            }),
+            },
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
