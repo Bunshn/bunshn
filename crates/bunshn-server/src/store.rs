@@ -566,6 +566,7 @@ impl Store {
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
              CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
+             CREATE INDEX IF NOT EXISTS tool_calls_page ON tool_calls(thread_id, after_message_id);
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         let (bus, _) = broadcast::channel(1024);
@@ -4170,6 +4171,27 @@ mod tests {
         s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
         let (ctx, _) = s.begin_turn(&t, "go").unwrap();
         assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
+    }
+
+    /// A page of a long thread reads only its own tool calls.
+    #[test]
+    fn a_page_of_tool_calls_uses_an_index() {
+        let dir = crate::temp::temp_dir("store");
+        let s = Store::open(&dir.join("t.db")).unwrap();
+        let plan: Vec<String> =
+            s.db.prepare(
+                "EXPLAIN QUERY PLAN SELECT name FROM tool_calls
+                 WHERE thread_id = ?1 AND after_message_id >= ?2 AND after_message_id < ?3",
+            )
+            .unwrap()
+            .query_map(params!["t", 0, 1], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("tool_calls_page")),
+            "{plan:?}"
+        );
     }
 
     #[test]
