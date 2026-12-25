@@ -73,7 +73,8 @@ both configurations must keep the same `branches`.
 
 ## Steps
 
-1. Work on `dev`, or merge a pull request into it. A new push stops the build of the one before.
+1. Work on `dev`, or merge a pull request into it. A push during a run waits for it to end; the older
+   run then publishes nothing and the newest one releases everything.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. Open a pull request from `dev` to `main` and merge it with a **merge commit**. A squash would hide the
    single commits from semantic-release.
@@ -84,15 +85,19 @@ jobs.
 ### If publish fails
 
 The phone app may be out already, and the failed release may have left its tag behind. A re-run then
-releases nothing for that tag, and fails at "Check that the releases are out". Remove what is left of
-it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`), then re-run the failed jobs:
+releases nothing for that tag, and fails at "Check that the releases are out". First remove what is
+left of it (`TAG` is `vX.Y.Z` or `mobile-vX.Y.Z`):
 
 ```sh
 gh release delete TAG --yes   # the draft, if there is one
 git push --delete origin TAG refs/notes/semantic-release-TAG
 ```
 
-The ruleset "release tags" lets only an admin delete a tag.
+The ruleset "release tags" lets only an admin delete a tag. Then:
+
+- **The branch has not moved:** re-run the failed jobs.
+- **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
+- **Its newest commit is the merge of `main` back into `dev`:** that commit has no run. Push a new one.
 
 `gh workflow run release.yml` builds the downloads without a release; they are then artifacts of the run.
 Both `Cargo.toml` and `mobile/Cargo.toml` always say `0.0.0-dev`; the workflow puts the real version in
