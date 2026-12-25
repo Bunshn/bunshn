@@ -9674,6 +9674,33 @@ async fn a_lost_database_deletes_no_attachments() {
     assert!(file.is_file());
 }
 
+/// Refused for their number before anything looks at them, and so before the text is looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_uploads_than_a_message_takes_are_refused_first() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let files = vec!["0".repeat(32); bunshn_protocol::MAX_ATTACHMENTS + 1];
+    let thread_id = rig.thread.clone();
+    let text = "/clear".to_owned();
+    let start = Request::StartThread(Unsent {
+        to: MessageTo::Thread(thread_id.clone()),
+        text: text.clone(),
+        setup: Some(setup()),
+    });
+    let send = Request::SendPrompt {
+        thread_id: thread_id.clone(),
+        text: text.clone(),
+    };
+    let queue = Request::QueuePrompt { thread_id, text };
+    for req in [send, queue, start] {
+        let refused = rig.try_call(with_files(files.clone(), req)).await;
+        let why = refused.unwrap_err().message;
+        assert!(why.contains("at most"), "{why}");
+    }
+    server.shutdown().await;
+}
+
 /// What a sub-thread is asked to work on may be a file the user gave its parent. No further: not a
 /// grandparent's, a sibling's or a stranger's.
 #[tokio::test(flavor = "multi_thread")]

@@ -263,7 +263,7 @@ impl Core {
         text: String,
         queue: bool,
     ) -> Result<Response, ProtoError> {
-        let _held = attachments::hold(&files);
+        let _held = attachments::hold(&files).map_err(bad)?;
         let (full, made) = self.attach(&thread_id, &files, &text)?;
         let again = thread_id.clone();
         let req = if queue {

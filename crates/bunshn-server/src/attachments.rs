@@ -3,7 +3,7 @@
 //! deleted.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashSet, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -22,6 +22,8 @@ const STAGED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most uploads, and the most bytes of them, that may wait for their message.
 const STAGED_FILES: usize = 50;
 const STAGED_BYTES: u64 = 100 * 1024 * 1024;
+/// How many names of deleted uploads are kept, to say which file a message misses.
+const GONE_NAMES: usize = 1000;
 /// The largest image sent to a model with the prompt: Claude takes 5 MB of base64. A larger one
 /// goes as its path alone, and the agent's file reader scales it down.
 const INLINE_MAX: u64 = 3_700_000;
@@ -91,11 +93,18 @@ fn safe_name(name: &str) -> String {
 struct Uploads {
     /// The ids that requests being handled now name, once for each of them.
     held: Vec<String>,
-    /// The file names of the deleted ones, by id.
-    gone: HashMap<String, String>,
+    /// The ids and file names of the deleted ones, the latest [`GONE_NAMES`], oldest first.
+    gone: VecDeque<(String, String)>,
 }
 
 impl Uploads {
+    fn remember(&mut self, id: String, name: String) {
+        if self.gone.len() == GONE_NAMES {
+            self.gone.pop_front();
+        }
+        self.gone.push_back((id, name));
+    }
+
     fn holds(&self, dir: &Path) -> bool {
         let id = dir.file_name().and_then(|n| n.to_str());
         id.is_some_and(|id| self.held.iter().any(|h| h == id))
@@ -107,9 +116,14 @@ static UPLOADS: LazyLock<Mutex<Uploads>> = LazyLock::new(Default::default);
 /// Uploads that are not deleted to make room while this lives.
 pub struct Held(Vec<String>);
 
-pub fn hold(ids: &[String]) -> Held {
+/// More than a message takes are refused here: a request can name millions, and letting go of
+/// them would keep every other upload waiting.
+pub fn hold(ids: &[String]) -> Result<Held, String> {
+    if ids.len() > MAX_ATTACHMENTS {
+        return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
+    }
     crate::store::lock(&UPLOADS).held.extend_from_slice(ids);
-    Held(ids.to_vec())
+    Ok(Held(ids.to_vec()))
 }
 
 impl Drop for Held {
@@ -191,7 +205,7 @@ fn forget(dir: &Path, uploads: &mut Uploads) -> bool {
         .map(|f| f.file_name().to_string_lossy().into_owned());
     let gone = std::fs::remove_dir_all(dir).is_ok();
     if let (true, Some(id), Some(name)) = (gone, dir.file_name(), name) {
-        uploads.gone.insert(id.to_string_lossy().into_owned(), name);
+        uploads.remember(id.to_string_lossy().into_owned(), name);
     }
     gone
 }
@@ -275,7 +289,8 @@ pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Adopt
         return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
     }
     let gone = |id: &str| {
-        let name = crate::store::lock(&UPLOADS).gone.get(id).cloned();
+        let uploads = crate::store::lock(&UPLOADS);
+        let name = uploads.gone.iter().find(|g| g.0 == id).map(|g| g.1.clone());
         let what = name.unwrap_or_else(|| "an attached file".into());
         format!("{what} is gone from the server: remove it and attach it again")
     };
@@ -538,6 +553,16 @@ mod tests {
     }
 
     #[test]
+    fn the_names_of_dropped_uploads_are_limited() {
+        let mut uploads = Uploads::default();
+        for n in 0..=GONE_NAMES {
+            uploads.remember(n.to_string(), "a".into());
+        }
+        assert_eq!(uploads.gone.len(), GONE_NAMES);
+        assert_eq!(uploads.gone.front().unwrap().0, "1");
+    }
+
+    #[test]
     fn the_oldest_waiting_uploads_make_room() {
         let d = crate::temp::temp_dir("attach");
         let t = ThreadId("t".into());
@@ -551,7 +576,7 @@ mod tests {
             stage(&d, "a", b"x").unwrap();
         }
         // The oldest of all is being sent: the next one goes in its place.
-        let held = hold(std::slice::from_ref(&used));
+        let held = hold(std::slice::from_ref(&used)).unwrap();
         stage(&d, "a", b"x").unwrap();
         assert!(adopt(&d, &t, std::slice::from_ref(&used)).is_ok());
         let err = adopt(&d, &t, &[oldest]).err().unwrap();
