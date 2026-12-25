@@ -1978,6 +1978,10 @@ impl Store {
         thread_id: &ThreadId,
         why: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        // It would only be cut off. A prompt is queued before it gets here.
+        if self.restarting {
+            return Err(bad("Bunshn is restarting to update"));
+        }
         let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
         let kept = self.db.execute(
             "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
@@ -4084,6 +4088,35 @@ mod tests {
         assert_eq!(pages, MAX_SCRATCH_PAGES);
         let all = Response::Scratch(s.scratch(&t).unwrap());
         assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
+    }
+
+    #[test]
+    fn an_update_restart_is_not_lost_in_output_and_no_turn_of_the_agents_begins() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let mut client = s.attach(None).unwrap();
+        s.kept(EphemeralEvent::RestartToUpdate);
+        for _ in 0..5000 {
+            s.ephemeral(EphemeralEvent::TextDelta {
+                thread_id: t.clone(),
+                message_id: "m".into(),
+                text: "x".into(),
+            });
+        }
+        assert_eq!(
+            client.kept_changes.try_recv().unwrap(),
+            EphemeralEvent::RestartToUpdate
+        );
+
+        s.restarting = true;
+        assert!(s.begin_own_turn(&t, "[Bunshn] A timer went off.").is_err());
+        s.restarting = false;
+        s.begin_own_turn(&t, "[Bunshn] A timer went off.").unwrap();
     }
 
     #[test]
