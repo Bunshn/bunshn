@@ -152,7 +152,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.drop_dictation();
+        self.drop_dictation(cx);
         let next = project
             .and_then(|p| self.projects.iter().find(|x| x.id == p))
             .and_then(|p| self.leading_thread(p))

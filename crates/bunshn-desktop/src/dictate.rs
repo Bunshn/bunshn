@@ -55,6 +55,13 @@ pub struct Dictation {
     last_used: Option<Instant>,
 }
 
+#[cfg(test)]
+impl Dictation {
+    pub(crate) fn used(&self) -> bool {
+        self.last_used.is_some()
+    }
+}
+
 /// The weights path: `BUNSHN_DICTATE_MODEL`, else `<data>/models/<file>`.
 fn model_path(data_dir: &std::path::Path) -> PathBuf {
     std::env::var_os("BUNSHN_DICTATE_MODEL")
@@ -123,9 +130,12 @@ impl BunshnApp {
     }
 
     /// Give up a dictation whose thread is gone.
-    pub(crate) fn drop_dictation(&mut self) {
+    pub(crate) fn drop_dictation(&mut self, cx: &mut Context<Self>) {
         if self.dictating() {
             self.dictation.phase = Phase::Idle;
+            // The model may be loading for it: it goes like after any other use.
+            self.dictation.last_used = Some(Instant::now());
+            self.schedule_unload(cx);
         }
     }
 

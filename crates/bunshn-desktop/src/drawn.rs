@@ -186,6 +186,21 @@ fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dropped_dictation_still_lets_go_of_the_model(cx: &mut TestAppContext) {
+    use crate::dictate::Phase;
+
+    let (app, cx) = app(cx);
+    app.update(cx, |app, cx| {
+        app.dictation.phase = Phase::Polishing {
+            heard: String::new(),
+            _task: gpui_kit::Task::ready(()),
+        };
+        app.drop_dictation(cx);
+        assert!(app.dictation.used(), "the unload counts from here");
+    });
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {
