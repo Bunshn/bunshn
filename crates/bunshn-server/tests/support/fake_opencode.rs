@@ -134,7 +134,7 @@ impl Fake {
             self.emit("session.execution.failed", json!({"sessionID": s}));
             return;
         }
-        // The turn ends before the answer to the permission reply arrives.
+        // The turn ends before the permission reply is answered: the answer waits for `go-on`.
         if text.contains("[write late]") {
             self.late_reply.store(true, Ordering::Relaxed);
         }
@@ -340,7 +340,9 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 let _ = tx.send(body["decision"].as_str().unwrap_or_default().to_owned());
             }
             if fake.late_reply.swap(false, Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                while !std::path::Path::new("go-on").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
             }
             respond(&mut s, 200, &json!({"data": true})).await
         }

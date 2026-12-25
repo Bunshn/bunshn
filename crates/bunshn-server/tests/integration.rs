@@ -9841,8 +9841,21 @@ async fn a_late_approval_answer_does_not_leave_the_thread_working() {
     let req = rig
         .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
         .await;
-    rig.answer(&approval_id(&req), ApprovalDecision::AllowOnce, None)
+    // Sent without waiting for the response, which the agent holds back until the turn has ended.
+    rig.next_id += 1;
+    let answer = Request::AnswerApproval {
+        approval_id: approval_id(&req),
+        decision: ApprovalDecision::AllowOnce,
+        message: None,
+    };
+    let msg = ClientMsg::Request {
+        id: rig.next_id,
+        req: answer,
+    };
+    rig.tx.send(&msg).await.unwrap();
+    rig.wait_event(|e| matches!(e, Event::TurnCompleted { .. }))
         .await;
+    std::fs::write(dir.join("go-on"), "").unwrap();
     rig.wait_event(|e| matches!(e, Event::ApprovalResolved { .. }))
         .await;
     let id = rig.thread.clone();
