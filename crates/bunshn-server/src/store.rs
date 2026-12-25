@@ -51,7 +51,7 @@ pub struct Store {
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
     mcp: Option<crate::mcp::Launch>,
-    /// Threads whose checkout is being rewound or removed: no turn starts in it meanwhile.
+    /// Threads whose checkout is being rewound, removed or merged: no turn starts in it meanwhile.
     held: std::collections::HashSet<ThreadId>,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
@@ -1100,6 +1100,7 @@ impl Store {
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
             | Request::Commit { .. }
+            | Request::MergeIntoParent { .. }
             | Request::Push { .. }
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
@@ -1880,7 +1881,7 @@ impl Store {
             })
         });
         if in_held_checkout {
-            return Err(bad("the checkout is being rewound or removed"));
+            return Err(bad("the checkout is being rewound, removed or merged"));
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
@@ -2245,6 +2246,39 @@ impl Store {
         if !self.held.insert(thread_id.clone()) {
             return Err(bad("the checkout is already being changed"));
         }
+        Ok(())
+    }
+
+    /// [`Self::hold`] for a merge: the checkouts of a sub-thread and of its parent. `caller` is
+    /// the thread whose agent asks; if it is the parent, its own turn does not stand in the way.
+    pub fn hold_merge(
+        &mut self,
+        child: &ThreadId,
+        parent: &ThreadId,
+        caller: Option<&ThreadId>,
+    ) -> Result<(), ProtoError> {
+        let (c, p) = (self.ctx(child)?.thread, self.ctx(parent)?.thread);
+        let inside =
+            |t: &Thread, of: &Thread| t.project_id == of.project_id && t.workspace == of.workspace;
+        for t in self.threads()? {
+            if !inside(&t, &c) && !inside(&t, &p) {
+                continue;
+            }
+            if self.held.contains(&t.id) {
+                return Err(bad("the checkout is already being changed"));
+            }
+            if t.status == ThreadStatus::Idle || (t.id == p.id && caller == Some(&p.id)) {
+                continue;
+            }
+            return Err(bad(if t.id == c.id {
+                "the sub-thread is working; merge when its turn is over".to_owned()
+            } else if t.id == p.id {
+                "the parent is working; merge when its turn is over".to_owned()
+            } else {
+                format!("\"{}\" is working in one of the two checkouts", t.title)
+            }));
+        }
+        self.held.extend([c.id, p.id]);
         Ok(())
     }
 

@@ -614,6 +614,14 @@ impl BunshnApp {
                         Act::Git(crate::git::GitCmd::NewWorktree),
                     );
                 }
+                if thread.is_some_and(|t| self.can_merge(t)) {
+                    cmd(
+                        "Merge into parent",
+                        "git-merge",
+                        Right::None,
+                        Act::Git(crate::git::GitCmd::MergeIntoParent),
+                    );
+                }
                 if thread.is_some_and(|t| {
                     matches!(t.workspace, bunshn_protocol::Workspace::Worktree { .. })
                 }) {

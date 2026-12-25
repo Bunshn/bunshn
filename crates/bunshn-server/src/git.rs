@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, PrState};
+use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
 use crate::checkpoint::{Output, run_with};
 
@@ -494,6 +494,136 @@ pub fn commit(cwd: &Path, message: &str, paths: Option<&[String]>) -> Result<Str
         bail!("git commit: {msg}");
     }
     ok(cwd, &["rev-parse", "HEAD"])
+}
+
+/// The repository a checkout belongs to: the worktrees of one share it.
+pub fn common_dir(cwd: &Path) -> Option<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    std::fs::canonicalize(ok(cwd, &args).ok()?).ok()
+}
+
+/// Whether git's own file or folder `name` (such as `MERGE_HEAD`) is there for this checkout.
+fn git_path_exists(cwd: &Path, name: &str) -> Result<bool> {
+    Ok(cwd
+        .join(ok(cwd, &["rev-parse", "--git-path", name])?)
+        .exists())
+}
+
+/// HEAD, the index and every changed file: what an abandoned merge must not have touched.
+fn fingerprint(cwd: &Path) -> Result<[Vec<u8>; 4]> {
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
+        let out = run_git(cwd, args, LOCAL)?;
+        if !out.ok {
+            bail!("git {}: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out.stdout)
+    };
+    Ok([
+        run(&["rev-parse", "HEAD"])?,
+        run(&["symbolic-ref", "HEAD"])?,
+        run(&["status", "--porcelain=v2", "-z", "--untracked-files=all"])?,
+        run(&["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"])?,
+    ])
+}
+
+fn paths(stdout: &[u8]) -> Vec<String> {
+    stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+/// The files that would conflict if `other` were merged into HEAD. Empty also where git cannot
+/// tell (before 2.38, unrelated histories): the merge itself then says.
+fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        "HEAD",
+        other,
+    ];
+    let out = run_git(cwd, &args, LOCAL)?;
+    // With conflicts it fails, and prints the tree it made before their names.
+    let mut names = paths(&out.stdout);
+    if out.ok || names.is_empty() {
+        return Ok(Vec::new());
+    }
+    names.remove(0);
+    Ok(names)
+}
+
+/// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
+/// is aborted. Nothing is forced, reset or stashed; the repository's hooks run.
+pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
+    if git_path_exists(cwd, "MERGE_HEAD")? {
+        bail!("the parent's checkout is in the middle of a merge; finish or abort it first");
+    }
+    if git_path_exists(cwd, "rebase-merge")? || git_path_exists(cwd, "rebase-apply")? {
+        bail!("the parent's checkout is in the middle of a rebase; finish or abort it first");
+    }
+    let Some(into) = current_branch(cwd) else {
+        bail!("the parent's checkout has a detached HEAD; check out a branch there first");
+    };
+    let full = format!("refs/heads/{branch}");
+    if run_git(cwd, &["merge-base", "--is-ancestor", &full, "HEAD"], LOCAL)?.ok {
+        return Ok(MergeOutcome::NothingToMerge);
+    }
+    // Conflicts are found without touching the checkout: aborting a merge writes the files
+    // again, and not always byte for byte (line endings under `core.autocrlf`).
+    let conflicts = conflicts_with(cwd, &full)?;
+    if !conflicts.is_empty() {
+        return Ok(MergeOutcome::Conflicts(conflicts));
+    }
+    let before = fingerprint(cwd)?;
+    let old = ok(cwd, &["rev-parse", "HEAD"])?;
+    // The full ref, so that a tag of the same name is not taken; git would put all of it into
+    // its message.
+    let message = format!("Merge branch '{branch}' into {into}");
+    // The options override what the user's configuration could add to a plain merge.
+    let args = [
+        "merge",
+        "--no-edit",
+        "-m",
+        &message,
+        "--commit",
+        "--no-squash",
+        "--no-autostash",
+        "--no-rerere-autoupdate",
+        &full,
+    ];
+    let done = run_git(cwd, &args, WORKTREE_ADD);
+    let why = match done {
+        Ok(out) if out.ok => {
+            let commit = ok(cwd, &["rev-parse", "HEAD"])?;
+            let diff = run_git(cwd, &["diff", "--name-only", "-z", &old, &commit], LOCAL)?;
+            let files = paths(&diff.stdout).len() as u32;
+            return Ok(MergeOutcome::Merged { commit, files });
+        }
+        Ok(out) => format!("{}\n{}", out.text(), out.stderr.trim()),
+        Err(e) => format!("{e:#}"),
+    };
+    let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
+    let conflicts = paths(&run_git(cwd, &unmerged, LOCAL)?.stdout);
+    let aborted = if git_path_exists(cwd, "MERGE_HEAD")? {
+        ok(cwd, &["merge", "--abort"]).map(drop)
+    } else {
+        Ok(())
+    };
+    if aborted.is_err() || fingerprint(cwd)? != before {
+        bail!(
+            "the merge failed and the parent's checkout is not as it was before; check \
+             `git status` there. git said: {}",
+            why.trim()
+        );
+    }
+    if conflicts.is_empty() {
+        bail!("git did not merge, and nothing was changed: {}", why.trim());
+    }
+    Ok(MergeOutcome::Conflicts(conflicts))
 }
 
 /// Push the current branch; `-u <remote> <branch>` when it has no upstream.

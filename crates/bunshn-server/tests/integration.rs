@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MessageTo,
-    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
-    Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin, ThreadSetup,
-    ThreadStatus, Unsent, Workspace,
+    EphemeralEvent, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT, MergeOutcome,
+    MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
+    Provider, Request, Response, Role, ScratchPage, ServerMsg, ShownPlace, ThreadId, ThreadOrigin,
+    ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
 use bunshn_server::{Config, Server};
 
@@ -9804,5 +9804,291 @@ async fn attachments_with_new_threads_queues_and_refusals() {
         })
         .await;
     assert!(matches!(sent, Event::MessageAppended { .. }));
+    server.shutdown().await;
+}
+
+// ---- merging a sub-thread's worktree into its parent ----
+
+/// A sub-thread of `parent` in a worktree of its own.
+async fn child_in_worktree(rig: &mut Rig, parent: &ThreadId) -> (ThreadId, PathBuf, String) {
+    let spawn = Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Child".into(),
+        worktree: true,
+        base: None,
+    };
+    let Response::Thread(t) = rig.call(spawn).await else {
+        panic!("expected thread")
+    };
+    let bunshn_protocol::Workspace::Worktree { path, branch } = t.workspace else {
+        panic!("no worktree")
+    };
+    (t.id, PathBuf::from(path), branch)
+}
+
+fn commit_file(dir: &Path, name: &str, text: &str) {
+    std::fs::write(dir.join(name), text).unwrap();
+    git_in(dir, &["add", "."]);
+    git_in(dir, &["commit", "-qm", name]);
+}
+
+/// HEAD, its branch, the index and the bytes of every file but git's own.
+fn exactly(dir: &Path) -> (String, String, String, Vec<(PathBuf, Vec<u8>)>) {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.file_name().unwrap() == ".git" {
+            } else if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    files.sort();
+    (
+        git_in(dir, &["rev-parse", "HEAD"]),
+        git_in(dir, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+        git_in(dir, &["ls-files", "--stage"]),
+        files,
+    )
+}
+
+async fn merge(rig: &mut Rig, thread: &ThreadId) -> Result<MergeOutcome, String> {
+    let req = Request::MergeIntoParent {
+        thread_id: thread.clone(),
+    };
+    match rig.try_call(req).await {
+        Ok(Response::Merge(m)) => Ok(m),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e.message),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_threads_branch_is_merged_into_its_parent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, branch) = child_in_worktree(&mut rig, &parent).await;
+
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::NothingToMerge)
+    );
+
+    // Fast forward, with an uncommitted change of the parent's that does not overlap.
+    commit_file(&wt, "new.txt", "new\n");
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    rig.events.clear();
+    let head = git_in(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::Merged {
+            commit: head,
+            files: 1
+        })
+    );
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    assert_eq!(read(&dir, "a.txt"), "mine\n");
+    assert_eq!(git_in(&dir, &["stash", "list"]), "");
+    for id in [&parent, &child] {
+        rig.wait_event(
+            |e| matches!(e, Event::GitStatusChanged { thread_id, .. } if thread_id == id),
+        )
+        .await;
+    }
+
+    // Both sides have moved: a merge commit, made by the repository's hooks' leave.
+    git_in(&dir, &["commit", "-qam", "parent"]);
+    commit_file(&wt, "more.txt", "more\n");
+    let Ok(MergeOutcome::Merged { commit, files: 1 }) = merge(&mut rig, &child).await else {
+        panic!("not merged")
+    };
+    assert_eq!(git_in(&dir, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(
+        git_in(&dir, &["log", "-1", "--format=%s"]),
+        format!("Merge branch '{branch}' into main")
+    );
+    // The sub-thread keeps its branch and worktree.
+    assert!(wt.is_dir());
+    git_in(&dir, &["rev-parse", "--verify", &branch]);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_cannot_be_made_leaves_the_parent_as_it_was() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    // As on Windows: a checked out file need not have the bytes it had.
+    git_in(&dir, &["config", "core.autocrlf", "true"]);
+    // Settings that would stash or squash must not reach this merge.
+    git_in(&dir, &["config", "merge.autostash", "true"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "a.txt", "child\n");
+
+    // An uncommitted change in the parent that the merge would overwrite.
+    std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
+    std::fs::write(dir.join("untracked.txt"), "u\n").unwrap();
+    let before = exactly(&dir);
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(
+        err.contains("nothing was changed") && err.contains("a.txt"),
+        "{err}"
+    );
+    assert_eq!(exactly(&dir), before);
+    assert_eq!(git_in(&dir, &["stash", "list"]), "");
+
+    // Conflicting commits, with another uncommitted file beside them.
+    git_in(&dir, &["commit", "-qm", "parent", "a.txt"]);
+    let before = exactly(&dir);
+    assert_eq!(
+        merge(&mut rig, &child).await,
+        Ok(MergeOutcome::Conflicts(vec!["a.txt".into()]))
+    );
+    assert_eq!(exactly(&dir), before);
+    assert!(!dir.join(".git/MERGE_HEAD").exists());
+
+    // A hook that rejects the merge commit.
+    git_in(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    commit_file(&wt, "b.txt", "b\n");
+    let hook = dir.join(".git/hooks/pre-merge-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho not today >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = merge(&mut rig, &child).await.unwrap_err();
+    assert!(err.contains("not today"), "{err}");
+    assert_eq!(exactly(&dir), before);
+    assert!(!dir.join(".git/MERGE_HEAD").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merging_is_refused_where_it_does_not_fit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    // The fake harness writes a log where it runs.
+    commit_file(&dir, ".gitignore", "*.log\n");
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Parent").await;
+    let refused = |r: Result<MergeOutcome, String>, why: &str| {
+        let err = r.unwrap_err();
+        assert!(err.contains(why), "{err}");
+    };
+
+    refused(merge(&mut rig, &parent).await, "no parent");
+    let shared = Request::SpawnThread {
+        parent_id: parent.clone(),
+        title: "Shared".into(),
+        worktree: false,
+        base: None,
+    };
+    let Response::Thread(shared) = rig.call(shared).await else {
+        panic!("expected thread")
+    };
+    refused(merge(&mut rig, &shared.id).await, "no worktree");
+
+    let (child, wt, branch) = child_in_worktree(&mut rig, &parent).await;
+    commit_file(&wt, "c.txt", "c\n");
+
+    std::fs::write(wt.join("loose.txt"), "x\n").unwrap();
+    refused(merge(&mut rig, &child).await, "commit them first");
+    std::fs::remove_file(wt.join("loose.txt")).unwrap();
+
+    git_in(&wt, &["checkout", "-q", "-b", "elsewhere"]);
+    refused(merge(&mut rig, &child).await, "not on its branch");
+    git_in(&wt, &["checkout", "-q", &branch]);
+
+    // The parent's checkout: detached, in a merge, in a rebase.
+    git_in(&dir, &["checkout", "-q", "--detach"]);
+    refused(merge(&mut rig, &child).await, "detached HEAD");
+    git_in(&dir, &["checkout", "-q", "main"]);
+    let head = git_in(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    refused(merge(&mut rig, &child).await, "middle of a merge");
+    std::fs::remove_file(dir.join(".git/MERGE_HEAD")).unwrap();
+    std::fs::create_dir(dir.join(".git/rebase-merge")).unwrap();
+    refused(merge(&mut rig, &child).await, "middle of a rebase");
+    std::fs::remove_dir(dir.join(".git/rebase-merge")).unwrap();
+
+    // Either side at work.
+    for (busy, why) in [
+        (&child, "the sub-thread is working"),
+        (&parent, "the parent is working"),
+        (&shared.id, "is working in one of the two"),
+    ] {
+        rig.thread = busy.clone();
+        rig.prompt("[slow]").await;
+        refused(merge(&mut rig, &child).await, why);
+        rig.call(Request::Interrupt {
+            thread_id: busy.clone(),
+        })
+        .await;
+        rig.wait_idle_after_turn().await;
+    }
+
+    // Now it goes through.
+    let merged = merge(&mut rig, &child).await;
+    assert!(
+        matches!(merged, Ok(MergeOutcome::Merged { .. })),
+        "{merged:?}"
+    );
+
+    // A worktree that is no longer of the parent's repository.
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    git_in(&wt, &["init", "-q"]);
+    refused(merge(&mut rig, &child).await, "one repository");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_merges_its_sub_thread_during_its_own_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["config", "core.autocrlf", "false"]);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    rig.prompt("hello [text]").await;
+    rig.wait_idle_after_turn().await;
+    let (child, wt, _) = child_in_worktree(&mut rig, &me).await;
+    commit_file(&wt, "new.txt", "new\n");
+    rig.prompt("[slow]").await;
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let args = serde_json::json!({"thread_id": child.0});
+    let out = mcp.tool("merge_thread", args.clone()).await.unwrap();
+    assert_eq!(out["result"], "merged", "{out}");
+    assert_eq!(out["files_changed"], 1);
+    assert_eq!(out["commit"], git_in(&dir, &["rev-parse", "HEAD"]).as_str());
+    assert_eq!(read(&dir, "new.txt"), "new\n");
+    let out = mcp.tool("merge_thread", args.clone()).await.unwrap();
+    assert_eq!(out["result"], "nothing_to_merge");
+
+    commit_file(&wt, "a.txt", "child\n");
+    commit_file(&dir, "a.txt", "parent\n");
+    let out = mcp.tool("merge_thread", args).await.unwrap();
+    assert_eq!(out["result"], "conflicts", "{out}");
+    assert_eq!(out["files"], serde_json::json!(["a.txt"]));
+    assert!(out["next"].as_str().unwrap().contains("parent's branch"));
+
+    let own = serde_json::json!({"thread_id": me.0});
+    let err = mcp.tool("merge_thread", own).await.unwrap_err();
+    assert!(err.contains("your own thread"), "{err}");
     server.shutdown().await;
 }

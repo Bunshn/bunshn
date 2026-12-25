@@ -142,6 +142,15 @@ pub(crate) fn thread_menu(
             move |app, _, cx| app.open_project_settings(pid.clone(), cx),
         ));
     }
+    if a.can_merge(t) {
+        let tid = id.clone();
+        menu = menu.item(entry(
+            app,
+            "Merge into parent",
+            "git-merge",
+            move |app, window, cx| app.merge_into_parent(tid.clone(), window, cx),
+        ));
+    }
     menu = menu.separator();
     if let Some(on) = acts.settle {
         let tid = id.clone();

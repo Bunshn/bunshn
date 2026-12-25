@@ -399,7 +399,15 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 | Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
+| Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
 | Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+
+**Merge into parent** runs `git merge`, with the repository's hooks. Both threads must be idle
+(an agent may merge its own sub-threads during its turn, with `merge_thread`) and the sub-thread
+must have committed its work. Uncommitted changes in the parent stay; git refuses if the merge
+would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread
+merge the parent's branch into its own, solve them there and try again. The branch and the
+worktree stay until you remove them.
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
 sidebar badge follows their state.
