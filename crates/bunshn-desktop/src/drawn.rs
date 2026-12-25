@@ -201,6 +201,27 @@ fn a_dropped_dictation_still_lets_go_of_the_model(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_sub_thread_that_failed_to_load_is_asked_for_again(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1), working(2)];
+        app.threads[1].parent_id = Some(app.threads[0].id.clone());
+        app.selected = Some(app.threads[0].id.clone());
+        app.load_kids(cx);
+    });
+    let first = sent.try_recv().unwrap();
+    first.reply.try_send(Err("busy".into())).unwrap();
+    cx.run_until_parked();
+    assert!(sent.try_recv().is_err(), "no retry at once");
+    app.update(cx, |app, cx| app.load_kids(cx));
+    assert!(sent.try_recv().is_ok());
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {
