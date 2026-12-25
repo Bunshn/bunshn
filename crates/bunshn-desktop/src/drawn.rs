@@ -84,6 +84,32 @@ fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppContext) {
+    let (app, cx) = app(cx);
+    let (net, sent) = async_channel::unbounded();
+    let thread = ThreadId("t1".into());
+    app.update(cx, |app, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].cmds = net;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![working(1)];
+        app.selected = Some(thread.clone());
+        app.open_terminal(thread.clone(), cx);
+    });
+    // Its reply is lost.
+    drop(sent.try_recv().unwrap());
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        app.term_open = true;
+        let env = app.envs[0].cfg.id.clone();
+        app.terminals_back(&env, cx);
+        app.term_open = false;
+    });
+    let again = sent.try_recv().expect("attached again").req;
+    assert!(matches!(again, bunshn_protocol::Request::OpenTerminal { .. }));
+}
+
+#[gpui_kit::test]
 fn a_thread_needs_no_project(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update_in(cx, |app, window, cx| {
