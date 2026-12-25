@@ -1,6 +1,7 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod active;
 mod activity;
 mod add_tool;
 mod ask;
@@ -148,6 +149,7 @@ struct BunshnApp {
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
+    active: active::Strip,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
     /// History fetch in flight; live events for the thread are covered by its response.
@@ -567,6 +569,7 @@ impl BunshnApp {
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
+            active: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
             loading: false,
@@ -1744,6 +1747,7 @@ impl Render for BunshnApp {
                         div()
                             .w_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                            .children(self.render_active(window, cx))
                             .child(self.render_composer(&view, cx)),
                     ),
                 )
