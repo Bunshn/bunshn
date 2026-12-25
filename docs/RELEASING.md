@@ -101,13 +101,37 @@ The ruleset "release tags" lets only an admin delete a tag. Then:
 
 - **The branch has not moved:** re-run the failed jobs.
 - **It has:** re-running the old run publishes nothing. Re-run **all** jobs of the branch's newest run.
-- **Its newest commit is the merge of `main` back into `dev`:** that commit has no run. Push a new one.
+
+With GitHub's immutable releases (off) this stays as it is for a draft or a missing release. A tag
+whose release was once published could not be used again, even after deleting both.
+
+## The merge back into dev
+
+After a release from `main`, the job `merge-back` merges the released commit into `dev`, so that test
+builds are numbered after it. It pushes with a deploy key, the secret `DEV_DEPLOY_KEY` of the
+environment `release`. That push starts a run on `dev`: it publishes only if `dev` has changes that
+no release has yet.
+
+If the job fails (a conflict, or `dev` moved while it ran), the release is published and stays. An
+admin merges by hand, or re-runs the job if there was no conflict:
+
+```sh
+git fetch origin && git switch dev && git pull
+git merge --no-ff origin/main   # solve conflicts, then commit
+git push
+```
+
+To change the key: make a new pair with `ssh-keygen -t ed25519 -N "" -f FILE` outside the
+repository, `gh secret set DEV_DEPLOY_KEY --env release < FILE`, add `FILE.pub` as a deploy key with
+write access, remove the old deploy key, and delete both files.
 
 ## Who can publish
 
 Nothing waits for approval: a push to `dev` publishes signed test builds, a merge into `main` a
-release. So whoever can change those two branches can have anything signed, and only admins should be
-able to. The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), are
+release. So whoever can change those two branches can have anything signed. A ruleset lets only admins
+and deploy keys update `dev`, and only admins update `main`; everyone else opens a pull request for an
+admin to merge. Any deploy key with write access passes that rule for `dev`: add none but the one of
+"The merge back into dev". The environments that hold the keys, `release` (desktop) and `release-mobile` (phone), are
 limited to `dev` and `main`, so a workflow on another branch or a pull request does not get them.
 
 Read what changed before you merge into them, above all in `.github/` and `packaging/release/` (the
