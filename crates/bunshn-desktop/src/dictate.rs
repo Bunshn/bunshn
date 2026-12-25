@@ -53,6 +53,8 @@ pub struct Dictation {
     pub phase: Phase,
     cache: Cache,
     last_used: Option<Instant>,
+    /// The weights are on disk, once looked up: the composer asks on every redraw.
+    have_model: std::cell::Cell<Option<bool>>,
 }
 
 #[cfg(test)]
@@ -169,7 +171,9 @@ impl BunshnApp {
             return;
         }
         let path = model_path(&self.data_dir);
-        if !path.exists() {
+        let have = path.exists();
+        self.dictation.have_model.set(Some(have));
+        if !have {
             self.download_model(path, cx);
             return;
         }
@@ -362,6 +366,7 @@ impl BunshnApp {
             let _ = this.update(cx, |app, cx| {
                 app.error = error;
                 app.dictation.phase = Phase::Idle;
+                app.dictation.have_model.set(None);
                 cx.notify();
             });
         })
@@ -376,7 +381,10 @@ impl BunshnApp {
         let base = Button::new("dictate").small().rounded(px(999.));
         match &self.dictation.phase {
             Phase::Idle => {
-                let tip = if model_path(&self.data_dir).exists() {
+                let have = self.dictation.have_model.get();
+                let have = have.unwrap_or_else(|| model_ready(&self.data_dir));
+                self.dictation.have_model.set(Some(have));
+                let tip = if have {
                     format!("Dictate ({key})")
                 } else {
                     format!(
