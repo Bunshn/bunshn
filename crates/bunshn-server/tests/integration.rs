@@ -9724,6 +9724,49 @@ async fn a_report_says_how_many_files_the_turn_changed() {
     server.shutdown().await;
 }
 
+/// A long reply is cut in the report, which says how to read the rest; `read_thread` gives
+/// all of it, in parts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_reply_can_be_read_to_its_end() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[long]").await;
+    turn_of(&mut rig, &main).await;
+    let reply = format!("{}END", "x".repeat(17_000));
+    let report = prompts_of(&mut rig, &main).await.pop().unwrap();
+    let hint = format!("read_thread with thread_id \"{}\", message ", child.0);
+    let at = report.split_once(&hint).expect("says how to read on").1;
+    let (message, at) = at.split_once(", offset ").unwrap();
+    let message: i64 = message.parse().unwrap();
+    let mut offset: u64 = at.split_once(']').unwrap().0.parse().unwrap();
+    let mut whole: String = reply.chars().take(offset as usize).collect();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
+    loop {
+        let args = serde_json::json!({"thread_id": child.0, "message": message, "offset": offset});
+        let part = mcp.tool("read_thread", args).await.unwrap();
+        let text = part["text"].as_str().unwrap();
+        assert!(text.len() <= 8000);
+        whole.push_str(text);
+        match part["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(whole, reply);
+    let args = serde_json::json!({"thread_id": child.0, "last": 1});
+    let listed = mcp.tool("read_thread", args).await.unwrap();
+    let text = listed["messages"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("message {message}, offset 8000]")),
+        "{text}"
+    );
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {

@@ -3387,14 +3387,26 @@ impl Store {
         Ok(last)
     }
 
-    /// The thread's last assistant message.
-    pub fn last_reply(&self, thread_id: &ThreadId) -> Option<String> {
+    /// Message `id` of the thread.
+    pub fn message(&self, thread_id: &ThreadId, id: i64) -> Option<Message> {
         self.db
             .query_row(
-                "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
-                 ORDER BY id DESC LIMIT 1",
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id.0, id],
+                |r| message_row(r, thread_id),
+            )
+            .ok()
+    }
+
+    /// The thread's last assistant message.
+    pub fn last_reply_message(&self, thread_id: &ThreadId) -> Option<Message> {
+        self.db
+            .query_row(
+                "SELECT id, role, text, created_at, message_id FROM messages
+                 WHERE thread_id = ?1 AND role = ?2 ORDER BY id DESC LIMIT 1",
                 params![thread_id.0, role_to_i(Role::Assistant)],
-                |r| r.get(0),
+                |r| message_row(r, thread_id),
             )
             .optional()
             .ok()

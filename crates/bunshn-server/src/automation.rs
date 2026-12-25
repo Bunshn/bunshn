@@ -229,11 +229,12 @@ impl Core {
     async fn fire(&self, a: &Automation, from: Option<&Thread>) -> Result<(), ProtoError> {
         let mut prompt = a.prompt.clone();
         if let Some(t) = from {
-            let reply = lock(&self.store).last_reply(&t.id).unwrap_or_default();
+            let reply = lock(&self.store).last_reply_message(&t.id);
+            let reply = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX));
             prompt = prompt
                 .replace("{title}", &t.title)
                 .replace("{thread_id}", &t.id.0)
-                .replace("{result}", &crate::mcp::clip(&reply, REPORT_MAX));
+                .replace("{result}", &reply.unwrap_or_default());
         }
         let target = match &a.target {
             AutomationTarget::Thread(id) => id.clone(),
@@ -451,9 +452,9 @@ impl Core {
         }
         let (reply, files) = {
             let st = lock(&self.store);
-            (st.last_reply(&child.id), st.files_changed(turn))
+            (st.last_reply_message(&child.id), st.files_changed(turn))
         };
-        let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX) + &files_line(files));
+        let clipped = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX) + &files_line(files));
         let text = ChildReport {
             title: &child.title,
             id: &child.id.0,

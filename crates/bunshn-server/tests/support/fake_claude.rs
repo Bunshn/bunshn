@@ -7,7 +7,8 @@
 //! one for in an hour), `[timer off]`, `[command]` (leaves one running), `[command ends]`,
 //! `[command then]` (leaves one running and replies again once there is `go-on`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
-//! late), `[plan]` (goes into plan mode by itself) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
+//! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
+//! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
@@ -410,6 +411,11 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[long]") => {
+                let long = format!("{}END", "x".repeat(17_000));
+                let lines = fixture("text_turn");
+                fake.emit(&lines.iter().map(|l| l.replace("pong", &long)).collect::<Vec<_>>());
+            }
             t if t.contains("[plan]") => {
                 fake.emit(&fixture("text_turn")[..1]);
                 *MODE.lock().unwrap() = "plan".to_owned();

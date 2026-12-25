@@ -19,9 +19,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
-    MergeOutcome, PermissionMode, Project, ProjectId, ProtoError, Provider, Request, Response,
-    Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger, Workspace,
-    page_title,
+    MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
+    Response, Role, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadStatus, Trigger,
+    Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -539,10 +539,12 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "read_thread",
-            "description": "Read a thread's latest messages and status.",
+            "description": "Read a thread's latest messages and status. A long message is cut and says how to read the rest.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id,
                 "last": {"type": "integer", "description": "How many messages (default 10, max 50)."},
+                "message": {"type": "integer", "description": "Instead of the latest ones: this message alone, from `offset`."},
+                "offset": {"type": "integer", "description": "With `message`: the character to start at (default 0). The answer's next_offset is where to go on."},
             }, "required": ["thread_id"]},
             "annotations": {"readOnlyHint": true},
         }),
@@ -1413,11 +1415,32 @@ fn harness_str(p: Provider) -> &'static str {
     }
 }
 
-pub(crate) fn clip(s: &str, max: usize) -> String {
+/// The text of a message cut to `max` characters; the cut says how to read the rest.
+pub(crate) fn clip_message(m: &Message, max: usize) -> String {
+    let s = &m.text;
     match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}… [{} more chars]", &s[..i], s[i..].chars().count()),
+        Some((i, _)) => format!(
+            "{}… [{} more chars: read_thread with thread_id \"{}\", message {}, offset {max}]",
+            &s[..i],
+            s[i..].chars().count(),
+            m.thread_id.0,
+            m.id,
+        ),
         None => s.to_owned(),
     }
+}
+
+/// The part of `m` from the character `offset`, and where the next one starts.
+fn message_part(m: &Message, offset: usize) -> Value {
+    let rest = match m.text.char_indices().nth(offset) {
+        Some((i, _)) => &m.text[i..],
+        None => "",
+    };
+    let (part, next) = match rest.char_indices().nth(TEXT_MAX) {
+        Some((i, _)) => (&rest[..i], Some(offset + TEXT_MAX)),
+        None => (rest, None),
+    };
+    json!({"message": m.id, "offset": offset, "text": part, "next_offset": next})
 }
 
 async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
@@ -1457,6 +1480,12 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             if !scope.sees(t) {
                 return Err("that thread is outside your access".into());
             }
+            if let Some(id) = args["message"].as_i64() {
+                let m = lock(&core.store).message(&t.id, id);
+                let m = m.ok_or("that thread has no such message")?;
+                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+                return Ok(message_part(&m, offset));
+            }
             let n = args["last"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
             let msgs = lock(&core.store)
                 .recent_messages(&t.id, n)
@@ -1466,7 +1495,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 .map(|m| {
                     json!({
                         "role": match m.role { Role::User => "user", Role::Assistant => "assistant", Role::System => "note" },
-                        "text": clip(&m.text, TEXT_MAX),
+                        "text": clip_message(m, TEXT_MAX),
                     })
                 })
                 .collect();
@@ -1850,7 +1879,7 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
         if settled {
             let (turn, reply) = {
                 let st = lock(&core.store);
-                (st.last_finished_turn(thread), st.last_reply(thread))
+                (st.last_finished_turn(thread), st.last_reply_message(thread))
             };
             if let (ThreadStatus::Idle, Some(turn)) = (status, turn) {
                 core.auto.collect(by, thread, turn);
@@ -1859,7 +1888,7 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
                 "thread_id": thread.0,
                 "status": status_str(status),
                 "timed_out": false,
-                "last_reply": reply.map(|r| clip(&r, TEXT_MAX)),
+                "last_reply": reply.map(|m| clip_message(&m, TEXT_MAX)),
             }));
         }
         // Wake on anything about the thread, or re-check every few seconds.
