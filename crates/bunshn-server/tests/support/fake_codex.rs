@@ -4,7 +4,8 @@
 //! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
 //! the thread's next turn first gets late events of it, an approval request among them),
 //! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`; anything else
-//! is a plain text turn, in which `[left]` starts a command that goes on after the turn and
+//! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
+//! `[left]` starts a command that goes on after the turn and
 //! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
@@ -180,6 +181,21 @@ fn main() {
                     _ => "text_turn",
                 };
                 fake.play(name, &thread, &turn, &cwd);
+                // Requests that come when their turn is over.
+                if text.contains("[after]") {
+                    for (id, ask) in [
+                        ("after_ask", approval("after_ask", &thread, &turn)),
+                        (
+                            "after_question",
+                            json!({"method": "item/tool/requestUserInput", "id": "after_question",
+                                "params": {"threadId": thread, "turnId": turn, "itemId": "q",
+                                    "questions": [{"id": "q1", "header": "h", "question": "?"}]}}),
+                        ),
+                    ] {
+                        fake.asked.insert(id.to_owned(), cwd.clone());
+                        send(&ask);
+                    }
+                }
             }
             "thread/compact/start" => {
                 let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
@@ -228,7 +244,13 @@ fn main() {
             "" if !id.is_null() => {
                 let key = id.as_str().unwrap_or_default();
                 if let Some(cwd) = fake.asked.remove(key) {
-                    log(&cwd, &format!("answer {key}: {}", m["result"]["decision"]));
+                    let result = &m["result"];
+                    let said = if result["answers"].is_null() {
+                        &result["decision"]
+                    } else {
+                        &result["answers"]
+                    };
+                    log(&cwd, &format!("answer {key}: {said}"));
                 }
             }
             _ if !id.is_null() => {

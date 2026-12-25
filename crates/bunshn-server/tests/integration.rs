@@ -9819,6 +9819,25 @@ async fn a_late_approval_answer_does_not_leave_the_thread_working() {
     server.shutdown().await;
 }
 
+/// A request of Codex's that comes with no turn open is answered, or it would wait for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_requests_after_the_turn_are_answered() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    rig.turn("[after]").await;
+    let log = || std::fs::read_to_string(dir.join("fake-codex.log")).unwrap();
+    let want = [r#"answer after_ask: "decline""#, "answer after_question: {"];
+    let answered = async {
+        while !want.iter().all(|w| log().contains(w)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(10), answered).await;
+    assert!(answered.is_ok(), "{}", log());
+    server.shutdown().await;
+}
+
 /// A report that the loop guard refuses leaves a note in the main thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_report_is_noted() {

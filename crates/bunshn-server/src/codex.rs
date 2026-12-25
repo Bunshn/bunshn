@@ -707,12 +707,24 @@ impl CodexAdapter {
                     return;
                 }
                 match (method.as_str(), thread) {
+                    // With no turn open there is nobody to ask, but Codex waits for a reply.
                     (
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
                         Some(t),
-                    ) => self.handle_approval(&t, id, &method, &params),
+                    ) => {
+                        if !self.handle_approval(&t, id.clone(), &method, &params)
+                            && let Some(r) = rpc.get()
+                        {
+                            r.respond(&id, json!({"decision": "decline"}));
+                        }
+                    }
                     ("item/tool/requestUserInput", Some(t)) => {
-                        self.handle_question(&t, id, &params)
+                        if !self.handle_question(&t, id.clone(), &params)
+                            && let Some(r) = rpc.get()
+                        {
+                            let ids = parse_questions(&params).0;
+                            r.respond(&id, json!({"answers": question_answers(&ids, &[])}));
+                        }
                     }
                     _ => {
                         if let Some(r) = rpc.get() {
@@ -923,12 +935,19 @@ impl CodexAdapter {
         self.emit(thread_id, None, events);
     }
 
-    fn handle_approval(&self, thread_id: &ThreadId, rpc_id: Value, method: &str, p: &Value) {
+    /// False when no turn is open to ask in.
+    fn handle_approval(
+        &self,
+        thread_id: &ThreadId,
+        rpc_id: Value,
+        method: &str,
+        p: &Value,
+    ) -> bool {
         let call_id = p["itemId"].as_str().unwrap_or_default().to_owned();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
-            return;
+            return false;
         };
         // A file change's approval names only the item; its paths and diff came with
         // `item/started`.
@@ -964,15 +983,17 @@ impl CodexAdapter {
             call_id: Some(call_id),
         });
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+        true
     }
 
     /// `item/tool/requestUserInput`: questions for the user, shown as a question approval.
-    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) {
+    /// False when no turn is open to ask in.
+    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) -> bool {
         let (ids, questions) = parse_questions(p);
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
-            return;
+            return false;
         };
         let mut events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
@@ -988,6 +1009,7 @@ impl CodexAdapter {
             call_id,
         ));
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
+        true
     }
 
     /// Answer a question approval. An async question (asked after its turn ended) returns
