@@ -27,6 +27,7 @@ use crate::theme::{Palette, palette};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Filter {
+    /// Everything not settled; a search finds settled threads too.
     #[default]
     All,
     Working,
@@ -41,7 +42,7 @@ impl Filter {
     fn matches(self, t: &Thread) -> bool {
         let s = t.status;
         match self {
-            Filter::All => true,
+            Filter::All => t.settled_at.is_none(),
             Filter::Working => s == ThreadStatus::Working,
             Filter::NeedsYou => s == ThreadStatus::NeedsYou,
             Filter::Idle => s == ThreadStatus::Idle && t.settled_at.is_none(),
@@ -420,7 +421,11 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let query = i.query.clone();
     let filter = i.filter;
     let base = move |t: &Thread| {
-        filter.matches(t) && (query.is_empty() || t.title.to_lowercase().contains(&query))
+        if query.is_empty() {
+            filter.matches(t)
+        } else {
+            (filter == Filter::All || filter.matches(t)) && t.title.to_lowercase().contains(&query)
+        }
     };
     let mut out = Vec::new();
     let mk = |pass: &dyn Fn(&Thread) -> bool,
@@ -529,6 +534,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             let roots: Vec<_> = roots
                 .filter(|t| {
                     forest.tree_status(t) == ThreadStatus::Idle
+                        // Settled trees take none of the places below.
+                        && std::iter::once(*t).chain(forest.desc(t)).any(&base)
                         && !(defaults.contains(&t.id) && t.updated_at <= t.created_at)
                 })
                 .take(15)
@@ -1925,12 +1932,26 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn filter_chips() {
-        assert_eq!(filter_case(Filter::All), ["w", "n", "  n1", "i", "s"]);
+        assert_eq!(filter_case(Filter::All), ["w", "n", "  n1", "i"]);
         assert_eq!(filter_case(Filter::Working), ["w"]);
         // The parent stays as context for the matching child.
         assert_eq!(filter_case(Filter::NeedsYou), ["n", "  n1"]);
         assert_eq!(filter_case(Filter::Idle), ["n", "i"]);
         assert_eq!(filter_case(Filter::Settled), ["s"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn settled_threads_leave_the_list_but_search_finds_them() {
+        let mut c = inbox_case();
+        // Newer than `b`, and more of them than Recent has places.
+        for n in 0..15 {
+            let mut t = th(&format!("s{n}"), "p1", None, Idle, 100 + n);
+            t.settled_at = Some(5);
+            c.threads.push(t);
+        }
+        assert_eq!(c.lines()[c.lines().len() - 2..], ["# Recent 1", "b"]);
+        c.query = "s14".into();
+        assert_eq!(c.lines(), ["# Recent 1", "s14"]);
     }
 
     #[core::prelude::v1::test]

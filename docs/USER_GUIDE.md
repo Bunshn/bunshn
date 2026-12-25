@@ -157,7 +157,7 @@ flowchart TD
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done. A new turn reopens it. | default threads, the orchestrator |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done and hides them from the sidebar; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
