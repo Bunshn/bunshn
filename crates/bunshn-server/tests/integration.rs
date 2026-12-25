@@ -9527,3 +9527,282 @@ async fn a_refused_report_is_noted() {
     .await;
     server.shutdown().await;
 }
+
+// ---- Attachments ----
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 1, 2, 3];
+
+/// Upload a file for `thread`'s message box and return its id.
+async fn upload(rig: &mut Rig, thread: &ThreadId, name: &str, bytes: &[u8]) -> String {
+    let req = Request::Upload {
+        to: MessageTo::Thread(thread.clone()),
+        name: name.into(),
+        bytes: bytes.to_vec(),
+    };
+    let Response::Uploaded(id) = rig.call(req).await else {
+        panic!("expected an id")
+    };
+    id
+}
+
+fn with_files(files: Vec<String>, request: Request) -> Request {
+    Request::WithFiles {
+        files,
+        request: Box::new(request),
+    }
+}
+
+/// Send `text` with an image and a text file, run the turn, and return the paths the message
+/// names and the message.
+async fn send_files(rig: &mut Rig, text: &str) -> (Vec<String>, String) {
+    let thread = rig.thread.clone();
+    let files = vec![
+        upload(rig, &thread, r"C:\secret\..\shot.png", PNG).await,
+        upload(rig, &thread, "../notes.txt", b"hello").await,
+    ];
+    rig.events.clear();
+    let prompt = Request::SendPrompt {
+        thread_id: thread,
+        text: text.into(),
+    };
+    rig.call(with_files(files, prompt)).await;
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (paths, rest) = bunshn_protocol::split_attachments(&user.text);
+    assert_eq!(rest, text);
+    assert_eq!(paths.len(), 2, "{}", user.text);
+    assert!(paths[0].ends_with("shot.png") && paths[1].ends_with("notes.txt"));
+    for p in &paths {
+        assert!(Path::new(p).is_file(), "{p}");
+        assert!(p.contains(&rig.thread.0), "{p}");
+    }
+    let paths = paths.into_iter().map(str::to_owned).collect();
+    (paths, user.text.clone())
+}
+
+/// A log as the harness got it, with JSON's doubled backslashes undone.
+fn plain(log: String) -> String {
+    log.replace("\\\\", "\\")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_reach_every_harness() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let dir_of = |rig: &Rig| format!("attachments/{}", rig.thread.0);
+
+    // Claude: the image as a block, the folder readable, and a command still first.
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    let log = plain(rig.fake_log());
+    assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+    assert!(log.contains(r#""media_type":"image/png""#), "{log}");
+    let rule = format!("{}/**)", dir_of(&rig));
+    assert!(
+        log.contains("--allowedTools Read(//") && log.contains(&rule),
+        "{log}"
+    );
+    let (_, message) = send_files(&mut rig, "/something [text]").await;
+    assert!(message.starts_with("/something [text]\n\n[Bunshn: Attached"));
+    assert!(plain(rig.fake_log()).contains(r#""content":"/something [text]\n"#));
+
+    for (provider, model) in [
+        (Provider::Codex, "gpt-6"),
+        (Provider::OpenCode, "opencode-go/glm-5.3-flash"),
+        (Provider::Grok, "grok-4.7-build-fast"),
+    ] {
+        rig.call(Request::SetThreadProvider {
+            thread_id: rig.thread.clone(),
+            provider,
+            model: Some(model.into()),
+        })
+        .await;
+        let (paths, _) = send_files(&mut rig, "[text] look").await;
+        let folder = dir_of(&rig);
+        if provider == Provider::Codex {
+            let log = plain(rig.codex_log());
+            assert!(log.contains(&paths[1]), "{log}");
+            assert!(log.contains(r#""type":"localImage""#), "{log}");
+        } else {
+            let log = rig.acp_log();
+            assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+            assert!(log.contains(r#"part: "image" "image/png""#), "{log}");
+            let log = plain(log).replace('\\', "/");
+            let granted = match provider {
+                Provider::Grok => format!("--add-dir {}", data.to_string_lossy()),
+                _ => format!("{folder}/*\":\"allow\""),
+            };
+            assert!(
+                log.contains(&granted.replace('\\', "/")),
+                "{granted}\n{log}"
+            );
+        }
+    }
+
+    // The message still names them after a restart, and they go with the thread.
+    let Response::Thread(child) = rig
+        .call(Request::SpawnThread {
+            parent_id: rig.thread.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    rig.thread = child.id.clone();
+    let (paths, message) = send_files(&mut rig, "[text]").await;
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let (tx, rx, _) = welcome(server.pairing(), None).await;
+    (rig.tx, rig.rx) = (tx, rx);
+    assert!(
+        rig.timeline()
+            .await
+            .messages
+            .iter()
+            .any(|m| m.text == message)
+    );
+    rig.call(Request::DeleteThread {
+        thread_id: child.id.clone(),
+    })
+    .await;
+    assert!(!Path::new(&paths[0]).exists());
+    assert!(!data.join("attachments").join(&child.id.0).exists());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_http_takes_attachments() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "look").await;
+    let log = plain(http_log(&rig));
+    assert!(log.contains(&paths[0]) && log.contains(&paths[1]), "{log}");
+    assert!(log.contains("data:image/png;base64,iVBORw0K"), "{log}");
+    let rule = format!("attachments/{}/*", rig.thread.0);
+    assert!(log.contains(&rule), "{log}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_with_new_threads_queues_and_refusals() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = rig.thread.clone();
+    let staged = || std::fs::read_dir(data.join("attachments/.staged")).map_or(0, |d| d.count());
+
+    let big = rig
+        .try_call(Request::Upload {
+            to: MessageTo::Thread(main.clone()),
+            name: "big.bin".into(),
+            bytes: vec![0; bunshn_protocol::MAX_ATTACHMENT + 1],
+        })
+        .await
+        .unwrap_err();
+    assert!(big.message.contains("10 MiB"), "{}", big.message);
+
+    let file = upload(&mut rig, &main, "a.txt", b"a").await;
+    let send = |text: &str| Request::SendPrompt {
+        thread_id: main.clone(),
+        text: text.into(),
+    };
+    for (files, text) in [
+        (vec![file.clone()], "/clear"),
+        (vec![file.clone(); 11], "x"),
+        (vec!["../../..".into()], "x"),
+    ] {
+        assert!(rig.try_call(with_files(files, send(text))).await.is_err());
+    }
+    assert_eq!(staged(), 1);
+
+    // A first message makes its thread; the files are the new thread's.
+    let setup = ThreadSetup {
+        provider: Provider::ClaudeCode,
+        model: None,
+        permission_mode: PermissionMode::Default,
+        effort: None,
+        worktree: false,
+        base: None,
+    };
+    let new = Unsent {
+        to: MessageTo::New(rig.project.id.clone()),
+        text: String::new(),
+        setup: Some(setup),
+    };
+    let start = with_files(vec![file], Request::StartThread(new.clone()));
+    let Response::Thread(made) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    rig.thread = made.id.clone();
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let (paths, rest) = bunshn_protocol::split_attachments(&messages[0].text);
+    assert!(
+        rest.is_empty() && paths[0].contains(&made.id.0),
+        "{paths:?}"
+    );
+    assert_eq!(staged(), 0);
+
+    // Sent again with one more: one list. A fork gets copies of its own.
+    let file = upload(&mut rig, &made.id, "more.txt", b"m").await;
+    let again = bunshn_protocol::with_attachments(&[paths[0].to_owned()], "[text] again");
+    let send = Request::SendPrompt {
+        thread_id: made.id.clone(),
+        text: again.clone(),
+    };
+    rig.events.clear();
+    rig.call(with_files(vec![file], send)).await;
+    rig.wait_idle_after_turn().await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (both, rest) = bunshn_protocol::split_attachments(&user.text);
+    assert_eq!((both.len(), &*rest), (2, "[text] again"), "{}", user.text);
+    let fork = Unsent {
+        to: MessageTo::Child(ChildOf::Fork(made.id.clone(), None)),
+        text: again,
+        ..new.clone()
+    };
+    let start = with_files(Vec::new(), Request::StartThread(fork));
+    let Response::Thread(forked) = rig.call(start).await else {
+        panic!("expected thread")
+    };
+    rig.thread = forked.id.clone();
+    rig.wait_event(
+        |e| matches!(e, Event::TurnCompleted { thread_id, .. } if *thread_id == forked.id),
+    )
+    .await;
+    let messages = rig.timeline().await.messages;
+    let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
+    let (own, _) = bunshn_protocol::split_attachments(&user.text);
+    assert!(
+        own[0].contains(&forked.id.0) && Path::new(own[0]).is_file(),
+        "{own:?}"
+    );
+
+    // Queued behind a running turn, and sent with its files when that ends.
+    rig.thread = main.clone();
+    rig.prompt("[slow]").await;
+    let file = upload(&mut rig, &main, "later.txt", b"l").await;
+    let queue = Request::QueuePrompt {
+        thread_id: main.clone(),
+        text: "[text] then".into(),
+    };
+    rig.call(with_files(vec![file], queue)).await;
+    rig.call(Request::Interrupt {
+        thread_id: main.clone(),
+    })
+    .await;
+    let sent = rig
+        .wait_event(|e| {
+            matches!(e, Event::MessageAppended { role: Role::User, text, .. }
+                if text.ends_with("[text] then") && text.contains("later.txt"))
+        })
+        .await;
+    assert!(matches!(sent, Event::MessageAppended { .. }));
+    server.shutdown().await;
+}

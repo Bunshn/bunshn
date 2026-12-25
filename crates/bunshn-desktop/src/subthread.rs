@@ -71,7 +71,9 @@ fn prompt(tl: &TimelineState) -> Option<String> {
             text,
             ..
         } => Some(
-            text.split_whitespace()
+            bunshn_protocol::split_attachments(text)
+                .1
+                .split_whitespace()
                 .take(60)
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -389,8 +391,18 @@ impl BunshnApp {
                 .pt_4(),
             )
             .children(queued.map(|q| q.flex_none().px_3().pt_2()))
-            .when_some(self.kids.inputs.get(&t.id), |d, input| {
-                d.child(div().flex_none().p_3().child(Textarea::new(input)))
+            .when_some(self.kids.inputs.get(&t.id).cloned(), |d, input| {
+                let to = MessageTo::Thread(t.id.clone());
+                let area = self.paste_area(Some(to.clone()), Textarea::new(&input), cx);
+                let card = div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p_3()
+                    .children(self.render_chips(&to, cx))
+                    .child(area);
+                d.child(self.drop_area(Some(to), card, cx))
             })
             .into_any_element()
     }
@@ -612,19 +624,29 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().flex().child(spinner(&pal, 14.)).into_any_element(),
             },
-            (Some(Item::Msg { role, text, .. }), _) if *role == Role::User => div()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.85))
-                        .px_3()
-                        .py(px(6.))
-                        .rounded(px(12.))
-                        .bg(pal.message_surface)
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            (Some(Item::Msg { role, text, .. }), _) if *role == Role::User => {
+                let (files, text) = bunshn_protocol::split_attachments(text);
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
+                    .when(!files.is_empty(), |d| {
+                        d.child(self.render_sent_files(&files, cx))
+                    })
+                    .when(!text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_w(relative(0.85))
+                                .px_3()
+                                .py(px(6.))
+                                .rounded(px(12.))
+                                .bg(pal.message_surface)
+                                .child(text.to_string()),
+                        )
+                    })
+                    .into_any_element()
+            }
             (
                 Some(Item::Msg {
                     role, text, key, ..

@@ -115,6 +115,10 @@ impl BunshnApp {
         let Some(typed) = self.unsent.to.clone().map(|to| self.typed(&to, cx)) else {
             return;
         };
+        // Attached files are a message of their own.
+        if self.has_attached(&typed.to) {
+            return self.send(window, cx);
+        }
         match (typed.text.trim().is_empty(), question) {
             (true, true) => self.submit_question(id, cx),
             (true, false) => self.allow(id, cx),

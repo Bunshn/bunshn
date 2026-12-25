@@ -201,6 +201,11 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
 - **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
+- **Images and files:** paste (Ctrl+V) a screenshot or copied files, or drop files on the
+  message box. They show above the text, × removes one, and they go with the message; the agent
+  gets the files, on the server's computer also when you work from another one. A clipboard that
+  holds text pastes as text. At most 10 files of 10 MB each; no folders. Attached files that
+  you have not sent are gone when you close the app. They are deleted with their thread.
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
   prompts show as chips above the composer: click one to edit it, × to cancel. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that

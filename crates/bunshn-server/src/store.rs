@@ -64,6 +64,8 @@ pub struct ThreadCtx {
     /// The directory the agent runs in: the thread's worktree, else the project directory.
     pub cwd: String,
     pub project_path: String,
+    /// Where the files attached to the thread's prompts are; its agent may read them.
+    pub attachments: String,
     /// The project's other folders (`Project.folders`).
     pub folders: Vec<String>,
     /// The provider's own session id, once the first turn has started.
@@ -805,6 +807,8 @@ impl Store {
     /// `text` went to `to`: its message box is empty now, unless it has other text already.
     pub fn sent(&self, to: MessageTo, text: &str) {
         let emptied = self.unsent().map_err(internal).and_then(|kept| {
+            // The box holds the message without the list of files attached to it.
+            let text = bunshn_protocol::split_attachments(text).1;
             let same = |u: &Unsent| u.to == to && u.text.trim() == text.trim();
             if kept.iter().any(same) {
                 self.set_unsent(Unsent::nothing(to))?;
@@ -1135,6 +1139,8 @@ impl Store {
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
+            | Request::Upload { .. }
+            | Request::WithFiles { .. }
             | Request::RemoveProject { .. }
             | Request::GetRuns { .. }
             | Request::ClearContext { .. }
@@ -1839,6 +1845,9 @@ impl Store {
                             }
                             Workspace::Main => project_path.clone(),
                         },
+                        attachments: crate::attachments::thread_dir(&self.data_dir, thread_id)
+                            .to_string_lossy()
+                            .into_owned(),
                         thread,
                         project_path,
                         folders: folder_list(&r.get::<_, String>(28)?),

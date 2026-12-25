@@ -223,6 +223,8 @@ impl ClaudeAdapter {
         for f in &folders {
             cmd.args(["--add-dir", f]);
         }
+        // It may read, and only read, what the user attaches.
+        let mut allowed = vec![read_rule(&ctx.attachments)];
         // The Bunshn tools, from a per-thread config file (JSON on a Windows command line is
         // fragile). Some of them run without asking; the rest follow the permission mode.
         if let Some(spec) = lock(&self.0.store).mcp_server(&ctx.thread) {
@@ -238,15 +240,14 @@ impl ClaudeAdapter {
                         let own = json!({"deniedMcpServers": own.collect::<Vec<_>>()});
                         cmd.arg("--settings").arg(own.to_string());
                     }
-                    cmd.arg("--allowedTools").arg(
-                        crate::mcp::FREE_TOOLS
-                            .map(|t| format!("mcp__{}__{t}", crate::mcp::NAME))
-                            .join(","),
+                    allowed.extend(
+                        crate::mcp::FREE_TOOLS.map(|t| format!("mcp__{}__{t}", crate::mcp::NAME)),
                     );
                 }
                 Err(e) => eprintln!("claude: writing the MCP config: {e}"),
             }
         }
+        cmd.arg("--allowedTools").arg(allowed.join(","));
         match &ctx.session_id {
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
@@ -1052,7 +1053,7 @@ impl ClaudeAdapter {
                 if let Some(before) = before {
                     before.kill();
                 }
-                begin(&s, turn_id, text);
+                begin(&s, &ctx.attachments, turn_id, text);
             }
             Err(e) => self.fail_turn(
                 &ctx.thread.id,
@@ -1168,7 +1169,7 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders() =>
             {
-                begin(&s, turn_id, text);
+                begin(&s, &ctx.attachments, turn_id, text);
             }
             stale => {
                 if let Some(s) = stale {
@@ -1266,9 +1267,25 @@ impl ProviderAdapter for ClaudeAdapter {
 
 /// Make `text` the session's current turn and send it. Claude names it by the turn's id when it
 /// says what became of it (`command_lifecycle`).
-fn begin(s: &Session, turn_id: TurnId, text: String) {
+fn begin(s: &Session, attachments: &str, turn_id: TurnId, text: String) {
+    // Attached images go along as image blocks. A slash command only works as plain text.
+    let images = match text.starts_with('/') {
+        true => Vec::new(),
+        false => crate::attachments::images(attachments, &text),
+    };
+    let content = if images.is_empty() {
+        json!(text)
+    } else {
+        let image = |i: &crate::attachments::Image| {
+            json!({"type": "image", "source": {"type": "base64", "media_type": i.mime,
+                "data": crate::http::base64(&i.bytes)}})
+        };
+        let mut blocks: Vec<Value> = images.iter().map(image).collect();
+        blocks.push(json!({"type": "text", "text": text}));
+        json!(blocks)
+    };
     let message = json!({"type": "user", "uuid": turn_id.0,
-        "message": {"role": "user", "content": text}});
+        "message": {"role": "user", "content": content}});
     {
         let mut st = s.state();
         st.open(turn_id);
@@ -1276,6 +1293,17 @@ fn begin(s: &Session, turn_id: TurnId, text: String) {
         st.prompt = Some(text);
     }
     s.send(message);
+}
+
+/// The permission rule that lets Claude read what lies in `dir`, without asking and without
+/// leave to write there. Claude writes a path as `//c/Users/…` on Windows and `//home/…` else.
+fn read_rule(dir: &str) -> String {
+    let dir = dir.replace('\\', "/");
+    let dir = match dir.split_once(":/") {
+        Some((drive, rest)) => format!("{}/{rest}", drive.to_ascii_lowercase()),
+        None => dir.trim_start_matches('/').to_owned(),
+    };
+    format!("Read(//{dir}/**)")
 }
 
 /// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the

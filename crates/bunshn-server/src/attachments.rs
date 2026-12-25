@@ -1,0 +1,320 @@
+//! Files the user attaches to a prompt. An upload waits in `<data>/attachments/.staged/<id>/` until
+//! a message names it, and then lives in `<data>/attachments/<thread>/<id>/` until the thread is
+//! deleted.
+
+use std::{
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+use bunshn_protocol::{MAX_ATTACHMENT, MAX_ATTACHMENTS, ThreadId, split_attachments};
+
+const STAGED: &str = ".staged";
+/// An upload that no message named is gone after this.
+const STAGED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The largest image sent to a model with the prompt: Claude takes 5 MB of base64. A larger one
+/// goes as its path alone, and the agent's file reader scales it down.
+const INLINE_MAX: u64 = 3_700_000;
+
+fn root(data_dir: &Path) -> PathBuf {
+    data_dir.join("attachments")
+}
+
+/// The folder of a thread's attachments, which its agent may read.
+pub fn thread_dir(data_dir: &Path, thread: &ThreadId) -> PathBuf {
+    root(data_dir).join(&thread.0)
+}
+
+/// A file name that is safe on every system, from whatever a client calls its file: the last part
+/// of it, without characters that mean something to a file system, not a device's name, and at
+/// most about 100 bytes, with its extension kept.
+fn safe_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() || r#"<>:"|?*"#.contains(c) => '_',
+            c => c,
+        })
+        .collect();
+    let clean = clean.trim_matches(['.', ' ']);
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((stem, ext)) if ext.len() <= 16 => (stem, Some(ext)),
+        _ => (clean, None),
+    };
+    let mut end = stem.len().min(80);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut stem = stem[..end].trim_end_matches(['.', ' ']).to_owned();
+    let first = stem.split('.').next().unwrap_or_default().trim_end();
+    let first = first.to_ascii_uppercase();
+    let numbered = |p: &str| {
+        first
+            .strip_prefix(p)
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    };
+    let device = matches!(
+        first.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    );
+    if device || numbered("COM") || numbered("LPT") {
+        stem.insert(0, '_');
+    }
+    if stem.is_empty() {
+        stem = "file".into();
+    }
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    }
+}
+
+/// Keep an upload until a message names it. Returns its id.
+pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_ATTACHMENT {
+        return Err(format!(
+            "{} is larger than {} MiB",
+            safe_name(name),
+            MAX_ATTACHMENT >> 20
+        ));
+    }
+    prune(data_dir, STAGED_FOR);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = root(data_dir).join(STAGED).join(&id);
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(safe_name(name)), bytes))
+        .map_err(|e| format!("keeping the file: {e}"))?;
+    Ok(id)
+}
+
+/// Drop the uploads older than `age` that no message named.
+pub fn prune(data_dir: &Path, age: Duration) {
+    let Ok(staged) = std::fs::read_dir(root(data_dir).join(STAGED)) else {
+        return;
+    };
+    for entry in staged.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// An id as [`stage`] makes them, so that a client's cannot lead anywhere else.
+fn is_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Put the uploads `ids` with `thread`'s files and return their paths. The uploads stay staged
+/// (see [`discard`]) until the message is taken.
+pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.len() > MAX_ATTACHMENTS {
+        return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
+    }
+    let gone = || "an attached file is gone from the server: attach it again".to_owned();
+    ids.iter()
+        .map(|id| {
+            if !is_id(id) {
+                return Err(gone());
+            }
+            let staged = root(data_dir).join(STAGED).join(id);
+            let file = std::fs::read_dir(staged)
+                .ok()
+                .and_then(|mut d| d.next())
+                .and_then(Result::ok)
+                .ok_or_else(gone)?;
+            let dir = thread_dir(data_dir, thread).join(id);
+            let to = dir.join(file.file_name());
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::copy(file.path(), &to))
+                .map_err(|e| format!("keeping the file: {e}"))?;
+            Ok(to.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The paths a message names already (one that is edited and sent again), as `thread`'s: a fork
+/// gets its own copy of its parent's files, which its agent may not read.
+pub fn bring(data_dir: &Path, thread: &ThreadId, paths: &[&str]) -> Result<Vec<String>, String> {
+    let (all, own) = (root(data_dir), thread_dir(data_dir, thread));
+    paths
+        .iter()
+        .map(|&path| {
+            let p = Path::new(path);
+            let up = p.components().any(|c| c == Component::ParentDir);
+            let other = !up && p.starts_with(&all) && !p.starts_with(&own);
+            let (Some(id), Some(name)) = (p.parent().and_then(Path::file_name), p.file_name())
+            else {
+                return Ok(path.to_owned());
+            };
+            if !other || !p.is_file() {
+                return Ok(path.to_owned());
+            }
+            let dir = own.join(id);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::copy(p, dir.join(name)))
+                .map_err(|e| format!("keeping the file: {e}"))?;
+            Ok(dir.join(name).to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The message was taken: its uploads are no longer needed.
+pub fn discard(data_dir: &Path, ids: &[String]) {
+    for id in ids.iter().filter(|id| is_id(id)) {
+        let _ = std::fs::remove_dir_all(root(data_dir).join(STAGED).join(id));
+    }
+}
+
+/// The message was refused: take back what [`adopt`] put with the thread.
+pub fn give_back(data_dir: &Path, thread: &ThreadId, ids: &[String]) {
+    for id in ids.iter().filter(|id| is_id(id)) {
+        let _ = std::fs::remove_dir_all(thread_dir(data_dir, thread).join(id));
+    }
+}
+
+/// An image a prompt names, as harnesses that take images want it.
+pub struct Image {
+    pub path: String,
+    pub name: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// The images among the files `text` names, to send along with it: only those in `dir` (the
+/// thread's own), so that text which merely looks like a list cannot make the server send other
+/// files.
+pub fn images(dir: &str, text: &str) -> Vec<Image> {
+    let (paths, _) = split_attachments(text);
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let p = Path::new(path);
+            let up = p.components().any(|c| c == Component::ParentDir);
+            if up || !p.starts_with(dir) || std::fs::metadata(p).ok()?.len() > INLINE_MAX {
+                return None;
+            }
+            let bytes = std::fs::read(p).ok()?;
+            let mime = match bytes.as_slice() {
+                [0x89, b'P', b'N', b'G', ..] => "image/png",
+                [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+                [b'G', b'I', b'F', b'8', ..] => "image/gif",
+                [
+                    b'R',
+                    b'I',
+                    b'F',
+                    b'F',
+                    _,
+                    _,
+                    _,
+                    _,
+                    b'W',
+                    b'E',
+                    b'B',
+                    b'P',
+                    ..,
+                ] => "image/webp",
+                _ => return None,
+            };
+            Some(Image {
+                path: path.to_owned(),
+                name: p.file_name()?.to_string_lossy().into_owned(),
+                mime,
+                bytes,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bunshn_protocol::with_attachments;
+
+    #[test]
+    fn a_client_name_cannot_leave_its_folder_or_be_a_device() {
+        for (from, to) in [
+            (r"..\..\evil.exe", "evil.exe"),
+            ("../../etc/passwd", "passwd"),
+            (r"C:\Windows\x.dll", "x.dll"),
+            ("C:x.txt", "C_x.txt"),
+            (r"\\host\share\a.png", "a.png"),
+            ("..", "file"),
+            ("", "file"),
+            ("a/", "file"),
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("com1.tar.gz", "_com1.tar.gz"),
+            ("LPT¹", "_LPT¹"),
+            ("a\nb]<>.md", "a_b]__.md"),
+            ("trailing. . ", "trailing"),
+            ("stream.txt:hidden", "stream.txt_hidden"),
+            (".env", "env"),
+        ] {
+            assert_eq!(safe_name(from), to, "{from:?}");
+        }
+        let long = safe_name(&format!("{}.png", "é".repeat(500)));
+        assert!(long.len() <= 100 && long.ends_with(".png"), "{long}");
+        assert!(safe_name(&"a".repeat(500)).len() <= 100);
+    }
+
+    #[test]
+    fn limits_and_foreign_ids_are_refused() {
+        let d = crate::temp::temp_dir("attach");
+        let t = ThreadId("t".into());
+        assert!(stage(&d, "big", &vec![0; MAX_ATTACHMENT + 1]).is_err());
+        let id = stage(&d, "a.txt", &vec![0; MAX_ATTACHMENT]).unwrap();
+        assert!(adopt(&d, &t, &vec![id.clone(); MAX_ATTACHMENTS + 1]).is_err());
+        for bad in ["..", "../../x", "", "zz"] {
+            assert!(adopt(&d, &t, &[bad.into()]).is_err(), "{bad}");
+        }
+        assert_eq!(adopt(&d, &t, std::slice::from_ref(&id)).unwrap().len(), 1);
+        // What no message named goes once it is old.
+        prune(&d, STAGED_FOR);
+        assert!(adopt(&d, &t, std::slice::from_ref(&id)).is_ok());
+        prune(&d, Duration::ZERO);
+        assert!(adopt(&d, &t, &[id]).is_err());
+    }
+
+    #[test]
+    fn only_the_threads_own_images_go_to_the_model() {
+        let d = crate::temp::temp_dir("attach");
+        let t = ThreadId("t".into());
+        let png = [0x89, b'P', b'N', b'G', 1];
+        let ids = [
+            stage(&d, "a.png", &png).unwrap(),
+            stage(&d, "fake.png", b"text").unwrap(),
+        ];
+        let mut paths = adopt(&d, &t, &ids).unwrap();
+        let outside = d.join("outside.png");
+        std::fs::write(&outside, png).unwrap();
+        paths.push(outside.to_string_lossy().into_owned());
+        let dir = thread_dir(&d, &t).to_string_lossy().into_owned();
+        let found = images(&dir, &with_attachments(&paths, "look"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].name.as_str(), found[0].mime),
+            ("a.png", "image/png")
+        );
+    }
+
+    #[test]
+    fn the_list_comes_before_the_text_but_after_a_command() {
+        let paths = ["/x/a.png".to_owned(), "/x/b.txt".to_owned()];
+        for text in ["look at this\n\nplease", "/review now", ""] {
+            let full = with_attachments(&paths, text);
+            assert_eq!(full.starts_with('/'), text.starts_with('/'), "{full}");
+            let (found, rest) = split_attachments(&full);
+            assert_eq!(found, ["/x/a.png", "/x/b.txt"]);
+            assert_eq!(rest, text);
+        }
+        // With the steering in front of it, as the agent gets it.
+        let full = format!("[Bunshn: steering]\n\n{}", with_attachments(&paths, "go"));
+        assert_eq!(split_attachments(&full).1, "[Bunshn: steering]\n\ngo");
+        assert_eq!(split_attachments("plain").0, Vec::<&str>::new());
+    }
+}
