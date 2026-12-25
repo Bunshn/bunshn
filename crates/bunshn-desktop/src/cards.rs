@@ -6,7 +6,7 @@ use bunshn_client::words::{
     scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, Secret, ShownPlace, Thread,
+    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Secret, ShownPlace, Thread,
     TurnInfo, Workspace,
 };
 use gpui_kit::component::{
@@ -201,8 +201,8 @@ impl BunshnApp {
             .collect();
         let items = &self.tl.items;
         // The k-th user message belongs to the k-th turn.
-        let asked = |i: &&Item| matches!(i, Item::Msg { role, .. } if *role == Role::User);
-        let users = self.tl.users_before + items[..range.start].iter().filter(asked).count();
+        let before = items[..range.start].iter().filter(|i| i.is_user()).count();
+        let users = self.tl.users_before + before;
         let turn = users.checked_sub(1).and_then(|n| self.turns.get(n));
         let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
         for item in &items[range.clone()] {

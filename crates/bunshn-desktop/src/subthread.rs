@@ -53,13 +53,7 @@ impl Default for Kids {
 /// Where the latest turn's items begin. `None`: its prompt is older than the loaded page.
 fn turn_at(tl: &TimelineState) -> Option<usize> {
     let start = tl.turn_start(tl.items.len());
-    let asked = matches!(
-        tl.items.get(start),
-        Some(Item::Msg {
-            role: Role::User,
-            ..
-        })
-    );
+    let asked = tl.items.get(start).is_some_and(Item::is_user);
     (asked || !tl.more).then_some(start)
 }
 

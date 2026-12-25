@@ -243,8 +243,8 @@ struct BunshnApp {
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
     sidebar_shown: bool,
-    /// Resizable shell panels, kept to read the sidebar width.
-    /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
+    /// The resizable shell panels, read for the widths the user dragged the sidebar and the tool
+    /// panel to. One per layout (sidebar shown x dock), so each layout keeps its own sizes.
     /// The resizable group does not apply `visible` changes reliably, so a layout only ever
     /// holds the panels it shows.
     shells: HashMap<String, Entity<ResizableState>>,

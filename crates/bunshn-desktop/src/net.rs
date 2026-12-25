@@ -231,8 +231,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             #[cfg(windows)]
             {
                 use smol::process::windows::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
             }
             let mut child = cmd.spawn().context("starting ssh")?;
             let (out, inp, err) = (
@@ -312,8 +311,8 @@ fn start_local_server(data_dir: &Path) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200; // Ctrl+C in a terminal leaves it alone
+        // A new process group: Ctrl+C in a terminal leaves it alone.
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let child = cmd
