@@ -1815,7 +1815,12 @@ impl Render for BunshnApp {
                 if !max {
                     group = group.child(
                         resizable_panel()
-                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
+                            // The smallest window is narrower than both beside each other.
+                            .size_range(
+                                px(layout::MIN_CHAT
+                                    .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
+                                    ..px(f32::MAX / 4.),
+                            )
                             .child(main),
                     );
                 }
