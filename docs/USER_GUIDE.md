@@ -204,8 +204,9 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Images and files:** paste (Ctrl+V) a screenshot or copied files, or drop files on the
   message box. They show above the text, × removes one, and they go with the message; the agent
   gets the files, on the server's computer also when you work from another one. A clipboard that
-  holds text pastes as text. At most 10 files of 10 MB each; no folders. Files that wait to be sent are limited too: 50
-  files or 100 MB in all. Attached files that
+  holds text pastes as text. At most 10 files of 10 MB each; no folders. At most 50 files or 100 MB
+  wait to be sent; beyond that the oldest are dropped, and a message that had one says so and
+  keeps your text. Attached files that
   you have not sent are gone when you close the app. They are deleted with their thread. A
   sub-thread may also read the files of the thread that started it (Claude Code and Codex;
   OpenCode and Grok ask first).

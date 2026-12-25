@@ -3,8 +3,9 @@
 //! deleted.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
@@ -85,6 +86,43 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+/// What the server remembers of uploads; its lock is held while any is counted or deleted.
+#[derive(Default)]
+struct Uploads {
+    /// The ids that requests being handled now name, once for each of them.
+    held: Vec<String>,
+    /// The file names of the deleted ones, by id.
+    gone: HashMap<String, String>,
+}
+
+impl Uploads {
+    fn holds(&self, dir: &Path) -> bool {
+        let id = dir.file_name().and_then(|n| n.to_str());
+        id.is_some_and(|id| self.held.iter().any(|h| h == id))
+    }
+}
+
+static UPLOADS: LazyLock<Mutex<Uploads>> = LazyLock::new(Default::default);
+
+/// Uploads that are not deleted to make room while this lives.
+pub struct Held(Vec<String>);
+
+pub fn hold(ids: &[String]) -> Held {
+    crate::store::lock(&UPLOADS).held.extend_from_slice(ids);
+    Held(ids.to_vec())
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut uploads = crate::store::lock(&UPLOADS);
+        for id in &self.0 {
+            if let Some(at) = uploads.held.iter().position(|h| h == id) {
+                uploads.held.swap_remove(at);
+            }
+        }
+    }
+}
+
 /// Keep an upload until a message names it. Returns its id.
 pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > MAX_ATTACHMENT {
@@ -95,17 +133,9 @@ pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String
         ));
     }
     // Connections upload beside each other: counted and written one at a time.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = crate::store::lock(&ONE);
-    prune(data_dir, STAGED_FOR);
-    let (files, size) = staged(data_dir);
-    if files >= STAGED_FILES || size + bytes.len() as u64 > STAGED_BYTES {
-        return Err(format!(
-            "too many attached files wait for a message ({STAGED_FILES} files or {} MiB at most): \
-             send the messages that hold them; a file that is not sent goes after a day",
-            STAGED_BYTES >> 20
-        ));
-    }
+    let mut uploads = crate::store::lock(&UPLOADS);
+    prune_in(data_dir, STAGED_FOR, &mut uploads);
+    make_room(data_dir, bytes.len() as u64, &mut uploads)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = root(data_dir).join(STAGED).join(&id);
     std::fs::create_dir_all(&dir)
@@ -114,28 +144,64 @@ pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String
     Ok(id)
 }
 
-/// How many uploads wait, and their size.
-fn staged(data_dir: &Path) -> (usize, u64) {
-    let Ok(uploads) = std::fs::read_dir(root(data_dir).join(STAGED)) else {
-        return (0, 0);
-    };
-    let size = |dir: std::fs::DirEntry| -> u64 {
-        let files = std::fs::read_dir(dir.path())
-            .into_iter()
-            .flatten()
-            .flatten();
-        files
-            .filter_map(|f| f.metadata().ok())
-            .map(|m| m.len())
-            .sum()
-    };
-    uploads
+/// Delete the oldest waiting uploads until one of `more` bytes fits. A removed chip and a closed
+/// app leave theirs behind, so refusing would lock everyone out until they are old.
+fn make_room(data_dir: &Path, more: u64, uploads: &mut Uploads) -> Result<(), String> {
+    let mut waiting: Vec<_> = std::fs::read_dir(root(data_dir).join(STAGED))
+        .into_iter()
         .flatten()
-        .fold((0, 0), |(n, total), d| (n + 1, total + size(d)))
+        .flatten()
+        .map(|dir| {
+            let size: u64 = std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            let since = dir.metadata().and_then(|m| m.modified()).ok();
+            (since, dir.path(), size)
+        })
+        .collect();
+    waiting.sort();
+    let mut files = waiting.len();
+    let mut size: u64 = waiting.iter().map(|w| w.2).sum();
+    let full = |files, size| files >= STAGED_FILES || size + more > STAGED_BYTES;
+    for (_, dir, its) in waiting {
+        if !full(files, size) {
+            break;
+        }
+        if !uploads.holds(&dir) && forget(&dir, uploads) {
+            files -= 1;
+            size -= its;
+        }
+    }
+    if full(files, size) {
+        return Err("the files being sent fill the space for attached files: try again".into());
+    }
+    Ok(())
+}
+
+/// Delete an upload that no message took, keeping its file's name to say which one it was.
+fn forget(dir: &Path, uploads: &mut Uploads) -> bool {
+    let name = std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(Result::ok)
+        .map(|f| f.file_name().to_string_lossy().into_owned());
+    let gone = std::fs::remove_dir_all(dir).is_ok();
+    if let (true, Some(id), Some(name)) = (gone, dir.file_name(), name) {
+        uploads.gone.insert(id.to_string_lossy().into_owned(), name);
+    }
+    gone
 }
 
 /// Drop the uploads older than `age` that no message named.
 pub fn prune(data_dir: &Path, age: Duration) {
+    prune_in(data_dir, age, &mut crate::store::lock(&UPLOADS));
+}
+
+fn prune_in(data_dir: &Path, age: Duration, uploads: &mut Uploads) {
     let Ok(staged) = std::fs::read_dir(root(data_dir).join(STAGED)) else {
         return;
     };
@@ -144,8 +210,8 @@ pub fn prune(data_dir: &Path, age: Duration) {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
-        if old {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if old && !uploads.holds(&entry.path()) {
+            forget(&entry.path(), uploads);
         }
     }
 }
@@ -208,20 +274,24 @@ pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Adopt
     if ids.len() > MAX_ATTACHMENTS {
         return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
     }
-    let gone = || "an attached file is gone from the server: attach it again".to_owned();
+    let gone = |id: &str| {
+        let name = crate::store::lock(&UPLOADS).gone.get(id).cloned();
+        let what = name.unwrap_or_else(|| "an attached file".into());
+        format!("{what} is gone from the server: remove it and attach it again")
+    };
     let mut made = Vec::new();
     let paths = ids
         .iter()
         .map(|id| {
             if !is_id(id) {
-                return Err(gone());
+                return Err(gone(id));
             }
             let staged = root(data_dir).join(STAGED).join(id);
             let file = std::fs::read_dir(staged)
                 .ok()
                 .and_then(|mut d| d.next())
                 .and_then(Result::ok)
-                .ok_or_else(gone)?;
+                .ok_or_else(|| gone(id))?;
             let dir = thread_dir(data_dir, thread).join(id);
             let to = dir.join(file.file_name());
             if !dir.exists() {
@@ -468,23 +538,36 @@ mod tests {
     }
 
     #[test]
-    fn uploads_that_wait_are_limited_in_number_and_size() {
+    fn the_oldest_waiting_uploads_make_room() {
         let d = crate::temp::temp_dir("attach");
-        let ids: Vec<_> = (0..STAGED_FILES)
-            .map(|_| stage(&d, "a", b"x").unwrap())
-            .collect();
-        let err = stage(&d, "a", b"x").unwrap_err();
-        assert!(err.contains("too many attached files"), "{err}");
-        // Room again once a message took one.
-        discard(&d, &ids[..1]);
+        let t = ThreadId("t".into());
+        let one = |name: &str| {
+            let id = stage(&d, name, b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            id
+        };
+        let (used, oldest) = (one("used.txt"), one("oldest.txt"));
+        for _ in 2..STAGED_FILES {
+            stage(&d, "a", b"x").unwrap();
+        }
+        // The oldest of all is being sent: the next one goes in its place.
+        let held = hold(std::slice::from_ref(&used));
         stage(&d, "a", b"x").unwrap();
+        assert!(adopt(&d, &t, std::slice::from_ref(&used)).is_ok());
+        let err = adopt(&d, &t, &[oldest]).err().unwrap();
+        assert!(err.contains("oldest.txt is gone"), "{err}");
+        drop(held);
+        stage(&d, "a", b"x").unwrap();
+        assert!(adopt(&d, &t, &[used]).is_err());
 
+        // By size too.
         let d = crate::temp::temp_dir("attach");
         let big = vec![0; MAX_ATTACHMENT];
-        for _ in 0..STAGED_BYTES / MAX_ATTACHMENT as u64 {
+        for _ in 0..=STAGED_BYTES / MAX_ATTACHMENT as u64 {
             stage(&d, "big", &big).unwrap();
         }
-        assert!(stage(&d, "a", b"x").is_err());
+        let waiting = std::fs::read_dir(root(&d).join(STAGED)).unwrap().count();
+        assert_eq!(waiting as u64, STAGED_BYTES / MAX_ATTACHMENT as u64);
     }
 
     #[test]

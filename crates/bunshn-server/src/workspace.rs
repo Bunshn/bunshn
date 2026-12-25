@@ -444,6 +444,7 @@ impl Core {
         u: Unsent,
         files: Vec<String>,
     ) -> Result<Response, ProtoError> {
+        let _held = crate::attachments::hold(&files);
         let setup = u
             .setup
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;

@@ -215,7 +215,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 
 | Request | Response | Events |
 |---|---|---|
-| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day; at most 50 files or 100 MiB wait at once, else an error. Runs in order, so uploads do not pile up in memory |
+| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day; at most 50 files or 100 MiB wait at once: the oldest that no request is sending make room, and a message that names one then fails with its file's name. Runs in order, so uploads do not pile up in memory |
 | `StartWithFiles{files, start}` | as `StartThread` | as `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
 | `SendWithFiles{files, thread_id, text, queue}` | as `SendPrompt` or, if `queue`, `QueuePrompt` | as those; `files` as above. No request holds another request |
 
