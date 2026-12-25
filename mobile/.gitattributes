@@ -1,3 +1,0 @@
-*.sh text eol=lf
-# Hooks run under sh, which breaks on CRLF.
-.githooks/* text eol=lf
