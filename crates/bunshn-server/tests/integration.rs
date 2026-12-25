@@ -10175,6 +10175,19 @@ async fn an_agent_merges_its_sub_thread_during_its_own_turn() {
 
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
     let args = serde_json::json!({"thread_id": child.0});
+
+    // Plan mode changes nothing.
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(mode(PermissionMode::Plan)).await;
+    let err = mcp.tool("merge_thread", args.clone()).await.unwrap_err();
+    assert!(err.contains("plan mode"), "{err}");
+    assert!(!dir.join("new.txt").exists());
+    rig.call(mode(PermissionMode::Default)).await;
+
     let out = mcp.tool("merge_thread", args.clone()).await.unwrap();
     assert_eq!(out["result"], "merged", "{out}");
     assert_eq!(out["files_changed"], 1);

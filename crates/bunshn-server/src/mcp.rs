@@ -1596,6 +1596,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         }
         "merge_thread" => {
             let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            if scope.me.permission_mode == PermissionMode::Plan {
+                return Err("this thread is in plan mode, in which nothing is merged".into());
+            }
             let outcome = core
                 .merge_into_parent(t.clone(), Some(caller.clone()))
                 .await
