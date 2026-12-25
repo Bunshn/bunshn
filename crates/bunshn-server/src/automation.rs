@@ -332,8 +332,8 @@ impl Core {
         }
     }
 
-    /// Send the next queued prompt of every idle thread: at start (the queue outlives a
-    /// restart) and after missed events, which may have held the turn end that would have.
+    /// Send the next queued prompt of every idle thread, at start: the queue outlives a
+    /// restart.
     pub(crate) async fn resync(&self) {
         let ids = lock(&self.store).queued_threads().unwrap_or_default();
         for id in ids {
@@ -374,6 +374,48 @@ impl Core {
         let Some(t) = threads.iter().find(|t| &t.id == thread_id) else {
             return;
         };
+        self.report_turn(&threads, t, turn_id, ok).await;
+        for a in autos.into_iter().filter(|a| a.enabled) {
+            let Trigger::TurnEnded {
+                source,
+                children,
+                ok: want,
+            } = &a.trigger
+            else {
+                continue;
+            };
+            if want.is_some_and(|w| w != ok) || !matches_source(&threads, t, source, *children) {
+                continue;
+            }
+            self.run_automation(a, Some(t)).await;
+        }
+    }
+
+    /// The reports a restart kept from their parents.
+    async fn report_due(self: &Arc<Self>) {
+        let (due, threads) = {
+            let st = lock(&self.store);
+            (
+                st.reports_due().unwrap_or_default(),
+                st.threads().unwrap_or_default(),
+            )
+        };
+        for (id, turn, ok) in due {
+            if let Some(t) = threads.iter().find(|t| t.id == id) {
+                self.report_turn(&threads, t, &turn, ok).await;
+            }
+        }
+    }
+
+    /// Report `turn` of `t` to its parent, if that one is to have it.
+    async fn report_turn(
+        self: &Arc<Self>,
+        threads: &[Thread],
+        t: &Thread,
+        turn_id: &TurnId,
+        ok: bool,
+    ) {
+        let thread_id = &t.id;
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
         // blocked in `wait_thread` on it (it gets the reply there). A parent gets it whatever its
         // switch says if it asked (`Store::owe_reply`) or is told to hand work on.
@@ -397,25 +439,16 @@ impl Core {
                 tokio::spawn(async move {
                     if core.background_over(&t.id, &turn).await {
                         core.report(&pid, &t, &turn, ok, owed).await;
+                    } else {
+                        // A later turn reports instead.
+                        lock(&core.store).claim_report(&turn);
                     }
                 });
             } else {
                 self.report(pid, t, turn_id, ok, owed).await;
             }
-        }
-        for a in autos.into_iter().filter(|a| a.enabled) {
-            let Trigger::TurnEnded {
-                source,
-                children,
-                ok: want,
-            } = &a.trigger
-            else {
-                continue;
-            };
-            if want.is_some_and(|w| w != ok) || !matches_source(&threads, t, source, *children) {
-                continue;
-            }
-            self.run_automation(a, Some(t)).await;
+        } else {
+            lock(&self.store).claim_report(turn_id);
         }
     }
 
@@ -447,6 +480,10 @@ impl Core {
 
     /// Prompt `parent` with the reply of `child`'s `turn`, unless it has it from `wait_thread`.
     async fn report(&self, parent: &ThreadId, child: &Thread, turn: &TurnId, ok: bool, owed: bool) {
+        // A stopping server leaves it due, for the next start.
+        if *self.auto.stop.borrow() || !lock(&self.store).claim_report(turn) {
+            return;
+        }
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
@@ -630,10 +667,11 @@ impl Core {
 /// The runner: reacts to turn ends and approvals, runs scheduled automations, and notes
 /// threads whose harness has gone quiet.
 pub async fn run(core: Arc<Core>) {
-    let (mut rx, mut eph) = {
-        let st = lock(&core.store);
-        (st.subscribe(), st.subscribe_ephemeral())
+    let (mut rx, mut eph, ends) = {
+        let mut st = lock(&core.store);
+        (st.subscribe(), st.subscribe_ephemeral(), st.take_ends())
     };
+    let Some(mut ends) = ends else { return };
     let mut stop = core.auto.stop.subscribe();
     let mut tick = tokio::time::interval(TICK);
     let mut stalls = Stalls::default();
@@ -642,7 +680,10 @@ pub async fn run(core: Arc<Core>) {
     let ticking = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn({
         let core = core.clone();
-        async move { core.resync().await }
+        async move {
+            core.resync().await;
+            core.report_due().await;
+        }
     });
     loop {
         tokio::select! {
@@ -669,27 +710,24 @@ pub async fn run(core: Arc<Core>) {
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
             },
-            ev = rx.recv() => match ev {
-                Ok((_, e)) => {
-                    stalls.on_event(&e, tokio::time::Instant::now());
-                    let core = core.clone();
-                    match e {
-                        Event::TurnCompleted { thread_id, turn_id, ok, error, .. } => {
-                            core.terminals.runs.withdraw(&thread_id);
-                            core.shared.withdraw(&thread_id);
-                            tokio::spawn(async move { core.turn_ended(&thread_id, &turn_id, ok, error).await });
-                        }
-                        Event::ApprovalRequested { thread_id, .. } => {
-                            tokio::spawn(async move { core.needs_approval(&thread_id).await });
-                        }
-                        _ => {}
+            Some(e) = ends.recv() => {
+                let core = core.clone();
+                match e {
+                    Event::TurnCompleted { thread_id, turn_id, ok, error, .. } => {
+                        core.terminals.runs.withdraw(&thread_id);
+                        core.shared.withdraw(&thread_id);
+                        tokio::spawn(async move { core.turn_ended(&thread_id, &turn_id, ok, error).await });
                     }
+                    Event::ApprovalRequested { thread_id, .. } => {
+                        tokio::spawn(async move { core.needs_approval(&thread_id).await });
+                    }
+                    _ => {}
                 }
-                Err(RecvError::Lagged(n)) => {
-                    eprintln!("automation: missed {n} events");
-                    let core = core.clone();
-                    tokio::spawn(async move { core.resync().await });
-                }
+            }
+            // Only the stall note reads these, so a missed one does no harm.
+            ev = rx.recv() => match ev {
+                Ok((_, e)) => stalls.on_event(&e, tokio::time::Instant::now()),
+                Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,
             },
         }

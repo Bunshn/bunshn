@@ -1810,6 +1810,143 @@ fn lane(req: &Request) -> Lane {
 mod tests {
     use super::*;
 
+    /// The runner acts on every turn end and approval, however many events came in before it
+    /// could look.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flood_of_events_loses_no_report() {
+        use bunshn_protocol::{
+            ApprovalId, Automation, AutomationTarget, Event, Role, ThreadStatus, Trigger,
+        };
+        let dir = temp::temp_dir("flood");
+        // Both threads that are prompted stay busy, so the prompts wait in their queues and no
+        // agent is started.
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        // The runner is listening.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (main, watcher) = {
+            let mut st = lock(&server.core.store);
+            let Response::Project(p) = st
+                .handle(Request::AddProject {
+                    path: dir.to_string_lossy().into_owned(),
+                })
+                .unwrap()
+            else {
+                panic!("project")
+            };
+            let main = p.default_thread_id;
+            let watcher = st.new_top_thread(&p.id, "Watcher".into()).unwrap().id;
+            let child = st
+                .agent_child(&main, "Worker".into(), None, false, Default::default())
+                .unwrap()
+                .id;
+            for trigger in [
+                Trigger::TurnEnded {
+                    source: child.clone(),
+                    children: false,
+                    ok: None,
+                },
+                Trigger::NeedsApproval {
+                    source: child.clone(),
+                    children: false,
+                },
+            ] {
+                st.put_automation(Automation {
+                    id: String::new(),
+                    project_id: p.id.clone(),
+                    name: "watch".into(),
+                    prompt: "seen {title}".into(),
+                    trigger,
+                    target: AutomationTarget::Thread(watcher.clone()),
+                    enabled: true,
+                    created_by: None,
+                    last_run: None,
+                    next_run: None,
+                    last_error: None,
+                })
+                .unwrap();
+            }
+            st.begin_turn(&main, "work").unwrap();
+            st.begin_turn(&watcher, "watch").unwrap();
+            st.owe_reply(&main, &child).unwrap();
+            let (_, turn) = st.begin_turn(&child, "do it").unwrap();
+            let asked = Event::ApprovalRequested {
+                thread_id: child.clone(),
+                approval_id: ApprovalId("a".into()),
+                tool_name: "Bash".into(),
+                input_summary: String::new(),
+                input_json: String::new(),
+                call_id: None,
+            };
+            st.emit(&child, None, vec![asked]).unwrap();
+            let ended = Event::TurnCompleted {
+                thread_id: child.clone(),
+                turn_id: turn.clone(),
+                ok: true,
+                error: None,
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            st.finish_turn(
+                &child,
+                &turn,
+                true,
+                None,
+                (0, 0, 0),
+                None,
+                idle,
+                vec![ended],
+            )
+            .unwrap();
+            // Far more than the live channel holds, before the runner gets to run.
+            let noise = Event::MessageAppended {
+                thread_id: main.clone(),
+                role: Role::Assistant,
+                text: "noise".into(),
+                message_id: None,
+            };
+            st.emit(&main, None, vec![noise; 3000]).unwrap();
+            (main, watcher)
+        };
+        let queued = |thread: &ThreadId| -> Vec<String> {
+            let st = lock(&server.core.store);
+            let db = st.db();
+            let mut q = db
+                .prepare("SELECT text FROM prompt_queue WHERE thread_id = ?1")
+                .unwrap();
+            let rows = q.query_map([&thread.0], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        for _ in 0..100 {
+            if !queued(&main).is_empty() && queued(&watcher).len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Time for a second delivery to show.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let reports = queued(&main);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].starts_with("[Bunshn] Child thread"));
+        assert_eq!(queued(&watcher).len(), 2, "event automations");
+        server.shutdown().await;
+    }
+
     /// Uploads wait in the connection, not decoded in memory.
     #[test]
     fn uploads_run_in_order() {

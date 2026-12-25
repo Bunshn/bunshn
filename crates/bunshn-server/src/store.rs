@@ -19,7 +19,7 @@ use bunshn_protocol::{
     ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
@@ -47,6 +47,10 @@ pub struct Store {
     /// Changes that are not in the log, but that a client must not miss: unsent text and
     /// scratchpads.
     kept_bus: broadcast::Sender<EphemeralEvent>,
+    /// Turn ends and approval requests again, for the automation runner: it acts on each, and
+    /// `bus` drops events when a receiver lags.
+    ends: mpsc::UnboundedSender<Event>,
+    ends_rx: Option<mpsc::UnboundedReceiver<Event>>,
     checkpoints: Arc<Checkpoints>,
     data_dir: PathBuf,
     /// How harnesses start the Bunshn MCP shim; `None` leaves the tools out.
@@ -278,6 +282,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
     // 1 when the parent's agent sent this thread work: its replies go to the parent.
     ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 while a sub-thread's turn has ended and its parent is still to be told; 0 once settled.
+    ("turns", "report_due", "INTEGER"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `Project.steering`.
@@ -592,12 +598,15 @@ impl Store {
                 params![new_id(), folders, i64::MAX],
             )?;
         }
+        let (ends, ends_rx) = mpsc::unbounded_channel();
         let checkpoints = Arc::new(Checkpoints::new(data_dir));
         let mut store = Self {
             db,
             bus,
             eph,
             kept_bus,
+            ends,
+            ends_rx: Some(ends_rx),
             checkpoints,
             data_dir: data_dir.to_path_buf(),
             mcp: None,
@@ -634,6 +643,13 @@ impl Store {
             tx.execute(
                 "UPDATE waits SET ended_at = ?1 WHERE ended_at IS NULL",
                 [now_ms()],
+            )
+            .map_err(internal)?;
+            // The restart cut these off: their parents are still to hear of it.
+            tx.execute(
+                "UPDATE turns SET report_due = 1 WHERE finished_at IS NULL
+                 AND thread_id IN (SELECT id FROM threads WHERE parent_id IS NOT NULL)",
+                [],
             )
             .map_err(internal)?;
             tx.execute(
@@ -1221,6 +1237,12 @@ impl Store {
         tx.commit().map_err(internal)?;
         for ev in events {
             // No receivers is fine.
+            if matches!(
+                ev.1,
+                Event::TurnCompleted { .. } | Event::ApprovalRequested { .. }
+            ) {
+                let _ = self.ends.send(ev.1.clone());
+            }
             let _ = self.bus.send(ev);
         }
         Ok(out)
@@ -1456,6 +1478,42 @@ impl Store {
                 |_| Ok(()),
             )
             .is_ok()
+    }
+
+    /// The automation runner's receiver of turn ends and approval requests; taken once.
+    pub fn take_ends(&mut self) -> Option<mpsc::UnboundedReceiver<Event>> {
+        self.ends_rx.take()
+    }
+
+    /// Settle the report of a sub-thread's turn. True for one caller only, ever: whoever gets it
+    /// sends the report, or decides there is none.
+    pub fn claim_report(&self, turn: &TurnId) -> bool {
+        let claimed = self.db.execute(
+            "UPDATE turns SET report_due = 0 WHERE turn_id = ?1 AND report_due = 1",
+            [&turn.0],
+        );
+        claimed.is_ok_and(|n| n == 1)
+    }
+
+    /// The (thread, turn, ok) of the reports a restart left unsent: of each thread's last turn
+    /// only, since the report carries the thread's last reply.
+    pub fn reports_due(&self) -> Result<Vec<(ThreadId, TurnId, bool)>, ProtoError> {
+        self.db
+            .execute(
+                "UPDATE turns SET report_due = 0 WHERE report_due = 1
+                 AND rowid NOT IN (SELECT max(rowid) FROM turns GROUP BY thread_id)",
+                [],
+            )
+            .map_err(internal)?;
+        self.db
+            .prepare("SELECT thread_id, turn_id, ok FROM turns WHERE report_due = 1")
+            .and_then(|mut q| {
+                q.query_map([], |r| {
+                    Ok((ThreadId(r.get(0)?), TurnId(r.get(1)?), r.get(2)?))
+                })?
+                .collect()
+            })
+            .map_err(internal)
     }
 
     /// When a turn of a spawned child ends, tell its parent.
@@ -2134,6 +2192,14 @@ impl Store {
             )
             .map_err(internal)?;
             if changed > 0 {
+                // In the same transaction, so a restart cannot lose it (`claim_report`). NULL:
+                // a second end of the turn does not bring a settled report back.
+                tx.execute(
+                    "UPDATE turns SET report_due = 1 WHERE turn_id = ?1 AND report_due IS NULL
+                     AND thread_id IN (SELECT id FROM threads WHERE parent_id IS NOT NULL)",
+                    [&turn_id.0],
+                )
+                .map_err(internal)?;
                 // An approval still open when the turn ends was dropped with it.
                 tx.execute(
                     "UPDATE waits SET ended_at = ?2 WHERE thread_id = ?1 AND ended_at IS NULL",

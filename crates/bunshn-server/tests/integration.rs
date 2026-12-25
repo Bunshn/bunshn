@@ -9694,6 +9694,31 @@ async fn a_queued_prompt_does_not_swallow_the_report() {
     server.shutdown().await;
 }
 
+/// A turn the server's restart cut off is reported once the server is back, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_lose_a_report() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    send(&mut rig, &child, "[hang]").await;
+    server.shutdown().await;
+    for start in 0..2 {
+        let server = start_fake(&data).await;
+        // Time for the report, and for a second one to show.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, main.clone()).await;
+        let said = rig.timeline().await.messages;
+        let reports = said
+            .iter()
+            .filter(|m| m.role == Role::User && m.text.starts_with("[Bunshn] Child thread"))
+            .count();
+        assert_eq!(reports, 1, "start {start}");
+        server.shutdown().await;
+    }
+}
+
 /// A command that never ends (a development server) does not keep the report for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_runs_on_does_not_keep_the_report() {
