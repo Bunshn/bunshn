@@ -53,6 +53,8 @@ pub struct Store {
     mcp: Option<crate::mcp::Launch>,
     /// Threads whose checkout is being rewound, removed or merged: no turn starts in it meanwhile.
     held: std::collections::HashSet<ThreadId>,
+    /// An update is about to restart this server: prompts are queued, not sent.
+    pub(crate) restarting: bool,
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
 }
@@ -272,6 +274,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "single_thread", "INTEGER NOT NULL DEFAULT 0"),
     // `Project.folders` as a JSON list.
     ("projects", "folders", "TEXT NOT NULL DEFAULT '[]'"),
+    // 1 when the parent's agent sent this thread work: its replies go to the parent.
+    ("threads", "owes_reply", "INTEGER NOT NULL DEFAULT 0"),
     // `Thread.tools` as a JSON list; NULL is no limit.
     ("threads", "tools", "TEXT"),
     // `Project.steering`.
@@ -585,6 +589,7 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             mcp: None,
             held: Default::default(),
+            restarting: false,
             held_projects: Default::default(),
         };
         store.recover()?;
@@ -1393,6 +1398,28 @@ impl Store {
         Ok(Some(seed))
     }
 
+    /// `parent`'s agent sends `child` work: if it is `parent`'s sub-thread, its replies are
+    /// sent there from now on.
+    pub fn owe_reply(&self, parent: &ThreadId, child: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE threads SET owes_reply = 1 WHERE id = ?1 AND parent_id = ?2",
+                [&child.0, &parent.0],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    pub fn owes_reply(&self, child: &ThreadId) -> bool {
+        self.db
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 AND owes_reply = 1",
+                [&child.0],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     /// When a turn of a spawned child ends, tell its parent.
     pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
         let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
@@ -1951,6 +1978,10 @@ impl Store {
         thread_id: &ThreadId,
         why: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
+        // It would only be cut off. A prompt is queued before it gets here.
+        if self.restarting {
+            return Err(bad("Bunshn is restarting to update"));
+        }
         let (ctx, turn_id) = self.begin_turn(thread_id, why)?;
         let kept = self.db.execute(
             "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
@@ -2523,6 +2554,21 @@ impl Store {
             params![thread_id.0, id, last],
         )?;
         Ok(())
+    }
+
+    /// The timers the thread's agent has set itself (`set_timer`).
+    pub fn timers(&self, thread_id: &ThreadId) -> Vec<(String, i64)> {
+        let read = || -> rusqlite::Result<Vec<(String, i64)>> {
+            let mut stmt = self.db.prepare(
+                "SELECT j.key, j.value FROM threads t, json_each(t.timers) j WHERE t.id = ?1",
+            )?;
+            let rows = stmt.query_map([&thread_id.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        };
+        read().unwrap_or_else(|e| {
+            eprintln!("reading a thread's timers: {e}");
+            Vec::new()
+        })
     }
 
     // ---- agent tools and automations ----------------------------------------------------
@@ -4057,6 +4103,35 @@ mod tests {
         assert_eq!(pages, MAX_SCRATCH_PAGES);
         let all = Response::Scratch(s.scratch(&t).unwrap());
         assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
+    }
+
+    #[test]
+    fn an_update_restart_is_not_lost_in_output_and_no_turn_of_the_agents_begins() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let mut client = s.attach(None).unwrap();
+        s.kept(EphemeralEvent::RestartToUpdate);
+        for _ in 0..5000 {
+            s.ephemeral(EphemeralEvent::TextDelta {
+                thread_id: t.clone(),
+                message_id: "m".into(),
+                text: "x".into(),
+            });
+        }
+        assert_eq!(
+            client.kept_changes.try_recv().unwrap(),
+            EphemeralEvent::RestartToUpdate
+        );
+
+        s.restarting = true;
+        assert!(s.begin_own_turn(&t, "[Bunshn] A timer went off.").is_err());
+        s.restarting = false;
+        s.begin_own_turn(&t, "[Bunshn] A timer went off.").unwrap();
     }
 
     #[test]

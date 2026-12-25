@@ -1,7 +1,9 @@
 //! What the chat screen draws.
 
 use bunshn_client::words::{Permit, Text, TextKind, error_text, fmt_secs, permit, shorten};
-use bunshn_protocol::{Approval, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, Workspace};
+use bunshn_protocol::{
+    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, Workspace,
+};
 
 use crate::log::{Log, Place, Row};
 use crate::model::{self, State};
@@ -52,6 +54,17 @@ pub enum Item {
     },
     Note {
         text: String,
+    },
+    /// A sub-thread's report, which came as a prompt: folded to `heading`, it opens to `text`
+    /// (Markdown, "" when there is no reply).
+    Report {
+        heading: String,
+        ok: bool,
+        text: String,
+        images: Vec<String>,
+        files: Vec<String>,
+        /// The sub-thread, if it is still there.
+        thread_id: Option<String>,
     },
     /// "Ran", "cargo test".
     Step {
@@ -413,6 +426,10 @@ impl Inner {
 /// A user's message as read: the names of its files instead of the block that lists their paths,
 /// then `between`, then the words.
 pub(crate) fn shown(text: &str, between: &str) -> String {
+    // A sub-thread's report stands as its heading where only a line fits.
+    if let Some(report) = ChildReport::parse(text) {
+        return report.heading();
+    }
     let (paths, words) = bunshn_protocol::split_attachments(text);
     if paths.is_empty() {
         return text.to_owned();
@@ -430,8 +447,22 @@ impl State {
     /// A row of the open chat, unless something else on screen shows it.
     fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
-            Row::User(text) => Item::User {
-                text: shown(text, "\n"),
+            Row::User(text) => match ChildReport::parse(text) {
+                Some(report) => {
+                    let r = model::refs(report.reply.unwrap_or_default());
+                    let id = ThreadId(report.id.to_owned());
+                    Item::Report {
+                        heading: report.heading(),
+                        ok: report.ok,
+                        text: r.text,
+                        images: r.images,
+                        files: r.files,
+                        thread_id: self.thread(&id).map(|t| t.id.0.clone()),
+                    }
+                }
+                None => Item::User {
+                    text: shown(text, "\n"),
+                },
             },
             Row::Assistant(text) => match model::html(text) {
                 Some(src) => Item::Html {

@@ -6,11 +6,13 @@
 //! or remove.
 
 mod frame;
+mod report;
 
 pub use frame::{
     FrameError, MAX_FRAME, decode, decode_payload, encode, read_frame, read_frame_within,
     read_payload, response_id, welcome_protocol, write_frame,
 };
+pub use report::ChildReport;
 
 use serde::{Deserialize, Serialize};
 
@@ -1991,6 +1993,9 @@ pub enum EphemeralEvent {
         offset: u64,
         data: Vec<u8>,
     },
+    /// A remote ask updates this computer: the desktop app that started the server restarts.
+    /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
+    RestartToUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2006,6 +2011,59 @@ pub enum ClientMsg {
         id: u64,
         req: Request,
     },
+    /// Ask the server to update itself. Sent **instead of** `Hello`, as the only message of a
+    /// connection of its own, and answered by one `ServerMsg::Update`. It works across protocol
+    /// versions, so its bytes are frozen (`tests/frozen.txt`): nothing here ever changes. The
+    /// client says only what to do; the server finds, checks and installs the version itself.
+    Update {
+        token: String,
+        ask: UpdateAsk,
+    },
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateAsk {
+    /// Say what there is.
+    Look,
+    /// Update once no agent, command or terminal is at work.
+    WhenIdle,
+    /// Update now, and stop what is at work.
+    Now,
+    /// No longer wait.
+    Cancel,
+}
+
+/// The answer to `ClientMsg::Update`. Frozen with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateState {
+    /// The server's version.
+    pub version: String,
+    /// Its `PROTOCOL_VERSION`.
+    pub protocol: u32,
+    /// A newer version of its line, if it knows one.
+    pub next: Option<String>,
+    /// The protocol of `next`, if its signed list names it.
+    pub next_protocol: Option<u32>,
+    pub step: UpdateStep,
+    /// Why, or what it waits for, in words for the user; may be empty.
+    pub words: String,
+}
+
+/// Frozen with `ClientMsg::Update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStep {
+    /// Nothing newer on its line.
+    Newest,
+    Available,
+    /// An update waits until the work named in `words` is done.
+    Waiting,
+    Downloading,
+    Restarting,
+    /// Only someone at that computer can update it; `words` says why.
+    ByHand,
+    /// The last try did not work; `words` says why.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2029,6 +2087,8 @@ pub enum ServerMsg {
         event: Event,
     },
     Ephemeral(EphemeralEvent),
+    /// The answer to `ClientMsg::Update`, whose bytes are frozen with it.
+    Update(UpdateState),
 }
 
 /// Contents of the server's `pairing.json`.

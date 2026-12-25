@@ -62,23 +62,6 @@ pub struct Updates {
     task: Option<Task<()>>,
 }
 
-/// What a restart ends: "2 agents are working, 1 command is running".
-fn at_work(agents: usize, commands: usize, terminals: usize) -> Option<String> {
-    let some = |n: usize, one: &str, more: &str| match n {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {more}")),
-    };
-    let agents = some(agents, "agent is working", "agents are working");
-    let commands = some(commands, "command is running", "commands are running");
-    let terminals = some(terminals, "terminal is open", "terminals are open");
-    let all: Vec<String> = [agents, commands, terminals]
-        .into_iter()
-        .flatten()
-        .collect();
-    (!all.is_empty()).then(|| all.join(", "))
-}
-
 impl BunshnApp {
     /// Look now and every few hours, while the setting is on.
     pub(crate) fn start_updates(&mut self, cx: &mut Context<Self>) {
@@ -87,6 +70,7 @@ impl BunshnApp {
         }
         if let Some(here) = Folder::here() {
             if let Some(v) = here.ready() {
+                here.claim();
                 self.updates.state = State::Ready(v);
             } else if let Some((v, why)) = here.bad() {
                 self.updates.state = State::Failed(format!("{v} did not work here ({why})"));
@@ -150,6 +134,9 @@ impl BunshnApp {
                     .ready()
                     .map_or_else(|| State::Failed(format!("{e:#}")), State::Ready),
             };
+            if matches!(state, State::Ready(_)) {
+                here.claim();
+            }
             set(state, cx);
         }));
     }
@@ -263,7 +250,8 @@ impl BunshnApp {
             .iter()
             .filter_map(|t| self.terms.get(&(t.id.clone(), 0)));
         let shells = shells.filter(|t| t.exited.is_none());
-        let Some(work) = at_work(agents.count(), commands.count(), shells.count()) else {
+        let Some(work) = bunshn_update::at_work(agents.count(), commands.count(), shells.count())
+        else {
             return restart(window, cx);
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -284,7 +272,7 @@ impl BunshnApp {
     }
 }
 
-fn restart(window: &mut Window, cx: &mut App) {
+pub(crate) fn restart(window: &mut Window, cx: &mut App) {
     if let Err(e) = update::start_after_quit() {
         let why = format!("Bunshn could not start again: {e:#}");
         window.push_notification(
@@ -296,19 +284,4 @@ fn restart(window: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     crate::tray::remove();
     cx.quit();
-}
-
-#[cfg(test)]
-mod tests {
-    #[core::prelude::v1::test]
-    fn a_restart_names_the_work_it_ends() {
-        let work = super::at_work;
-        assert_eq!(work(0, 0, 0), None);
-        assert_eq!(work(1, 0, 0).unwrap(), "1 agent is working");
-        assert_eq!(work(0, 2, 0).unwrap(), "2 commands are running");
-        assert_eq!(
-            work(3, 1, 1).unwrap(),
-            "3 agents are working, 1 command is running, 1 terminal is open"
-        );
-    }
 }

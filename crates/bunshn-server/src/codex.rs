@@ -28,7 +28,7 @@ use crate::{
         CANCEL_GRACE, INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json,
         changes_input, input_json, resolve_program, truncate,
     },
-    provider::{ProviderAdapter, compacted, is_compact, tool_state},
+    provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -139,7 +139,7 @@ struct Run {
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
     abandoned: HashSet<String>,
     /// Commands that went on when their turn ended, such as a development server.
-    left: HashSet<String>,
+    left: HashMap<String, String>,
 }
 
 struct Inner {
@@ -571,7 +571,7 @@ impl CodexAdapter {
         for (call_id, t) in r.tools.drain() {
             if !t.finished {
                 if status == "completed" {
-                    r.left.insert(call_id.clone());
+                    r.left.insert(call_id.clone(), t.summary.clone());
                 }
                 events.push(Event::ToolCallFinished {
                     thread_id: thread_id.clone(),
@@ -1437,6 +1437,32 @@ impl ProviderAdapter for CodexAdapter {
             let slot = self.0.proc.lock().await;
             self.forget(slot.as_ref(), thread_id);
         }
+    }
+
+    fn left_at_work(&self) -> Vec<Left> {
+        let mut left: Vec<Left> = lock(&self.0.runs)
+            .iter()
+            .flat_map(|(id, r)| {
+                r.left.values().map(|command| Left {
+                    thread: Some(id.clone()),
+                    what: command.clone(),
+                })
+            })
+            .collect();
+        // And what a command started that Codex no longer knows of, in whichever thread. The
+        // process is only locked while it starts or ends; nothing of it is at work then.
+        if left.is_empty()
+            && let Ok(proc) = self.0.proc.try_lock()
+            && let Some(program) = proc
+                .as_ref()
+                .and_then(|p| p.rpc.tree().left_program(0, false))
+        {
+            left.push(Left {
+                thread: None,
+                what: program,
+            });
+        }
+        left
     }
 
     async fn end_unused(&self, before: i64) {

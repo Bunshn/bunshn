@@ -664,7 +664,10 @@ impl Rig {
                 self.reasoning_events += 1;
                 self.thinking.push_str(&text)
             }
-            ServerMsg::Ephemeral(_) | ServerMsg::Response { .. } | ServerMsg::Welcome { .. } => {}
+            ServerMsg::Ephemeral(_)
+            | ServerMsg::Response { .. }
+            | ServerMsg::Welcome { .. }
+            | ServerMsg::Update(_) => {}
         }
     }
 
@@ -7509,6 +7512,35 @@ async fn a_single_thread_projects_main_thread_is_told_to_delegate() {
             .iter()
             .all(|m| !m.text.contains("one main thread"))
     );
+    // An agent that has fetched instructions with the rule in them is only reminded of it.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    mcp.rpc("initialize", serde_json::json!({})).await;
+    let before = rig.fake_log().matches("one main thread").count();
+    rig.turn("[text]").await;
+    let log = rig.fake_log();
+    assert!(log.contains("[Bunshn: Main thread: hand work"), "{log}");
+    assert_eq!(log.matches("one main thread").count(), before);
+    server.shutdown().await;
+}
+
+/// An agent is sent the reply of a sub-thread it started, whatever its auto-continue switch says.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_parents_agent_gets_the_reply_of_its_sub_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let parent = rig.thread.clone();
+    assert!(!rig.snapshot_thread(&parent).await.auto_continue);
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    rig.events.clear();
+    let args = serde_json::json!({"title": "Worker", "prompt": "work [text]"});
+    mcp.tool("spawn_thread", args).await.unwrap();
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { thread_id, role: Role::User, text, .. }
+            if *thread_id == parent && text.starts_with("[Bunshn] Child thread \u{201c}Worker"))
+    })
+    .await;
     server.shutdown().await;
 }
 
@@ -10456,4 +10488,531 @@ async fn an_agent_merges_its_sub_thread_during_its_own_turn() {
     let err = mcp.tool("merge_thread", own).await.unwrap_err();
     assert!(err.contains("your own thread"), "{err}");
     server.shutdown().await;
+}
+
+// ---- `ClientMsg::Update`, the first message that works across protocol versions ----
+
+async fn ask(
+    pairing: &Pairing,
+    token: &str,
+    ask: bunshn_protocol::UpdateAsk,
+) -> anyhow::Result<bunshn_protocol::UpdateState> {
+    let (mut tx, mut rx) = bunshn_client::open_quic(pairing).await?;
+    bunshn_client::ask_update(&mut tx, &mut rx, token, ask).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_local_token_or_a_paired_device_may_ask_for_an_update() {
+    use bunshn_protocol::UpdateAsk::Look;
+    let data = temp_dir("update-auth");
+    let server = start(&data).await;
+    let p = server.pairing().clone();
+    let state = ask(&p, &p.token, Look).await.unwrap();
+    assert_eq!(state.protocol, bunshn_protocol::PROTOCOL_VERSION);
+    assert_eq!(state.version, env!("CARGO_PKG_VERSION"));
+
+    let code = bunshn_client::new_pair_code(&data).unwrap();
+    for token in ["", "wrong", code.as_str()] {
+        let e = ask(&p, token, Look).await.expect_err(token);
+        assert!(e.is::<bunshn_client::Unauthorized>(), "{token}: {e:#}");
+    }
+    // None was spent by asking.
+    let coded = Pairing {
+        token: code,
+        ..p.clone()
+    };
+    let (mut tx, mut rx, _) = welcome(&coded, None).await;
+    let device = bunshn_client::pair_token(&mut tx, &mut rx).await.unwrap();
+    ask(&p, &device, Look).await.unwrap();
+    server.shutdown().await;
+}
+
+/// Over SSH the proxy supplies the token, whether a server runs or not, and starts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_is_asked_over_ssh() {
+    for running in [true, false] {
+        let data = temp_dir("update-stdio");
+        let server = if running {
+            Some(start(&data).await)
+        } else {
+            None
+        };
+        let frame = bunshn_protocol::encode(&ClientMsg::Update {
+            token: String::new(),
+            ask: bunshn_protocol::UpdateAsk::Look,
+        })
+        .unwrap();
+        let dir = data.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+                .args(["--stdio", "--data-dir"])
+                .arg(&dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(&frame).unwrap();
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            let _ = child.wait();
+            out
+        })
+        .await
+        .unwrap();
+        let msg: ServerMsg = bunshn_protocol::decode(&reply).unwrap();
+        let ServerMsg::Update(state) = msg else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(state.step, bunshn_protocol::UpdateStep::ByHand);
+        assert_eq!(
+            data.join("pairing.json").exists(),
+            running,
+            "no server started"
+        );
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+    }
+}
+
+/// A release feed on this machine: 0.6.0-dev.2, signed with a key made here, speaking
+/// protocol 99. Returns the source and how often the package was fetched.
+fn update_feed() -> (
+    bunshn_update::Source,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use std::io::{BufRead as _, Write as _};
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let name = format!("bunshn-0.6.0-dev.2-{os}-{arch}.{end}");
+    let sum = bunshn_client::fingerprint(b"package");
+    let body = format!("bunshn 0.6.0-dev.2\nprotocol 99\n{sum} 7 {name}\n");
+    let list = format!("{}\n{body}", hex(key.sign(body.as_bytes()).as_ref()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let feed = format!("http://{}", listener.local_addr().unwrap());
+    let fetched = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fetched.clone();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut lines = std::io::BufReader::new(&conn).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            let answer = if first.contains("/releases?") {
+                r#"[{"tag_name":"v0.6.0-dev.2"}]"#
+            } else if first.contains("-update.txt") {
+                &list
+            } else {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "package"
+            };
+            let len = answer.len();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{answer}"
+            );
+        }
+    });
+    let source = bunshn_update::Source {
+        keys: hex(key.public_key().as_ref()),
+        feed: Some(feed),
+    };
+    (source, fetched)
+}
+
+fn update_setup(app: &Path, source: bunshn_update::Source) -> bunshn_server::update::Setup {
+    for name in ["bunshn-server", "bunshn-desktop"] {
+        std::fs::write(app.join(name), "old").unwrap();
+    }
+    bunshn_server::update::Setup {
+        current: bunshn_update::Version::parse("0.6.0-dev.1"),
+        source,
+        folder: Some(bunshn_update::Folder::at_dir(app.to_path_buf())),
+        why: None,
+        restart: Duration::from_secs(3),
+    }
+}
+
+/// Ask until the answer is at `step`.
+async fn wait_step(
+    pairing: &Pairing,
+    step: bunshn_protocol::UpdateStep,
+) -> bunshn_protocol::UpdateState {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = ask(pairing, &pairing.token, bunshn_protocol::UpdateAsk::Look)
+            .await
+            .unwrap();
+        if state.step == step {
+            return state;
+        }
+        assert!(std::time::Instant::now() < deadline, "{state:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_restart(rig: &mut Rig) {
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate) => return,
+            other => rig.absorb(other),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (temp_dir("up-data"), temp_dir("up-work"), temp_dir("up-app"));
+    let server = start_fake(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let thread = rig.thread.clone();
+    let open = Request::OpenTerminal {
+        thread_id: thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    assert_eq!(state.next_protocol, Some(99));
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "what Update now stops: {state:?}"
+    );
+
+    // Asked twice: one job, one download.
+    for _ in 0..2 {
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    }
+    let state = wait_step(&p, UpdateStep::Waiting).await;
+    assert!(
+        state.words.starts_with("a terminal is open in "),
+        "{state:?}"
+    );
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    rig.call(Request::CloseTerminal {
+        thread_id: thread.clone(),
+    })
+    .await;
+    wait_restart(&mut rig).await;
+    let send = Request::SendPrompt {
+        thread_id: thread.clone(),
+        text: "kept [text]".into(),
+    };
+    assert_eq!(rig.call(send).await, Response::Ok);
+    assert!(user_texts(&mut rig).await.is_empty(), "no turn begins now");
+    // Nobody restarted it: the prompt goes after all.
+    wait_users(&mut rig, &["kept [text]"]).await;
+    let state = wait_step(&p, UpdateStep::Failed).await;
+    assert!(state.words.contains("did not restart"), "{state:?}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_does_not_wait_and_cancel_forgets_the_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, dir, app) = (
+        temp_dir("now-data"),
+        temp_dir("now-work"),
+        temp_dir("now-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let open = Request::OpenTerminal {
+        thread_id: rig.thread.clone(),
+        cols: 80,
+        rows: 24,
+    };
+    rig.call(open).await;
+
+    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    wait_step(&p, UpdateStep::Waiting).await;
+    assert!(app.join(".update/ready").exists());
+    let state = ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Available);
+    assert!(
+        !app.join(".update/ready").exists(),
+        "not installed at the next start"
+    );
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_update_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("hand-data"), temp_dir("hand-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    let mut setup = update_setup(&app, source);
+    setup.why = Some("why not".into());
+    server.set_up_updates(setup);
+    let p = server.pairing().clone();
+    for what in [UpdateAsk::Look, UpdateAsk::Now] {
+        let state = ask(&p, &p.token, what).await.unwrap();
+        assert_eq!(state.step, UpdateStep::ByHand);
+        assert_eq!(state.words, "why not");
+        assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
+    }
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}
+
+/// Claude's background commands and what Codex leaves running are work: an update waits for them
+/// and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_left_running_after_a_turn_holds_an_update_back() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for provider in [Provider::ClaudeCode, Provider::Codex] {
+        let (data, dir, app) = (
+            temp_dir("left-data"),
+            temp_dir("left-work"),
+            temp_dir("left-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = match provider {
+            Provider::Codex => {
+                let mut rig = provider_rig(&p, &dir, provider, "gpt-6-luna").await;
+                rig.turn("[left]").await;
+                rig
+            }
+            _ => {
+                let mut rig = Rig::new(&p, &dir).await;
+                rig.turn("[command]").await;
+                rig
+            }
+        };
+
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        // The thread and what it runs are named.
+        let what = if provider == Provider::Codex {
+            " left "
+        } else {
+            " left local_bash running"
+        };
+        assert!(state.words.contains(what), "{provider:?}: {state:?}");
+        assert!(
+            state.words.starts_with(['“', 'a']),
+            "{provider:?}: {state:?}"
+        );
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        // Still waiting after several looks.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        assert_eq!(state.step, UpdateStep::Waiting, "{provider:?}");
+        if provider == Provider::ClaudeCode {
+            rig.turn("[command ends]").await;
+        } else {
+            // "Update now" does not wait, and no longer says that it does.
+            let state = ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Restarting);
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
+}
+
+/// The restart is for the app beside the server: not for a paired device, nor for a client over
+/// SSH, which the server takes for one of its own machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_machines_own_client_is_told_to_restart() {
+    use bunshn_protocol::UpdateAsk;
+    use futures_lite::io::AssertAsync;
+    use std::process::{Command, Stdio};
+    let (data, dir, app) = (
+        temp_dir("told-data"),
+        temp_dir("told-work"),
+        temp_dir("told-app"),
+    );
+    let server = start_fake(&data).await;
+    let (source, _) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    let mut rig = Rig::new(&p, &dir).await;
+    let coded = Pairing {
+        token: bunshn_client::new_pair_code(&data).unwrap(),
+        ..p.clone()
+    };
+    let (mut device_tx, mut device_rx, _) = welcome(&coded, None).await;
+
+    let mut ssh = Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .args(["--stdio", "--data-dir"])
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut ssh_tx, mut ssh_rx) = bunshn_client::from_stream(
+        AssertAsync::new(ssh.stdout.take().unwrap()),
+        AssertAsync::new(ssh.stdin.take().unwrap()),
+        (),
+    );
+    let (attached_tx, attached_rx) = tokio::sync::oneshot::channel();
+    let (told_tx, told_rx) = std::sync::mpsc::channel();
+    // The pipes block.
+    let over_ssh = tokio::task::spawn_blocking(move || {
+        futures_lite::future::block_on(async {
+            bunshn_client::handshake(&mut ssh_tx, &mut ssh_rx, "", None)
+                .await
+                .unwrap();
+            attached_tx.send(()).unwrap();
+            told_rx.recv().unwrap();
+            until_answer(&mut ssh_tx, &mut ssh_rx).await
+        })
+    });
+    attached_rx.await.unwrap();
+
+    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    wait_restart(&mut rig).await;
+    told_tx.send(()).unwrap();
+    let restart = ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate);
+    assert!(
+        !until_answer(&mut device_tx, &mut device_rx)
+            .await
+            .contains(&restart)
+    );
+    assert!(!over_ssh.await.unwrap().contains(&restart));
+    let _ = ssh.kill();
+    let _ = ssh.wait();
+    server.shutdown().await;
+}
+
+/// Everything that came before the answer to a request sent now.
+async fn until_answer(tx: &mut ClientTx, rx: &mut ClientRx) -> Vec<ServerMsg> {
+    tx.send(&ClientMsg::Request {
+        id: 9,
+        req: Request::ListHarnesses,
+    })
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { id: 9, .. } => return got,
+            other => got.push(other),
+        }
+    }
+}
+
+/// What the app could not install at its start is told to who asked, and nothing restarts by
+/// itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_could_not_be_installed_says_why() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    let (data, app) = (temp_dir("stuck-data"), temp_dir("stuck-app"));
+    let server = start(&data).await;
+    let (source, fetched) = update_feed();
+    server.set_up_updates(update_setup(&app, source));
+    let p = server.pairing().clone();
+    std::fs::create_dir_all(app.join(".update")).unwrap();
+    std::fs::write(app.join(".update/stuck"), "0.6.0-dev.2\nno room").unwrap();
+    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    assert_eq!(state.step, UpdateStep::Failed);
+    let want = "0.6.0-dev.2 could not be installed there";
+    assert!(state.words.starts_with(want), "{state:?}");
+    assert!(state.words.contains("no room"), "{state:?}");
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.shutdown().await;
+}
+
+/// A pending wakeup is lost with the process, so an update waits for it. Cron timers come back
+/// with the next prompt: they are told of, not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_waits_for_a_wakeup_and_warns_of_crons() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for tag in ["[wakeup]", "[timer]"] {
+        let (data, dir, app) = (
+            temp_dir("wake-data"),
+            temp_dir("wake-work"),
+            temp_dir("wake-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, _) = update_feed();
+        server.set_up_updates(update_setup(&app, source));
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        rig.turn(tag).await;
+        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        if tag == "[wakeup]" {
+            assert!(state.words.ends_with(" waits for a wakeup"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+            wait_step(&p, UpdateStep::Waiting).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+            assert_eq!(state.step, UpdateStep::Waiting);
+            rig.turn("[wakeup off]").await;
+        } else {
+            assert!(state.words.starts_with("Timers in "), "{state:?}");
+            assert!(state.words.ends_with("next prompt"), "{state:?}");
+            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        }
+        wait_restart(&mut rig).await;
+        server.shutdown().await;
+    }
+}
+
+/// Cancel deletes what its job downloaded, not what the desktop app downloaded or offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_leaves_the_desktops_own_download() {
+    use bunshn_protocol::{UpdateAsk, UpdateStep};
+    for desktop in ["downloaded it", "offers it"] {
+        let (data, dir, app) = (
+            temp_dir("own-data"),
+            temp_dir("own-work"),
+            temp_dir("own-app"),
+        );
+        let server = start_fake(&data).await;
+        let (source, fetched) = update_feed();
+        server.set_up_updates(update_setup(&app, source.clone()));
+        let folder = bunshn_update::Folder::at_dir(app.to_path_buf());
+        let to = bunshn_update::Version::parse("0.6.0-dev.2").unwrap();
+        if desktop == "downloaded it" {
+            std::fs::create_dir_all(app.join(".update")).unwrap();
+            folder.fetch_from(&source, to).await.unwrap();
+        }
+        let p = server.pairing().clone();
+        let mut rig = Rig::new(&p, &dir).await;
+        let open = Request::OpenTerminal {
+            thread_id: rig.thread.clone(),
+            cols: 80,
+            rows: 24,
+        };
+        rig.call(open).await;
+        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        wait_step(&p, UpdateStep::Waiting).await;
+        if desktop == "offers it" {
+            folder.claim();
+        }
+        ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+        assert!(app.join(".update/ready").exists(), "{desktop}");
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.shutdown().await;
+    }
 }

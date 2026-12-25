@@ -1,0 +1,20 @@
+[package]
+name = "bunshn-update"
+version.workspace = true
+license.workspace = true
+publish = false
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+# The signature of an update. Already in the tree via quinn.
+ring = "0.17.14"
+serde_json = "1"
+# What `smol::process` is: it needs no runtime, so the server (tokio) runs the same code. Already
+# in the tree via the desktop.
+async-process = "2"
+futures-lite = "2.6.1"
+bunshn-protocol = { path = "../bunshn-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }

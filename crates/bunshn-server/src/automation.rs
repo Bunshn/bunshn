@@ -13,8 +13,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    Automation, AutomationTarget, EphemeralEvent, ErrorCode, Event, ProtoError, Thread, ThreadId,
-    ThreadOrigin, ThreadStatus, Trigger, TurnId,
+    Automation, AutomationTarget, ChildReport, EphemeralEvent, ErrorCode, Event, ProtoError,
+    Thread, ThreadId, ThreadOrigin, ThreadStatus, Trigger, TurnId,
 };
 use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
@@ -273,6 +273,10 @@ impl Core {
             .clone();
         let _one = gate.lock().await;
         loop {
+            // They go once the update has restarted the server.
+            if lock(&self.store).restarting {
+                return;
+            }
             let next = match lock(&self.store).pop_prompt(thread_id) {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
@@ -297,7 +301,7 @@ impl Core {
 
     /// Send the next queued prompt of every idle thread: at start (the queue outlives a
     /// restart) and after missed events, which may have held the turn end that would have.
-    async fn resync(&self) {
+    pub(crate) async fn resync(&self) {
         let ids = lock(&self.store).queued_threads().unwrap_or_default();
         for id in ids {
             let idle = lock(&self.store)
@@ -338,36 +342,31 @@ impl Core {
             return;
         };
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
-        // blocked in `wait_thread` on it (it gets the reply there). A parent that is told to
-        // hand work on and end its turn gets it whatever its switch says.
+        // blocked in `wait_thread` on it (it gets the reply there). A parent gets it whatever its
+        // switch says if it asked (`Store::owe_reply`) or is told to hand work on.
         if let (Some(pid), Some(ThreadOrigin::Spawn | ThreadOrigin::Agent)) =
             (&t.parent_id, t.origin)
             && let Some(parent) = threads.iter().find(|p| &p.id == pid)
-            && let delegating = { crate::mcp::delegate_rule(&lock(&self.store), pid).is_some() }
-            && (delegating || parent.auto_continue)
+            && let owed = {
+                let st = lock(&self.store);
+                crate::mcp::delegate_rule(&st, pid).is_some() || st.owes_reply(thread_id)
+            }
+            && (owed || parent.auto_continue)
             && !self.auto.waited_on(thread_id, turn_id)
         {
             let reply = lock(&self.store).last_reply(thread_id);
-            let text = match (ok, reply) {
-                (true, Some(r)) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished. Its reply:\n\n{}",
-                    t.title,
-                    t.id.0,
-                    crate::mcp::clip(&r, REPORT_MAX)
-                ),
-                (true, None) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) finished.",
-                    t.title, t.id.0
-                ),
-                (false, _) => format!(
-                    "[Bunshn] Child thread \u{201c}{}\u{201d} ({}) stopped without finishing.",
-                    t.title, t.id.0
-                ),
-            };
+            let clipped = reply.map(|r| crate::mcp::clip(&r, REPORT_MAX));
+            let text = ChildReport {
+                title: &t.title,
+                id: &t.id.0,
+                ok,
+                reply: clipped.as_deref(),
+            }
+            .to_string();
             if let Err(e) = self.deliver(pid, text).await {
                 eprintln!("auto-continue: {}", e.message);
                 // Nothing else would tell the user that the report is gone.
-                if delegating {
+                if owed {
                     let note = format!(
                         "The report of child thread \u{201c}{}\u{201d} ({}) was not delivered: {}",
                         t.title, t.id.0, e.message

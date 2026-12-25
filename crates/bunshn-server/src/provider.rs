@@ -42,6 +42,10 @@ pub trait ProviderAdapter {
     /// The next turn resumes them.
     async fn end_unused(&self, before: i64);
 
+    /// What its threads left running after their turns, such as a development server. An update
+    /// waits for it: a restart would end it.
+    fn left_at_work(&self) -> Vec<Left>;
+
     /// Stop all agent processes.
     async fn shutdown(&self);
 }
@@ -106,6 +110,23 @@ pub async fn start<T>(
         }),
         () = stop => anyhow::bail!("interrupted"),
     }
+}
+
+/// Something a harness left running: its thread, if the harness tells, and the program or what
+/// its command said.
+pub struct Left {
+    pub thread: Option<ThreadId>,
+    pub what: String,
+}
+
+/// The program a command left behind in `tree` that still runs, while its thread is idle.
+pub fn still_running(store: &Mutex<Store>, thread: &ThreadId, tree: &Tree) -> Option<Left> {
+    let first_tool = lock(store).quiet(thread, i64::MAX, tree.since);
+    let first_tool = first_tool.filter(|at| *at != i64::MAX)?;
+    Some(Left {
+        thread: Some(thread.clone()),
+        what: tree.left_program(first_tool, true)?,
+    })
 }
 
 /// Whether the agent in `tree` can stop until its thread's next prompt: nobody has used it since

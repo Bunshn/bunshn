@@ -303,6 +303,40 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int) {
             ) { Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp)) }
         }
 
+        is Item.Report -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            var open by rememberSaveable { mutableStateOf(false) }
+            val folds = item.text.isNotBlank()
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = folds) { open = !open }.padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (folds) Icon(
+                    painterResource(if (open) R.drawable.chevron_down else R.drawable.chevron_right),
+                    if (open) "Fold" else "Show the report", Modifier.size(14.dp), tint = muted,
+                )
+                Icon(
+                    painterResource(if (item.ok) R.drawable.circle_check else R.drawable.circle_x), null,
+                    Modifier.size(16.dp),
+                    tint = if (item.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                )
+                Text(
+                    item.heading, Modifier.weight(1f), color = muted, style = small,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                item.threadId?.let { id ->
+                    Icon(
+                        painterResource(R.drawable.maximize_2), "Open sub-thread",
+                        Modifier.clickable { if (!app.held()) app.core.open(id) }.padding(6.dp).size(16.dp),
+                        tint = muted,
+                    )
+                }
+            }
+            if (open) {
+                Reply(item.text, app.prefs.replyFont == "noto")
+                Attached(app, item.images, item.files)
+            }
+        }
+
         is Item.Assistant -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (item.text.isNotBlank()) Reply(item.text, app.prefs.replyFont == "noto")
             Attached(app, item.images, item.files)

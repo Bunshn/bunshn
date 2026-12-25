@@ -38,6 +38,7 @@ mod store;
 mod temp;
 mod terminal;
 mod transcribe;
+pub mod update;
 pub mod vault;
 mod workspace;
 
@@ -123,11 +124,14 @@ struct Core {
     /// The executable of each harness, for `ListHarnesses`.
     bins: Vec<(Provider, std::ffi::OsString)>,
     auto: automation::Auto,
+    /// Threads whose agent has the delegate rule in the instructions it last fetched.
+    ruled: std::sync::Mutex<std::collections::HashSet<ThreadId>>,
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
     commands: Arc<commands::Commands>,
+    updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
     /// while there is one.
     clients: Mutex<std::collections::BTreeMap<u64, (ClientInfo, quinn::Connection)>>,
@@ -146,6 +150,11 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
             .map_err(internal)?
+    }
+
+    /// Whether `token` is a paired device's. Never a pairing code: none is spent here.
+    fn paired(&self, token: &str) -> Result<bool> {
+        Ok(devices::check(lock(&self.store).db(), token, devices::now())?.is_some())
     }
 
     /// `Request::ListClients`: the newest connections first.
@@ -177,6 +186,16 @@ impl Core {
         }
     }
 
+    /// The thread's agent fetched its instructions, with the delegate rule or without.
+    fn ruled(&self, thread: &ThreadId, with_rule: bool) {
+        let mut ruled = lock(&self.ruled);
+        if with_rule {
+            ruled.insert(thread.clone());
+        } else {
+            ruled.remove(thread);
+        }
+    }
+
     /// Start a turn: snapshot, then hand the prompt to the thread's harness.
     async fn send_prompt(
         &self,
@@ -200,10 +219,17 @@ impl Core {
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
-        let (mut ctx, turn_id) = if compact {
-            lock(&self.store).begin_own_turn(&thread_id, &text)?
-        } else {
-            lock(&self.store).begin_turn(&thread_id, &text)?
+        let (mut ctx, turn_id) = {
+            let mut store = lock(&self.store);
+            // Kept for the server that starts after the update.
+            if store.restarting {
+                return store.queue_prompt(&thread_id, &text, true);
+            }
+            if compact {
+                store.begin_own_turn(&thread_id, &text)?
+            } else {
+                store.begin_turn(&thread_id, &text)?
+            }
         };
         self.snapshot_before(&ctx, &turn_id).await;
         // A harness runs a slash command or skill only when the prompt starts with it.
@@ -213,15 +239,25 @@ impl Core {
             Some(note) if !compact => format!("{note}\n\n{text}"),
             _ => text,
         };
-        // Every prompt but a compact or a slash command carries the delegate rule and the project's steering: the tool server's
-        // instructions alone did not make a real agent delegate, and a thread without Bunshn
-        // tools has none.
+        // Every prompt but a compact or a slash command carries the delegate rule and the
+        // project's steering: the tool server's instructions alone did not make a real agent
+        // delegate. A reminder of the rule is enough for an agent that has it in those.
         let text = if compact || command {
             text
         } else {
-            let store = lock(&self.store);
+            let mut store = lock(&self.store);
             let mut before = String::new();
-            if let Some(rule) = mcp::delegate_rule(&store, &thread_id) {
+            if let Some(mut rule) = mcp::delegate_rule(&store, &thread_id) {
+                // Codex shows the instructions only once it looks its tools up, and Grok is
+                // not known to show them. A session that started before the mode has none.
+                if matches!(
+                    ctx.thread.provider,
+                    Provider::ClaudeCode | Provider::OpenCode
+                ) && lock(&self.ruled).contains(&thread_id)
+                    && store.mcp_server(&ctx.thread).is_some()
+                {
+                    rule = mcp::delegate_reminder(rule);
+                }
                 before = format!("[Bunshn:{rule}]\n\n");
             }
             let steering = store.steering(&thread_id);
@@ -1205,6 +1241,7 @@ impl Server {
             bins,
             terminals: terminal::Terminals::new(store.clone()),
             auto: automation::Auto::default(),
+            ruled: Default::default(),
             shared: {
                 let data = config.data_dir.clone();
                 std::thread::spawn(move || forge::protect(&data));
@@ -1214,6 +1251,7 @@ impl Server {
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
             commands: Default::default(),
+            updates: Default::default(),
             clients: Default::default(),
             store,
         });
@@ -1258,6 +1296,12 @@ impl Server {
             core,
             dir_lock,
         })
+    }
+
+    /// Let clients update this server (`ClientMsg::Update`); until then they are told to do it
+    /// on this computer.
+    pub fn set_up_updates(&self, setup: update::Setup) {
+        self.core.updates.set_up(setup);
     }
 
     pub fn pairing(&self) -> &Pairing {
@@ -1403,19 +1447,32 @@ async fn serve_connection(
         let msg = read_frame_within::<ClientMsg, _>(&mut recv, MAX_HELLO.into()).await?;
         anyhow::Ok((send, recv, msg))
     };
-    let Ok(Ok((
-        mut send,
-        mut recv,
-        ClientMsg::Hello {
-            protocol_version,
-            token: client_token,
-            last_seq,
-        },
-    ))) = timeout_at(deadline, hello).await
-    else {
-        conn.close(close::BAD_HELLO.into(), b"expected hello");
-        return Ok(());
-    };
+    let (mut send, mut recv, protocol_version, client_token, last_seq) =
+        match timeout_at(deadline, hello).await {
+            Ok(Ok((
+                send,
+                recv,
+                ClientMsg::Hello {
+                    protocol_version,
+                    token,
+                    last_seq,
+                },
+            ))) => (send, recv, protocol_version, token, last_seq),
+            // Whatever the client's protocol: this is how one side catches up with the other.
+            Ok(Ok((send, _, ClientMsg::Update { token: given, ask }))) => {
+                let local = is_local(conn.remote_address(), conn.local_ip());
+                if !(local && same_secret(&given, &token) || core.paired(&given)?) {
+                    conn.close(close::UNAUTHORIZED.into(), b"bad token");
+                    return Ok(());
+                }
+                drop(stranger);
+                return update::answer(&core, &conn, send, ask).await;
+            }
+            _ => {
+                conn.close(close::BAD_HELLO.into(), b"expected hello");
+                return Ok(());
+            }
+        };
     // Version first, as `stdio.rs` does: an old client with a stale token is told to update,
     // not to re-pair.
     if protocol_version != PROTOCOL_VERSION {
@@ -1541,6 +1598,8 @@ async fn serve_connection(
             }
             change = kept.recv() => {
                 match change {
+                    // Only the app on this machine restarts: nothing for a paired device.
+                    Ok(bunshn_protocol::EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {

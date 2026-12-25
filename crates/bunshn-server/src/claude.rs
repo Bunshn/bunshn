@@ -23,7 +23,9 @@ use crate::{
     acp_adapter::{
         CANCEL_GRACE, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate,
     },
-    provider::{ProviderAdapter, compacted, is_compact, note, tool_state, unused},
+    provider::{
+        Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
+    },
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -73,7 +75,8 @@ struct SessionState {
     behind: bool,
     /// What Claude started works in the background: an agent, or anything at all.
     agents: bool,
-    background: bool,
+    /// What each of those is, in Claude's words.
+    background: Vec<String>,
     /// The calls that started such agents. Each stays open until its agent ends.
     agent_calls: HashSet<String>,
     /// Why Claude goes on by itself.
@@ -529,13 +532,16 @@ impl ClaudeAdapter {
     /// `tasks` is all that Claude runs in the background now.
     fn background_changed(&self, s: &Arc<Session>, tasks: &Value) {
         let mut st = s.state();
-        (st.agents, st.background) = (false, false);
+        st.agents = false;
+        st.background.clear();
         for t in tasks.as_array().into_iter().flatten() {
             // Claude's own housekeeping.
             if t["ambient"] == true {
                 continue;
             }
-            st.background = true;
+            let what = t["description"].as_str().or(t["task_type"].as_str());
+            st.background
+                .push(what.unwrap_or("a background task").to_owned());
             st.agents |= matches!(
                 t["task_type"].as_str(),
                 Some("local_agent" | "local_workflow")
@@ -1152,6 +1158,39 @@ impl ClaudeAdapter {
     }
 }
 
+/// How long past its time a wakeup still counts: its reply may be a moment in coming.
+const WAKEUP_LATE: i64 = 60_000;
+
+/// The timers of the running Claude processes, which a restart ends.
+#[derive(Default)]
+pub struct Timers {
+    /// Threads with a `ScheduleWakeup` to come. It does not come back with the conversation.
+    pub wakeups: Vec<ThreadId>,
+    /// Threads with `CronCreate` timers. Those come back at the thread's next prompt.
+    pub crons: Vec<ThreadId>,
+}
+
+impl ClaudeAdapter {
+    pub fn timers(&self) -> Timers {
+        let threads = lock(&self.0.threads);
+        let running = threads.iter().filter(|(_, t)| t.session.is_some());
+        let store = lock(&self.0.store);
+        let now = now_ms();
+        let mut timers = Timers::default();
+        for (id, _) in running {
+            let set = store.timers(id);
+            let (wakeups, crons): (Vec<_>, Vec<_>) = set.iter().partition(|t| t.0 == "wakeup");
+            if wakeups.iter().any(|t| t.1 + WAKEUP_LATE > now) {
+                timers.wakeups.push(id.clone());
+            }
+            if crons.iter().any(|t| t.1 > now) {
+                timers.crons.push(id.clone());
+            }
+        }
+        timers
+    }
+}
+
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
@@ -1239,11 +1278,38 @@ impl ProviderAdapter for ClaudeAdapter {
         }
     }
 
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let sessions = threads
+            .iter()
+            .filter_map(|(id, t)| Some((id, t.session.as_ref()?)));
+        let mut left = Vec::new();
+        for (id, s) in sessions {
+            // Agents keep the turn open: such a thread is named as working already.
+            let background = {
+                let st = s.state();
+                if st.agents && st.turn.is_some() {
+                    Vec::new()
+                } else {
+                    st.background.clone()
+                }
+            };
+            if background.is_empty() {
+                left.extend(still_running(&self.0.store, id, &s.tree));
+            }
+            left.extend(background.into_iter().map(|what| Left {
+                thread: Some(id.clone()),
+                what,
+            }));
+        }
+        left
+    }
+
     async fn end_unused(&self, before: i64) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
             let quiet = |s: &Session| {
                 let st = s.state();
-                st.heard <= before && !st.background
+                st.heard <= before && st.background.is_empty()
             };
             if let Some(s) = &t.session
                 && quiet(s)

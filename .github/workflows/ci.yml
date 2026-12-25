@@ -28,7 +28,7 @@ jobs:
           # The protocol check reads the last tags.
           fetch-depth: 0
           persist-credentials: false
-      - run: node --test packaging/release/products.test.mjs
+      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs
       - run: node packaging/release/protocol.mjs
       - id: paths
         if: github.event_name == 'pull_request'

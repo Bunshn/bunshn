@@ -994,6 +994,7 @@ dependencies = [
  "bunshn-client",
  "bunshn-dictate",
  "bunshn-protocol",
+ "bunshn-update",
  "chrono",
  "embed-resource",
  "futures-lite",
@@ -1047,6 +1048,7 @@ dependencies = [
  "bunshn-dictate",
  "bunshn-protocol",
  "bunshn-speak",
+ "bunshn-update",
  "chrono",
  "futures-lite",
  "keyring",
@@ -1088,6 +1090,19 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "bunshn-update"
+version = "0.0.0-dev"
+dependencies = [
+ "anyhow",
+ "async-process",
+ "bunshn-protocol",
+ "futures-lite",
+ "ring",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

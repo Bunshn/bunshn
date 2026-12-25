@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use bunshn_client::words::{UNFINISHED, describe, error_text, fmt_secs, one_line, shorten};
 use bunshn_protocol::{
-    MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
+    ChildReport, MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _,
@@ -70,14 +70,15 @@ fn prompt(tl: &TimelineState) -> Option<String> {
             role: Role::User,
             text,
             ..
-        } => Some(
-            bunshn_protocol::split_attachments(text)
+        } => Some(match ChildReport::parse(text) {
+            Some(report) => report.heading(),
+            None => bunshn_protocol::split_attachments(text)
                 .1
                 .split_whitespace()
                 .take(60)
                 .collect::<Vec<_>>()
                 .join(" "),
-        ),
+        }),
         _ => None,
     }
 }
@@ -624,7 +625,24 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().flex().child(spinner(&pal, 14.)).into_any_element(),
             },
-            (Some(Item::Msg { role, text, .. }), _) if *role == Role::User => {
+            (
+                Some(Item::Msg {
+                    role,
+                    text,
+                    at,
+                    key,
+                    prepared,
+                    ..
+                }),
+                _,
+            ) if *role == Role::User => {
+                if let Some(report) = ChildReport::parse(text) {
+                    let state = format!("kid-report-{}-{key}", t.id.0);
+                    return div()
+                        .pb(px(10.))
+                        .child(self.render_report(state, report, prepared, *at, false, cx))
+                        .into_any_element();
+                }
                 let (files, text) = bunshn_protocol::split_attachments(text);
                 div()
                     .flex()

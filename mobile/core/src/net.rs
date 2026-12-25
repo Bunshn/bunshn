@@ -5,10 +5,13 @@
 
 use std::time::Duration;
 
-use bunshn_client::{ClientRx, ClientTx, OtherServer, Refused, Unauthorized, Welcome, connect};
+use bunshn_client::{
+    ClientRx, ClientTx, OtherServer, Refused, TooOld, Unauthorized, Welcome, connect, open_quic,
+    server_update::Known,
+};
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
-    ServerMsg, Snapshot, Unsent,
+    ServerMsg, Snapshot, Unsent, UpdateAsk,
 };
 use smol::channel::{Receiver, RecvError, Sender, bounded, unbounded};
 
@@ -126,6 +129,26 @@ fn back_off(tries: u32) -> u64 {
     (2 << tries.min(5)).min(60)
 }
 
+/// `ClientMsg::Update` on a connection of its own, whatever protocol the computer speaks.
+pub async fn ask_update(pairing: &Pairing, ask: UpdateAsk) -> Known {
+    let asked = async {
+        let (mut tx, mut rx) = open_quic(pairing).await?;
+        let answer = bunshn_client::ask_update(&mut tx, &mut rx, &pairing.token, ask).await;
+        tx.close();
+        answer
+    };
+    let late = async {
+        // A look may have to ask GitHub first.
+        smol::Timer::after(Duration::from_secs(60)).await;
+        Err(anyhow::anyhow!("it did not answer"))
+    };
+    match smol::future::or(asked, late).await {
+        Ok(state) => Known::Answer(state),
+        Err(e) if e.is::<TooOld>() => Known::TooOld,
+        Err(e) => Known::Failed(format!("{e:#}")),
+    }
+}
+
 /// What the end of a connection means for the user.
 fn lost(e: &anyhow::Error) -> Link {
     match e.downcast_ref::<Refused>() {
@@ -199,6 +222,8 @@ async fn session(
                 }
                 ServerMsg::Response { id, result } => sink(NetMsg::Response(id, result)),
                 ServerMsg::Welcome { .. } => {}
+                // Only answers `ClientMsg::Update`, which this connection never sends.
+                ServerMsg::Update(_) => {}
             }
         }
     };

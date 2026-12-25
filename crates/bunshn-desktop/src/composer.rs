@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
 use bunshn_protocol::{
-    AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
-    ThreadId, ThreadStatus,
+    AgentInfo, ChildReport, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request,
+    Response, ThreadId, ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -596,6 +596,11 @@ impl BunshnApp {
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
                     let (files, text) = bunshn_protocol::split_attachments(&p.text);
+                    // A sub-thread's report waits under its heading, as the chat shows it.
+                    let text = match ChildReport::parse(&p.text) {
+                        Some(report) => report.heading().into(),
+                        None => text,
+                    };
                     let first = text.lines().next().unwrap_or_default();
                     let mut label: String = first.chars().take(48).collect();
                     let cut = label.len() < text.len();

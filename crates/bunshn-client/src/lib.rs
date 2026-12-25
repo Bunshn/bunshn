@@ -4,6 +4,7 @@
 
 pub mod choices;
 pub mod scratch;
+pub mod server_update;
 pub mod unsent;
 pub mod words;
 
@@ -15,7 +16,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, close, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, UpdateAsk,
+    UpdateState, close, write_frame,
 };
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
@@ -435,6 +437,15 @@ impl ClientTx {
         self.closed().map(|why| why.to_string())
     }
 
+    /// Whether the server closed because it could not read the first message.
+    fn bad_hello(&self) -> bool {
+        matches!(&self.keep, Keep::Quic(conn, _) if matches!(
+            conn.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(c))
+                if c.error_code.into_inner() == u64::from(close::BAD_HELLO)
+        ))
+    }
+
     /// Why the server closed the connection: `Refused`, `Unauthorized` or something else.
     fn closed(&self) -> Option<anyhow::Error> {
         let Keep::Quic(conn, _) = &self.keep else {
@@ -605,6 +616,47 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
             recv: Box::new(recv),
         },
     ))
+}
+
+/// The server was released before `ClientMsg::Update`: it has to be updated on its computer.
+#[derive(Debug)]
+pub struct TooOld;
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("that server is too old to be updated from here: update it on that computer")
+    }
+}
+
+impl std::error::Error for TooOld {}
+
+/// Whether `ssh`'s stderr shows that the program at the other end could not read
+/// `ClientMsg::Update`: an older `bunshn-server --stdio`, or an older server behind a newer one.
+pub fn too_old_over_ssh(stderr: &str) -> bool {
+    stderr.contains("Error: codec:") || stderr.contains("expected hello")
+}
+
+/// Send `ClientMsg::Update` as the only message of a connection just opened, and read the answer.
+/// `TooOld` and `Unauthorized` are told apart.
+pub async fn ask_update(
+    tx: &mut ClientTx,
+    rx: &mut ClientRx,
+    token: &str,
+    ask: UpdateAsk,
+) -> Result<UpdateState> {
+    let token = token.to_owned();
+    let sent = tx.send(&ClientMsg::Update { token, ask }).await;
+    let answer = match sent {
+        Ok(()) => rx.recv().await,
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(ServerMsg::Update(state)) => Ok(state),
+        Ok(ServerMsg::Response { result: Err(e), .. }) => bail!("{}", e.message),
+        Ok(_) => bail!("the server did not answer the question"),
+        Err(_) if tx.bad_hello() => Err(TooOld.into()),
+        Err(e) => Err(tx.closed().unwrap_or(e)),
+    }
 }
 
 /// Ask which token to present next time (`Request::PairToken`), right after a handshake

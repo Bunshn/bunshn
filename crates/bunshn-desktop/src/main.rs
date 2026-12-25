@@ -44,6 +44,7 @@ mod providers;
 mod remote;
 mod runs;
 mod scratchpad;
+mod serverupdate;
 mod session;
 mod settings;
 mod shell;
@@ -284,6 +285,8 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     updates: updater::Updates,
+    /// What the other computers' servers said about their updates.
+    server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
 }
 
 fn choice(
@@ -529,6 +532,7 @@ impl BunshnApp {
             term_redraw_pending: false,
             dictation: Default::default(),
             updates: Default::default(),
+            server_updates: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
@@ -1358,6 +1362,12 @@ impl BunshnApp {
                 }
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
+            // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
+                if env_id == self.envs[0].cfg.id && net::owns_server() {
+                    updater::restart(window, cx);
+                }
+            }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
             }

@@ -20,7 +20,7 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
     limits::only_reads,
-    provider::{ProviderAdapter, plan_mode, unused},
+    provider::{Left, ProviderAdapter, plan_mode, still_running, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -1294,6 +1294,15 @@ impl ProviderAdapter for AcpAdapter {
         if let Some(s) = session {
             s.proc().kill();
         }
+    }
+
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let left = threads.iter().filter_map(|(id, t)| {
+            let tree = t.session.as_ref()?.proc().tree();
+            still_running(&self.0.store, id, tree)
+        });
+        left.collect()
     }
 
     async fn end_unused(&self, before: i64) {
