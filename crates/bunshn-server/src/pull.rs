@@ -1169,6 +1169,20 @@ fn as_seen(
     Ok((d, m, v, repo))
 }
 
+/// Nothing else is merged or deleted than what the user said yes to: `d` and `m` are how it is now.
+fn as_shown(d: &PullRequestDetails, m: &MergeState, how: &MergeHow) -> Result<(), ProtoError> {
+    let now = match &how.delete_branch {
+        _ if how.base != d.base => format!("the pull request goes into {} now", d.base),
+        Some(shown) if *shown != m.branch => "the pull request has another branch now".into(),
+        Some(_) => match &m.keeps {
+            Some(why) => format!("its branch is not deleted: {why}"),
+            None => return Ok(()),
+        },
+        None => return Ok(()),
+    };
+    Err(bad(format!("{now}. Look at it again")))
+}
+
 /// Nothing that is only here gets left out of the merge of `head`.
 fn all_pushed(
     store: &Arc<Mutex<Store>>,
@@ -1228,6 +1242,7 @@ fn merge(
     how: MergeHow,
 ) -> Result<(PullRequestDetails, Value), ProtoError> {
     let (mut d, m, v, repo) = as_seen(store, hosts, id, head)?;
+    as_shown(&d, &m, &how)?;
     let counts = d.counts().unwrap_or_default();
     let why = match () {
         _ if d.draft => Some("it is a draft".to_owned()),
@@ -1261,13 +1276,14 @@ fn set_auto(
     how: Option<MergeHow>,
 ) -> Result<(), ProtoError> {
     let (d, m, v, repo) = as_seen(store, hosts, id, head)?;
-    if let Some(how) = how {
+    if let Some(how) = &how {
+        as_shown(&d, &m, how)?;
         if m.auto.is_none() || d.draft || !m.methods.contains(&how.method) {
             return Err(bad("the host cannot merge it by itself now"));
         }
         all_pushed(store, id, &v, head)?;
     }
-    repo.auto(&v, head, how.map(|h| h.method))?;
+    repo.auto(&v, head, how.as_ref().map(|h| h.method))?;
     let tidy = how.map(|how| Tidy { how, merging: None });
     lock(store).set_tidy(id, tidy.as_ref())
 }
@@ -1410,9 +1426,9 @@ impl Core {
         head: String,
         how: MergeHow,
     ) -> Result<Response, ProtoError> {
-        let (of, hosts) = (id.clone(), self.pr.hosts.clone());
+        let (of, hosts, asked) = (id.clone(), self.pr.hosts.clone(), how.clone());
         let (d, v) = self
-            .blocking_ok(move |store| merge(store, &hosts, &of, &head, how))
+            .blocking_ok(move |store| merge(store, &hosts, &of, &head, asked))
             .await?;
         if d.state == PrState::Merged {
             // Only this press counts now.
@@ -1465,9 +1481,11 @@ impl Core {
                             false => Err(bad(format!("git ignores {} in it", few(&files)))),
                         }
                     });
-                    let delete = how.delete_branch && keeps.is_none();
+                    // The host may have merged it long after it was asked to.
+                    let asked = how.delete_branch.as_ref() == Some(&name);
+                    let delete = asked && keeps.is_none();
                     let gone = delete.then(|| delete_remote(&cwd, &name, &head));
-                    Ok((keeps.filter(|_| how.delete_branch), tip, gone))
+                    Ok((keeps.filter(|_| asked), tip, gone))
                 })
                 .await;
             let (keeps, tip, gone) = looked.unwrap_or_else(|e| {

@@ -582,13 +582,16 @@ pub enum MergeMethod {
     Rebase,
 }
 
-/// How to merge a pull request, and what to tidy up once it is merged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How to merge a pull request, and what to tidy up once it is merged: what the user was shown and
+/// said yes to. The server refuses it when it would do something else by now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeHow {
     pub method: MergeMethod,
-    /// On the remote, and here when its worktree goes too. Only one that Bunshn made
-    /// (`MergeState::keeps`).
-    pub delete_branch: bool,
+    /// The branch it goes into (`PullRequestDetails::base`).
+    pub base: String,
+    /// Its branch (`MergeState::branch`), if that is to be deleted: on the remote, and here when its
+    /// worktree goes too. Only one that Bunshn made (`MergeState::keeps`).
+    pub delete_branch: Option<String>,
     /// Only one that is clean and holds nothing that was not merged.
     pub remove_worktree: bool,
 }

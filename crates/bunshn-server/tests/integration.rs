@@ -8379,18 +8379,42 @@ impl Merging {
     }
 
     async fn merge(&mut self) -> Result<bunshn_protocol::PullRequestDetails, String> {
-        let head = pull_request(&mut self.rig).await.head;
-        self.merge_at(&head).await
+        let d = pull_request(&mut self.rig).await;
+        let m = d.merge.unwrap_or_default();
+        let how = bunshn_protocol::MergeHow {
+            base: d.base,
+            delete_branch: m.keeps.is_none().then_some(m.branch),
+            ..self.all_gone()
+        };
+        self.merge_as(&d.head, how).await
+    }
+
+    /// What a client asks for that was shown the pull request into main.
+    fn all_gone(&self) -> bunshn_protocol::MergeHow {
+        bunshn_protocol::MergeHow {
+            method: bunshn_protocol::MergeMethod::Squash,
+            base: "main".into(),
+            delete_branch: Some(self.branch.clone()),
+            remove_worktree: true,
+        }
     }
 
     async fn merge_at(
         &mut self,
         head: &str,
     ) -> Result<bunshn_protocol::PullRequestDetails, String> {
+        self.merge_as(head, self.all_gone()).await
+    }
+
+    async fn merge_as(
+        &mut self,
+        head: &str,
+        how: bunshn_protocol::MergeHow,
+    ) -> Result<bunshn_protocol::PullRequestDetails, String> {
         let req = Request::MergePullRequest {
             thread_id: self.rig.thread.clone(),
             head: head.into(),
-            how: ALL_GONE,
+            how,
         };
         match self.rig.try_call(req).await {
             Ok(Response::PullRequestDetails(d)) => Ok(d),
@@ -8422,12 +8446,6 @@ impl Merging {
         note.map(|m| m.text.clone()).unwrap_or_default()
     }
 }
-
-const ALL_GONE: bunshn_protocol::MergeHow = bunshn_protocol::MergeHow {
-    method: bunshn_protocol::MergeMethod::Squash,
-    delete_branch: true,
-    remove_worktree: true,
-};
 
 async fn merges_on(kind: ForgeKind, method: &str, body: &[&str]) {
     use bunshn_protocol::MergeMethod::{Merge, Rebase, Squash};
@@ -8533,7 +8551,7 @@ async fn what_was_not_merged_stays() {
         .call(Request::SetAutoMerge {
             thread_id: m.rig.thread.clone(),
             head: m.head.clone(),
-            how: Some(ALL_GONE),
+            how: Some(m.all_gone()),
         })
         .await;
     // The host merges an older commit than the remote has by now.
@@ -8581,7 +8599,7 @@ async fn merged_when_ready_and_tidied_up_after() {
         how,
     };
     let on = serde_json::json!({"auto_merge": {"merge_method": "squash"}});
-    let req = set(&m, Some(ALL_GONE));
+    let req = set(&m, Some(m.all_gone()));
     m.github("blocked", on.clone());
     m.rig.call(req).await;
     let head = m.head.clone();
@@ -8599,7 +8617,7 @@ async fn merged_when_ready_and_tidied_up_after() {
 
     // Asked for again, and merged.
     m.github("blocked", on);
-    let req = set(&m, Some(ALL_GONE));
+    let req = set(&m, Some(m.all_gone()));
     m.rig.call(req).await;
     m.github("clean", merged);
     assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
@@ -14678,6 +14696,10 @@ async fn a_merge_deletes_no_branch_of_the_users_own() {
         assert_eq!(state.keeps.as_deref(), Some("not made by Bunshn"));
 
         // Even if a client asks for it.
+        let head = m.head.clone();
+        let why = m.merge_at(&head).await.unwrap_err();
+        assert!(why.contains("not made by Bunshn"), "{why}");
+        assert!(!m.asked("PUT $PULL/merge", &[]));
         assert_eq!(m.merge().await.unwrap().state, PrState::Merged);
         assert!(m.on_remote() && m.is_here(), "worktree: {in_worktree}");
         let gone = if in_worktree {
@@ -14685,10 +14707,7 @@ async fn a_merge_deletes_no_branch_of_the_users_own() {
         } else {
             ""
         };
-        assert_eq!(
-            m.note().await,
-            format!("Merged #7 into main{gone}. The branch develop stays: not made by Bunshn")
-        );
+        assert_eq!(m.note().await, format!("Merged #7 into main{gone}"));
         m.server.shutdown().await;
     }
 }
@@ -14701,8 +14720,62 @@ async fn a_merge_never_deletes_the_default_branch() {
     let base = serde_json::json!({"ref": "release", "repo": {"default_branch": m.branch}});
     m.github("clean", serde_json::json!({ "base": base }));
     assert_eq!(m.look().await.keeps.as_deref(), Some("a main branch"));
+    let (head, mut how) = (m.head.clone(), m.all_gone());
+    how.base = "release".into();
+    let why = m.merge_as(&head, how).await.unwrap_err();
+    assert!(why.contains("a main branch"), "{why}");
     m.merge().await.unwrap();
     assert!(m.on_remote() && m.is_here());
+    m.server.shutdown().await;
+}
+
+/// The user said yes to one base and one branch: when either is another one by now, nothing is
+/// merged, at once or later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_does_only_what_was_shown() {
+    let retargeted = serde_json::json!({"base": {"ref": "release"}});
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let head = m.head.clone();
+    m.github("clean", retargeted.clone());
+    let why = m.merge_at(&head).await.unwrap_err();
+    assert!(why.contains("goes into release now"), "{why}");
+    m.github("clean", serde_json::json!({}));
+    let mut other = m.all_gone();
+    other.delete_branch = Some("bunshn/other".into());
+    let why = m.merge_as(&head, other.clone()).await.unwrap_err();
+    assert!(why.contains("another branch now"), "{why}");
+    assert!(!m.asked("PUT $PULL/merge", &[]));
+
+    m.checks(&["running"]);
+    m.set("POST /api/graphql", serde_json::json!({"data": {}}));
+    let auto = |m: &Merging, how| Request::SetAutoMerge {
+        thread_id: m.rig.thread.clone(),
+        head: m.head.clone(),
+        how: Some(how),
+    };
+    m.github("blocked", retargeted);
+    let req = auto(&m, m.all_gone());
+    let why = m.rig.try_call(req).await.unwrap_err().message;
+    assert!(why.contains("goes into release now"), "{why}");
+    m.github("blocked", serde_json::json!({}));
+    let req = auto(&m, other);
+    let why = m.rig.try_call(req).await.unwrap_err().message;
+    assert!(why.contains("another branch now"), "{why}");
+    assert!(!m.asked("POST /api/graphql", &["enablePullRequestAutoMerge"]));
+
+    // As shown: but the worktree is on another branch by the time the host merges.
+    m.github("blocked", serde_json::json!({"auto_merge": {}}));
+    let req = auto(&m, m.all_gone());
+    m.rig.call(req).await;
+    git_in(&m.dir, &["branch", "develop", &m.head]);
+    let t = m.rig.thread.clone();
+    m.rig.switch(&t, "develop", false).await.unwrap();
+    let merged = serde_json::json!({"state": "closed", "merged_at": "2026-01-31T10:00:00Z"});
+    m.github("clean", merged);
+    pull_request(&mut m.rig).await;
+    assert!(m.on_remote() && m.is_here());
+    let note = m.note().await;
+    assert!(note.contains("stays: not made by Bunshn"), "{note}");
     m.server.shutdown().await;
 }
 

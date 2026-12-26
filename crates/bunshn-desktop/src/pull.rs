@@ -51,8 +51,8 @@ pub(crate) struct Pull {
     /// The passed checks are unfolded.
     passed: bool,
     pub log: Option<Log>,
-    /// Pressed once: whose, at which commit, and which press it was.
-    sure: Option<(ThreadId, String, u64)>,
+    /// Pressed once: whose, at which commit, what was shown, and which press it was.
+    sure: Option<(ThreadId, String, MergeHow, u64)>,
     presses: u64,
     /// One is being merged, or changed otherwise.
     busy: Option<ThreadId>,
@@ -81,11 +81,13 @@ struct How {
 
 impl How {
     /// For `t`, among the ways its repository allows.
-    fn of(self, m: &MergeState, t: &Thread) -> Option<MergeHow> {
+    fn of(self, d: &PullRequestDetails, t: &Thread) -> Option<MergeHow> {
+        let m = d.merge.as_ref()?;
         let picked = self.method.filter(|p| m.methods.contains(p));
         Some(MergeHow {
             method: picked.or(m.methods.first().copied())?,
-            delete_branch: !self.keep_branch && m.keeps.is_none(),
+            base: d.base.clone(),
+            delete_branch: (!self.keep_branch && m.keeps.is_none()).then(|| m.branch.clone()),
             remove_worktree: !self.keep_worktree && own_worktree(t),
         })
     }
@@ -109,33 +111,27 @@ impl Pull {
 }
 
 /// What the press that merges says of the branch that goes with it.
-fn deletes(how: MergeHow, m: &MergeState) -> String {
-    match how.delete_branch {
-        true => format!(" and delete {}", m.branch),
-        false => String::new(),
-    }
+fn deletes(how: &MergeHow) -> String {
+    let branch = how.delete_branch.as_ref();
+    branch.map_or(String::new(), |b| format!(" and delete {b}"))
 }
 
 /// What the second press says it does, in a tool panel of `width`: long names lose their middle, the
 /// tooltip has all of it.
-fn asks(number: Option<u64>, base: &str, how: MergeHow, m: &MergeState, width: f32) -> String {
+fn asks(number: Option<u64>, how: &MergeHow, width: f32) -> String {
     let number = number.map_or(String::new(), |n| format!(" #{n}"));
-    let whole = format!("Merge{number} into {base}{}?", deletes(how, m));
+    let says = |how: &MergeHow| format!("Merge{number} into {}{}?", how.base, deletes(how));
+    let whole = says(how);
     // What is left beside the edges, the icon and the menu, at the width of a letter.
     let most = ((width - 100.) / 6.2) as usize;
-    let over = whole.chars().count().saturating_sub(most);
-    let names = |s: &str| s.chars().count();
-    let branch = names(&m.branch).saturating_sub(over).max(12);
-    let left = match how.delete_branch {
-        true => over.saturating_sub(names(&m.branch).saturating_sub(branch)),
-        false => over,
-    };
-    let m = MergeState {
-        branch: ellipsize_middle(&m.branch, branch),
-        ..MergeState::default()
-    };
-    let base = ellipsize_middle(base, names(base).saturating_sub(left).max(12));
-    format!("Merge{number} into {base}{}?", deletes(how, &m))
+    let mut over = whole.chars().count().saturating_sub(most);
+    let mut how = how.clone();
+    for name in how.delete_branch.iter_mut().chain([&mut how.base]) {
+        let long = name.chars().count();
+        *name = ellipsize_middle(name, long.saturating_sub(over).max(12));
+        over = over.saturating_sub(long - name.chars().count());
+    }
+    says(&how)
 }
 
 /// The one thing to do next with a pull request.
@@ -412,7 +408,7 @@ impl BunshnApp {
         });
     }
 
-    /// The first press asks, the second one merges the commit that was shown at the first.
+    /// The first press asks, the second one merges, if it still shows what it did at the first.
     fn press_merge(
         &mut self,
         id: ThreadId,
@@ -422,7 +418,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let sure = self.pull.sure.as_ref();
-        if sure.is_some_and(|(of, at, _)| (of, at) == (&id, &head)) {
+        if sure.is_some_and(|(of, at, was, _)| (of, at, was) == (&id, &head, &how)) {
             let thread_id = id.clone();
             let req = Request::MergePullRequest {
                 thread_id,
@@ -433,12 +429,12 @@ impl BunshnApp {
         }
         self.pull.presses += 1;
         let press = self.pull.presses;
-        self.pull.sure = Some((id, head, press));
+        self.pull.sure = Some((id, head, how, press));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SURE).await;
             this.update(cx, |app, cx| {
-                if app.pull.sure.as_ref().is_some_and(|s| s.2 == press) {
+                if app.pull.sure.as_ref().is_some_and(|s| s.3 == press) {
                     app.pull.sure = None;
                     cx.notify();
                 }
@@ -525,40 +521,42 @@ impl BunshnApp {
                 named("pull-waiting", row.into_any_element())
             }
             Offer::WhenReady => {
-                let how = self.pull.how.of(m, t)?;
+                let how = self.pull.how.of(d, t)?;
+                let asked = how.clone();
                 let act = cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
                     let req = Request::SetAutoMerge {
                         thread_id: id.clone(),
                         head: head.clone(),
-                        how: Some(how),
+                        how: Some(asked.clone()),
                     };
                     app.pull_change(id.clone(), req, window, cx);
                 });
                 let b = button("pull-auto")
                     .icon(icon("git-merge"))
                     .label("Merge when ready")
-                    .tooltip(format!("{}{}", method_label(how.method), deletes(how, m)))
+                    .tooltip(format!("{}{}", method_label(how.method), deletes(&how)))
                     .on_click(act);
                 named("pull-auto", self.with_ways(key, b, m, how, t, cx))
             }
             Offer::Merge => {
-                let how = self.pull.how.of(m, t)?;
+                let how = self.pull.how.of(d, t)?;
+                let asked = how.clone();
                 let sure = self.pull.sure.as_ref();
-                let sure = sure.is_some_and(|(of, at, _)| (of, at) == (&id, &head));
+                let sure = sure.is_some_and(|(of, at, was, _)| (of, at, was) == (&id, &head, &how));
                 let label = match (mine, sure) {
                     (true, _) => "Merging\u{2026}".into(),
-                    (_, true) => asks(d.number, &d.base, how, m, self.panel_w),
+                    (_, true) => asks(d.number, &how, self.panel_w),
                     _ => "Merge".to_owned(),
                 };
                 let act = cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
-                    app.press_merge(id.clone(), head.clone(), how, window, cx);
+                    app.press_merge(id.clone(), head.clone(), asked.clone(), window, cx);
                 });
                 let b = button("pull-merge")
                     .icon(icon("git-merge"))
                     .label(label)
-                    .tooltip(format!("{}{}", method_label(how.method), deletes(how, m)))
+                    .tooltip(format!("{}{}", method_label(how.method), deletes(&how)))
                     .on_click(act);
                 named("pull-merge", self.with_ways(key, b, m, how, t, cx))
             }
@@ -625,7 +623,7 @@ impl BunshnApp {
                 .accessibility_label("Then delete the branch")
                 .disabled(true),
             };
-            let branch = branch.checked(how.delete_branch);
+            let branch = branch.checked(how.delete_branch.is_some());
             let menu = menu.separator().item(set(
                 branch,
                 |how, _| how.keep_branch = !how.keep_branch,
@@ -1086,9 +1084,9 @@ mod tests {
     use gpui_kit::{TestAppContext, px, size};
 
     use super::{
-        CheckCounts, CheckRun, CheckState, LOOK, MergeMethod, MergeState, Offer, PrInfo, PrState,
-        PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge, deletes, offer,
-        says,
+        CheckCounts, CheckRun, CheckState, LOOK, MergeHow, MergeMethod, MergeState, Offer, PrInfo,
+        PrState, PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge,
+        deletes, offer, says,
     };
     use crate::drawn::{self, working};
 
@@ -1327,49 +1325,67 @@ mod tests {
             let mut t = working(1);
             t.pr = Some(info(&d));
             app.selected = Some(id.clone());
-            let how = app.pull.how.of(d.merge.as_ref().unwrap(), &t).unwrap();
-            assert_eq!((how.method, how.delete_branch), (MergeMethod::Squash, true));
+            let how = app.pull.how.of(&d, &t).unwrap();
+            assert_eq!(
+                (how.method, how.base.as_str()),
+                (MergeMethod::Squash, "main")
+            );
             assert!(!how.remove_worktree, "it has none");
             app.threads = vec![t];
             app.pull.of.insert(id.clone(), seen(d.clone()));
         });
         // Only a branch that Bunshn made goes, and the press that merges names it.
         app.update(cx, |app, _| {
-            let mut m = d.merge.clone().unwrap();
-            let how = app.pull.how.of(&m, &app.threads[0]).unwrap();
-            assert_eq!(deletes(how, &m), " and delete bunshn/retry");
+            let mut d = d.clone();
+            let how = app.pull.how.of(&d, &app.threads[0]).unwrap();
+            assert_eq!(deletes(&how), " and delete bunshn/retry");
             assert_eq!(
-                asks(Some(42), "main", how, &m, 440.),
+                asks(Some(42), &how, 440.),
                 "Merge #42 into main and delete bunshn/retry?"
             );
             // Long names stay in the card, however narrow, and keep both ends.
-            m.branch = "bunshn/cover-the-retry-budget-and-its-settings".into();
+            let branch = "bunshn/cover-the-retry-budget-and-its-settings";
             let base = "release/of-the-year-with-a-long-name";
             for (width, base) in [(440., "main"), (360., "main"), (440., base)] {
-                let label = asks(Some(42), base, how, &m, width);
+                let how = MergeHow {
+                    base: base.into(),
+                    delete_branch: Some(branch.into()),
+                    ..how.clone()
+                };
+                let label = asks(Some(42), &how, width);
                 assert!(label.chars().count() as f32 * 6.2 <= width - 80., "{label}");
                 assert!(label.contains("delete bun") && label.ends_with("ings?"));
             }
-            m.keeps = Some("not made by Bunshn".into());
-            let how = app.pull.how.of(&m, &app.threads[0]).unwrap();
-            assert!(!how.delete_branch);
-            assert_eq!(deletes(how, &m), "");
+            d.merge.as_mut().unwrap().keeps = Some("not made by Bunshn".into());
+            let how = app.pull.how.of(&d, &app.threads[0]).unwrap();
+            assert_eq!((deletes(&how), how.delete_branch), (String::new(), None));
         });
-        let press = |cx: &mut gpui_kit::VisualTestContext, head: &str| {
+        let press_on = |cx: &mut gpui_kit::VisualTestContext, head: &str, base: &str| {
             app.update_in(cx, |app, window, cx| {
                 let t = app.threads[0].clone();
-                let how = app.pull.how.of(d.merge.as_ref().unwrap(), &t).unwrap();
+                let mut d = d.clone();
+                d.base = base.into();
+                let how = app.pull.how.of(&d, &t).unwrap();
                 app.press_merge(id.clone(), head.into(), how, window, cx);
             });
             sent.try_recv().ok()
         };
+        let press = |cx: &mut gpui_kit::VisualTestContext, head| press_on(cx, head, "main");
         assert!(press(cx, "aa").is_none(), "one press is no merge");
         cx.executor().advance_clock(SURE);
         cx.run_until_parked();
         assert!(press(cx, "aa").is_none(), "the first press is long ago");
         assert!(press(cx, "bb").is_none(), "another commit is shown");
+        assert!(
+            press_on(cx, "bb", "next").is_none(),
+            "another base is shown"
+        );
+        assert!(press(cx, "bb").is_none(), "and again");
         let ask = press(cx, "bb").expect("merged");
-        assert!(matches!(ask.req, Request::MergePullRequest { head, .. } if head == "bb"));
+        assert!(
+            matches!(ask.req, Request::MergePullRequest { head, how, .. } if head == "bb"
+                && how.base == "main" && how.delete_branch.as_deref() == Some("bunshn/retry"))
+        );
         assert!(
             press(cx, "bb").is_none() && press(cx, "bb").is_none(),
             "one at a time"
