@@ -1494,11 +1494,14 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
+                let on_show = is_selected || t.parent_id == self.selected;
                 upsert(&mut self.threads, t, |t| &t.id);
                 self.load_kids(cx);
                 if is_selected {
                     self.sync_selects(window, cx);
                     self.takeover_sync(window, cx);
+                }
+                if on_show {
                     self.pull_sync(cx);
                 }
             }

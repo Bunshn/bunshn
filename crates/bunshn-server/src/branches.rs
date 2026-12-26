@@ -168,13 +168,13 @@ fn files(n: u32) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
-fn commit_of(cwd: &Path, name: &str) -> Option<String> {
+pub(crate) fn commit_of(cwd: &Path, name: &str) -> Option<String> {
     let name = format!("{name}^{{commit}}");
     git::ok(cwd, &["rev-parse", "-q", "--verify", &name]).ok()
 }
 
 /// Whether the commit `new` has all that `old` has.
-fn contains(cwd: &Path, new: &str, old: &str) -> Result<bool> {
+pub(crate) fn contains(cwd: &Path, new: &str, old: &str) -> Result<bool> {
     let args = ["merge-base", "--is-ancestor", old, new];
     Ok(git::run_git(cwd, &args, LOCAL)?.ok)
 }

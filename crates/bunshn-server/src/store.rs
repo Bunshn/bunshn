@@ -14,11 +14,11 @@ use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME,
-    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
-    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
-    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Unsent, UnsentFile, Usage, Wait, Workspace,
+    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message,
+    MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId,
+    ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot,
+    Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall,
+    TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -332,6 +332,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
     ("threads", "pr_checks", "TEXT"),
+    // `MergeHow` as JSON: what to tidy up when the host has merged it by itself.
+    ("threads", "pr_tidy", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -1383,6 +1385,9 @@ impl Store {
             | Request::GetPullRequest { .. }
             | Request::GetCheckLog { .. }
             | Request::PrepareCheckFix { .. }
+            | Request::MergePullRequest { .. }
+            | Request::SetAutoMerge { .. }
+            | Request::MarkPullRequestReady { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -3206,7 +3211,7 @@ impl Store {
         self.mutate(|tx, events| {
             tx.execute(
                 "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4,
-                 pr_checks = NULL
+                 pr_checks = NULL, pr_tidy = NULL
                  WHERE id = ?1",
                 params![thread_id.0, url, number.map(|n| n as i64), title],
             )
@@ -3261,6 +3266,35 @@ impl Store {
             let thread = thread_by_id(tx, thread_id)?;
             append(tx, events, Event::ThreadUpdated(thread))
         })
+    }
+
+    /// What to tidy up once the host has merged the thread's pull request.
+    pub fn set_tidy(&self, thread_id: &ThreadId, how: Option<MergeHow>) -> Result<(), ProtoError> {
+        let json = how.map(|h| serde_json::to_string(&h)).transpose();
+        self.db
+            .execute(
+                "UPDATE threads SET pr_tidy = ?2 WHERE id = ?1",
+                params![thread_id.0, json.map_err(internal)?],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    /// The same, for the one that does it now.
+    pub fn take_tidy(&self, thread_id: &ThreadId) -> Result<Option<MergeHow>, ProtoError> {
+        let how = self.tidy_of(thread_id);
+        if how.is_some() {
+            self.set_tidy(thread_id, None)?;
+        }
+        Ok(how)
+    }
+
+    pub fn tidy_of(&self, thread_id: &ThreadId) -> Option<MergeHow> {
+        let sql = "SELECT pr_tidy FROM threads WHERE id = ?1";
+        let json: Option<String> = (self.db)
+            .query_row(sql, [&thread_id.0], |r| r.get(0))
+            .ok()?;
+        serde_json::from_str(&json?).ok()
     }
 
     /// The thread's session is `session_id`, open in the folder `dir`.

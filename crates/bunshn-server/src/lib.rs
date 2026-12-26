@@ -1018,11 +1018,22 @@ impl Core {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }) => self.branch_request(req).await,
-            Request::GetPullRequest { thread_id } => {
-                let host = self.pr.hosts.clone();
-                self.blocking_ok(move |s| pull::look(s, &host, &thread_id))
-                    .await
-                    .map(Response::PullRequestDetails)
+            Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
+            Request::MergePullRequest {
+                thread_id,
+                head,
+                how,
+            } => self.merge_pull(thread_id, head, how).await,
+            Request::SetAutoMerge {
+                thread_id,
+                head,
+                how,
+            } => self.set_auto_merge(thread_id, head, how).await,
+            Request::MarkPullRequestReady { thread_id } => {
+                let (id, host) = (thread_id.clone(), self.pr.hosts.clone());
+                self.blocking_ok(move |s| pull::mark_ready(s, &host, &id))
+                    .await?;
+                self.look_at_pull(thread_id).await
             }
             Request::GetCheckLog { thread_id, log } => {
                 let host = self.pr.hosts.clone();
@@ -2100,6 +2111,9 @@ fn lane(req: &Request) -> Lane {
         | Request::MergeIntoParent { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
+        | Request::MergePullRequest { .. }
+        | Request::SetAutoMerge { .. }
+        | Request::MarkPullRequestReady { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }

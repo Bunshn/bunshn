@@ -1039,8 +1039,10 @@ impl Core {
                 continue;
             };
             for t in threads {
-                if t.pr.is_some_and(|p| p.state == PrState::Open) {
-                    let _ = self.poll_pr(t.id).await;
+                let open = t.pr.is_some_and(|p| p.state == PrState::Open);
+                // Merged by the host, and seen since by a look that tidies nothing up.
+                if open || lock(&self.store).tidy_of(&t.id).is_some() {
+                    let _ = self.look_at_pull(t.id).await;
                 }
             }
         }

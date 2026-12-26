@@ -313,6 +313,7 @@ pub fn api(kind: ForgeKind, host: &str) -> String {
 pub(crate) enum Body<'a> {
     Get,
     Json(Value),
+    Put(Value),
     Form(&'a [(&'a str, &'a str)]),
 }
 
@@ -358,8 +359,10 @@ fn curl_config(url: &str, auth: Option<&Account>, body: &Body) -> String {
     }
     match body {
         Body::Get => {}
-        Body::Json(v) => {
-            lines.push("request = \"POST\"".to_owned());
+        Body::Json(v) | Body::Put(v) => {
+            let put = matches!(body, Body::Put(_));
+            let method = if put { "PUT" } else { "POST" };
+            lines.push(format!("request = \"{method}\""));
             lines.push("header = \"Content-Type: application/json\"".to_owned());
             lines.push(format!("data = {}", quote(&v.to_string())));
         }

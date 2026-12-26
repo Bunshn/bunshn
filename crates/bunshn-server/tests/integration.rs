@@ -7765,7 +7765,7 @@ async fn forge_sign_in_opens_and_follows_a_pull_request() {
 }
 
 /// A git host that answers `answer(what, signed_in)`, `what` being `GET /path?query`, with a
-/// status and a body: JSON, a text, or for a 302 the path to go on to.
+/// status and a body, and every `what` it was asked with the body that came along: JSON, a text, or for a 302 the path to go on to.
 fn fake_host(
     answer: impl Fn(&str, bool) -> (u16, String) + Send + 'static,
 ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -7792,10 +7792,15 @@ fn fake_host(
                     break;
                 }
             }
-            reader.read_exact(&mut vec![0; len]).unwrap();
+            let mut sent = vec![0; len];
+            reader.read_exact(&mut sent).unwrap();
             let mut parts = first.split_whitespace();
             let what = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
-            log.lock().unwrap().push(what.clone());
+            {
+                let mut log = log.lock().unwrap();
+                log.push(what.clone());
+                log.extend((len > 0).then(|| String::from_utf8_lossy(&sent).into_owned()));
+            }
             let (code, body) = answer(&what, signed_in);
             let (to, body) = match code {
                 302 => (format!("Location: {base}{body}\r\n"), String::new()),
@@ -7904,6 +7909,7 @@ async fn github_checks_their_logs_and_a_message_to_fix_them() {
             (_, "/repos/o/r/commits/abcdef1234/status?per_page=100") => {
                 ok(r#"{"statuses":[{"context":"ci/old","state":"success"}]}"#)
             }
+            (_, "/repos/o/r") => ok(r#"{"allow_squash_merge":true}"#),
             (_, "/repos/o/r/actions/jobs/11/logs") => (302, "/storage/11".into()),
             _ => (404, "{}".into()),
         }
@@ -8077,6 +8083,500 @@ async fn gitlab_jobs_and_their_logs() {
         Response::CheckLog(Some("one\ntwo".into()))
     );
     server.shutdown().await;
+}
+
+/// What a fake host answers to `GET /path?query` and the like; the rest is 404.
+type Routes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>>;
+
+/// A pull request of a thread with a worktree, open on a fake host of `kind`.
+struct Merging {
+    server: Server,
+    rig: Rig,
+    dir: PathBuf,
+    /// The remote.
+    bare: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    head: String,
+    /// Where the repository and the pull request are in the host's API.
+    repo: String,
+    pull: String,
+    routes: Routes,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Merging {
+    async fn new(kind: ForgeKind) -> Self {
+        let (repo, pulls, created) = match kind {
+            ForgeKind::GitHub => (
+                "/api/v3/repos/o/r",
+                "pulls",
+                r#"{"html_url":"$HOST/7","number":7}"#,
+            ),
+            ForgeKind::GitLab => (
+                "/api/v4/projects/o%2Fr",
+                "merge_requests",
+                r#"{"web_url":"$HOST/7","iid":7}"#,
+            ),
+            ForgeKind::Bitbucket => (
+                "/2.0/repositories/o/r",
+                "pullrequests",
+                r#"{"links":{"html":{"href":"$HOST/7"}},"id":7}"#,
+            ),
+            ForgeKind::BitbucketServer => (
+                "/rest/api/1.0/projects/o/repos/r",
+                "pull-requests",
+                r#"{"links":{"self":[{"href":"$HOST/7"}]},"id":7}"#,
+            ),
+        };
+        let user = match kind {
+            ForgeKind::GitHub => "/api/v3/user",
+            ForgeKind::GitLab => "/api/v4/user",
+            ForgeKind::Bitbucket => "/2.0/user",
+            ForgeKind::BitbucketServer => "/rest/api/1.0/projects?limit=1",
+        };
+        let routes = Routes::default();
+        let answers = routes.clone();
+        let (host, seen) = fake_host(move |what, signed_in| {
+            let known = answers.lock().unwrap().get(what).cloned();
+            match known {
+                Some(known) if signed_in => known,
+                _ => (if signed_in { 404 } else { 401 }, "{}".into()),
+            }
+        });
+        let set = |what: String, body: &str| {
+            routes.lock().unwrap().insert(what, (201, body.to_owned()));
+        };
+        set(format!("POST {repo}/{pulls}"), created);
+        routes
+            .lock()
+            .unwrap()
+            .insert(format!("GET {user}"), (200, "{}".into()));
+
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let bare = repo_with_origin(&dir);
+        git_in(
+            &dir,
+            &["remote", "set-url", "origin", &format!("{host}/o/r.git")],
+        );
+        git_in(
+            &dir,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                &bare.to_string_lossy(),
+            ],
+        );
+        let server = Server::start(Config {
+            forge_clients: vec![(host.clone(), kind, "cid".into())],
+            ..fake_config(&data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+        })
+        .await
+        .unwrap();
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        rig.call(Request::ForgeSetToken {
+            host,
+            user: None,
+            token: bunshn_protocol::Secret("tok-1".into()),
+        })
+        .await;
+        rig.thread = rig.new_thread("Retry").await;
+        let thread = rig.thread.clone();
+        let (worktree, branch) = rig.worktree(&thread, None).await;
+        std::fs::write(worktree.join("f.txt"), "f\n").unwrap();
+        git_in(&worktree, &["add", "."]);
+        git_in(&worktree, &["commit", "-qm", "feature"]);
+        rig.call(Request::Push {
+            thread_id: thread.clone(),
+        })
+        .await;
+        rig.call(Request::CreatePullRequest {
+            thread_id: thread,
+            title: "Retry".into(),
+            body: String::new(),
+            base: Some("main".into()),
+            draft: false,
+        })
+        .await;
+        let head = git_in(&worktree, &["rev-parse", "HEAD"]);
+        let mut m = Merging {
+            server,
+            rig,
+            dir,
+            bare,
+            worktree,
+            branch,
+            head,
+            repo: repo.into(),
+            pull: format!("{repo}/{pulls}/7"),
+            routes,
+            seen,
+        };
+        m.open(kind);
+        m
+    }
+
+    fn set(&mut self, what: &str, body: serde_json::Value) {
+        let what = what
+            .replace("$PULL", &self.pull)
+            .replace("$REPO", &self.repo);
+        let mut routes = self.routes.lock().unwrap();
+        routes.insert(what, (200, body.to_string()));
+    }
+
+    /// Everything is there to merge it.
+    fn open(&mut self, kind: ForgeKind) {
+        let (head, branch) = (self.head.clone(), self.branch.clone());
+        match kind {
+            ForgeKind::GitHub => {
+                self.github("clean", serde_json::json!({}));
+                self.checks(&["success"]);
+                self.set(
+                    "GET $REPO",
+                    serde_json::json!({"allow_squash_merge": true, "allow_merge_commit": true,
+                        "allow_rebase_merge": false, "allow_auto_merge": true,
+                        "permissions": {"push": true}}),
+                );
+                self.set("PUT $PULL/merge", serde_json::json!({"merged": true}));
+            }
+            ForgeKind::GitLab => {
+                self.set(
+                    "GET $PULL",
+                    serde_json::json!({"state": "opened", "title": "Retry", "sha": head,
+                        "target_branch": "main", "source_branch": branch,
+                        "detailed_merge_status": "mergeable"}),
+                );
+                self.set(
+                    &format!("GET $REPO/repository/commits/{head}/statuses?per_page=100&page=1"),
+                    serde_json::json!([]),
+                );
+                self.set(
+                    "GET $REPO",
+                    serde_json::json!({"merge_method": "ff", "squash_option": "default_on"}),
+                );
+                self.set("PUT $PULL/merge", serde_json::json!({"state": "merged"}));
+            }
+            ForgeKind::Bitbucket => {
+                self.set(
+                    "GET $PULL",
+                    // Only the start of a commit's name.
+                    serde_json::json!({"state": "OPEN", "title": "Retry",
+                        "source": {"commit": {"hash": head[..12]}, "branch": {"name": branch}},
+                        "destination": {"branch": {"name": "main"}}}),
+                );
+                self.set(
+                    &format!("GET $REPO/commit/{}/statuses?pagelen=100", &head[..12]),
+                    serde_json::json!({"values": [{"state": "SUCCESSFUL", "name": "unit"}]}),
+                );
+                self.set(
+                    "GET $REPO/refs/branches/main",
+                    serde_json::json!({"merge_strategies": ["merge_commit", "squash"]}),
+                );
+                self.set(
+                    "GET $PULL/mergeability/checks",
+                    serde_json::json!({"values": [
+                        {"type": "git_mergeability_check", "blocking": false}]}),
+                );
+                self.set("POST $PULL/merge", serde_json::json!({"state": "MERGED"}));
+            }
+            ForgeKind::BitbucketServer => {
+                self.set(
+                    "GET $PULL",
+                    serde_json::json!({"state": "OPEN", "title": "Retry", "version": 3,
+                        "fromRef": {"latestCommit": head, "displayId": branch},
+                        "toRef": {"displayId": "main"}}),
+                );
+                let builds = format!("GET /rest/build-status/1.0/commits/{head}?limit=100");
+                let one = serde_json::json!({"values": [{"state": "SUCCESSFUL", "key": "unit"}]});
+                self.set(&builds, one);
+                self.set(
+                    "GET $REPO/settings/pull-requests",
+                    serde_json::json!({"mergeConfig": {"strategies": [
+                        {"id": "no-ff", "enabled": true}, {"id": "squash", "enabled": true},
+                        {"id": "ff-only", "enabled": false}]}}),
+                );
+                self.set(
+                    "GET $PULL/merge",
+                    serde_json::json!({"canMerge": true, "conflicted": false, "vetoes": []}),
+                );
+                self.set(
+                    "POST $PULL/merge?version=3",
+                    serde_json::json!({"state": "MERGED"}),
+                );
+            }
+        }
+    }
+
+    /// The pull request on GitHub in the merge state `state`, with `more` of its fields.
+    fn github(&mut self, state: &str, more: serde_json::Value) {
+        let mut v = serde_json::json!({"state": "open", "title": "Retry", "node_id": "PR_7",
+            "mergeable_state": state, "commits": 1, "base": {"ref": "main"},
+            "head": {"sha": self.head, "ref": self.branch}});
+        for (k, field) in more.as_object().unwrap() {
+            v[k] = field.clone();
+        }
+        self.set("GET $PULL", v);
+    }
+
+    /// Checks on GitHub: how each ended, or `running`.
+    fn checks(&mut self, ends: &[&str]) {
+        let run = |end: &&str| match *end {
+            "running" => serde_json::json!({"name": "test", "status": "in_progress"}),
+            end => serde_json::json!({"name": "test", "status": "completed", "conclusion": end}),
+        };
+        let runs: Vec<_> = ends.iter().map(run).collect();
+        let at = format!(
+            "GET $REPO/commits/{}/check-runs?per_page=100&page=1",
+            self.head
+        );
+        self.set(&at, serde_json::json!({ "check_runs": runs }));
+        let at = format!("GET $REPO/commits/{}/status?per_page=100", self.head);
+        self.set(&at, serde_json::json!({ "statuses": [] }));
+    }
+
+    async fn look(&mut self) -> bunshn_protocol::MergeState {
+        pull_request(&mut self.rig)
+            .await
+            .merge
+            .expect("merge state")
+    }
+
+    async fn merge(&mut self) -> Result<bunshn_protocol::PullRequestDetails, String> {
+        let head = pull_request(&mut self.rig).await.head;
+        self.merge_at(&head).await
+    }
+
+    async fn merge_at(
+        &mut self,
+        head: &str,
+    ) -> Result<bunshn_protocol::PullRequestDetails, String> {
+        let req = Request::MergePullRequest {
+            thread_id: self.rig.thread.clone(),
+            head: head.into(),
+            how: ALL_GONE,
+        };
+        match self.rig.try_call(req).await {
+            Ok(Response::PullRequestDetails(d)) => Ok(d),
+            Ok(other) => panic!("expected details, got {other:?}"),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    /// Whether a request to `what` was made, with a body that has all of `parts`.
+    fn asked(&self, what: &str, parts: &[&str]) -> bool {
+        let what = what.replace("$PULL", &self.pull);
+        let seen = self.seen.lock().unwrap();
+        seen.windows(2)
+            .any(|w| w[0] == what && parts.iter().all(|p| w[1].contains(p)))
+    }
+
+    fn on_remote(&self) -> bool {
+        !git_in(&self.bare, &["branch", "--list", &self.branch]).is_empty()
+    }
+
+    fn is_here(&self) -> bool {
+        !git_in(&self.dir, &["branch", "--list", &self.branch]).is_empty()
+    }
+
+    /// The last line about it in the chat.
+    async fn note(&mut self) -> String {
+        let tl = self.rig.timeline().await;
+        let note = tl.messages.iter().rfind(|m| m.role == Role::System);
+        note.map(|m| m.text.clone()).unwrap_or_default()
+    }
+}
+
+const ALL_GONE: bunshn_protocol::MergeHow = bunshn_protocol::MergeHow {
+    method: bunshn_protocol::MergeMethod::Squash,
+    delete_branch: true,
+    remove_worktree: true,
+};
+
+async fn merges_on(kind: ForgeKind, method: &str, body: &[&str]) {
+    use bunshn_protocol::MergeMethod::{Merge, Rebase, Squash};
+    let mut m = Merging::new(kind).await;
+    let state = m.look().await;
+    let second = if kind == ForgeKind::GitLab {
+        Rebase
+    } else {
+        Merge
+    };
+    assert_eq!(state.methods, [Squash, second]);
+    assert_eq!(
+        (state.blocked, state.update, state.auto),
+        (None, false, None)
+    );
+
+    let d = m.merge().await.unwrap();
+    assert_eq!((d.state, d.merge), (PrState::Merged, None));
+    assert!(m.asked(method, body), "{:#?}", m.seen.lock().unwrap());
+    assert!(!m.on_remote() && !m.is_here() && !m.worktree.exists());
+    let line = format!(
+        "Merged #7 into main, deleted {} and removed the worktree",
+        m.branch
+    );
+    assert_eq!(m.note().await, line);
+    m.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_merges_and_the_branch_and_worktree_go() {
+    let body = [r#""merge_method":"squash""#, r#""sha":""#];
+    merges_on(ForgeKind::GitHub, "PUT $PULL/merge", &body).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_merges_and_the_branch_and_worktree_go() {
+    let body = [r#""squash":true"#, r#""sha":""#];
+    merges_on(ForgeKind::GitLab, "PUT $PULL/merge", &body).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bitbucket_merges_and_the_branch_and_worktree_go() {
+    let body = [r#""merge_strategy":"squash""#];
+    merges_on(ForgeKind::Bitbucket, "POST $PULL/merge", &body).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bitbucket_data_center_merges_and_the_branch_and_worktree_go() {
+    let body = [r#""strategyId":"squash""#];
+    merges_on(
+        ForgeKind::BitbucketServer,
+        "POST $PULL/merge?version=3",
+        &body,
+    )
+    .await;
+}
+
+/// Only what the user saw is merged, and only when nothing is in the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_is_refused_when_something_is_in_the_way() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let none = || serde_json::json!({});
+    let why = m.merge_at("0123abcd").await.unwrap_err();
+    assert!(why.contains("other commits"), "{why}");
+
+    m.checks(&["success", "failure"]);
+    assert_eq!(m.merge().await.unwrap_err(), "a check fails");
+    m.checks(&["running"]);
+    assert_eq!(m.merge().await.unwrap_err(), "its checks still run");
+    m.checks(&["success"]);
+
+    m.github("clean", serde_json::json!({"draft": true}));
+    assert_eq!(m.merge().await.unwrap_err(), "it is a draft");
+
+    m.github("dirty", none());
+    assert!(m.look().await.update);
+    assert_eq!(m.merge().await.unwrap_err(), "Conflicts with main");
+    let review = serde_json::json!({"data": {"node": {"reviewDecision": "REVIEW_REQUIRED"}}});
+    m.set("POST /api/graphql", review);
+    m.github("blocked", none());
+    assert_eq!(m.merge().await.unwrap_err(), "Review needed");
+
+    m.github("clean", none());
+    std::fs::write(m.worktree.join("g.txt"), "g\n").unwrap();
+    git_in(&m.worktree, &["add", "."]);
+    git_in(&m.worktree, &["commit", "-qm", "only here"]);
+    assert_eq!(m.merge().await.unwrap_err(), "1 commit not pushed");
+
+    let asked = |m: &Merging| m.asked("PUT $PULL/merge", &[]);
+    assert!(!asked(&m), "the host was asked to merge");
+    assert!(m.on_remote() && m.worktree.exists());
+    m.server.shutdown().await;
+}
+
+/// What was not merged is never deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_not_merged_stays() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    // The host shows an older commit than the remote has by now.
+    std::fs::write(m.worktree.join("g.txt"), "g\n").unwrap();
+    git_in(&m.worktree, &["add", "."]);
+    git_in(&m.worktree, &["commit", "-qm", "pushed late"]);
+    git_in(&m.worktree, &["push", "-q", "origin", &m.branch]);
+    m.merge().await.unwrap();
+    assert!(m.on_remote() && m.is_here() && m.worktree.join("g.txt").exists());
+    let note = m.note().await;
+    assert_eq!(
+        note,
+        "Merged #7 into main. The branch stays on the remote: it has newer commits. The worktree \
+         stays: it has commits that were not merged"
+    );
+    m.server.shutdown().await;
+
+    // Changes that are not committed keep the worktree, and its branch.
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    std::fs::write(m.worktree.join("new.txt"), "new\n").unwrap();
+    m.merge().await.unwrap();
+    assert!(!m.on_remote() && m.is_here() && m.worktree.join("new.txt").exists());
+    let note = m.note().await;
+    assert!(
+        note.contains("The worktree stays: the worktree has 1 uncommitted"),
+        "{note}"
+    );
+    m.server.shutdown().await;
+}
+
+/// The host merges once it is ready, and Bunshn tidies up when it sees that.
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_when_ready_and_tidied_up_after() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    m.checks(&["running"]);
+    m.github("blocked", serde_json::json!({}));
+    m.set("POST /api/graphql", serde_json::json!({"data": {}}));
+    assert_eq!(m.look().await.auto, Some(false));
+
+    let set = |m: &Merging, how| Request::SetAutoMerge {
+        thread_id: m.rig.thread.clone(),
+        head: m.head.clone(),
+        how,
+    };
+    let on = serde_json::json!({"auto_merge": {"merge_method": "squash"}});
+    let req = set(&m, Some(ALL_GONE));
+    m.github("blocked", on.clone());
+    m.rig.call(req).await;
+    let head = m.head.clone();
+    let enable = ["enablePullRequestAutoMerge", "SQUASH", &head];
+    assert!(m.asked("POST /api/graphql", &enable));
+    assert_eq!(m.look().await.auto, Some(true));
+
+    // Taken back on the host: a merge by hand later tidies nothing up.
+    m.github("blocked", serde_json::json!({}));
+    assert_eq!(m.look().await.auto, Some(false));
+    let merged = serde_json::json!({"state": "closed", "merged_at": "2026-01-31T10:00:00Z"});
+    m.github("clean", merged.clone());
+    pull_request(&mut m.rig).await;
+    assert!(m.on_remote() && m.worktree.exists());
+
+    // Asked for again, and merged.
+    m.github("blocked", on);
+    let req = set(&m, Some(ALL_GONE));
+    m.rig.call(req).await;
+    m.github("clean", merged);
+    assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
+    assert!(!m.on_remote() && !m.is_here() && !m.worktree.exists());
+
+    let req = set(&m, None);
+    let e = m.rig.try_call(req).await.unwrap_err();
+    assert!(e.message.contains("not open any more"), "{e:?}");
+    m.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_marked_as_ready() {
+    let mut m = Merging::new(ForgeKind::GitLab).await;
+    let pull = serde_json::json!({"state": "opened", "title": "Draft: Retry", "draft": true,
+        "sha": m.head, "target_branch": "main", "detailed_merge_status": "draft_status"});
+    m.set("GET $PULL", pull);
+    m.set("PUT $PULL", serde_json::json!({}));
+    let thread_id = m.rig.thread.clone();
+    m.rig
+        .call(Request::MarkPullRequestReady { thread_id })
+        .await;
+    assert!(m.asked("PUT $PULL", &[r#"{"title":"Retry"}"#]));
+    m.server.shutdown().await;
 }
 
 /// A new effort restarts Claude with `--effort`, still resuming the same session; the next

@@ -1,23 +1,26 @@
 //! The open thread's pull request: its card in the Session tab with the checks, the tab with the
-//! end of a check's log, the line in a sub-thread's card, and the message about failing checks.
+//! end of a check's log, the line in a sub-thread's card, the message about failing checks, and
+//! merging it.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use bunshn_client::words::fmt_secs;
 use bunshn_protocol::{
-    CheckCounts, CheckRun, CheckState, MessageTo, PrInfo, PrState, PullRequestDetails, Request,
-    Response, Thread, ThreadId,
+    CheckCounts, CheckRun, CheckState, MergeHow, MergeMethod, MergeState, MessageTo, PrInfo,
+    PrState, PullRequestDetails, Request, Response, Thread, ThreadId, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariants as _, DropdownButton},
     input::{Textarea, TextareaState},
+    menu::{PopupMenu, PopupMenuItem},
     notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::branchmenu::Act;
 use crate::cards::glyph;
 use crate::linked_image::open_web;
 use crate::prefs::Page;
@@ -28,6 +31,12 @@ use crate::timeline::now_ms;
 
 /// How often checks that run are looked at, while their thread is open.
 const LOOK: Duration = Duration::from_secs(30);
+/// The same when none runs: a review or a merge elsewhere shows at the next look.
+const SLOW_LOOK: Duration = Duration::from_secs(300);
+/// How long the second press that merges is waited for.
+const SURE: Duration = Duration::from_secs(5);
+/// Sub-threads whose pull requests are looked at for their cards.
+const KIDS: usize = 20;
 /// Passed checks are one row from more than this on.
 const FOLD: usize = 5;
 /// The most rows of one kind.
@@ -35,16 +44,115 @@ const ROWS: usize = 50;
 
 #[derive(Default)]
 pub(crate) struct Pull {
-    /// What the host said of the open thread's pull request.
-    details: Option<PullRequestDetails>,
-    /// Being asked, with the number of the look it is; an answer to another one is late.
-    asking: Option<u64>,
+    /// The pull requests of the open thread and of the sub-threads in its chat.
+    of: HashMap<ThreadId, Seen>,
     looks: u64,
-    /// A push starts checks a moment later: look once more.
-    again: bool,
     /// The passed checks are unfolded.
     passed: bool,
     pub log: Option<Log>,
+    /// Pressed once: whose, at which commit, and which press it was.
+    sure: Option<(ThreadId, String, u64)>,
+    presses: u64,
+    /// One is being merged, or changed otherwise.
+    busy: Option<ThreadId>,
+    how: How,
+}
+
+/// What the host said of a pull request.
+#[derive(Default)]
+struct Seen {
+    details: Option<PullRequestDetails>,
+    /// Being asked, with the number of the look it is; an answer to another one is late.
+    asking: Option<u64>,
+    /// The number of the latest look.
+    look: u64,
+    /// A push starts checks a moment later: look once more.
+    again: bool,
+}
+
+/// How to merge, as last picked.
+#[derive(Default, Clone, Copy)]
+struct How {
+    method: Option<MergeMethod>,
+    keep_branch: bool,
+    keep_worktree: bool,
+}
+
+impl How {
+    /// For `t`, among the ways its repository allows.
+    fn of(self, m: &MergeState, t: &Thread) -> Option<MergeHow> {
+        let picked = self.method.filter(|p| m.methods.contains(p));
+        Some(MergeHow {
+            method: picked.or(m.methods.first().copied())?,
+            delete_branch: !self.keep_branch,
+            remove_worktree: !self.keep_worktree && own_worktree(t),
+        })
+    }
+}
+
+impl Pull {
+    /// Another thread is open: nothing of the last one stays, but how the user likes to merge.
+    pub fn leave(&mut self) {
+        *self = Pull {
+            looks: self.looks,
+            presses: self.presses,
+            busy: self.busy.take(),
+            how: self.how,
+            ..Pull::default()
+        };
+    }
+
+    fn details(&self, id: &ThreadId) -> Option<&PullRequestDetails> {
+        self.of.get(id)?.details.as_ref()
+    }
+}
+
+/// The one thing to do next with a pull request.
+#[derive(Debug, PartialEq, Eq)]
+enum Offer {
+    /// Its checks, its commits or a rule come first.
+    Nothing,
+    Update,
+    Ready,
+    Merge,
+    WhenReady,
+    /// The host merges it by itself.
+    Waiting,
+}
+
+fn offer(d: &PullRequestDetails, ahead: u32) -> Offer {
+    let Some(m) = d.merge.as_ref().filter(|_| d.state == PrState::Open) else {
+        return Offer::Nothing;
+    };
+    let c = d.counts().unwrap_or_default();
+    match () {
+        _ if m.auto == Some(true) => Offer::Waiting,
+        // The host does not have them yet.
+        _ if ahead > 0 => Offer::Nothing,
+        _ if m.update => Offer::Update,
+        _ if c.failed > 0 => Offer::Nothing,
+        _ if d.draft => Offer::Ready,
+        _ if c.running > 0 && m.auto.is_some() => Offer::WhenReady,
+        _ if c.running > 0 || m.blocked.is_some() || m.methods.is_empty() => Offer::Nothing,
+        _ => Offer::Merge,
+    }
+}
+
+fn own_worktree(t: &Thread) -> bool {
+    matches!(t.workspace, Workspace::Worktree { .. })
+}
+
+fn method_label(m: MergeMethod) -> &'static str {
+    match m {
+        MergeMethod::Squash => "Squash and merge",
+        MergeMethod::Merge => "Merge commit",
+        MergeMethod::Rebase => "Rebase and merge",
+    }
+}
+
+fn runs(d: Option<&PullRequestDetails>) -> bool {
+    d.and_then(PullRequestDetails::counts)
+        .is_some_and(|c| c.running > 0)
 }
 
 /// What the Log tab shows.
@@ -125,78 +233,380 @@ fn row(mark: AnyElement, says: impl IntoElement) -> Div {
 }
 
 impl BunshnApp {
-    /// Look at the open thread's pull request, unless what is known of it is what the thread says.
+    /// Look at the pull requests on show, unless what is known of one is what its thread says.
     pub(crate) fn pull_sync(&mut self, cx: &mut Context<Self>) {
-        let pr = self.selected_thread().and_then(|t| t.pr.as_ref());
-        let Some(pr) = pr else {
-            self.pull.details = None;
-            return;
-        };
-        let same = |d: &PullRequestDetails| {
-            (&d.url, d.state, d.counts()) == (&pr.url, pr.state, pr.checks)
-        };
-        let known = self.pull.details.as_ref().is_some_and(same);
-        if !known && self.pull.asking.is_none() {
-            self.pull_look(cx);
+        let kids = self.kid_threads().into_iter().rev();
+        let kids = kids
+            .filter(|t| t.pr.as_ref().is_some_and(|p| p.state == PrState::Open))
+            .take(KIDS);
+        let shown: Vec<(ThreadId, PrInfo)> = (self.selected_thread().into_iter())
+            .chain(kids)
+            .filter_map(|t| Some((t.id.clone(), t.pr.clone()?)))
+            .collect();
+        (self.pull.of).retain(|id, _| shown.iter().any(|(s, _)| s == id));
+        for (id, pr) in shown {
+            let same = |d: &PullRequestDetails| {
+                (&d.url, d.state, d.counts()) == (&pr.url, pr.state, pr.checks)
+            };
+            let seen = self.pull.of.entry(id.clone()).or_default();
+            if seen.asking.is_none() && !seen.details.as_ref().is_some_and(same) {
+                self.pull_look(id, cx);
+            }
         }
     }
 
     /// A sign-in changed: it may show now what could not be seen.
     pub(crate) fn pull_signed_in(&mut self, cx: &mut Context<Self>) {
-        let hidden = self.pull.details.as_ref();
-        if hidden.is_some_and(|d| d.missing.is_some()) {
-            self.pull_look(cx);
+        let hidden = |s: &Seen| s.details.as_ref().is_some_and(|d| d.missing.is_some());
+        let ids: Vec<_> = (self.pull.of.iter())
+            .filter(|(_, s)| hidden(s))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.pull_look(id, cx);
         }
     }
 
     /// Commits went out: the checks begin again.
     pub(crate) fn pull_pushed(&mut self, cx: &mut Context<Self>) {
         self.fetch_git(cx);
-        if self.selected_thread().is_some_and(|t| t.pr.is_some()) {
-            self.pull.again = true;
-            self.pull_look(cx);
+        let id = self.selected_thread().filter(|t| t.pr.is_some());
+        if let Some(id) = id.map(|t| t.id.clone()) {
+            self.pull.of.entry(id.clone()).or_default().again = true;
+            self.pull_look(id, cx);
         }
     }
 
-    fn pull_look(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone().filter(|_| self.connected()) else {
+    fn pull_look(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if !self.connected() {
             return;
-        };
+        }
         self.pull.looks += 1;
         let look = self.pull.looks;
-        self.pull.asking = Some(look);
+        let seen = self.pull.of.entry(id.clone()).or_default();
+        (seen.asking, seen.look) = (Some(look), look);
         let req = Request::GetPullRequest {
             thread_id: id.clone(),
         };
         self.request(req, cx, move |app, reply, cx| {
-            if app.selected.as_ref() != Some(&id) || app.pull.asking != Some(look) {
+            let Some(seen) = app.pull.of.get_mut(&id) else {
+                return;
+            };
+            if seen.asking != Some(look) {
                 return;
             }
-            app.pull.asking = None;
+            seen.asking = None;
             // Not reached: what was known stays, and the next look may do better.
-            if let Some(Ok(Response::PullRequestDetails(d))) = reply {
-                app.pull.details = Some(d);
-                cx.notify();
-            }
-            let runs = |d: &PullRequestDetails| d.counts().is_some_and(|c| c.running > 0);
-            let runs = app.pull.details.as_ref().is_some_and(runs);
-            if runs || std::mem::take(&mut app.pull.again) {
-                app.pull_later(id, look, cx);
+            match reply {
+                Some(Ok(Response::PullRequestDetails(d))) => app.pull_seen(id, d, cx),
+                _ => app.pull_later(id, SLOW_LOOK, cx),
             }
         });
     }
 
-    fn pull_later(&self, id: ThreadId, look: u64, cx: &mut Context<Self>) {
+    fn pull_seen(&mut self, id: ThreadId, d: PullRequestDetails, cx: &mut Context<Self>) {
+        let Some(seen) = self.pull.of.get_mut(&id) else {
+            return;
+        };
+        // The host needs a moment after the last check to say that it can be merged.
+        let ran = runs(seen.details.as_ref());
+        let soon = runs(Some(&d)) || ran || std::mem::take(&mut seen.again);
+        let open = d.state == PrState::Open;
+        if seen.details.as_ref() != Some(&d) {
+            seen.details = Some(d);
+            cx.notify();
+        }
+        if open {
+            self.pull_later(id, if soon { LOOK } else { SLOW_LOOK }, cx);
+        }
+    }
+
+    fn pull_later(&self, id: ThreadId, after: Duration, cx: &mut Context<Self>) {
+        let Some(look) = self.pull.of.get(&id).map(|s| s.look) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LOOK).await;
+            cx.background_executor().timer(after).await;
             this.update(cx, |app, cx| {
-                if app.selected.as_ref() == Some(&id) && app.pull.looks == look {
-                    app.pull_look(cx);
+                if app.pull.of.get(&id).is_some_and(|s| s.look == look) {
+                    app.pull_look(id, cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Have the host change the pull request of `id`, then show what it is now.
+    fn pull_change(
+        &mut self,
+        id: ThreadId,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pull.busy.is_some() {
+            return;
+        }
+        self.pull.busy = Some(id.clone());
+        self.pull.sure = None;
+        cx.notify();
+        let merging = matches!(req, Request::MergePullRequest { .. });
+        self.request_in(req, window, cx, move |app, reply, window, cx| {
+            app.pull.busy = None;
+            cx.notify();
+            match reply {
+                Some(Ok(Response::PullRequestDetails(d))) => {
+                    if merging && d.state == PrState::Open {
+                        let note = Notification::info("The host is still merging it");
+                        window.push_notification(note, cx);
+                    }
+                    if let Some(seen) = app.pull.of.get_mut(&id) {
+                        // A look from before this shows what was.
+                        (seen.asking, seen.again) = (None, true);
+                    }
+                    app.pull_seen(id, d, cx);
+                    // Its worktree may be gone.
+                    app.fetch_git(cx);
+                }
+                other => {
+                    if let Some(Err(e)) = other {
+                        window.push_notification(Notification::error(e), cx);
+                    }
+                    if app.pull.of.contains_key(&id) {
+                        app.pull_look(id, cx);
+                    }
+                }
+            }
+        });
+    }
+
+    /// The first press asks, the second one merges the commit that was shown at the first.
+    fn press_merge(
+        &mut self,
+        id: ThreadId,
+        head: String,
+        how: MergeHow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sure = self.pull.sure.as_ref();
+        if sure.is_some_and(|(of, at, _)| (of, at) == (&id, &head)) {
+            let thread_id = id.clone();
+            let req = Request::MergePullRequest {
+                thread_id,
+                head,
+                how,
+            };
+            return self.pull_change(id, req, window, cx);
+        }
+        self.pull.presses += 1;
+        let press = self.pull.presses;
+        self.pull.sure = Some((id, head, press));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SURE).await;
+            this.update(cx, |app, cx| {
+                if app.pull.sure.as_ref().is_some_and(|s| s.2 == press) {
+                    app.pull.sure = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The button for what comes next with the pull request of `t`.
+    fn pull_button(
+        &self,
+        key: u64,
+        t: &Thread,
+        d: &PullRequestDetails,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ahead = self.git.get(&t.id).map_or(0, |g| g.ahead);
+        let m = d.merge.as_ref()?;
+        let busy = self.pull.busy.is_some();
+        let mine = self.pull.busy.as_ref() == Some(&t.id);
+        let (id, head) = (t.id.clone(), d.head.clone());
+        let button = |name: &'static str| {
+            Button::new((name, key as usize))
+                .primary()
+                .small()
+                .disabled(busy)
+        };
+        let named = |name: &'static str, e: AnyElement| {
+            let e = div()
+                .flex_none()
+                .debug_selector(move || name.into())
+                .child(e);
+            Some(e.into_any_element())
+        };
+        match offer(d, ahead) {
+            Offer::Nothing => None,
+            Offer::Update => {
+                let act = cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    if app.selected.as_ref() != Some(&id) {
+                        app.open_thread(id.clone(), window, cx);
+                    }
+                    app.sync_branch(id.clone(), Act::Update, false, window, cx);
+                });
+                let b = button("pull-update")
+                    .icon(icon("git-merge"))
+                    .label(format!("Update from {}", d.base))
+                    .on_click(act);
+                named("pull-update", b.into_any_element())
+            }
+            Offer::Ready => {
+                let act = cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    let thread_id = id.clone();
+                    let req = Request::MarkPullRequestReady { thread_id };
+                    app.pull_change(id.clone(), req, window, cx);
+                });
+                let b = button("pull-ready").label("Mark as ready").on_click(act);
+                named("pull-ready", b.into_any_element())
+            }
+            Offer::Waiting => {
+                let act = cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    let req = Request::SetAutoMerge {
+                        thread_id: id.clone(),
+                        head: head.clone(),
+                        how: None,
+                    };
+                    app.pull_change(id.clone(), req, window, cx);
+                });
+                let cancel = Button::new(("pull-cancel", key as usize))
+                    .link()
+                    .small()
+                    .label("Cancel")
+                    .disabled(busy)
+                    .on_click(act);
+                let row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child("Merges when ready")
+                    .child(cancel);
+                named("pull-waiting", row.into_any_element())
+            }
+            Offer::WhenReady => {
+                let how = self.pull.how.of(m, t)?;
+                let act = cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    let req = Request::SetAutoMerge {
+                        thread_id: id.clone(),
+                        head: head.clone(),
+                        how: Some(how),
+                    };
+                    app.pull_change(id.clone(), req, window, cx);
+                });
+                let b = button("pull-auto")
+                    .icon(icon("git-merge"))
+                    .label("Merge when ready")
+                    .on_click(act);
+                named("pull-auto", self.with_ways(key, b, m, how, t, cx))
+            }
+            Offer::Merge => {
+                let how = self.pull.how.of(m, t)?;
+                let sure = self.pull.sure.as_ref();
+                let sure = sure.is_some_and(|(of, at, _)| (of, at) == (&id, &head));
+                let label = match (mine, sure) {
+                    (true, _) => "Merging\u{2026}".into(),
+                    (_, true) => {
+                        let number = d.number.map_or(String::new(), |n| format!(" #{n}"));
+                        format!("Merge{number} into {}?", d.base)
+                    }
+                    _ => "Merge".to_owned(),
+                };
+                let act = cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.press_merge(id.clone(), head.clone(), how, window, cx);
+                });
+                let b = button("pull-merge")
+                    .icon(icon("git-merge"))
+                    .label(label)
+                    .tooltip(method_label(how.method))
+                    .on_click(act);
+                named("pull-merge", self.with_ways(key, b, m, how, t, cx))
+            }
+        }
+    }
+
+    /// `button` with the menu of how to merge, and what to do after that.
+    fn with_ways(
+        &self,
+        key: u64,
+        button: Button,
+        m: &MergeState,
+        how: MergeHow,
+        t: &Thread,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (m, own, app) = (m.clone(), own_worktree(t), cx.entity());
+        let ways = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let set = |item: PopupMenuItem, change: fn(&mut How, Option<MergeMethod>), to| {
+                let app = app.clone();
+                item.on_click(move |_, _, cx| {
+                    app.update(cx, |a, cx| {
+                        change(&mut a.pull.how, to);
+                        // It asks again for what is picked now.
+                        a.pull.sure = None;
+                        cx.notify();
+                    });
+                })
+            };
+            let menu = m.methods.iter().fold(menu, |menu, &way| {
+                let hint = match (way, m.commits) {
+                    (MergeMethod::Squash, _) => Some("one commit".to_owned()),
+                    (MergeMethod::Merge, Some(n)) if n > 1 => Some(format!("keeps all {n}")),
+                    _ => None,
+                };
+                let item = PopupMenuItem::element(move |_, cx| {
+                    let pal = palette(cx);
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap(px(24.))
+                        .child(div().flex_1().child(method_label(way)))
+                        .children(hint.clone().map(|h| {
+                            div()
+                                .text_size(px(text::SM))
+                                .text_color(pal.muted_fg)
+                                .child(h)
+                        }))
+                })
+                .accessibility_label(method_label(way))
+                .checked(way == how.method);
+                menu.item(set(item, |how, to| how.method = to, Some(way)))
+            });
+            let branch = PopupMenuItem::new("Then delete the branch").checked(how.delete_branch);
+            let menu = menu.separator().item(set(
+                branch,
+                |how, _| how.keep_branch = !how.keep_branch,
+                None,
+            ));
+            if !own {
+                return menu;
+            }
+            let tree = PopupMenuItem::new("Then remove the worktree").checked(how.remove_worktree);
+            menu.item(set(
+                tree,
+                |how, _| how.keep_worktree = !how.keep_worktree,
+                None,
+            ))
+        };
+        DropdownButton::new(("pull-ways", key as usize))
+            .button(button)
+            .primary()
+            .small()
+            .disabled(self.pull.busy.is_some())
+            .menu_accessibility_label("How to merge")
+            .dropdown_menu(ways)
+            .into_any_element()
     }
 
     /// Show the end of a check's log, or its page where the host gives none.
@@ -294,7 +704,7 @@ impl BunshnApp {
     pub(crate) fn render_pull(&self, t: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pr = t.pr.as_ref()?;
         let pal = palette(cx);
-        let d = self.pull.details.as_ref().filter(|d| d.url == pr.url);
+        let d = self.pull.details(&t.id).filter(|d| d.url == pr.url);
         // Its checks say below what fails: only the sidebar has just the number to turn red.
         let (name, tone) = crate::git::pr_badge(pr.state);
         let colour = tone.color(&pal);
@@ -462,13 +872,22 @@ impl BunshnApp {
                     ),
             );
         }
+        let merge = d.and_then(|d| d.merge.as_ref());
+        if let Some(why) = merge.and_then(|m| m.blocked.clone()) {
+            let mark = glyph("lock", theme::glyph::MD, pal.muted_fg).into_any_element();
+            body = body.child(row(mark, why).debug_selector(|| "pull-blocked".into()));
+        }
         let failed = pr.checks.map_or(0, |c| c.failed);
-        body.when(failed > 0, |b| {
+        let fix = (failed > 0).then(|| {
             let fix = self.fix_button(0, &t.id, failed, cx);
-            let name = || "pull-fix".into();
-            b.child(div().debug_selector(name).flex().pt(px(8.)).child(fix))
-        })
-        .into_any_element()
+            div().debug_selector(|| "pull-fix".into()).child(fix)
+        });
+        let next = d.and_then(|d| self.pull_button(0, t, d, cx));
+        if fix.is_some() || next.is_some() {
+            let bar = div().flex().flex_wrap().gap(px(8.)).pt(px(8.));
+            body = body.child(bar.text_size(px(text::MD)).children(fix).children(next));
+        }
+        body.into_any_element()
     }
 
     fn check_row(&self, n: usize, c: &CheckRun, cx: &mut Context<Self>) -> AnyElement {
@@ -519,6 +938,10 @@ impl BunshnApp {
             (0, _) => CheckState::Running,
             _ => CheckState::Failed,
         });
+        let d = self.pull.details(&t.id).filter(|d| d.url == pr.url);
+        let d = d.filter(|_| pr.state == PrState::Open);
+        let blocked = d.and_then(|d| d.merge.as_ref()?.blocked.clone());
+        let next = d.and_then(|d| self.pull_button(key, t, d, cx));
         let line = div()
             .flex()
             .items_center()
@@ -543,9 +966,17 @@ impl BunshnApp {
                 div().text_color(colour).child(says)
             }))
             .child(div().flex_1())
+            .children(blocked.map(|why| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(pal.muted_fg)
+                    .child(why)
+            }))
             .when(failed > 0, |d| {
                 d.child(self.fix_button(key, &t.id, failed, cx))
-            });
+            })
+            .children(next);
         Some(line.into_any_element())
     }
 
@@ -613,8 +1044,8 @@ mod tests {
     use gpui_kit::{TestAppContext, px, size};
 
     use super::{
-        CheckCounts, CheckRun, CheckState, LOOK, PrInfo, PrState, PullRequestDetails, Request,
-        Response, badge, says,
+        CheckCounts, CheckRun, CheckState, LOOK, MergeMethod, MergeState, Offer, PrInfo, PrState,
+        PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, badge, offer, says,
     };
     use crate::drawn::{self, working};
 
@@ -640,6 +1071,28 @@ mod tests {
             head: "3f9c21a".into(),
             checks: states.iter().map(|s| check("test", *s)).collect(),
             missing: None,
+            merge: None,
+        }
+    }
+
+    /// One that its host merges in two ways, if `change` leaves it at that.
+    fn mergeable(states: &[CheckState], change: fn(&mut MergeState)) -> PullRequestDetails {
+        let mut merge = MergeState {
+            methods: vec![MergeMethod::Squash, MergeMethod::Merge],
+            commits: Some(3),
+            ..MergeState::default()
+        };
+        change(&mut merge);
+        PullRequestDetails {
+            merge: Some(merge),
+            ..details(states)
+        }
+    }
+
+    fn seen(d: PullRequestDetails) -> Seen {
+        Seen {
+            details: Some(d),
+            ..Seen::default()
         }
     }
 
@@ -679,13 +1132,56 @@ mod tests {
             missing: Some("Sign in to host to see its checks".into()),
             ..details(&[])
         };
-        let all = ["pull-fix", "pull-push", "pull-missing", "pull-fold"];
+        let draft = PullRequestDetails {
+            draft: true,
+            ..mergeable(&[Passed], |_| {})
+        };
+        let all = [
+            "pull-fix",
+            "pull-push",
+            "pull-missing",
+            "pull-fold",
+            "pull-blocked",
+            "pull-update",
+            "pull-ready",
+            "pull-merge",
+            "pull-auto",
+            "pull-waiting",
+        ];
         for (d, ahead, shown) in [
             (details(&[Passed, Running]), 0, vec![]),
             (details(&[Failed, Passed]), 1, vec!["pull-fix", "pull-push"]),
             (details(&[Passed; 6]), 0, vec!["pull-fold"]),
             (signed_out, 0, vec!["pull-missing"]),
             (merged, 1, vec![]),
+            (mergeable(&[Passed], |_| {}), 0, vec!["pull-merge"]),
+            (mergeable(&[Passed], |_| {}), 2, vec!["pull-push"]),
+            (mergeable(&[Failed], |_| {}), 0, vec!["pull-fix"]),
+            (mergeable(&[Running], |_| {}), 0, vec![]),
+            (
+                mergeable(&[Running], |m| m.auto = Some(false)),
+                0,
+                vec!["pull-auto"],
+            ),
+            (
+                mergeable(&[Running], |m| m.auto = Some(true)),
+                0,
+                vec!["pull-waiting"],
+            ),
+            (
+                mergeable(&[Passed], |m| m.blocked = Some("1 review needed".into())),
+                0,
+                vec!["pull-blocked"],
+            ),
+            (
+                mergeable(&[Passed], |m| {
+                    m.blocked = Some("Conflicts with main".into());
+                    m.update = true;
+                }),
+                0,
+                vec!["pull-blocked", "pull-update"],
+            ),
+            (draft, 0, vec!["pull-ready"]),
         ] {
             app.update(cx, |app, cx| {
                 let mut t = working(1);
@@ -703,8 +1199,8 @@ mod tests {
                     default_branch: None,
                 };
                 app.git.insert(t.id.clone(), status);
+                app.pull.of.insert(t.id.clone(), seen(d));
                 app.threads = vec![t];
-                app.pull.details = Some(d);
                 cx.notify();
             });
             let frames = cx.update(|window, cx| {
@@ -752,9 +1248,79 @@ mod tests {
             .try_send(answer(&details(&[CheckState::Passed])))
             .unwrap();
         cx.run_until_parked();
-        cx.executor().advance_clock(LOOK * 20);
+        // Once more, as the host needs a moment to say that it can be merged, then seldom.
+        cx.executor().advance_clock(LOOK);
+        cx.run_until_parked();
+        let ask = sent.try_recv().expect("asked after the last check");
+        ask.reply
+            .try_send(answer(&details(&[CheckState::Passed])))
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(SLOW_LOOK - LOOK);
         cx.run_until_parked();
         assert!(sent.try_recv().is_err(), "nothing runs any more");
+        cx.executor().advance_clock(LOOK);
+        cx.run_until_parked();
+        assert!(sent.try_recv().is_ok(), "a review may have come in");
+        // Another thread is open: nobody looks at this one.
+        app.update(cx, |app, cx| app.leave_thread(None, cx));
+        cx.executor().advance_clock(SLOW_LOOK * 3);
+        cx.run_until_parked();
+        assert!(sent.try_recv().is_err(), "it is not on show");
+    }
+
+    /// The first press asks, only a second one soon after it merges, and what was shown then.
+    #[gpui_kit::test]
+    fn merging_takes_two_presses(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
+        let id = working(1).id;
+        let d = mergeable(&[CheckState::Passed], |_| {});
+        app.update(cx, |app, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = net;
+            app.put_project(env, drawn::project("p", "t1"));
+            let mut t = working(1);
+            t.pr = Some(info(&d));
+            app.selected = Some(id.clone());
+            let how = app.pull.how.of(d.merge.as_ref().unwrap(), &t).unwrap();
+            assert_eq!((how.method, how.delete_branch), (MergeMethod::Squash, true));
+            assert!(!how.remove_worktree, "it has none");
+            app.threads = vec![t];
+            app.pull.of.insert(id.clone(), seen(d.clone()));
+        });
+        let press = |cx: &mut gpui_kit::VisualTestContext, head: &str| {
+            app.update_in(cx, |app, window, cx| {
+                let t = app.threads[0].clone();
+                let how = app.pull.how.of(d.merge.as_ref().unwrap(), &t).unwrap();
+                app.press_merge(id.clone(), head.into(), how, window, cx);
+            });
+            sent.try_recv().ok()
+        };
+        assert!(press(cx, "aa").is_none(), "one press is no merge");
+        cx.executor().advance_clock(SURE);
+        cx.run_until_parked();
+        assert!(press(cx, "aa").is_none(), "the first press is long ago");
+        assert!(press(cx, "bb").is_none(), "another commit is shown");
+        let ask = press(cx, "bb").expect("merged");
+        assert!(matches!(ask.req, Request::MergePullRequest { head, .. } if head == "bb"));
+        assert!(
+            press(cx, "bb").is_none() && press(cx, "bb").is_none(),
+            "one at a time"
+        );
+
+        let merged = PullRequestDetails {
+            state: PrState::Merged,
+            merge: None,
+            ..d.clone()
+        };
+        let done = Ok(Response::PullRequestDetails(merged));
+        ask.reply.try_send(done).unwrap();
+        cx.run_until_parked();
+        app.update(cx, |app, _| {
+            let d = app.pull.details(&id).unwrap();
+            assert_eq!((d.state, offer(d, 0)), (PrState::Merged, Offer::Nothing));
+        });
     }
 
     #[gpui_kit::test]

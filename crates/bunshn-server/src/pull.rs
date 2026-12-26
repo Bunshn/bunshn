@@ -1,21 +1,25 @@
 //! A pull request once it is open: what its host says of it, its checks, their logs, and the
-//! message that asks an agent to fix what fails. How it is opened is in `workspace.rs`.
+//! message that asks an agent to fix what fails. Then how it is merged, and what is tidied up
+//! after that. How it is opened is in `workspace.rs`.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use bunshn_protocol::{
-    CheckRun, CheckState, FileAt, ForgeKind, MAX_CHECK_LOG, MAX_CHECK_LOGS, PrInfo, PrState,
-    ProtoError, PullRequestDetails, Response, ThreadId, UnsentFile,
+    CheckRun, CheckState, FileAt, ForgeKind, MAX_CHECK_LOG, MAX_CHECK_LOGS, MergeHow, MergeMethod,
+    MergeState, PrInfo, PrState, ProtoError, PullRequestDetails, Request, Response, ThreadId,
+    UnsentFile, Workspace,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    attachments,
+    Core, attachments,
+    branches::{commit_of, contains},
     forge::{self, Account, Body},
-    git,
+    git::{self, NETWORK},
     store::{Store, bad, lock},
     workspace::{self, Hosts},
 };
@@ -131,14 +135,29 @@ impl Repo {
         Ok(all)
     }
 
-    fn pull(&self) -> Result<Value, Miss> {
+    fn pull_url(&self) -> String {
         let what = match self.acct.kind {
             ForgeKind::GitHub => "pulls",
             ForgeKind::GitLab => "merge_requests",
             ForgeKind::Bitbucket => "pullrequests",
             ForgeKind::BitbucketServer => "pull-requests",
         };
-        self.get(&format!("{}/{what}/{}", self.url, self.number))
+        format!("{}/{what}/{}", self.url, self.number)
+    }
+
+    fn pull(&self) -> Result<Value, Miss> {
+        let v = self.get(&self.pull_url())?;
+        // The question makes a host find out whether it can be merged.
+        let unknown = v["mergeable_state"] == "unknown"
+            || matches!(
+                v["detailed_merge_status"].as_str(),
+                Some("unchecked" | "checking" | "preparing" | "approvals_syncing")
+            );
+        if !unknown || git::parse_pr_state(&v) != Some(PrState::Open) {
+            return Ok(v);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        self.get(&self.pull_url())
     }
 
     /// The checks of the pull request `v`, and what about them cannot be seen.
@@ -146,7 +165,15 @@ impl Repo {
         match self.acct.kind {
             ForgeKind::GitHub => self.github_checks(head),
             ForgeKind::GitLab => self.gitlab_checks(v, head),
-            _ => Ok((Vec::new(), None)),
+            ForgeKind::Bitbucket => {
+                let v = self.get(&format!("{}/commit/{head}/statuses?pagelen=100", self.url))?;
+                Ok((builds(&v), None))
+            }
+            ForgeKind::BitbucketServer => {
+                let api = self.api.replace("/rest/api/", "/rest/build-status/");
+                let v = self.get(&format!("{api}/commits/{head}?limit=100"))?;
+                Ok((builds(&v), None))
+            }
         }
     }
 
@@ -245,6 +272,304 @@ impl Repo {
         }
     }
 
+    /// Whether and how the pull request `v` of `d` can be merged.
+    fn merge_state(&self, v: &Value, d: &PullRequestDetails) -> Result<MergeState, Miss> {
+        // Checks that fail or run say themselves why it cannot be merged yet.
+        let counts = d.counts().unwrap_or_default();
+        let running = counts.running > 0;
+        let busy = running || counts.failed > 0;
+        let rule = |why: String| (!busy).then_some(why);
+        let conflicts = || Some(format!("Conflicts with {}", d.base));
+        let behind = || Some(format!("Not up to date with {}", d.base));
+        let mut m = MergeState::default();
+        match self.acct.kind {
+            ForgeKind::GitHub => {
+                let repo = self.get(&self.url)?;
+                for (key, method) in [
+                    ("allow_squash_merge", MergeMethod::Squash),
+                    ("allow_merge_commit", MergeMethod::Merge),
+                    ("allow_rebase_merge", MergeMethod::Rebase),
+                ] {
+                    m.methods.extend((repo[key] == true).then_some(method));
+                }
+                m.commits = v["commits"].as_u64().map(|n| n as u32);
+                let state = v["mergeable_state"].as_str().unwrap_or_default();
+                (m.update, m.blocked) = match state {
+                    "dirty" => (true, conflicts()),
+                    "behind" => (true, behind()),
+                    "blocked" => (false, self.review(v).or_else(|| rule(RULE.into()))),
+                    // Only what cannot be seen here can be meant.
+                    "unstable" if d.missing.is_some() => {
+                        (false, rule("Not all checks have passed".into()))
+                    }
+                    _ => (false, None),
+                };
+                if repo["permissions"]["push"] == false {
+                    m.blocked = Some(NOT_YOU.into());
+                }
+                let on = v["auto_merge"].is_object();
+                // GitHub takes it only while a rule stands in the way.
+                let can = repo["allow_auto_merge"] == true && state == "blocked" && running;
+                m.auto = (on || can).then_some(on);
+            }
+            ForgeKind::GitLab => {
+                let project = self.get(&self.url)?;
+                let squash = project["squash_option"].as_str().unwrap_or("default_off");
+                if squash != "always" {
+                    m.methods.push(match project["merge_method"].as_str() {
+                        Some("ff") => MergeMethod::Rebase,
+                        _ => MergeMethod::Merge,
+                    });
+                }
+                if squash != "never" {
+                    let first = matches!(squash, "always" | "default_on");
+                    let at = if first { 0 } else { m.methods.len() };
+                    m.methods.insert(at, MergeMethod::Squash);
+                }
+                let state = v["detailed_merge_status"].as_str().unwrap_or_default();
+                (m.update, m.blocked) = match state {
+                    "conflict" => (true, conflicts()),
+                    "need_rebase" => (true, behind()),
+                    "not_approved" => {
+                        let left = self.get(&format!("{}/approvals", self.pull_url()));
+                        let left = left.ok().and_then(|v| v["approvals_left"].as_u64());
+                        (false, Some(reviews(left)))
+                    }
+                    "requested_changes" => (false, Some("Changes requested".into())),
+                    "discussions_not_resolved" => (false, Some("Open discussions".into())),
+                    "ci_must_pass" => (false, rule("A pipeline has to pass first".into())),
+                    "" | "mergeable" | "ci_still_running" | "draft_status" | "checking"
+                    | "unchecked" | "preparing" | "approvals_syncing" | "not_open" => (false, None),
+                    other => (false, Some(format!("Blocked: {}", words(other)))),
+                };
+                if v["user"]["can_merge"] == false {
+                    m.blocked = Some(NOT_YOU.into());
+                }
+                let on = v["merge_when_pipeline_succeeds"] == true;
+                let can = running && v["head_pipeline"].is_object();
+                m.auto = (on || can).then_some(on);
+            }
+            ForgeKind::Bitbucket => {
+                m.methods = methods(&self.strategies(v)?);
+                // Without an answer, the host still refuses what it does not allow.
+                let checks = self.get(&format!("{}/mergeability/checks", self.pull_url()));
+                let checks = checks.ok().unwrap_or_default();
+                for c in checks["values"].as_array().into_iter().flatten() {
+                    if c["blocking"] != true || m.update {
+                        continue;
+                    }
+                    let kind = c["check"]["kind"].as_str().unwrap_or_default();
+                    m.blocked = match c["type"].as_str().unwrap_or_default() {
+                        "git_mergeability_check" => {
+                            m.update = true;
+                            conflicts()
+                        }
+                        "current_user_permission_check" => Some(NOT_YOU.into()),
+                        "pullrequest_state_check" => continue,
+                        "standard_merge_check" if kind.contains("approval") => Some(reviews(None)),
+                        "standard_merge_check" => rule(format!("Blocked: {}", words(kind))),
+                        _ => rule(RULE.into()),
+                    }
+                    .or(m.blocked);
+                }
+            }
+            ForgeKind::BitbucketServer => {
+                m.methods = methods(&self.strategies(v)?);
+                let can = self.get(&format!("{}/merge", self.pull_url()))?;
+                m.update = can["conflicted"] == true;
+                m.blocked = match can["vetoes"][0]["summaryMessage"].as_str() {
+                    _ if m.update => conflicts(),
+                    Some(why) => rule(why.chars().take(200).collect()),
+                    None => None,
+                };
+            }
+        }
+        if m.methods.is_empty() && m.blocked.is_none() {
+            m.blocked = Some(NOT_YOU.into());
+        }
+        Ok(m)
+    }
+
+    /// Whether GitHub waits for a review.
+    fn review(&self, v: &Value) -> Option<String> {
+        let ask = "query($id:ID!){node(id:$id){...on PullRequest{reviewDecision}}}";
+        let v = self.graphql(ask, json!({ "id": v["node_id"] })).ok()?;
+        match v["node"]["reviewDecision"].as_str()? {
+            "REVIEW_REQUIRED" => Some(reviews(None)),
+            "CHANGES_REQUESTED" => Some("Changes requested".into()),
+            _ => None,
+        }
+    }
+
+    /// The ways of Bitbucket, in its words.
+    fn strategies(&self, v: &Value) -> Result<Vec<String>, Miss> {
+        let name = |v: &Value| v.as_str().map(str::to_owned);
+        if self.acct.kind == ForgeKind::BitbucketServer {
+            let set = self.get(&format!("{}/settings/pull-requests", self.url))?;
+            let all = set["mergeConfig"]["strategies"].as_array();
+            let on = all.into_iter().flatten().filter(|s| s["enabled"] == true);
+            return Ok(on.filter_map(|s| name(&s["id"])).collect());
+        }
+        let branch = &v["destination"]["branch"];
+        let known = branch["merge_strategies"].as_array().cloned();
+        let all = match known {
+            Some(all) => all,
+            None => {
+                let base = git::pct_encode(branch["name"].as_str().unwrap_or_default());
+                let v = self.get(&format!("{}/refs/branches/{base}", self.url))?;
+                v["merge_strategies"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        };
+        Ok(all.iter().filter_map(name).collect())
+    }
+
+    /// Have the host do something: what it answers.
+    fn send(&self, url: &str, body: Body) -> Result<Value, ProtoError> {
+        match forge::http(&self.data, url, Some(&self.acct), body) {
+            None => Err(bad(format!("{} did not answer", self.host))),
+            Some((200..=299, v)) => Ok(v),
+            Some((401 | 403 | 404, _)) => Err(bad(format!(
+                "The token for {} lacks the right to do this",
+                self.host
+            ))),
+            Some((code, v)) => Err(bad(forge::message(code, &v))),
+        }
+    }
+
+    fn graphql(&self, query: &str, variables: Value) -> Result<Value, ProtoError> {
+        // Beside `/api/v3` on a server of one's own.
+        let api = self.api.strip_suffix("/v3").unwrap_or(&self.api);
+        let body = json!({ "query": query, "variables": variables });
+        let mut v = self.send(&format!("{api}/graphql"), Body::Json(body))?;
+        match v["errors"][0]["message"].as_str() {
+            Some(why) => Err(bad(format!("{}: {why}", self.host))),
+            None => Ok(v["data"].take()),
+        }
+    }
+
+    /// Merge the pull request `v` at its commit `head`: whether that is done. Else the host still
+    /// works on it.
+    fn merge(&self, v: &Value, head: &str, method: MergeMethod) -> Result<bool, ProtoError> {
+        let url = format!("{}/merge", self.pull_url());
+        let strategy = || {
+            let all = self.strategies(v).unwrap_or_default();
+            let of = names(method).iter().find(|n| all.iter().any(|a| a == *n));
+            of.copied()
+                .ok_or_else(|| bad("the repository does not allow this way of merging"))
+        };
+        // Bitbucket takes no commit: `head` was compared just before this.
+        let done = match self.acct.kind {
+            ForgeKind::GitHub => {
+                let way = match method {
+                    MergeMethod::Squash => "squash",
+                    MergeMethod::Merge => "merge",
+                    MergeMethod::Rebase => "rebase",
+                };
+                let body = json!({ "sha": head, "merge_method": way });
+                return Ok(self.send(&url, Body::Put(body))?["merged"] == true);
+            }
+            ForgeKind::GitLab => {
+                let squash = method == MergeMethod::Squash;
+                self.send(&url, Body::Put(json!({ "sha": head, "squash": squash })))?
+            }
+            ForgeKind::Bitbucket => {
+                let body = json!({
+                    "type": "pullrequest_merge_parameters",
+                    "merge_strategy": strategy()?,
+                    "close_source_branch": false,
+                });
+                self.send(&url, Body::Json(body))?
+            }
+            ForgeKind::BitbucketServer => {
+                let version = &v["version"];
+                let body = json!({ "strategyId": strategy()?, "version": version });
+                self.send(&format!("{url}?version={version}"), Body::Json(body))?
+            }
+        };
+        Ok(git::parse_pr_state(&done) == Some(PrState::Merged))
+    }
+
+    /// Have the host merge `v` once it is ready, or no longer.
+    fn auto(&self, v: &Value, head: &str, how: Option<MergeMethod>) -> Result<(), ProtoError> {
+        let id = &v["node_id"];
+        match (self.acct.kind, how) {
+            (ForgeKind::GitHub, Some(method)) => {
+                let method = match method {
+                    MergeMethod::Squash => "SQUASH",
+                    MergeMethod::Merge => "MERGE",
+                    MergeMethod::Rebase => "REBASE",
+                };
+                self.graphql(
+                    "mutation($id:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!){\
+                     enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$head,\
+                     mergeMethod:$method}){clientMutationId}}",
+                    json!({ "id": id, "head": head, "method": method }),
+                )?;
+            }
+            (ForgeKind::GitHub, None) => {
+                self.graphql(
+                    "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id})\
+                     {clientMutationId}}",
+                    json!({ "id": id }),
+                )?;
+            }
+            (ForgeKind::GitLab, Some(method)) => {
+                // The second name is for a GitLab from before 17.11.
+                let body = json!({
+                    "sha": head,
+                    "squash": method == MergeMethod::Squash,
+                    "auto_merge": true,
+                    "merge_when_pipeline_succeeds": true,
+                });
+                self.send(&format!("{}/merge", self.pull_url()), Body::Put(body))?;
+            }
+            (ForgeKind::GitLab, None) => {
+                let url = format!("{}/cancel_merge_when_pipeline_succeeds", self.pull_url());
+                self.send(&url, Body::Json(json!({})))?;
+            }
+            _ => return Err(bad("this host does not merge by itself")),
+        }
+        Ok(())
+    }
+
+    fn ready(&self, v: &Value) -> Result<(), ProtoError> {
+        let url = self.pull_url();
+        let title = v["title"].as_str().unwrap_or_default();
+        match self.acct.kind {
+            ForgeKind::GitHub => self.graphql(
+                "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id})\
+                 {clientMutationId}}",
+                json!({ "id": v["node_id"] }),
+            ),
+            ForgeKind::GitLab => self.send(&url, Body::Put(json!({ "title": undrafted(title) }))),
+            ForgeKind::Bitbucket => {
+                let body = json!({ "title": title, "draft": false });
+                self.send(&url, Body::Put(body))
+            }
+            // It takes away what is left out.
+            ForgeKind::BitbucketServer => {
+                let mut body = json!({ "draft": false });
+                for key in [
+                    "id",
+                    "version",
+                    "title",
+                    "description",
+                    "reviewers",
+                    "toRef",
+                ] {
+                    if !v[key].is_null() {
+                        body[key] = v[key].clone();
+                    }
+                }
+                self.send(&url, Body::Put(body))
+            }
+        }
+        .map(drop)
+    }
+
     /// The end of a log, as plain text.
     fn log(&self, id: &str) -> Result<Option<String>, ProtoError> {
         let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -267,6 +592,86 @@ impl Repo {
             Some(_) => Ok(None),
         }
     }
+}
+
+const RULE: &str = "A rule of the repository blocks it";
+const NOT_YOU: &str = "You cannot merge here";
+
+fn words(name: &str) -> String {
+    name.replace('_', " ")
+}
+
+fn reviews(left: Option<u64>) -> String {
+    match left {
+        None | Some(0) => "Review needed".into(),
+        Some(1) => "1 review needed".into(),
+        Some(n) => format!("{n} reviews needed"),
+    }
+}
+
+/// What Bitbucket, in the cloud and on a server, calls a way of merging: the best one first.
+fn names(method: MergeMethod) -> &'static [&'static str] {
+    match method {
+        MergeMethod::Squash => &["squash", "squash_fast_forward", "squash-ff-only"],
+        MergeMethod::Merge => &["merge_commit", "no-ff", "ff"],
+        MergeMethod::Rebase => &[
+            "rebase_fast_forward",
+            "rebase-ff-only",
+            "rebase_merge",
+            "rebase-no-ff",
+            "fast_forward",
+            "ff-only",
+        ],
+    }
+}
+
+fn methods(strategies: &[String]) -> Vec<MergeMethod> {
+    [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase]
+        .into_iter()
+        .filter(|m| strategies.iter().any(|s| names(*m).contains(&s.as_str())))
+        .collect()
+}
+
+/// A title of GitLab without what makes it a draft.
+fn undrafted(title: &str) -> &str {
+    let mut rest = title.trim_start();
+    loop {
+        let cut = ["draft:", "[draft]", "(draft)"].iter().find_map(|p| {
+            let head = rest.get(..p.len())?;
+            head.eq_ignore_ascii_case(p).then(|| &rest[p.len()..])
+        });
+        match cut {
+            Some(r) => rest = r.trim_start(),
+            None => return rest,
+        }
+    }
+}
+
+/// What was reported to Bitbucket about a commit.
+fn builds(v: &Value) -> Vec<CheckRun> {
+    let of = |v: &Value| {
+        let state = match v["state"].as_str() {
+            Some("SUCCESSFUL") => CheckState::Passed,
+            Some("INPROGRESS") => CheckState::Running,
+            Some("UNKNOWN") => CheckState::Skipped,
+            _ => CheckState::Failed,
+        };
+        let name = if v["name"].is_string() { "name" } else { "key" };
+        CheckRun {
+            log: None,
+            name: text(&v[name], 200),
+            state,
+            started_at: time(&v["created_on"]),
+            finished_at: time(&v["updated_on"]).filter(|_| state != CheckState::Running),
+            url: web(&v["url"]),
+        }
+    };
+    v["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(of)
+        .collect()
 }
 
 fn text(v: &Value, max: usize) -> String {
@@ -388,7 +793,7 @@ pub fn look(
     thread_id: &ThreadId,
 ) -> Result<PullRequestDetails, ProtoError> {
     let (pr, repo) = Repo::of(store, hosts, thread_id)?;
-    look_at(store, thread_id, &pr, &repo)
+    Ok(look_at(store, thread_id, &pr, &repo)?.0)
 }
 
 fn look_at(
@@ -396,7 +801,7 @@ fn look_at(
     thread_id: &ThreadId,
     pr: &PrInfo,
     repo: &Result<Repo, String>,
-) -> Result<PullRequestDetails, ProtoError> {
+) -> Result<(PullRequestDetails, Value), ProtoError> {
     let mut details = PullRequestDetails {
         url: pr.url.clone(),
         number: pr.number,
@@ -407,6 +812,7 @@ fn look_at(
         head: String::new(),
         checks: Vec::new(),
         missing: None,
+        merge: None,
     };
     let repo = match repo {
         Ok(repo) => repo,
@@ -414,7 +820,7 @@ fn look_at(
             details.missing = Some(why.clone());
             // What was seen before may be long over.
             lock(store).set_pr_state(thread_id, pr.state, "", None)?;
-            return Ok(details);
+            return Ok((details, Value::Null));
         }
     };
     let host = &repo.host;
@@ -429,7 +835,7 @@ fn look_at(
                 }
             });
             lock(store).set_pr_state(thread_id, pr.state, "", None)?;
-            return Ok(details);
+            return Ok((details, Value::Null));
         }
     };
     let words = |v: &Value| text(v, 300);
@@ -459,9 +865,25 @@ fn look_at(
             }
         }
         details.checks.sort_by_key(|c| c.state);
+        match repo.merge_state(&v, &details) {
+            Ok(m) => details.merge = Some(m),
+            Err(Miss::Failed(why)) => return Err(bad(why)),
+            Err(Miss::Refused(_)) => {
+                details.missing.get_or_insert_with(|| {
+                    format!("The token for {host} lacks the right to read the repository")
+                });
+            }
+        }
     }
-    lock(store).set_pr_state(thread_id, details.state, &details.title, details.counts())?;
-    Ok(details)
+    let mut store = lock(store);
+    let auto = details.merge.as_ref().map(|m| m.auto == Some(true));
+    if details.state == PrState::Closed || auto == Some(false) {
+        // Taken back, here or on the host: a later merge is another one.
+        store.set_tidy(thread_id, None)?;
+    }
+    store.set_pr_state(thread_id, details.state, &details.title, details.counts())?;
+    drop(store);
+    Ok((details, v))
 }
 
 pub fn log(
@@ -521,7 +943,7 @@ pub fn prepare_fix(
     thread_id: &ThreadId,
 ) -> Result<Response, ProtoError> {
     let (pr, repo) = Repo::of(store, hosts, thread_id)?;
-    let d = look_at(store, thread_id, &pr, &repo)?;
+    let (d, _) = look_at(store, thread_id, &pr, &repo)?;
     let repo = repo.map_err(bad)?;
     let failed: Vec<_> = (d.checks.iter())
         .filter(|c| c.state == CheckState::Failed)
@@ -559,6 +981,299 @@ pub fn prepare_fix(
     })
 }
 
+// ---- merging ----
+
+/// The branch of the pull request `v`.
+fn branch_of(v: &Value) -> Option<String> {
+    let name = [
+        &v["head"]["ref"],
+        &v["source_branch"],
+        &v["source"]["branch"]["name"],
+        &v["fromRef"]["displayId"],
+    ];
+    name.into_iter().find_map(Value::as_str).map(str::to_owned)
+}
+
+/// The thread's pull request for a change to it, if it still is what the user saw: open, and at
+/// the commit `head`.
+#[allow(clippy::type_complexity)]
+fn as_seen(
+    store: &Arc<Mutex<Store>>,
+    hosts: &Hosts,
+    id: &ThreadId,
+    head: &str,
+) -> Result<(PullRequestDetails, MergeState, Value, Repo), ProtoError> {
+    let (pr, repo) = Repo::of(store, hosts, id)?;
+    let (d, v) = look_at(store, id, &pr, &repo)?;
+    let repo = repo.map_err(bad)?;
+    if d.state != PrState::Open {
+        return Err(bad("the pull request is not open any more"));
+    }
+    if d.head != head {
+        return Err(bad(
+            "there are other commits on the host now: look at it again",
+        ));
+    }
+    let why = d.missing.clone();
+    let m = (d.merge.clone())
+        .ok_or_else(|| bad(why.unwrap_or_else(|| "it cannot be merged now".into())))?;
+    Ok((d, m, v, repo))
+}
+
+/// Nothing that is only here gets left out.
+fn all_pushed(store: &Arc<Mutex<Store>>, id: &ThreadId, v: &Value) -> Result<(), ProtoError> {
+    let cwd = workspace::repo_cwd(&workspace::ctx(store, id)?)?;
+    let status = git::status(&cwd, false).map_err(workspace::git_err)?;
+    match status.ahead {
+        n if n > 0 && status.branch == branch_of(v) => {
+            let s = if n == 1 { "" } else { "s" };
+            Err(bad(format!("{n} commit{s} not pushed")))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn merge(
+    store: &Arc<Mutex<Store>>,
+    hosts: &Hosts,
+    id: &ThreadId,
+    head: &str,
+    method: MergeMethod,
+) -> Result<(PullRequestDetails, Value), ProtoError> {
+    let (mut d, m, v, repo) = as_seen(store, hosts, id, head)?;
+    let counts = d.counts().unwrap_or_default();
+    let why = match () {
+        _ if d.draft => Some("it is a draft".to_owned()),
+        _ if m.blocked.is_some() => m.blocked,
+        _ if counts.failed > 0 => Some("a check fails".into()),
+        _ if counts.running > 0 => Some("its checks still run".into()),
+        _ if !m.methods.contains(&method) => Some("this way of merging is not allowed".into()),
+        _ => None,
+    };
+    if let Some(why) = why {
+        return Err(bad(why));
+    }
+    all_pushed(store, id, &v)?;
+    if !repo.merge(&v, head, method)? {
+        // It takes its time, such as in a queue: a later look finds it merged.
+        return Ok((d, v));
+    }
+    d.state = PrState::Merged;
+    (d.checks, d.merge) = (Vec::new(), None);
+    lock(store).set_pr_state(id, d.state, "", None)?;
+    Ok((d, v))
+}
+
+fn set_auto(
+    store: &Arc<Mutex<Store>>,
+    hosts: &Hosts,
+    id: &ThreadId,
+    head: &str,
+    how: Option<MergeHow>,
+) -> Result<(), ProtoError> {
+    let (d, m, v, repo) = as_seen(store, hosts, id, head)?;
+    if let Some(how) = how {
+        if m.auto.is_none() || d.draft || !m.methods.contains(&how.method) {
+            return Err(bad("the host cannot merge it by itself now"));
+        }
+        all_pushed(store, id, &v)?;
+    }
+    repo.auto(&v, head, how.map(|h| h.method))?;
+    lock(store).set_tidy(id, how)
+}
+
+pub fn mark_ready(
+    store: &Arc<Mutex<Store>>,
+    hosts: &Hosts,
+    id: &ThreadId,
+) -> Result<(), ProtoError> {
+    let (_, repo) = Repo::of(store, hosts, id)?;
+    let repo = repo.map_err(bad)?;
+    match repo.pull() {
+        Ok(v) => repo.ready(&v),
+        Err(Miss::Failed(why)) => Err(bad(why)),
+        Err(Miss::Refused(_)) => Err(bad(format!(
+            "The token for {} lacks the right to read pull requests",
+            repo.host
+        ))),
+    }
+}
+
+/// Delete `branch` on the remote, if it still is at `head`. A host may have done it already.
+fn delete_remote(cwd: &Path, branch: &str, head: &str) -> anyhow::Result<()> {
+    let full = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={full}:{head}");
+    let gone = format!(":{full}");
+    let out = git::run_git(cwd, &["push", "--quiet", &lease, "origin", &gone], NETWORK)?;
+    if out.ok {
+        return Ok(());
+    }
+    let there = git::run_git(cwd, &["ls-remote", "--heads", "origin", &full], NETWORK)?;
+    if there.ok && there.stdout.is_empty() {
+        return Ok(());
+    }
+    let why = if out.stderr.contains("stale info") {
+        "it has newer commits"
+    } else {
+        out.stderr.trim()
+    };
+    anyhow::bail!("{why}")
+}
+
+/// The commit of the worktree in `cwd`, or why it has to stay: not all in it is in the merged one.
+fn merged_tip(cwd: &Path, branch: &str, head: &str) -> Result<String, ProtoError> {
+    if git::current_branch(cwd).as_deref() != Some(branch) {
+        return Err(bad("it is on another branch"));
+    }
+    commit_of(cwd, "HEAD")
+        .filter(|here| contains(cwd, head, here).unwrap_or(false))
+        .ok_or_else(|| bad("it has commits that were not merged"))
+}
+
+/// Delete the local `branch`, if it still is at `tip`. Squashed, git would not call it merged, so
+/// this is what keeps a commit made since.
+fn delete_local(project: &Path, branch: &str, tip: &str) -> anyhow::Result<()> {
+    if commit_of(project, &format!("refs/heads/{branch}")).as_deref() != Some(tip) {
+        anyhow::bail!("it has commits that were not merged");
+    }
+    git::ok(project, &["branch", "-D", "--", branch]).map(drop)
+}
+
+impl Core {
+    /// Ask the host about the thread's pull request. One that it has merged by itself since is
+    /// tidied up after, as was asked for then.
+    pub(crate) async fn look_at_pull(&self, id: ThreadId) -> Result<Response, ProtoError> {
+        let (of, hosts) = (id.clone(), self.pr.hosts.clone());
+        let (d, v, how) = self
+            .blocking_ok(move |store| {
+                let (pr, repo) = Repo::of(store, &hosts, &of)?;
+                let (d, v) = look_at(store, &of, &pr, &repo)?;
+                let how = match d.state {
+                    PrState::Merged => lock(store).take_tidy(&of)?,
+                    _ => None,
+                };
+                Ok((d, v, how))
+            })
+            .await?;
+        if let Some(how) = how {
+            self.tidy(&id, &d, &v, how).await;
+        }
+        Ok(Response::PullRequestDetails(d))
+    }
+
+    pub(crate) async fn merge_pull(
+        &self,
+        id: ThreadId,
+        head: String,
+        how: MergeHow,
+    ) -> Result<Response, ProtoError> {
+        let (of, hosts) = (id.clone(), self.pr.hosts.clone());
+        let (d, v) = self
+            .blocking_ok(move |store| merge(store, &hosts, &of, &head, how.method))
+            .await?;
+        if d.state == PrState::Merged {
+            // Only this press counts now.
+            lock(&self.store).set_tidy(&id, None)?;
+            self.tidy(&id, &d, &v, how).await;
+        }
+        Ok(Response::PullRequestDetails(d))
+    }
+
+    pub(crate) async fn set_auto_merge(
+        &self,
+        id: ThreadId,
+        head: String,
+        how: Option<MergeHow>,
+    ) -> Result<Response, ProtoError> {
+        let (of, hosts) = (id.clone(), self.pr.hosts.clone());
+        self.blocking_ok(move |store| set_auto(store, &hosts, &of, &head, how))
+            .await?;
+        self.look_at_pull(id).await
+    }
+
+    /// After the merge of `d`: delete the branch and remove the worktree as `how` says, but
+    /// nothing that is not in the merged commit, and say in the chat what became of them.
+    async fn tidy(&self, id: &ThreadId, d: &PullRequestDetails, v: &Value, how: MergeHow) {
+        let number = d.number.map_or(String::new(), |n| format!(" #{n}"));
+        let mut line = format!("Merged{number} into {}", d.base);
+        let ctx = lock(&self.store).ctx(id);
+        if let (Ok(ctx), Some(branch)) = (ctx, branch_of(v).filter(|b| *b != d.base)) {
+            let mut stays = Vec::new();
+            let project = PathBuf::from(&ctx.project_path);
+            let own = matches!(ctx.thread.workspace, Workspace::Worktree { .. });
+            let (cwd, name, at) = (project.clone(), branch.clone(), d.head.clone());
+            let worktree = PathBuf::from(&ctx.cwd);
+            let (mut deleted, mut removed) = (None, None);
+            let looked = self
+                .blocking_ok(move |_| {
+                    // Bitbucket gives only the start of it.
+                    let head = commit_of(&cwd, &at).unwrap_or(at);
+                    // Looked at before anything goes.
+                    let tip =
+                        (own && how.remove_worktree).then(|| merged_tip(&worktree, &name, &head));
+                    let gone = (how.delete_branch).then(|| delete_remote(&cwd, &name, &head));
+                    Ok((tip, gone))
+                })
+                .await;
+            let (tip, gone) = looked.unwrap_or_default();
+            match gone {
+                Some(Ok(())) => deleted = Some(format!("deleted {branch} on the remote")),
+                Some(Err(e)) => stays.push(format!("The branch stays on the remote: {e:#}")),
+                None => {}
+            }
+            if let Some(tip) = tip {
+                let gone = match tip {
+                    Err(why) => Err(why),
+                    Ok(tip) => self
+                        .git_request(Request::RemoveWorktree {
+                            thread_id: id.clone(),
+                            delete_branch: false,
+                            force: false,
+                        })
+                        .await
+                        .map(|_| tip),
+                };
+                match gone {
+                    Ok(tip) => {
+                        self.terminals.close(id);
+                        self.shared.close(id);
+                        removed = Some("removed the worktree".to_owned());
+                        if deleted.is_some() {
+                            let name = branch.clone();
+                            let gone = self
+                                .blocking_ok(move |_| {
+                                    delete_local(&project, &name, &tip).map_err(workspace::git_err)
+                                })
+                                .await;
+                            match gone {
+                                Ok(()) => deleted = Some(format!("deleted {branch}")),
+                                Err(e) => {
+                                    stays.push(format!("The branch stays here: {}", e.message))
+                                }
+                            }
+                        }
+                        let stashes = lock(&self.store).stashes(&ctx.thread.project_id);
+                        if stashes.is_ok_and(|all| all.iter().any(|s| s.thread_id == *id)) {
+                            stays.push("The stash stays with this thread".into());
+                        }
+                    }
+                    Err(e) => stays.push(format!("The worktree stays: {}", e.message)),
+                }
+            }
+            let done: Vec<_> = deleted.into_iter().chain(removed).collect();
+            if !done.is_empty() {
+                line = format!("{line}, {}", done.join(" and "));
+            }
+            for s in stays {
+                line = format!("{line}. {s}");
+            }
+        }
+        if let Err(e) = lock(&self.store).note(id, line) {
+            eprintln!("pull: failed to store a note: {}", e.message);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +1286,31 @@ mod tests {
         let end = plain(&long);
         assert!(end.len() <= MAX_CHECK_LOG && end.len() > MAX_CHECK_LOG - 40);
         assert!(end.starts_with("line of") && end.ends_with("last \u{e9}"));
+    }
+
+    /// A commit made after the look at the worktree is not lost with it.
+    #[test]
+    fn a_branch_that_moved_on_is_kept() {
+        let dir = crate::temp::temp_dir("pull-branch");
+        let run = |args: &[&str]| git::ok(&dir, args).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        let commit = |name: &str| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let args = ["commit", "-q", "--allow-empty", "-m", name];
+            run(&[&who[..], &args].concat());
+            run(&["rev-parse", "HEAD"])
+        };
+        commit("one");
+        run(&["switch", "-qc", "retry"]);
+        let tip = commit("two");
+        assert_eq!(merged_tip(&dir, "retry", &tip).unwrap(), tip);
+        let later = commit("three");
+        assert!(merged_tip(&dir, "retry", &tip).is_err());
+        run(&["switch", "-q", "main"]);
+        assert!(delete_local(&dir, "retry", &tip).is_err());
+        assert_eq!(run(&["rev-parse", "retry"]), later);
+        delete_local(&dir, "retry", &later).unwrap();
+        assert!(commit_of(&dir, "retry").is_none());
     }
 
     #[test]
@@ -593,6 +1333,7 @@ mod tests {
             head: "3f9c21a77".into(),
             checks: Vec::new(),
             missing: None,
+            merge: None,
         };
         let (a, b) = (check("test (windows)"), check("li\"nt\nnow"));
         assert_eq!(

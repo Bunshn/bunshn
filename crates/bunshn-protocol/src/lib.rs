@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -550,6 +550,41 @@ pub struct PullRequestDetails {
     pub checks: Vec<CheckRun>,
     /// Why it, or some of its checks, cannot be seen: something to put right in the Git settings.
     pub missing: Option<String>,
+    /// How it can be merged; `None` once it is closed, or when that cannot be seen (appended, v20).
+    pub merge: Option<MergeState>,
+}
+
+/// Whether and how a host merges a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MergeState {
+    /// The ways its repository allows.
+    pub methods: Vec<MergeMethod>,
+    /// How many commits it has, where the host says.
+    pub commits: Option<u32>,
+    /// What else than its checks is in the way, in a few words.
+    pub blocked: Option<String>,
+    /// The base has to come into its branch first: they conflict, or a rule asks for it.
+    pub update: bool,
+    /// Whether the host will merge it once it is ready; `None` when that cannot be asked of it now.
+    pub auto: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeMethod {
+    Squash,
+    Merge,
+    /// The commits one by one, without a merge commit.
+    Rebase,
+}
+
+/// How to merge a pull request, and what to tidy up once it is merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHow {
+    pub method: MergeMethod,
+    /// On the remote, and here when its worktree goes too.
+    pub delete_branch: bool,
+    /// Only one that is clean and holds nothing that was not merged.
+    pub remove_worktree: bool,
 }
 
 impl PullRequestDetails {
@@ -1694,6 +1729,25 @@ pub enum Request {
     PrepareCheckFix {
         thread_id: ThreadId,
     },
+    /// Merge the thread's pull request, if `head` is still its commit and nothing is in the way.
+    /// A line in the chat says what was tidied up. For a person's press only: agents have no tool
+    /// for it. Responds `PullRequestDetails` (appended, v20, as the next two).
+    MergePullRequest {
+        thread_id: ThreadId,
+        head: String,
+        how: MergeHow,
+    },
+    /// Have the host merge it once it is ready, or no longer (`None`). Responds
+    /// `PullRequestDetails`.
+    SetAutoMerge {
+        thread_id: ThreadId,
+        head: String,
+        how: Option<MergeHow>,
+    },
+    /// It is no draft any more. Responds `PullRequestDetails`.
+    MarkPullRequestReady {
+        thread_id: ThreadId,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2012,6 +2066,9 @@ impl Request {
             | Request::GetPullRequest { thread_id }
             | Request::GetCheckLog { thread_id, .. }
             | Request::PrepareCheckFix { thread_id }
+            | Request::MergePullRequest { thread_id, .. }
+            | Request::SetAutoMerge { thread_id, .. }
+            | Request::MarkPullRequestReady { thread_id }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
