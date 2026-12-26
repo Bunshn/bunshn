@@ -78,10 +78,23 @@ try {
     if ((Get-Said $desktop) -ne $old) { throw "the installed desktop is not $old" }
     Write-Host "Installed $old; waiting for it to download $Version"
     $first = Start-Bunshn
-    $ready = Join-Path $dir '.update\ready'
+    $update = Join-Path $dir '.update'
+    $ready = Join-Path $update 'ready'
+    $again = [DateTime]::UtcNow.AddSeconds(60)
     Wait-Until 300 "$old has not downloaded $Version" {
         if ($first.HasExited) { throw "$old ended by itself ($($first.ExitCode)): no window here?" }
-        (Test-Path $ready) -and (Get-Content $ready -TotalCount 2)[1] -eq "bunshn $Version"
+        if ((Test-Path $ready) -and (Get-Content $ready -TotalCount 2)[1] -eq "bunshn $Version") { return $true }
+        # It looks for updates 15 seconds after its start, and then not for hours: one failed look
+        # (GitHub's limit per address, say) is no failed update. `part` and `package` are a download.
+        if ($script:again -and [DateTime]::UtcNow -gt $script:again -and
+            -not (Test-Path (Join-Path $update 'part')) -and -not (Test-Path (Join-Path $update 'package'))) {
+            $script:again = $null
+            Write-Host "::warning::$old had downloaded nothing after 60 s: starting it again, once"
+            Stop-Process -Id $first.Id -Force
+            Wait-Until 60 "the server of $old still runs" { -not (Get-Ours) }
+            $script:first = Start-Bunshn
+        }
+        $false
     }
     Stop-Process -Id $first.Id -Force
     # Its server ends by itself.
