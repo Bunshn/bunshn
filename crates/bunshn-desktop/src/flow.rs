@@ -20,7 +20,8 @@ use crate::sidebar::icon;
 use crate::timeline::Item;
 use crate::{BunshnApp, View};
 
-const PLACEHOLDER: &str = "Ask anything, / for commands, @ for agents, $ for skills";
+pub(crate) const PLACEHOLDER: &str =
+    "Ask anything, / for commands, @ for files and agents, $ for skills";
 
 #[derive(Default)]
 pub(crate) struct Flow {

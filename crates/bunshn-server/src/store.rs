@@ -1270,6 +1270,7 @@ impl Store {
             | Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
             | Request::CodeMap { .. }
+            | Request::FindFiles { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
@@ -2153,6 +2154,20 @@ impl Store {
             .optional()
             .map_err(internal)?
             .ok_or_else(|| not_found("thread"))
+    }
+
+    /// The folder that a message box writes for: its thread's, its parent's or its project's.
+    /// "No project" has none until there is a thread.
+    pub fn workspace_of(&self, to: &MessageTo) -> Result<Option<PathBuf>, ProtoError> {
+        if let Some(id) = to.thread() {
+            return self.ctx(id).map(|c| Some(PathBuf::from(c.cwd)));
+        }
+        let MessageTo::New(id) = to else {
+            return Ok(None);
+        };
+        let p = self.projects()?.into_iter().find(|p| p.id == *id);
+        let p = p.ok_or_else(|| not_found("project"))?;
+        Ok(p.main_thread().map(|_| PathBuf::from(&p.path)))
     }
 
     /// Record the user's prompt and start a turn: the thread becomes Working.

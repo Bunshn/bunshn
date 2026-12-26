@@ -1713,7 +1713,7 @@ fn steer(rig: &Rig, text: &str) -> Request {
     }
 }
 
-/// Steer `[steer]` once its agent has spoken: one turn takes both messages.
+/// Steer `[steer]`, with a file, once its agent has spoken: one turn takes both messages.
 async fn takes_a_steer(rig: &mut Rig, prompt: &str) {
     rig.prompt(prompt).await;
     let spoke = |e: &Event| {
@@ -1728,15 +1728,29 @@ async fn takes_a_steer(rig: &mut Rig, prompt: &str) {
     };
     rig.wait_event(spoke).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let req = steer(rig, "go left");
+    let thread_id = rig.thread.clone();
+    let file = upload(rig, &thread_id, "shot.png", PNG).await;
+    let req = Request::SteerPrompt {
+        thread_id,
+        text: "go left".into(),
+        files: vec![file],
+    };
     assert_eq!(rig.call(req).await, Response::Ok);
     let done = rig.wait_idle_after_turn().await;
     assert_eq!(completed(&done), (true, None));
     let tl = rig.timeline().await;
     let users: Vec<_> = (tl.messages.iter().filter(|m| m.role == Role::User))
-        .map(|m| (m.text.as_str(), m.message_id.as_deref()))
+        .map(|m| {
+            let (files, said) = bunshn_protocol::split_attachments(&m.text);
+            assert!(files.iter().all(|f| Path::new(f).is_file()));
+            (said.to_string(), files.len(), m.message_id.as_deref())
+        })
         .collect();
-    assert_eq!(users, [(prompt, None), ("go left", Some(STEERED))]);
+    let want = [
+        (prompt.into(), 0, None),
+        ("go left".into(), 1, Some(STEERED)),
+    ];
+    assert_eq!(users, want);
     assert!(tl.messages.iter().any(|m| m.text == "STEERED"), "{tl:?}");
     let thread_id = rig.thread.clone();
     let Response::Turns(turns) = rig.call(Request::GetTurns { thread_id }).await else {
@@ -10585,6 +10599,53 @@ async fn a_forks_first_image_goes_along() {
     let before = images(&rig);
     send_files(&mut rig, "[text] and this").await;
     assert_eq!(images(&rig), before + 1, "{}", rig.fake_log());
+    server.shutdown().await;
+}
+
+/// An agent that takes no images gets their paths, and the user is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_without_picture_input_says_so() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join("no-pictures"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    let log = rig.acp_log();
+    assert!(log.contains(&paths[0]), "{log}");
+    assert!(!log.contains(r#"part: "image""#), "{log}");
+    let shown = rig.timeline().await.messages;
+    let told = |m: &bunshn_protocol::Message| {
+        m.role == Role::System && m.text.contains("takes no pictures")
+    };
+    assert_eq!(shown.iter().filter(|m| told(m)).count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_files_are_found_for_a_mention() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+    std::fs::write(dir.join("src/ui/composer.rs"), "").unwrap();
+    std::fs::write(dir.join("readme.md"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let to = MessageTo::Thread(rig.thread.clone());
+    let new = MessageTo::New(rig.project.id.clone());
+    for (to, query, first) in [
+        (to.clone(), "composer", "src/ui/composer.rs"),
+        (to, "READ", "readme.md"),
+        (new, "src/ui/c", "src/ui/composer.rs"),
+    ] {
+        let find = Request::FindFiles {
+            to,
+            query: query.into(),
+            limit: 20,
+        };
+        let Response::Paths(paths) = rig.call(find).await else {
+            panic!("expected paths")
+        };
+        assert_eq!(paths.first().map(String::as_str), Some(first), "{query}");
+    }
     server.shutdown().await;
 }
 

@@ -1,8 +1,9 @@
 //! Composer completions: `/` commands at the start of the prompt, `$` skills and `@` agents
-//! anywhere, from the harness's own lists (`Request::ListCommands`, per project and harness).
+//! anywhere, from the harness's own lists (`Request::ListCommands`, per project and harness), and
+//! `@` files of the thread's workspace (`Request::FindFiles`).
 //! Up/Down move, Enter or Tab insert, Esc closes; a click inserts too.
 
-use bunshn_protocol::{CommandInfo, CommandKind, Request, Response};
+use bunshn_protocol::{CommandInfo, CommandKind, MessageTo, Request, Response};
 use gpui_kit::component::{
     Sizable as _, Size,
     input::{Enter, Escape, IndentInline, MoveDown, MoveUp},
@@ -22,6 +23,64 @@ pub struct Complete {
     pub sigil: char,
     pub query: String,
     pub sel: usize,
+}
+
+/// The server's answer for the files of a message box.
+pub struct Found {
+    to: MessageTo,
+    query: String,
+    paths: Vec<String>,
+}
+
+/// A row of the popup.
+#[derive(Debug, PartialEq)]
+struct Hit {
+    glyph: &'static str,
+    /// What goes into the prompt.
+    text: String,
+    label: String,
+    about: Option<String>,
+}
+
+impl Hit {
+    fn command(c: &CommandInfo) -> Self {
+        Hit {
+            glyph: match c.kind {
+                CommandKind::Command => "terminal",
+                CommandKind::Skill => "sparkles",
+                CommandKind::Agent => "bot",
+            },
+            text: format!("{} ", c.text),
+            label: c.text.clone(),
+            about: c.description.clone(),
+        }
+    }
+
+    /// A folder stays open to complete further.
+    fn path(path: &str) -> Self {
+        let folder = path.ends_with('/');
+        let text = match path.contains(char::is_whitespace) {
+            true => format!("@\"{path}\" "),
+            false if folder => format!("@{path}"),
+            false => format!("@{path} "),
+        };
+        Hit {
+            glyph: if folder { "folder" } else { "file" },
+            text,
+            label: path.to_owned(),
+            about: None,
+        }
+    }
+}
+
+impl Found {
+    /// The files for `query`; for a word that went on since, the ones that still fit.
+    fn hits(&self, query: &str) -> impl Iterator<Item = Hit> {
+        let exact = self.query == query;
+        let q = query.to_lowercase();
+        let fits = move |p: &&String| exact || p.to_lowercase().contains(&q);
+        self.paths.iter().filter(fits).map(|p| Hit::path(p))
+    }
 }
 
 impl Complete {
@@ -78,24 +137,29 @@ fn cache_key(app: &BunshnApp) -> Option<(bunshn_protocol::ProjectId, &'static st
 }
 
 impl BunshnApp {
-    fn complete_items(&self, cx: &App) -> Option<(Vec<&CommandInfo>, bool)> {
+    fn complete_items(&self, cx: &App) -> Option<(Vec<Hit>, bool)> {
         let prompt = self.input.read(cx).value();
         let c = self.complete.as_ref().filter(|c| c.fits(&prompt))?;
         let key = cache_key(self)?;
-        match self.cmds.get(&key) {
-            Some(list) => {
-                let mut hits = matches(list, c.sigil, &c.query);
-                if self.can_ask_aside() {
-                    // Ours, whatever the harness has by that name.
-                    let btw = crate::flow::btw();
-                    hits.retain(|h| h.text != btw.text);
-                    let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
-                    hits.splice(0..0, own);
-                }
-                Some((hits, false))
-            }
-            None => Some((Vec::new(), self.cmds_loading.contains(&key))),
+        let list = self.cmds.get(&key);
+        let loading = list.is_none() && self.cmds_loading.contains(&key);
+        let list = matches(list.map_or(&[], |l| l), c.sigil, &c.query);
+        let mut hits: Vec<Hit> = list.into_iter().map(Hit::command).collect();
+        if self.can_ask_aside() {
+            // Ours, whatever the harness has by that name.
+            let btw = crate::flow::btw();
+            hits.retain(|h| h.text != btw.text);
+            let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
+            hits.splice(0..0, own.into_iter().map(Hit::command));
         }
+        if c.sigil == '@'
+            && let Some(found) = &self.found
+            && self.unsent.to.as_ref() == Some(&found.to)
+        {
+            hits.extend(found.hits(&c.query));
+            hits.truncate(MAX);
+        }
+        Some((hits, loading))
     }
 
     /// The prompt changed: open, update or close the popup, fetching the list on first use.
@@ -117,11 +181,37 @@ impl BunshnApp {
         let opened = self.complete.is_none() && next.is_some();
         if !same_word {
             self.complete = next;
+            self.find_files(cx);
             cx.notify();
         }
         if self.complete.is_some() {
             self.fetch_commands(opened, cx);
         }
+    }
+
+    /// Ask for the files that fit the `@` word.
+    fn find_files(&mut self, cx: &mut Context<Self>) {
+        let word = self.complete.as_ref().filter(|c| c.sigil == '@');
+        let (Some(c), Some(to)) = (word, self.unsent.to.clone()) else {
+            return;
+        };
+        let query = c.query.clone();
+        let req = Request::FindFiles {
+            to: to.clone(),
+            query: query.clone(),
+            limit: MAX as u32,
+        };
+        self.request(req, cx, move |app, reply, cx| {
+            // Another key was pressed since: its own answer comes.
+            let now = app.complete.as_ref().filter(|c| c.query == query);
+            if let (Some(_), Some(Ok(Response::Paths(paths)))) = (now, reply) {
+                app.found = Some(Found { to, query, paths });
+                if let Some(c) = &mut app.complete {
+                    c.sel = 0;
+                }
+                cx.notify();
+            }
+        });
     }
 
     /// Ask for the view's list unless it is known (or `refresh`) or already asked for.
@@ -159,11 +249,11 @@ impl BunshnApp {
         });
     }
 
-    /// Replace the word with the picked item and a space.
+    /// Replace the word with the picked item.
     fn complete_accept(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = self
             .complete_items(cx)
-            .and_then(|(l, _)| l.get(index).map(|i| format!("{} ", i.text)))
+            .and_then(|(l, _)| l.get(index).map(|i| i.text.clone()))
         else {
             return;
         };
@@ -234,12 +324,7 @@ impl BunshnApp {
             return None;
         }
         let pal = crate::theme::palette(cx);
-        let row = |i: usize, c: &CommandInfo| {
-            let glyph = match c.kind {
-                CommandKind::Command => "terminal",
-                CommandKind::Skill => "sparkles",
-                CommandKind::Agent => "bot",
-            };
+        let row = |i: usize, c: &Hit| {
             div()
                 .id(i)
                 .flex()
@@ -258,12 +343,15 @@ impl BunshnApp {
                     }),
                 )
                 .child(
-                    icon(glyph)
+                    icon(c.glyph)
                         .with_size(Size::Size(px(crate::theme::glyph::MD)))
                         .text_color(pal.muted_fg),
                 )
-                .child(div().flex_none().child(c.text.clone()))
-                .when_some(c.description.clone(), |d, desc| {
+                .child(match c.glyph {
+                    "file" | "folder" => div().min_w_0().truncate().child(c.label.clone()),
+                    _ => div().flex_none().child(c.label.clone()),
+                })
+                .when_some(c.about.clone(), |d, desc| {
                     d.child(
                         div()
                             .flex_1()
@@ -320,8 +408,8 @@ enum Key {
 
 #[cfg(test)]
 mod tests {
-    use super::{Complete, matches, word_at};
-    use bunshn_protocol::{CommandInfo, CommandKind};
+    use super::{Complete, Found, Hit, matches, word_at};
+    use bunshn_protocol::{CommandInfo, CommandKind, MessageTo, ThreadId};
 
     fn info(text: &str) -> CommandInfo {
         CommandInfo {
@@ -363,6 +451,23 @@ mod tests {
         ] {
             assert!(!c.fits(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn files_go_in_as_paths() {
+        let text = |p| Hit::path(p).text;
+        assert_eq!(text("src/a.rs"), "@src/a.rs ");
+        assert_eq!(text("src/"), "@src/");
+        assert_eq!(text("my notes.md"), "@\"my notes.md\" ");
+        // Until the answer for the longer word is there, only what still fits is offered.
+        let found = Found {
+            to: MessageTo::Thread(ThreadId("t".into())),
+            query: "c".into(),
+            paths: vec!["Cargo.toml".into(), "src/code.rs".into()],
+        };
+        let labels = |q: &str| -> Vec<String> { found.hits(q).map(|h| h.label).collect() };
+        assert_eq!(labels("c"), ["Cargo.toml", "src/code.rs"]);
+        assert_eq!(labels("ca"), ["Cargo.toml"]);
     }
 
     #[test]

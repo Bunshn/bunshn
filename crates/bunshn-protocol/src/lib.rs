@@ -1343,6 +1343,13 @@ pub enum Request {
     MergeIntoParent {
         thread_id: ThreadId,
     },
+    /// Files and folders of the workspace that a message box writes for, best match first, for
+    /// completing an `@` mention. Responds `Paths` (v11).
+    FindFiles {
+        to: MessageTo,
+        query: String,
+        limit: u32,
+    },
     /// Give the running turn this message now, with these uploaded files. A harness that cannot
     /// take one mid-turn (`Provider::steers`) is stopped and gets it next, ahead of the queue. An
     /// idle thread gets it as `SendPrompt`; a slash command waits in the queue. Responds `Ok`
@@ -1564,7 +1571,7 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
-            Request::Upload { to, .. } => to.thread(),
+            Request::Upload { to, .. } | Request::FindFiles { to, .. } => to.thread(),
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
@@ -1721,6 +1728,8 @@ pub enum Response {
     Uploaded(String),
     /// How `MergeIntoParent` ended (appended, v10).
     Merge(MergeOutcome),
+    /// Relative to the workspace, `/` between folders and at the end of one (v11).
+    Paths(Vec<String>),
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.

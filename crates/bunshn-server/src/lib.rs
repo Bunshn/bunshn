@@ -472,6 +472,17 @@ impl Core {
                 text,
                 queue,
             } => self.send_with_files(files, thread_id, text, queue).await,
+            Request::FindFiles { to, query, limit } => {
+                let Some(root) = lock(&self.store).workspace_of(&to)? else {
+                    return Ok(Response::Paths(Vec::new()));
+                };
+                let code = self.code.clone();
+                let limit = limit.min(200) as usize;
+                tokio::task::spawn_blocking(move || code.find_files(&root, &query, limit))
+                    .await
+                    .map(Response::Paths)
+                    .map_err(internal)
+            }
             Request::Upload { to, name, bytes } => {
                 let data_dir = {
                     let store = lock(&self.store);
@@ -1810,6 +1821,7 @@ fn lane(req: &Request) -> Lane {
         | Request::CodeOutline { .. }
         | Request::CodeSearch { .. }
         | Request::CodeMap { .. }
+        | Request::FindFiles { .. }
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }
