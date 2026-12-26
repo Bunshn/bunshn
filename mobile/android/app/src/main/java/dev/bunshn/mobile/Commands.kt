@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ButtonDefaults
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -164,13 +167,15 @@ fun Commands(app: App, chat: Chat, online: Boolean, version: Int, onClose: () ->
                     Arrangement.spacedBy(8.dp),
                 ) {
                     for (its in all.list) PickChip(its.run == run, { pick = its.run.toLong() }) {
+                        val view = remember { BringIntoViewRequester() }
+                        LaunchedEffect(its.run == run) { if (its.run == run) view.bringIntoView() }
                         val dot = when (its.`is`) {
                             CommandIs.RUNNING -> colours.secondary
                             CommandIs.FAILED -> colours.error
                             else -> null
                         }
                         if (dot != null) Box(Modifier.padding(end = 6.dp).size(7.dp).background(dot, CircleShape))
-                        Text(its.title, Modifier.widthIn(max = 200.dp), fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(its.title, Modifier.bringIntoViewRequester(view).widthIn(max = 200.dp), fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 if (error.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(error) }
@@ -234,7 +239,11 @@ private fun Terminal(
             } while (event.changes.any { it.pressed })
         }
     }
-    val style = TextStyle(colours.onSurface, size.sp, fontFamily = LocalCodeFont.current, lineHeight = (size * 1.5f).sp)
+    val style = TextStyle(
+        colours.onSurface, size.sp, fontFamily = LocalCodeFont.current, lineHeight = (size * 1.5f).sp,
+        // Every row is as high as the next one, also those of a line that wraps.
+        lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+    )
     val whole = out?.screen == true
     // Plain lines wrap; a program that draws the whole screen is as wide as on the computer.
     Box(pinch.fillMaxSize().then(if (whole) Modifier.horizontalScroll(rememberScrollState()) else Modifier)) {
