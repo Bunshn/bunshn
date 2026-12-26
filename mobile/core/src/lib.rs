@@ -12,6 +12,7 @@ mod diagram;
 mod folders;
 mod list;
 mod log;
+mod memory;
 mod model;
 mod net;
 mod review;

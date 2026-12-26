@@ -10627,7 +10627,7 @@ async fn threads_share_a_tool() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"good"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"good"}]"#),
         "{args}"
     );
     let me = rig.thread.clone();
@@ -11065,7 +11065,7 @@ async fn a_shared_tool_on_the_web() {
     rig.turn("[text]").await;
     let args = std::fs::read_to_string(dir.join("fake-claude.log")).unwrap();
     assert!(
-        args.contains(r#"{"deniedMcpServers":[{"serverName":"web"}]}"#),
+        args.contains(r#""deniedMcpServers":[{"serverName":"web"}]"#),
         "{args}"
     );
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));

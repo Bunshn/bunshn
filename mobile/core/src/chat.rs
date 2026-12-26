@@ -11,6 +11,7 @@ use bunshn_protocol::{
 
 use crate::attach::{self, Attached};
 use crate::log::{Log, Place, Row};
+use crate::memory::Memo;
 use crate::model::{self, State};
 use crate::setup::{Runs, Setup};
 use crate::usage::Used;
@@ -63,6 +64,10 @@ pub enum Item {
     },
     Note {
         text: String,
+    },
+    /// What an agent did with a note of the memory.
+    Memo {
+        memo: Memo,
     },
     /// A sub-thread's report, which came as a prompt: folded to `heading`, it opens to `text`
     /// (Markdown, "" when there is no reply).
@@ -526,7 +531,7 @@ pub(crate) fn shown(text: &str) -> String {
 
 impl State {
     /// A row of the open chat, unless something else on screen shows it.
-    fn item(&self, row: &Row, log: &Log) -> Option<Item> {
+    pub fn item(&self, row: &Row, log: &Log) -> Option<Item> {
         Some(match row {
             Row::User(text) | Row::Steer(text) => match ChildReport::parse(text) {
                 Some(report) => {
@@ -562,6 +567,16 @@ impl State {
             },
             Row::Diagram { src, .. } => Item::Diagram { src: src.clone() },
             Row::Note(text) => Item::Note { text: text.clone() },
+            Row::Memo(id) => {
+                let open = self.open.as_ref().and_then(|to| self.project_of(to));
+                let project = self.projects.iter().find(|p| Some(&p.id) == open);
+                Item::Memo {
+                    memo: self.memo(
+                        log.memos.iter().find(|c| c.id == *id)?,
+                        project.map_or("", |p| &p.name),
+                    ),
+                }
+            }
             Row::Step(s) => {
                 let asked = |a: &Approval| a.call_id.as_ref() == Some(&s.call_id);
                 if s.on_card || log.asks.iter().any(asked) {

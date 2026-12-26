@@ -66,6 +66,8 @@ pub struct State {
     pub waits: HashMap<MessageTo, Wait>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    /// Goes up with every change of a note that an agent wrote.
+    pub notes: u32,
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,
@@ -229,6 +231,7 @@ impl State {
             open.read.hear(&e);
         }
         self.keep_said();
+        self.notes += u32::from(matches!(e, Event::NoteChanged { .. }));
         if let Event::ApprovalResolved { approval_id, .. } = &e {
             self.answering.remove(approval_id);
             self.unheard.remove(approval_id);
@@ -558,7 +561,7 @@ pub fn work(rows: &[Row]) -> Vec<bool> {
             }
             Row::Thought(_) => true,
             Row::Assistant(_) | Row::Diagram { .. } => tool_follows,
-            Row::Note(_) | Row::Kid(_) => false,
+            Row::Note(_) | Row::Memo(_) | Row::Kid(_) => false,
         })
         .collect();
     out.reverse();
