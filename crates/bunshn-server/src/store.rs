@@ -12,13 +12,13 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo, ORCHESTRATOR_PROJECT,
-    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
-    Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId,
-    ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage,
-    Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
+    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH,
+    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
+    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
+    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -68,6 +68,11 @@ pub struct Store {
     /// Projects being removed: no thread is created in them meanwhile.
     held_projects: std::collections::HashSet<ProjectId>,
 }
+
+/// What the prompt after a compaction begins with.
+const READ_BACK: &str = "Note: your context was compacted. Bunshn still has this whole thread: \
+                         read_thread without a thread_id reads its earlier messages, with tools: \
+                         true also what the tools gave back, and search_threads finds a place in it.";
 
 /// What a provider adapter needs to run a turn.
 #[derive(Debug, Clone)]
@@ -2194,7 +2199,7 @@ impl Store {
         thread_id: &ThreadId,
         text: &str,
     ) -> Result<(ThreadCtx, TurnId), ProtoError> {
-        let ctx = self.ctx(thread_id)?;
+        let mut ctx = self.ctx(thread_id)?;
         if ctx.thread.status != ThreadStatus::Idle {
             return Err(bad("a turn is already in progress"));
         }
@@ -2211,6 +2216,10 @@ impl Store {
         }
         if ctx.session_id.is_none() {
             self.no_session(&ctx)?;
+        } else if ctx.thread.handoff.is_none() && self.compacted(&ctx)? {
+            let notes = ctx.rewind_note.take().into_iter();
+            let notes = notes.chain([READ_BACK.to_owned()]);
+            ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
@@ -2249,6 +2258,18 @@ impl Store {
         let mut fresh = self.ctx(thread_id)?;
         fresh.rewind_note = ctx.rewind_note;
         Ok((fresh, turn_id))
+    }
+
+    /// The harness has compacted the conversation since the last prompt, and the agent can look
+    /// up what it lost. Grok does not say when it does.
+    fn compacted(&mut self, ctx: &ThreadCtx) -> Result<bool, ProtoError> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM messages
+                       WHERE thread_id = ?1 AND role = 2 AND text = ?2 AND id >
+                         (SELECT COALESCE(MAX(id), 0) FROM messages
+                          WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?3))";
+        let since = params![ctx.thread.id.0, COMPACTED, STEERED];
+        let since = self.db.query_row(sql, since, |r| r.get::<_, bool>(0));
+        Ok(since.map_err(internal)? && self.mcp_server(&ctx.thread).is_some())
     }
 
     /// The running turn took `text`, a message of the user's.
@@ -3733,20 +3754,30 @@ impl Store {
         Ok(n)
     }
 
+    /// The message that started the latest turn of a thread.
+    pub fn last_prompt(&self, thread_id: &ThreadId) -> Result<Option<i64>, ProtoError> {
+        let last = "SELECT MAX(id) FROM messages
+                    WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?2";
+        (self.db)
+            .query_row(last, params![thread_id.0, STEERED], |r| r.get(0))
+            .map_err(internal)
+    }
+
     /// The last `n` messages of a thread.
     pub fn recent_messages(
         &self,
         thread_id: &ThreadId,
+        before: i64,
         n: usize,
     ) -> Result<Vec<Message>, ProtoError> {
         let mut last: Vec<Message> = self
             .db
             .prepare(
                 "SELECT id, role, text, created_at, message_id FROM messages
-                 WHERE thread_id = ?1 ORDER BY id DESC LIMIT ?2",
+                 WHERE thread_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
             )
             .and_then(|mut s| {
-                s.query_map(params![thread_id.0, n as i64], |r| {
+                s.query_map(params![thread_id.0, before, n as i64], |r| {
                     message_row(r, thread_id)
                 })?
                 .collect()
@@ -4714,7 +4745,7 @@ mod tests {
             .unwrap();
         }
         let texts = |n| -> Vec<String> {
-            s.recent_messages(&t, n)
+            s.recent_messages(&t, i64::MAX, n)
                 .unwrap()
                 .into_iter()
                 .map(|m| m.text)

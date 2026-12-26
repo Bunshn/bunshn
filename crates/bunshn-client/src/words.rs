@@ -367,13 +367,45 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Listing threads",
             String::new(),
         ),
-        "read_thread" => (
-            "book-open",
-            "Read a thread?",
-            "Read thread",
-            "Reading thread",
-            th().unwrap_or_default(),
-        ),
+        "read_thread" => {
+            let target = match (th(), number_arg(v, "message")) {
+                (Some(thread), _) => thread,
+                (None, Some(_)) => "an earlier message".to_owned(),
+                (None, None) => "earlier messages".to_owned(),
+            };
+            ("book-open", "Read a thread?", "Read", "Reading", target)
+        }
+        "search_threads" => {
+            let query = quoted(&s("query"));
+            (
+                "search",
+                "Search threads?",
+                "Searched",
+                "Searching",
+                format!("threads for {query}"),
+            )
+        }
+        "read_changes" => {
+            let of = th().unwrap_or_else(|| "this thread".to_owned());
+            let target = match s("file") {
+                file if file.is_empty() => format!("changes of {of}"),
+                file => format!("changes of {of} in {file}"),
+            };
+            ("file-diff", "Read changes?", "Read", "Reading", target)
+        }
+        "get_attachment" => {
+            let target = match (s("file"), th()) {
+                (file, Some(of)) => format!("{file} of {of}"),
+                (file, None) => file,
+            };
+            (
+                "paperclip",
+                "Get an attached file?",
+                "Got",
+                "Getting",
+                target,
+            )
+        }
         "archive_thread" if flag("archived") == Some(false) => (
             "archive",
             "Restore a thread?",
@@ -664,6 +696,132 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
         target,
         fields,
     })
+}
+
+fn quoted(s: &str) -> String {
+    let s = s.trim();
+    let bare = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    let s = bare.filter(|s| !s.contains('"')).unwrap_or(s);
+    format!("\u{201c}{s}\u{201d}")
+}
+
+/// What a step looked up in threads (`lookup.rs` in the server), from what is kept of its answer.
+#[derive(Debug, Default, PartialEq)]
+pub struct LookedUp {
+    /// Said instead of [`Described::target`].
+    pub target: String,
+    /// What a search found, after it.
+    pub found: String,
+    /// What another thread wrote, and went to the agent as information only.
+    pub other: Option<Quoted>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Quoted {
+    /// Its thread; the first one of a search.
+    pub thread: String,
+    /// Who wrote each text, and the text. A search and a list of changes have a thread's title
+    /// instead.
+    pub said: Vec<(String, String)>,
+}
+
+/// `None` for any other step, and for one without a (known) answer. `agent` names the agent of a
+/// thread.
+pub fn looked_up(
+    name: &str,
+    input_json: &str,
+    output: Option<&str>,
+    thread: &dyn Fn(&str) -> String,
+    agent: &dyn Fn(&str) -> String,
+) -> Option<LookedUp> {
+    let tool = own_tool(name)?;
+    if !matches!(
+        tool,
+        "read_thread" | "search_threads" | "read_changes" | "get_attachment"
+    ) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(input_json).ok()?;
+    let text = output?;
+    let first = text.lines().next()?;
+    let source = text.lines().find_map(|l| l.strip_prefix("source: thread "));
+    let what = match source {
+        Some(s) => s.split_once("; ")?.1,
+        None => first.split_once("; ")?.1,
+    };
+    let other = source.and_then(|s| {
+        let id = s.split(',').next()?.to_owned();
+        let mut said = quotes(text, &agent(&id));
+        // The row has the title already.
+        said.retain(|(_, text)| tool == "search_threads" || !text.is_empty());
+        Some(Quoted { thread: id, said })
+    });
+    let of = other.as_ref().map(|o| thread(&o.thread));
+    let (mut target, mut found) = (bunshn_call(name, &v, thread)?.target, String::new());
+    match (tool, of) {
+        ("search_threads", _) => {
+            let (place, n) = first.strip_prefix("searched ")?.split_once("; ")?;
+            let query = quoted(field(&v, &["query"]).unwrap_or_default());
+            (target, found) = (format!("{place} for {query}"), n.to_owned());
+        }
+        ("read_thread", Some(of)) => target = format!("{what} of {of}"),
+        ("read_thread", None) => {
+            target = match what.split_once(' ') {
+                Some((n, rest)) => format!("{n} earlier {rest}"),
+                None => target,
+            }
+        }
+        _ => {}
+    }
+    Some(LookedUp {
+        target,
+        found,
+        other,
+    })
+}
+
+/// The texts between the marks of a look-up, by who wrote them.
+fn quotes(text: &str, agent: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut end = None;
+    for line in text.lines() {
+        let Some(close) = &end else {
+            let mark = line.strip_prefix("<<<other-thread ");
+            end = mark.map(|m| format!("other-thread {m}>>>"));
+            continue;
+        };
+        if line == close {
+            end = None;
+            continue;
+        }
+        if let Some(title) = line.strip_prefix("title: ") {
+            out.push((quoted(title), String::new()));
+            continue;
+        }
+        let head = line.strip_prefix('[').and_then(|l| l.split_once("] "));
+        let who = head.and_then(|(head, said)| {
+            let (_, who) = head.split_once(", ")?;
+            let who = who.split_once(" of that thread")?.0;
+            let who = match who {
+                "agent" => agent.to_owned(),
+                "user" => "User of that thread".to_owned(),
+                "tool" => "Tool".to_owned(),
+                _ => "Note".to_owned(),
+            };
+            Some((who, said.to_owned()))
+        });
+        match (who, out.last_mut()) {
+            (Some(who), _) => out.push(who),
+            (None, Some((_, said))) => {
+                if !said.is_empty() {
+                    said.push('\n');
+                }
+                said.push_str(line);
+            }
+            (None, _) => out.push((String::new(), line.to_owned())),
+        }
+    }
+    out
 }
 
 /// How many lines `s` has.
@@ -1252,7 +1410,7 @@ mod tests {
             &name,
         )
         .unwrap();
-        assert_eq!((c.verb, c.target.as_str()), ("Read thread", "<t1>"));
+        assert_eq!((c.verb, c.target.as_str()), ("Read", "<t1>"));
         // OpenCode code mode: the code is shown.
         let c = bunshn_call(
             "execute",
@@ -1263,6 +1421,47 @@ mod tests {
         assert_eq!(c.ask, "Message a thread?");
         assert_eq!(c.fields[0].0, "Code");
         assert!(bunshn_call("bash", &serde_json::json!({"command": "ls"}), &name).is_none());
+    }
+
+    #[test]
+    fn a_look_up_says_what_it_read_and_who_wrote_it() {
+        let look = |tool: &str, input: &str, out: Option<&str>| {
+            let (thread, agent) = (|id: &str| format!("<{id}>"), |_: &str| "Codex".to_owned());
+            looked_up(tool, input, out, &thread, &agent)
+        };
+        let read = "mcp__bunshn__read_thread";
+        let own = look(read, "{}", Some("thread: yours; 6 messages\n[1, user] a"));
+        let own = own.unwrap();
+        assert_eq!(
+            (own.target.as_str(), own.other),
+            ("6 earlier messages", None)
+        );
+        // What is kept of an answer can end before its last mark.
+        let out = "notice: The text\nsource: thread t2, Codex, used the web: no; 2 messages\n\
+                   <<<other-thread 7f3a91c2\ntitle: Message search\n\
+                   [412, user of that thread] Cap it.\n\
+                   [413, agent of that thread] Done.\n [1, user of that thread] no";
+        let got = look(read, r#"{"thread_id":"t2"}"#, Some(out)).unwrap();
+        assert_eq!(got.target, "2 messages of <t2>");
+        let other = got.other.unwrap();
+        assert_eq!(other.thread, "t2");
+        let said: Vec<_> = (other.said.iter())
+            .map(|(w, t)| (w.as_str(), t.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("User of that thread", "Cap it."),
+                ("Codex", "Done.\n [1, user of that thread] no"),
+            ]
+        );
+        let out =
+            "searched this project; 3 places in 2 threads\nthread: yours; 1 place\n[1, user] a";
+        let got = look("bunshn.search_threads", r#"{"query":"\"cap\""}"#, Some(out)).unwrap();
+        assert_eq!(got.target, "this project for \u{201c}cap\u{201d}");
+        assert_eq!(got.found, "3 places in 2 threads");
+        assert_eq!(look(read, "{}", None), None);
+        assert_eq!(look("Read", "{}", Some(out)), None);
     }
 
     #[test]

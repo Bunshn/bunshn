@@ -206,8 +206,8 @@ struct Around {
     branch: Option<String>,
     /// A rule file of the project that the harness does not load by itself.
     rules: Option<&'static str>,
-    /// The thread, for an agent that has `read_thread`.
-    thread: Option<String>,
+    /// The agent has Bunshn's tools.
+    reads: bool,
 }
 
 fn chars(s: &str) -> usize {
@@ -323,6 +323,11 @@ fn fit(entries: &[Entry], room: usize) -> (String, u32, u32) {
     (out.join("\n\n"), huge.len() as u32, left_out)
 }
 
+/// How the agent gets the rest of the thread. The Handoff tab looks for it too.
+const LOOK_UP: &str = "The rest of this thread can be looked up with Bunshn's tools when you need \
+                       it: read_thread with tools: true has the outputs of the tool calls, \
+                       read_changes the diffs of the changed files.";
+
 /// The handoff of `entries` in at most `max` characters. The same log gives the same bytes.
 fn write_text(entries: &[Entry], a: &Around, max: usize) -> Handoff {
     let from = a.from.agent();
@@ -396,11 +401,14 @@ fn write_text(entries: &[Entry], a: &Around, max: usize) -> Handoff {
         let _ = write!(behind, ", and the output of {} tool call{s}", a.tool_calls);
     }
     tail.push(behind + ". Check the files before you rely on what was said about them.");
-    let how = a.thread.as_ref().map(|id| {
-        format!(
-            "Some messages above did not fit. Bunshn's tool read_thread reads each in full: \
-             thread_id \"{id}\" and the number of the message."
-        )
+    // A fork's own thread does not have what it was forked from.
+    if a.reads && a.reason != HandoffReason::Fork {
+        tail.push(LOOK_UP.to_owned());
+    }
+    let how = a.reads.then(|| {
+        "Some messages above did not fit. Bunshn's tool read_thread reads each in full: give it \
+         the number of the message."
+            .to_owned()
     });
     const END: &str = "(End of the earlier conversation. The new message follows.)";
     let around = |tail: &[String]| {
@@ -800,13 +808,8 @@ impl Store {
         let Some(pending) = Pending::of(self.db(), &thread.id).map_err(internal)? else {
             return Ok(None);
         };
-        let last = "SELECT MAX(id) FROM messages
-                    WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?2";
         let until = match prompt {
-            Some(_) => self
-                .db()
-                .query_row(last, params![thread.id.0, STEERED], |r| r.get(0))
-                .map_err(internal)?,
+            Some(_) => self.last_prompt(&thread.id)?,
             None => None,
         };
         let mut past = self.past(thread, pending.from, until, None)?;
@@ -961,7 +964,7 @@ fn finish(store: &Mutex<Store>, ctx: &ThreadCtx, g: &Gathered) -> Handoff {
             folder: ctx.cwd.clone(),
             branch: ctx.thread.branch.clone(),
             rules: unread_rules(ctx.thread.provider, Path::new(&ctx.cwd)),
-            thread: g.reads.then(|| ctx.thread.id.0.clone()),
+            reads: g.reads,
         };
         // Before the text is cut: a key cut in half would not be found.
         let mut entries = g.past.entries.clone();
@@ -1117,7 +1120,7 @@ mod tests {
             folder: "/work".into(),
             branch: Some("main".into()),
             rules: None,
-            thread: Some("T".into()),
+            reads: true,
         }
     }
 
@@ -1135,6 +1138,7 @@ mod tests {
         assert!(h.text.contains("- C:\\data\\spec.pdf"), "{}", h.text);
         assert!(h.text.contains("- src/a.rs +3 -1") && h.text.contains("- [open] two"));
         assert!(h.text.contains("the output of 31 tool calls"));
+        assert!(h.text.contains(LOOK_UP) && !h.text.contains("did not fit"));
         assert_eq!((h.files, h.tasks_done, h.tasks_open), (1, 1, 1));
         assert_eq!(h.text.matches("has since undone").count(), 1);
         // The same log, the same bytes.
@@ -1157,7 +1161,7 @@ mod tests {
             "{}",
             h.text
         );
-        assert!(h.text.contains("thread_id \"T\""));
+        assert!(h.text.contains("did not fit") && h.text.contains(LOOK_UP));
 
         // Then the user's older ones, but never the first; the latest three turns stay.
         let entries = talk(40, 3_000, 3_000);

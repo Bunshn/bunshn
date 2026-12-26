@@ -300,9 +300,10 @@ impl Thread {
 pub enum AgentAccess {
     /// No Bunshn tools.
     Off,
-    /// Its own descendants: spawn children, message, interrupt and wait on them.
+    /// Its own descendants: spawn children, message, interrupt and wait on them. It may also read
+    /// the other threads of its project.
     Tree,
-    /// Any thread in its project.
+    /// Any thread in its project; of a thread without one, as [`Self::Tree`].
     Project,
     /// Any thread in any project, and children in other projects.
     All,

@@ -81,7 +81,7 @@ impl Target {
 pub(crate) fn access_label(a: AgentAccess) -> &'static str {
     match a {
         AgentAccess::Off => "Off",
-        AgentAccess::Tree => "Its own sub-threads",
+        AgentAccess::Tree => "Its sub-threads, and reads its project",
         AgentAccess::Project => "Threads in this project",
         AgentAccess::All => "All threads",
     }

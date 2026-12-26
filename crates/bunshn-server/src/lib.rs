@@ -22,6 +22,7 @@ mod http;
 mod identity;
 mod job;
 mod limits;
+mod lookup;
 mod lsp;
 pub mod mcp;
 mod oauth;

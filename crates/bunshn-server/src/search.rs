@@ -165,6 +165,16 @@ pub fn open(file: &Path) -> Result<Connection> {
 
 /// The threads that `query` finds.
 pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
+    threads_in(db, query, &|_| true, &|_| i64::MAX)
+}
+
+/// Of the threads that `may` be found, those that `query` finds in messages before `before`.
+pub fn threads_in(
+    db: &Connection,
+    query: &str,
+    may: &dyn Fn(&ThreadId) -> bool,
+    before: &dyn Fn(&ThreadId) -> i64,
+) -> Result<SearchResults> {
     let terms = find::terms(query);
     let mut out = SearchResults {
         indexing: indexed_from(db)? > 0,
@@ -173,7 +183,7 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
     if terms.is_empty() {
         return Ok(out);
     }
-    about(db, &terms, &mut out)?;
+    about(db, &terms, may, &mut out)?;
     // The index knows words. What is between them is compared below.
     let words: Vec<String> = terms
         .iter()
@@ -201,7 +211,11 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
             break;
         }
         let (id, thread): (i64, String) = (r.get(0)?, r.get(1)?);
-        let known = at.get(&thread).copied();
+        let thread = ThreadId(thread);
+        if id >= before(&thread) || !may(&thread) {
+            continue;
+        }
+        let known = at.get(&thread.0).copied();
         if known.is_some_and(|i| out.threads[i].messages.len() == PER_THREAD) {
             continue;
         }
@@ -227,9 +241,9 @@ pub fn threads(db: &Connection, query: &str) -> Result<SearchResults> {
                 break;
             }
             None => {
-                at.insert(thread.clone(), out.threads.len());
+                at.insert(thread.0.clone(), out.threads.len());
                 out.threads.push(ThreadHits {
-                    thread_id: ThreadId(thread),
+                    thread_id: thread,
                     about: None,
                     messages: Vec::new(),
                 });
@@ -252,7 +266,12 @@ fn role(stored: i64) -> Role {
 
 /// The threads whose title, pull request, branch and project have every term, the best part first
 /// and then the latest used.
-fn about(db: &Connection, terms: &[Term], out: &mut SearchResults) -> Result<()> {
+fn about(
+    db: &Connection,
+    terms: &[Term],
+    may: &dyn Fn(&ThreadId) -> bool,
+    out: &mut SearchResults,
+) -> Result<()> {
     let terms: Vec<Term> = terms.iter().map(Term::anywhere).collect();
     // The projects that stand for none have no name to find.
     let mut stmt = db.prepare(
@@ -263,6 +282,9 @@ fn about(db: &Connection, terms: &[Term], out: &mut SearchResults) -> Result<()>
     let mut rows = stmt.query([ORCHESTRATOR_PROJECT])?;
     let mut found = Vec::new();
     while let Some(r) = rows.next()? {
+        if !may(&ThreadId(r.get(0)?)) {
+            continue;
+        }
         let number: Option<i64> = r.get(2)?;
         let pr: String = r.get(3)?;
         let pr = number.map_or(pr.clone(), |n| format!("#{n} {pr}"));
