@@ -5,6 +5,7 @@
 // ones on the release pages are made when it publishes. No npm packages; needs gh.
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { FIX } from "./merged-back.mjs";
 import { bump, filesOf, hidden, products, protocolAt, SCOPE, TAG } from "./products.mjs";
 
 const REPO = "Bunshn/bunshn";
@@ -82,6 +83,7 @@ function main() {
   const title = `chore: release ${releases.join(", ")}`;
   let body = [
     `**Merging this publishes to everyone, at once.** Use **Create a merge commit**, never squash or rebase. Try the newest test builds first. These notes are a draft of dev at ${git("rev-parse", "--short", "origin/dev").trim()}.`,
+    `Once the release is out, merge it back into dev, or dev stops building: \`${FIX}\``,
     drafts.desktop.text,
     drafts.mobile.text,
   ].join("\n\n");
@@ -96,7 +98,7 @@ function main() {
     else gh(body, "pr", "create", "--base", "main", "--head", "dev", "--title", title, "--body-file", "-");
     const pr = openPr();
     if (!pr) throw new Error("no pull request from this repository's dev is open");
-    console.log(`${pr.url}\nhead ${pr.headRefOid}`);
+    console.log(`${pr.url}\nhead ${pr.headRefOid}\nAfter the release, merge it back: ${FIX}`);
   }
 }
 

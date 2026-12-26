@@ -21,8 +21,7 @@ The phone app does not update itself: its "Update" button, shown when the comput
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
       └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
-                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─┬─ update-test (desktop)
-                                                                                              └─ merge main into dev (main only)
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ update-test (desktop)
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -108,23 +107,15 @@ whose release was once published could not be used again, even after deleting bo
 
 ## The merge back into dev
 
-After a release from `main`, the job `merge-back` merges the released commit into `dev`, so that test
-builds are numbered after it. It pushes with a deploy key, the secret `DEV_DEPLOY_KEY` of the
-environment `merge-back`, limited to `main` (planned, see "Who can publish"). That push starts a run on `dev`: it publishes only if `dev` has changes that
-no release has yet.
-
-If the job fails (a conflict, or `dev` moved while it ran), the release is published and stays. An
-admin merges by hand, or re-runs the job if there was no conflict:
+After a release from `main`, merge `main` into `dev` and push it, or `dev` goes on numbering test
+builds of the version that is out. Agents do this under the user's standing approval for `dev`:
 
 ```sh
-git fetch origin && git switch dev && git pull
-git merge --no-ff origin/main   # solve conflicts, then commit
-git push
+git fetch origin --tags && git switch --detach origin/dev && git merge --no-ff -m "chore: merge main into dev" origin/main && git push origin HEAD:dev
 ```
 
-To change the key: make a new pair with `ssh-keygen -t ed25519 -N "" -f FILE` outside the
-repository, `gh secret set DEV_DEPLOY_KEY --env merge-back < FILE`, add `FILE.pub` as a deploy key with
-write access, remove the old deploy key, and delete both files.
+Until then `scripts/check.ps1` fails, and a run on `dev` stops before it builds or publishes anything
+(`packaging/release/merged-back.mjs`). The push of the merge starts a new run.
 
 ## Who can publish
 
@@ -133,17 +124,11 @@ release. So whoever can change those two branches can have anything signed. The 
 hold the keys, `release` (desktop) and `release-mobile` (phone), are limited to `dev` and `main`, so a
 workflow on another branch or a pull request does not get them.
 
-**Planned, not in force until this line is removed:**
+Rulesets let only admins update `dev`. `main` changes through pull requests only, for admins too, and
+only an admin can merge one. GitHub may ask the admin to bypass the rules to merge: see first that
+`check` is green, as a bypass skips it too.
 
-- A ruleset lets only admins and deploy keys update `dev`, and only admins update `main`; everyone
-  else opens a pull request for an admin to merge. Any deploy key with write access passes that rule
-  for `dev`: add none but the one of "The merge back into dev".
-- `main` changes through pull requests only, for admins too.
-- The organisation allows deploy keys, and the merge back's is in an environment of its own,
-  `merge-back`, limited to `main`.
-- Then the reviewers of `release` and `release-mobile` are removed.
-
-Whoever may write to the repository can, whatever these rules say:
+Whoever may write to the repository can still:
 
 - create `v*` and `mobile-v*` tags (only changing and deleting them is restricted), which upsets the
   numbering;

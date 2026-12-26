@@ -11,6 +11,8 @@ Alignment
 - Say what you tested, what you didn't, and what you're unsure of.
 - The user has approved pushing finished, checked work to `dev` (`pwsh -File scripts/check.ps1`). Changes
   to pairing, access, updates, signing or release workflows need their second-thread review first.
+- It covers merging `main` back into `dev` after a stable release, which agents do then
+  (`docs/RELEASING.md` "The merge back into dev").
 - That approval does not cover changes to dependencies, `build.rs` or the Gradle build, nor merging
   another person's pull request: these need the second-thread review or the user's yes.
 - Publishing a stable release, deleting, changing GitHub settings and everything else public need the
