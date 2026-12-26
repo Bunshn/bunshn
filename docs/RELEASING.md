@@ -20,7 +20,7 @@ The phone app updates itself too ("Phone app").
 ```
 push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
       └─ version ─┬─ build Windows + Linux ── attest ── sign ─────────────────────┤
-                  └─ mobile.yml (check, APK) ── sign-apk ── attest-apk ───────────┴─ publish ─ update-test (desktop)
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -264,6 +264,14 @@ Bunshn does, and takes only an APK with GitHub's SHA-256, the same package and c
 higher `versionCode` (`mobile/core/src/update.rs`, `AppUpdate.kt`). It installs while it is in the
 background and holds nothing, or on "Install". The first builds with this must be installed by hand.
 To try it: a debug build takes an address from its file `update-feed` in place of GitHub.
+
+A release without an APK worth downloading is passed over for the next older one that is still newer,
+and a download that was no good is not fetched again.
+
+Before anything is published, the job `start-apk` installs the signed APK over the release before it
+on an emulator and starts it (`mobile/scripts/start-test.sh`, which also runs on your computer). If it
+does not show its first screen or does not stay up, neither product is published. It does not try a
+paired app, a real phone or an older Android.
 
 ### Signing key
 
