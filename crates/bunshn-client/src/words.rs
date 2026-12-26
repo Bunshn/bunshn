@@ -1410,6 +1410,7 @@ mod tests {
             effort: None,
             pinned_at: None,
             tools: None,
+            handoff: None,
         };
         let tree = |path: &str| Workspace::Worktree {
             path: path.into(),

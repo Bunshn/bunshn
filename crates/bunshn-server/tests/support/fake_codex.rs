@@ -112,6 +112,11 @@ fn main() {
                 let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
                 let cwd = p["cwd"].as_str().unwrap_or(".");
                 log(cwd, &format!("args: {}", args.join(" ")));
+                if common::forgets(cwd) {
+                    log(cwd, "forgot");
+                    send(&json!({"id": id, "error": {"code": -32600, "message": "no rollout found"}}));
+                    continue;
+                }
                 log(cwd, &format!("resume {thread} {p}"));
                 fake.open(&id, thread, p);
             }
@@ -123,6 +128,10 @@ fn main() {
                     .unwrap_or_default()
                     .to_owned();
                 log(&cwd, &format!("turn {p}"));
+                if PathBuf::from(&cwd).join("fake-fail").exists() {
+                    send(&json!({"id": id, "error": {"code": -32000, "message": "limit reached"}}));
+                    continue;
+                }
                 fake.next += 1;
                 let turn = format!("turn_fake{}", fake.next);
                 if let Some(old) = fake.hung.remove(&thread) {
