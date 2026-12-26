@@ -121,7 +121,9 @@ impl Fake {
                 let id = &v["request_id"];
                 let r = match common::usage("claude", "usage.json") {
                     Some(u) => json!({"subtype": "success", "request_id": id, "response": u}),
-                    None => json!({"subtype": "error", "request_id": id, "error": "no usage"}),
+                    None => {
+                        json!({"subtype": "error", "request_id": id, "error": "no usage for a@b.example"})
+                    }
                 };
                 self.emit(&[json!({"type": "control_response", "response": r}).to_string()]);
                 continue;

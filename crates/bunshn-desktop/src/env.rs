@@ -66,6 +66,14 @@ impl EnvConfig {
 }
 
 impl Kind {
+    /// The state while there is no connection yet: the local server may have to start first.
+    pub fn connecting(&self) -> &'static str {
+        match self {
+            Kind::Local => "Starting…",
+            _ => "Connecting…",
+        }
+    }
+
     /// Both reach the same server: a list with it twice would show its projects twice.
     fn same_server(&self, other: &Self) -> bool {
         match (self, other) {

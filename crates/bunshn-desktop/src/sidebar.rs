@@ -22,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::keymap::{Cmd, hint};
+use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
 use crate::settings::{Density, Group, InboxMode, SubThreads};
@@ -802,9 +802,10 @@ impl BunshnApp {
             .ghost()
             // Clear of the macOS traffic lights.
             .ml(px(crate::chrome::reserved_left()))
-            .tooltip(format!(
-                "{verb} sidebar ({})",
-                hint(Cmd::ToggleSidebar).unwrap_or("")
+            .tooltip(with_hint(
+                &format!("{verb} sidebar"),
+                Cmd::ToggleSidebar,
+                cx,
             ))
             .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::ToggleSidebar, window, cx)))
     }
@@ -898,7 +899,7 @@ impl BunshnApp {
                 )
                 .child(label)
                 .child(div().flex_1())
-                .when_some(cmd.and_then(hint), |d, h| {
+                .when_some(cmd.and_then(|c| hint(c, cx)), |d, h| {
                     d.child(
                         div()
                             .text_size(px(crate::theme::text::XS))
@@ -1037,7 +1038,7 @@ impl BunshnApp {
                     .icon(icon("settings"))
                     .ghost()
                     .small()
-                    .tooltip(format!("Settings ({})", hint(Cmd::Settings).unwrap_or("")))
+                    .tooltip(with_hint("Settings", Cmd::Settings, cx))
                     .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Settings, window, cx))),
             );
         div()
@@ -1257,8 +1258,17 @@ impl BunshnApp {
         let stopped = (t.status != ThreadStatus::NeedsYou && t.asks == 0)
             .then(|| self.stop_mark(&t.id, pal))
             .flatten();
-        let has_trailing =
-            t.status != ThreadStatus::Idle || t.asks > 0 || self.settings.show_timestamps;
+        // What stands at the end of the first line, with the space around it.
+        let trailing_w = match (t.status, &t.pr) {
+            _ if stopped.is_some() => 84.,
+            _ if t.asks > 0 => 38.,
+            (ThreadStatus::Idle, Some(pr)) if !two_lines => {
+                let digits = pr.number.map_or(0, |n| n.to_string().len() + 1);
+                28. + 7.5 * digits as f32
+            }
+            (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 10.,
+            _ => 38.,
+        };
         let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
             Button::new(("pin", ix))
@@ -1276,12 +1286,8 @@ impl BunshnApp {
             .then(|| {
                 div()
                     .absolute()
-                    // Left of the status or age, which stays visible.
-                    .right(px(match (&stopped, has_trailing) {
-                        (Some(_), _) => 84.,
-                        (None, true) => 38.,
-                        (None, false) => 10.,
-                    }))
+                    // Left of the status, age or pull request, which stays visible.
+                    .right(px(trailing_w))
                     .top(px(pad - 1.))
                     .flex()
                     .gap(px(2.))
@@ -1335,6 +1341,11 @@ impl BunshnApp {
                     .bg(pal.warning_fg)
                     .into_any_element(),
             ),
+            // One line has room for the pull request or the age.
+            ThreadStatus::Idle if !two_lines && t.pr.is_some() => {
+                t.pr.as_ref()
+                    .map(|pr| pr_badge(ix, pr, true, pal).into_any_element())
+            }
             ThreadStatus::Idle => self.settings.show_timestamps.then(|| {
                 div()
                     .text_size(px(crate::theme::text::XS))
@@ -1447,33 +1458,8 @@ impl BunshnApp {
                     .map(|n| n.to_string().len() + 1),
             )
         });
-        let pr_badge = t.pr.clone().map(|pr| {
-            let (glyph, tone) = crate::git::pr_badge(pr.state);
-            let col = tone.color(pal);
-            let show_n = l2.is_none_or(|l| l.pr_number);
-            let url = pr.url.clone();
-            div()
-                .id(("pr", ix))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .cursor_pointer()
-                .text_color(col)
-                .font_weight(FontWeight::MEDIUM)
-                .child(
-                    icon(glyph)
-                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                        .text_color(col),
-                )
-                .when_some(pr.number.filter(|_| show_n), |d, n| {
-                    d.child(format!("#{n}"))
-                })
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    crate::linked_image::open_web(&url, cx);
-                })
-        });
+        let pr_badge =
+            (t.pr.as_ref()).map(|pr| pr_badge(ix, pr, l2.is_none_or(|l| l.pr_number), pal));
         let line2 = div()
             .flex()
             .items_center()
@@ -1592,6 +1578,37 @@ impl BunshnApp {
             )
             .into_any_element()
     }
+}
+
+/// A thread's pull request: its number, red while a check fails. A click opens its page.
+fn pr_badge(ix: usize, pr: &PrInfo, number: bool, pal: &Palette) -> Stateful<Div> {
+    let (glyph, col) = crate::pull::badge(pr, pal);
+    let url = pr.url.clone();
+    div()
+        .id(("pr", ix))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .cursor_pointer()
+        .text_size(px(crate::theme::text::XS))
+        .text_color(col)
+        .font_weight(FontWeight::MEDIUM)
+        .child(
+            icon(glyph)
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(col),
+        )
+        .when_some(pr.number.filter(|_| number), |d, n| {
+            d.child(format!("#{n}"))
+        })
+        .when_some(crate::pull::says(pr), |d, says| {
+            d.tooltip(crate::panel::tip(says))
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::linked_image::open_web(&url, cx);
+        })
 }
 
 /// The "working" spinner, or a still glyph with reduced motion. It turns in the picture the window

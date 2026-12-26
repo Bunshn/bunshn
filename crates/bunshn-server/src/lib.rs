@@ -34,6 +34,7 @@ mod plan;
 mod polish;
 pub mod port;
 mod provider;
+mod pull;
 mod resume;
 mod review;
 mod runs;
@@ -1103,6 +1104,34 @@ impl Core {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }) => self.branch_request(req).await,
+            Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
+            Request::MergePullRequest {
+                thread_id,
+                head,
+                how,
+            } => self.merge_pull(thread_id, head, how).await,
+            Request::SetAutoMerge {
+                thread_id,
+                head,
+                how,
+            } => self.set_auto_merge(thread_id, head, how).await,
+            Request::MarkPullRequestReady { thread_id } => {
+                let (id, host) = (thread_id.clone(), self.pr.hosts.clone());
+                self.blocking_ok(move |s| pull::mark_ready(s, &host, &id))
+                    .await?;
+                self.look_at_pull(thread_id).await
+            }
+            Request::GetCheckLog { thread_id, log } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::log(s, &host, &thread_id, &log))
+                    .await
+                    .map(Response::CheckLog)
+            }
+            Request::PrepareCheckFix { thread_id } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::prepare_fix(s, &host, &thread_id))
+                    .await
+            }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await
@@ -1627,19 +1656,21 @@ impl Server {
         ];
         let core = Arc::new(Core {
             pr: workspace::PrTools {
-                clients: forge::default_clients()
-                    .into_iter()
-                    .chain(
-                        config
-                            .forge_clients
-                            .into_iter()
-                            .map(|(host, kind, id)| forge::Client { host, kind, id }),
-                    )
-                    .collect(),
+                hosts: workspace::Hosts {
+                    clients: forge::default_clients()
+                        .into_iter()
+                        .chain(
+                            config
+                                .forge_clients
+                                .into_iter()
+                                .map(|(host, kind, id)| forge::Client { host, kind, id }),
+                        )
+                        .collect(),
+                    github_api: config
+                        .github_api
+                        .unwrap_or_else(|| "https://api.github.com".to_owned()),
+                },
                 pending: Mutex::default(),
-                github_api: config
-                    .github_api
-                    .unwrap_or_else(|| "https://api.github.com".to_owned()),
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
             opencode: if config.opencode_acp {
@@ -2183,6 +2214,9 @@ fn lane(req: &Request) -> Lane {
         | Request::RemoveProjectStashed { .. }
         | Request::ListBranchesDetailed { .. }
         | Request::Fetch { .. }
+        | Request::GetPullRequest { .. }
+        | Request::GetCheckLog { .. }
+        | Request::PrepareCheckFix { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
@@ -2192,6 +2226,9 @@ fn lane(req: &Request) -> Lane {
         | Request::MergeIntoParent { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
+        | Request::MergePullRequest { .. }
+        | Request::SetAutoMerge { .. }
+        | Request::MarkPullRequestReady { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }

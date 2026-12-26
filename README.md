@@ -95,8 +95,7 @@ GitHub builds each file from this repository. To check yours, run
 
 Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
 these features are missing: dictation (microphone capture), HTML
-snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
-window zoom.
+snapshots and the Preview tab (WebView2), the tray icon and hide to tray, and window zoom.
 
 ## Build
 

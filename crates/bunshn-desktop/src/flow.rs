@@ -135,6 +135,11 @@ fn neighbour(items: &[Item], from: Option<u64>, older: bool) -> Option<(u64, Str
     (to < sent.len()).then(|| sent.swap_remove(to))
 }
 
+/// Its turns are news for the user. The others report to their parent, or show in its chat.
+pub(crate) fn own(t: &Thread) -> bool {
+    matches!(t.origin, None | Some(ThreadOrigin::Fork))
+}
+
 /// Where the shortcut goes next: through `needs`, then `unread`, then round again.
 fn next_up(needs: &[ThreadId], unread: &[ThreadId], open: Option<&ThreadId>) -> Option<ThreadId> {
     let all: Vec<&ThreadId> = needs.iter().chain(unread).collect();

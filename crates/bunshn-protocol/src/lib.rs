@@ -525,6 +525,116 @@ pub struct PrInfo {
     pub url: String,
     pub number: Option<u64>,
     pub state: PrState,
+    /// How its checks stand; `None` when it has none, or they cannot be seen (appended, v22).
+    #[serde(default)]
+    pub checks: Option<CheckCounts>,
+}
+
+/// How many checks of a pull request ended how. Skipped ones are left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    pub failed: u32,
+    pub running: u32,
+    pub passed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CheckState {
+    Failed,
+    Running,
+    Passed,
+    /// Did not have to run, or may fail.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    /// For `Request::GetCheckLog`; `None` when the host gives no log of it.
+    pub log: Option<String>,
+    pub name: String,
+    pub state: CheckState,
+    /// Unix milliseconds.
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Its page on the web.
+    pub url: Option<String>,
+}
+
+/// A thread's pull request as its host has it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestDetails {
+    pub url: String,
+    pub number: Option<u64>,
+    pub state: PrState,
+    pub draft: bool,
+    pub title: String,
+    /// The branch it goes into.
+    pub base: String,
+    /// The commit the host has, which the checks are about.
+    pub head: String,
+    /// Failed ones first, then running, passed and skipped.
+    pub checks: Vec<CheckRun>,
+    /// Why it, or some of its checks, cannot be seen: something to put right in the Git settings.
+    pub missing: Option<String>,
+    /// How it can be merged; `None` once it is closed, or when that cannot be seen (appended, v23).
+    pub merge: Option<MergeState>,
+}
+
+/// Whether and how a host merges a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MergeState {
+    /// The ways its repository allows.
+    pub methods: Vec<MergeMethod>,
+    /// How many commits it has, where the host says.
+    pub commits: Option<u32>,
+    /// What else than its checks is in the way, in a few words.
+    pub blocked: Option<String>,
+    /// The base has to come into its branch first: they conflict, or a rule asks for it.
+    pub update: bool,
+    /// Whether the host will merge it once it is ready; `None` when that cannot be asked of it now.
+    pub auto: Option<bool>,
+    /// Its branch.
+    pub branch: String,
+    /// Why Bunshn does not delete that branch after the merge, in a few words. `None`: Bunshn made
+    /// it, and deletes it if asked.
+    pub keeps: Option<String>,
+    /// The folders of build output, which git ignores, that go with the thread's worktree. Empty
+    /// also when it stays because of something else that git ignores in it.
+    pub removes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeMethod {
+    Squash,
+    Merge,
+    /// The commits one by one, without a merge commit.
+    Rebase,
+}
+
+/// How to merge a pull request, and what to tidy up once it is merged: what the user was shown and
+/// said yes to. The server refuses it when it would do something else by now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHow {
+    pub method: MergeMethod,
+    /// The branch it goes into (`PullRequestDetails::base`).
+    pub base: String,
+    /// Its branch (`MergeState::branch`), if that is to be deleted: on the remote, and here when its
+    /// worktree goes too. Only one that Bunshn made (`MergeState::keeps`).
+    pub delete_branch: Option<String>,
+    /// Only one that is clean and holds nothing that was not merged.
+    pub remove_worktree: bool,
+}
+
+impl PullRequestDetails {
+    pub fn counts(&self) -> Option<CheckCounts> {
+        let n = |s| self.checks.iter().filter(|c| c.state == s).count() as u32;
+        let counts = CheckCounts {
+            failed: n(CheckState::Failed),
+            running: n(CheckState::Running),
+            passed: n(CheckState::Passed),
+        };
+        (counts != CheckCounts::default()).then_some(counts)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1712,7 +1822,46 @@ pub enum Request {
         project_id: ProjectId,
         stashes: StashFate,
     },
+    /// Ask the host about the thread's pull request and its checks. Responds
+    /// `PullRequestDetails`, and `Thread.pr` follows (appended, v22).
+    GetPullRequest {
+        thread_id: ThreadId,
+    },
+    /// The end of a check's log (`CheckRun::log`). Responds `CheckLog`.
+    GetCheckLog {
+        thread_id: ThreadId,
+        log: String,
+    },
+    /// Get a message for the agent ready about the checks that fail now, with the end of up to
+    /// [`MAX_CHECK_LOGS`] logs kept as uploads. Sends nothing. Responds `CheckFix`.
+    PrepareCheckFix {
+        thread_id: ThreadId,
+    },
+    /// Merge the thread's pull request, if `head` is still its commit and nothing is in the way.
+    /// A line in the chat says what was tidied up. For a person's press only: agents have no tool
+    /// for it. Responds `PullRequestDetails` (appended, v23, as the next two).
+    MergePullRequest {
+        thread_id: ThreadId,
+        head: String,
+        how: MergeHow,
+    },
+    /// Have the host merge it once it is ready, or no longer (`None`). Responds
+    /// `PullRequestDetails`.
+    SetAutoMerge {
+        thread_id: ThreadId,
+        head: String,
+        how: Option<MergeHow>,
+    },
+    /// It is no draft any more. Responds `PullRequestDetails`.
+    MarkPullRequestReady {
+        thread_id: ThreadId,
+    },
 }
+
+/// The most of a check's log that is read, from its end.
+pub const MAX_CHECK_LOG: usize = 64 * 1024;
+/// The most logs that `Request::PrepareCheckFix` attaches.
+pub const MAX_CHECK_LOGS: usize = 3;
 
 /// What `Request::SwitchBranch` switches to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2026,6 +2175,12 @@ impl Request {
             | Request::RestoreStash { thread_id, .. }
             | Request::StashToBranch { thread_id, .. }
             | Request::DropStash { thread_id, .. }
+            | Request::GetPullRequest { thread_id }
+            | Request::GetCheckLog { thread_id, .. }
+            | Request::PrepareCheckFix { thread_id }
+            | Request::MergePullRequest { thread_id, .. }
+            | Request::SetAutoMerge { thread_id, .. }
+            | Request::MarkPullRequestReady { thread_id }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2205,6 +2360,14 @@ pub enum Response {
     /// Appended, v21, as `Sync`.
     BranchList(BranchList),
     Sync(SyncOutcome),
+    /// Appended, v22, as the next two.
+    PullRequestDetails(PullRequestDetails),
+    /// Plain text; `None` when the host has no log of that check.
+    CheckLog(Option<String>),
+    CheckFix {
+        text: String,
+        files: Vec<UnsentFile>,
+    },
 }
 
 /// What `Request::Search` found.
