@@ -372,7 +372,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ResumeAtReset{thread_id}` | `Ok`; an error unless a usage limit stops the thread and its reset is known | `LimitStopChanged`. The server sends the thread "[Bunshn] Continue where you left off." one minute after the reset, whether or not a client is connected; its queue waits until then and follows (v19) |
 | `CancelResume{thread_id}` | `Ok` | `LimitStopChanged`. The thread stays stopped (v19) |
 | `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v19) |
-| `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now, goes on after the reset if that is less than a day away (v19) |
+| `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now whose plan was not taken back, goes on after the reset if that is less than a day away (v19) |
 
 ### Events
 

@@ -291,8 +291,11 @@ impl Core {
                 return Err(crate::store::bad("there is nothing to compact yet"));
             }
         }
-        // A prompt answers (and closes) Codex's open async question.
-        self.codex.dismiss_question(&thread_id);
+        // A prompt answers (and closes) Codex's open async question. Not a resume: a thread with
+        // one is not idle, so `may_resume` refuses it below.
+        if !matches!(keep, IfRestarting::Resume) {
+            self.codex.dismiss_question(&thread_id);
+        }
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
