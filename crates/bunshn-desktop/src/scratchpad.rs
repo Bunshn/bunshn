@@ -168,6 +168,11 @@ impl BunshnApp {
             && self.settings.panel_tab == PanelTab::Scratch
     }
 
+    /// The text of the page on show.
+    pub(crate) fn shown_scratch(&self) -> Option<SharedString> {
+        Some(self.pad()?.sheet()?.now.clone())
+    }
+
     /// The title of a page of the open thread's scratchpad, while it is there.
     pub(crate) fn scratch_title(&self, id: i64) -> Option<String> {
         let sheet = self.pad()?.sheets.iter().find(|s| s.id() == id)?;
@@ -794,6 +799,14 @@ impl BunshnApp {
             )
             .when(sheet.is_some(), |d| {
                 d.child(
+                    Button::new("scratch-note")
+                        .icon(icon("notebook-pen"))
+                        .ghost()
+                        .small()
+                        .tooltip("Save as note")
+                        .on_click(cx.listener(|app, _, window, cx| app.note_of_page(window, cx))),
+                )
+                .child(
                     Button::new("scratch-delete")
                         .icon(icon("trash"))
                         .ghost()

@@ -1390,6 +1390,7 @@ impl Store {
                 self.set_steering(&project_id, &text)
             }
             Request::ListNotes(scope) => self.list_notes(&scope),
+            Request::ListThreadNotes { thread_id } => self.thread_notes(&thread_id),
             Request::SaveNote {
                 id,
                 scope,

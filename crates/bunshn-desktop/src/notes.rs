@@ -1,10 +1,8 @@
 //! The card in a chat that says what an agent did with a note (`bunshn_protocol::NoteCard`), and
 //! the dialog in which the user changes it.
 
-use bunshn_protocol::{
-    CardState, MAX_NOTE_TEXT, MAX_NOTE_TITLE, NoteAct, NoteCard, NoteScope, NoteWaits, Request,
-    ThreadId,
-};
+use bunshn_client::notes::{checked, line};
+use bunshn_protocol::{CardState, NoteAct, NoteCard, NoteScope, NoteWaits, Request, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -18,48 +16,13 @@ use crate::env::EnvId;
 use crate::theme::{self, palette, text};
 use crate::{BunshnApp, git::wait_for_reply};
 
-/// What the card says under the title. `project`: the name of the note's.
-fn line(c: &NoteCard, project: &str) -> String {
-    let you = c.scope == NoteScope::You;
-    match (c.state, c.act) {
-        (CardState::Applied, NoteAct::Added) if you => {
-            "Saved about you. Every agent starts with it.".into()
-        }
-        (CardState::Applied, NoteAct::Added) => {
-            format!("Saved for {project}. Every agent in this project starts with it.")
-        }
-        (CardState::Applied, NoteAct::Changed) if you => "Changed in the notes about you.".into(),
-        (CardState::Applied, NoteAct::Changed) => format!("Changed for {project}."),
-        (CardState::Applied, NoteAct::Deleted) if you => "Deleted from the notes about you.".into(),
-        (CardState::Applied, NoteAct::Deleted) => format!("Deleted from the notes of {project}."),
-        (CardState::Waiting, act) => {
-            let what = match act {
-                NoteAct::Added => "Not used until you keep it",
-                NoteAct::Changed => "The old text stays until you keep this change",
-                NoteAct::Deleted => "Not deleted until you agree",
-            };
-            let why = match c.why {
-                Some(NoteWaits::AboutYou) => "it is about you, for every project",
-                Some(NoteWaits::Yours) => "you wrote or pinned this note",
-                Some(NoteWaits::Limited) => "this thread may use only some tools",
-                // Not known is no less of a reason.
-                Some(NoteWaits::Web) | None => "this thread has read pages from the web",
-            };
-            format!("{what}: {why}.")
-        }
-        (CardState::Declined, _) if c.why.is_some() => "Discarded.".into(),
-        (CardState::Declined, _) => "Undone.".into(),
-        (CardState::Past, _) => "This note has changed since.".into(),
-    }
-}
-
 /// The files that a note is about: agents get their paths.
-fn files(c: &NoteCard, color: Hsla) -> Option<Div> {
-    (!c.files.is_empty()).then(|| {
+fn files(files: &[String], color: Hsla) -> Option<Div> {
+    (!files.is_empty()).then(|| {
         div()
             .text_size(px(text::SM))
             .text_color(color)
-            .child(format!("Files: {}", c.files.join(", ")))
+            .child(format!("Files: {}", files.join(", ")))
     })
 }
 
@@ -104,7 +67,7 @@ impl BunshnApp {
                 .small()
                 .disabled(!live)
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.edit_note(env.clone(), &card, window, cx);
+                    app.edit_note(env.clone(), Draft::of(&card), window, cx);
                 }))
         });
         let acts = match (open, waits, c.act) {
@@ -165,7 +128,7 @@ impl BunshnApp {
                     .when(waits && !c.text.is_empty(), |d| {
                         d.child(div().text_size(px(text::MD)).child(c.text.clone()))
                     })
-                    .when(waits, |d| d.children(files(c, pal.muted_fg)))
+                    .when(waits, |d| d.children(files(&c.files, pal.muted_fg)))
                     .child(
                         div()
                             .text_size(px(text::SM))
@@ -178,12 +141,24 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn edit_note(&mut self, env: EnvId, c: &NoteCard, window: &mut Window, cx: &mut Context<Self>) {
+    /// The dialog for a new note, or to change one.
+    pub(crate) fn edit_note(
+        &mut self,
+        env: EnvId,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let app = cx.entity().downgrade();
-        let view = cx.new(|cx| NoteEditor::new(app, env, c, window, cx));
+        let title = if draft.id.is_some() {
+            "Edit note"
+        } else {
+            "New note"
+        };
+        let view = cx.new(|cx| NoteEditor::new(app, env, draft, window, cx));
         window.open_dialog(cx, move |d, _, _| {
             // Enter makes a new line.
-            d.title("Edit note")
+            d.title(title)
                 .w(px(560.))
                 .on_ok(|_, _, _| false)
                 .child(view.clone())
@@ -191,11 +166,45 @@ impl BunshnApp {
     }
 }
 
+/// What the dialog starts with.
+pub(crate) struct Draft {
+    id: Option<i64>,
+    scope: NoteScope,
+    pub title: String,
+    pub text: String,
+    files: Vec<String>,
+    base: u64,
+}
+
+impl Draft {
+    pub(crate) fn new(scope: NoteScope) -> Self {
+        Self {
+            id: None,
+            scope,
+            title: String::new(),
+            text: String::new(),
+            files: Vec::new(),
+            base: 0,
+        }
+    }
+
+    fn of(c: &NoteCard) -> Self {
+        Self {
+            id: Some(c.note),
+            scope: c.scope.clone(),
+            title: c.title.clone(),
+            text: c.text.clone(),
+            files: c.files.clone(),
+            base: c.version,
+        }
+    }
+}
+
 /// A note as the user changes it.
 struct NoteEditor {
     app: WeakEntity<BunshnApp>,
     env: EnvId,
-    card: NoteCard,
+    draft: Draft,
     title: Entity<InputState>,
     text: Entity<TextareaState>,
     busy: bool,
@@ -207,20 +216,24 @@ impl NoteEditor {
     fn new(
         app: WeakEntity<BunshnApp>,
         env: EnvId,
-        c: &NoteCard,
+        draft: Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let title = cx.new(|cx| InputState::new(window, cx).default_value(c.title.clone()));
+        let title = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Title")
+                .default_value(draft.title.clone())
+        });
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 14)
-                .default_value(c.text.clone())
+                .default_value(draft.text.clone())
         });
         Self {
             app,
             env,
-            card: c.clone(),
+            draft,
             title,
             text,
             busy: false,
@@ -230,33 +243,21 @@ impl NoteEditor {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.title.read(cx).value().trim().to_owned();
-        let text = self.text.read(cx).value().trim().to_owned();
-        let long = |s: &str, max| s.chars().count() > max;
-        self.error = if title.is_empty() {
-            Some("A note needs a title.".into())
-        } else if long(&title, MAX_NOTE_TITLE) {
-            Some(format!(
-                "The title has more than {MAX_NOTE_TITLE} characters."
-            ))
-        } else if long(&text, MAX_NOTE_TEXT) {
-            Some(format!(
-                "The text has more than {MAX_NOTE_TEXT} characters."
-            ))
-        } else {
-            None
-        };
+        let title = self.title.read(cx).value().to_string();
+        let typed = (title, self.text.read(cx).value().to_string());
         cx.notify();
-        if self.error.is_some() {
-            return;
-        }
+        let (title, text) = match checked(&typed) {
+            Ok(words) => words,
+            Err(e) => return self.error = Some(e),
+        };
+        self.error = None;
         let req = Request::SaveNote {
-            id: Some(self.card.note),
-            scope: self.card.scope.clone(),
+            id: self.draft.id,
+            scope: self.draft.scope.clone(),
             title,
             text,
-            files: self.card.files.clone(),
-            base: self.card.version,
+            files: self.draft.files.clone(),
+            base: self.draft.base,
         };
         let app = self.app.upgrade();
         let sent = app.and_then(|a| a.read(cx).env(&self.env)?.dispatch(req));
@@ -268,7 +269,10 @@ impl NoteEditor {
         self.save = Some(wait_for_reply(reply, window, cx, |v, reply, window, cx| {
             v.busy = false;
             match reply {
-                Some(Ok(_)) => window.close_dialog(cx),
+                Some(Ok(_)) => {
+                    v.app.update(cx, |app, cx| app.memory_changed(cx)).ok();
+                    window.close_dialog(cx)
+                }
                 Some(Err(e)) => v.error = Some(e),
                 None => v.error = Some("Not connected.".into()),
             }
@@ -286,7 +290,7 @@ impl Render for NoteEditor {
             .gap(px(12.))
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.text))
-            .children(files(&self.card, pal.muted_fg))
+            .children(files(&self.draft.files, pal.muted_fg))
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()

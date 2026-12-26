@@ -176,7 +176,7 @@ Further limits:
 
 ## Memory
 
-`notes.rs`; off until `Request::SetMemory` (`ON_BY_DEFAULT`), because the page with the switch is not there yet. A note is a title that says the fact (120 characters), a text (2,000) and up to 10 files; at most 200 for a project and 50 about the user. What waits for the user does not count there, and is at most 10 notes and changes per thread, so that no thread takes the room of the others.
+`notes.rs`; on until the user switches it off, altogether or for a project (Settings > Memory, `Request::SetMemory`). Off keeps the notes, and the user can still change them. A note is a title that says the fact (120 characters), a text (2,000) and up to 10 files; at most 200 for a project and 50 about the user. What waits for the user does not count there, and is at most 10 notes and changes per thread, so that no thread takes the room of the others.
 
 Who may do what (`notes::Scopes`, `Store::must_wait`):
 

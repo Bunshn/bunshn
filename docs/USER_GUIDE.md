@@ -355,7 +355,26 @@ of the project. A thread shares its scratchpad with all its sub-threads.
   tab open, or closed the panel in this thread, you see a dot instead.
 
 The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
-file.
+file, or press **Save as note** for a short one.
+
+### Memory
+
+Agents save short notes about what they learn, and every later agent in the project starts with
+their titles, whichever harness it is. Claude's own memory is off meanwhile, because no other agent
+could read it.
+
+- **Each note is a card in the chat**, with **Edit** and **Undo**.
+- **Some wait for you:** a note from a thread that has read pages from the web, or that may use only
+  some tools, a note about you, and a change to a note that you wrote, edited or pinned. No agent
+  uses it until you press **Keep**.
+- **Settings > Memory** has the notes of each project and those about you. **To check** is what waits
+  for you, and notes whose file is gone. **Agents start with these** shows what that costs each
+  session. The rest agents find by searching: notes that nobody has used for 90 days, or that there
+  is no room for.
+- **Click a note** to edit it, see who wrote it and in which thread, pin it, bring back an earlier
+  text, or delete it. A deleted note can be restored for 30 days.
+- **Make it steering** moves a note into the project's steering, which goes with every prompt.
+- **Switch it off** at the top of the page, for everything or for one project. The notes stay.
 
 ### Shared tools
 

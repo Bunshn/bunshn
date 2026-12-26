@@ -30,9 +30,7 @@ use crate::{
     },
 };
 
-/// Off until the page with the switch is there; then on for every project.
-const ON_BY_DEFAULT: bool = false;
-/// The most notes of a project, and about the user. Those that wait count.
+/// The most notes in use of a project, and about the user.
 const MAX_PROJECT: usize = 200;
 const MAX_YOU: usize = 50;
 /// The most notes and changes of one thread that wait for the user. They do not count as notes of
@@ -223,6 +221,13 @@ impl Kept {
 
     fn write(&mut self, w: Written) {
         (self.title, self.text, self.files) = (w.title, w.text, w.files);
+    }
+
+    fn about(&self) -> &'static str {
+        match self.scope {
+            NoteScope::You => " (about the user)",
+            NoteScope::Project(_) => "",
+        }
     }
 
     fn unused(&self, now: i64) -> bool {
@@ -603,6 +608,17 @@ pub(crate) fn turn_failed(
     }
 }
 
+/// Those of `notes` that a new session starts with, in that order, and how many there is no room
+/// for. `gone`: a file of the note is.
+fn starting(notes: &[Kept], gone: impl Fn(&Kept) -> bool) -> (Vec<(&Kept, String)>, usize) {
+    let at = now_ms();
+    let mut notes: Vec<&Kept> = notes.iter().filter(|n| !n.unused(at) && !gone(n)).collect();
+    notes.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.uses, n.changed_at)));
+    let line = |n: &Kept| format!("- {}: {}{}", n.id, n.title, n.about());
+    let (lines, rest) = fitting(notes.iter().map(|n| line(n)));
+    (notes.into_iter().zip(lines).collect(), rest)
+}
+
 /// One line for each of `lines`, up to [`MAX_LIST`] characters, and how many are left out.
 fn fitting(lines: impl IntoIterator<Item = String>) -> (Vec<String>, usize) {
     let (mut size, mut out, mut rest) = (0, Vec::new(), 0);
@@ -647,18 +663,13 @@ pub(crate) fn before_prompt(
         let lacks = |f: &String| roots.as_ref().is_some_and(|r| r.lacks(f));
         n.files.iter().any(lacks)
     };
-    let about = |n: &Kept| match n.scope {
-        NoteScope::You => " (about the user)",
-        NoteScope::Project(_) => "",
-    };
     let (head, (lines, rest)) = match &told {
         None => {
-            let at = now_ms();
-            let mut notes: Vec<&Kept> = notes.iter().filter(|n| !n.unused(at)).collect();
-            notes.sort_by_key(|n| std::cmp::Reverse((n.pinned, n.uses, n.changed_at)));
-            let lines = notes.into_iter().filter(|n| !gone(n));
-            let lines = lines.map(|n| format!("- {}: {}{}", n.id, n.title, about(n)));
-            (HEAD, fitting(lines))
+            let (list, rest) = starting(&notes, gone);
+            (
+                HEAD,
+                (list.into_iter().map(|(_, line)| line).collect(), rest),
+            )
         }
         Some(old) => {
             let new = notes
@@ -670,7 +681,7 @@ pub(crate) fn before_prompt(
                 } else {
                     "new"
                 };
-                format!("- {} ({how}): {}{}", n.id, n.title, about(n))
+                format!("- {} ({how}): {}{}", n.id, n.title, n.about())
             });
             let left = old.keys().filter(|id| !now.contains_key(id));
             let left = left.map(|id| format!("- {id}: withdrawn, do not go by it any more"));
@@ -714,7 +725,7 @@ impl Store {
             .query_row(sql, [], |r| r.get(0))
             .optional()
             .map_err(internal)?;
-        Ok(set.map_or(ON_BY_DEFAULT, |v| v == "1"))
+        Ok(set.is_none_or(|v| v == "1"))
     }
 
     fn project_memory_on(&self, project: &ProjectId) -> Result<bool, ProtoError> {
@@ -793,12 +804,28 @@ impl Store {
             NoteScope::You => None,
             NoteScope::Project(p) => Some(Roots::of(self.db(), p)?),
         };
+        // What agents start with has the user's notes in it too, and they take of the room.
+        let project = match scope {
+            NoteScope::You => None,
+            NoteScope::Project(p) => Some(p.clone()),
+        };
+        let active = Scopes(project).active(self.db())?;
+        let gone = |n: &Kept| {
+            let lacks = |f: &String| roots.as_ref().is_some_and(|r| r.lacks(f));
+            n.files.iter().any(lacks)
+        };
+        let (first, _) = starting(&active, gone);
+        let first: HashSet<i64> = first.iter().map(|(n, _)| n.id).collect();
         let mut notes = Vec::new();
         for n in Kept::all(self.db(), scope)? {
             if n.title.is_empty() {
                 continue;
             }
-            notes.push(self.as_note(n, roots.as_ref())?);
+            let listed = first.contains(&n.id);
+            notes.push(Note {
+                listed,
+                ..self.as_note(n, roots.as_ref())?
+            });
         }
         Ok(Response::Notes(Notes {
             notes,
@@ -807,6 +834,31 @@ impl Store {
                 NoteScope::You => true,
                 NoteScope::Project(p) => self.project_memory_on(p)?,
             },
+        }))
+    }
+
+    /// What the thread's session knows of, as far as it is still in use.
+    pub(crate) fn thread_notes(&self, thread: &ThreadId) -> Result<Response, ProtoError> {
+        let t = self.ctx(thread)?.thread;
+        let scopes = Scopes::of(self, &t)?;
+        let told = Told::of(self.db(), thread).map_err(internal)?;
+        let told = told.map(|t| t.now).unwrap_or_default();
+        let mut notes = Vec::new();
+        if let Some(scopes) = &scopes {
+            let roots = scopes.0.as_ref().map(|p| Roots::of(self.db(), p));
+            let roots = roots.transpose()?;
+            for n in scopes.active(self.db())? {
+                if told.contains_key(&n.id) {
+                    notes.push(self.as_note(n, roots.as_ref())?);
+                }
+            }
+        }
+        notes.retain(|n| n.listed);
+        let on = scopes.is_some();
+        Ok(Response::Notes(Notes {
+            notes,
+            on,
+            project_on: on,
         }))
     }
 
@@ -1656,10 +1708,6 @@ mod tests {
                 dir,
                 t: ThreadId(String::new()),
             };
-            r.ask(Request::SetMemory {
-                project_id: None,
-                on: true,
-            });
             r.t = r.thread(&r.project);
             r
         }
@@ -2116,6 +2164,21 @@ mod tests {
         assert!(list.chars().count() < MAX_LIST + 600 && list.contains(" more: memory_read"));
         let at = |s: &str| list.find(s).unwrap();
         assert!(at("First fact") < at("About a file"));
+        // The user sees which those are, and what a thread knows.
+        let all = r.list(NoteScope::Project(r.project.clone()));
+        let of_thread = |t: &ThreadId| {
+            let thread_id = t.clone();
+            match r.ask(Request::ListThreadNotes { thread_id }) {
+                Response::Notes(n) => n.notes,
+                _ => panic!("notes"),
+            }
+        };
+        let (_, new) = (r.told(&r.thread(&r.project), true), r.thread(&r.project));
+        assert!(of_thread(&new).is_empty());
+        for n in all.iter().filter(|n| n.state == NoteState::Active) {
+            assert_eq!(n.listed, list.contains(&format!("- {}: ", n.id)), "{n:?}");
+        }
+        assert!(of_thread(&t).iter().any(|n| n.id == a));
         std::fs::remove_file(r.dir.join("app/a.rs")).unwrap();
         assert!(!r.told(&r.thread(&r.project), true).contains("About a file"));
         let found = r.call(&t, "read", json!({"query": "unused OLD"})).unwrap();

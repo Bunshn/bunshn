@@ -1088,7 +1088,7 @@ pub struct Note {
     pub version: u64,
     /// Those of `files` that are gone.
     pub missing: Vec<String>,
-    /// Agents start with its title, if there is room.
+    /// Agents start with its title.
     pub listed: bool,
     /// What an agent wants to do with it and the user has yet to say yes to.
     pub waits: Option<NoteCard>,
@@ -2033,6 +2033,11 @@ pub enum Request {
         project_id: Option<ProjectId>,
         on: bool,
     },
+    /// The notes whose titles the thread's session started with, or got since. Responds `Notes`,
+    /// with whether memory is on for the thread (appended, v27).
+    ListThreadNotes {
+        thread_id: ThreadId,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2298,6 +2303,7 @@ impl Request {
             | Request::MoveQueuedPrompt { thread_id, .. }
             | Request::SendQueuedNow { thread_id, .. }
             | Request::PreviewHandoff { thread_id }
+            | Request::ListThreadNotes { thread_id }
             | Request::SetHandoff { thread_id, .. }
             | Request::GetHandoff { thread_id, .. }
             | Request::ResumeAtReset { thread_id }

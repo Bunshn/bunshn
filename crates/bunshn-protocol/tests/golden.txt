@@ -204,6 +204,7 @@ Request::RestoreNote 9001ffea6101b7d423
 Request::KeepNote 9101bd955a00
 Request::PinNote 9201ffea6101
 Request::SetMemory 9301010a70726f6a6563745f696400
+Request::ListThreadNotes 9401097468726561645f6964
 Request::AnswerApproval>ApprovalDecision::AllowAlways 060b617070726f76616c5f69640101076d657373616765
 Request::AnswerApproval>ApprovalDecision::Deny 060b617070726f76616c5f69640201076d657373616765
 Request::GetDiff>DiffScope::Thread 0c097468726561645f696401

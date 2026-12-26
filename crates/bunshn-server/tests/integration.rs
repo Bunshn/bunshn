@@ -15991,11 +15991,6 @@ async fn the_web_read_by_an_agent_below_counts() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_all(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
-    rig.call(Request::SetMemory {
-        project_id: None,
-        on: true,
-    })
-    .await;
     for provider in [Provider::ClaudeCode, Provider::Codex, Provider::Grok] {
         rig.thread = rig.new_thread("Below").await;
         if provider != Provider::ClaudeCode {
@@ -16040,14 +16035,13 @@ async fn claudes_own_memory_is_off_beside_bunshns() {
     let project = Some(rig.project.id.clone());
     // Altogether, and for the project.
     for (set, starts) in [
-        (None, 0),
-        (Some((None, true)), 1),
-        (Some((project.clone(), false)), 1),
-        (Some((project, true)), 2),
+        ((None, false), 0),
+        ((None, true), 1),
+        ((project.clone(), false), 1),
+        ((project, true), 2),
     ] {
-        if let Some((project_id, on)) = set {
-            rig.call(Request::SetMemory { project_id, on }).await;
-        }
+        let (project_id, on) = set;
+        rig.call(Request::SetMemory { project_id, on }).await;
         rig.turn("[text]").await;
         assert_eq!(rig.fake_log().matches(OFF).count(), starts);
     }
@@ -16140,7 +16134,7 @@ async fn web_text_does_not_pass_unmarked() {
     its.tool("update_project", brief).await.unwrap();
 }
 
-/// Off until the user switches it on. Then an agent saves a note through the real shim, the chat
+/// Nothing while the user has it off. Then an agent saves a note through the real shim, the chat
 /// has its card, and later sessions of any harness start with its title.
 #[tokio::test(flavor = "multi_thread")]
 async fn notes_reach_the_agents_of_later_sessions() {
@@ -16148,6 +16142,11 @@ async fn notes_reach_the_agents_of_later_sessions() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
     let server = start_all(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.call(Request::SetMemory {
+        project_id: None,
+        on: false,
+    })
+    .await;
     rig.turn("[text]").await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
     let hello = serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
@@ -16263,11 +16262,6 @@ async fn a_lost_session_gets_the_notes_again() {
         if provider != Provider::ClaudeCode {
             switch(&mut rig, provider).await;
         }
-        rig.call(Request::SetMemory {
-            project_id: None,
-            on: true,
-        })
-        .await;
         rig.call(Request::SaveNote {
             id: None,
             scope: NoteScope::You,

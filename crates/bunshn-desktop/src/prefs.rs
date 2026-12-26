@@ -34,6 +34,7 @@ pub enum Page {
     General,
     Appearance,
     Projects,
+    Memory,
     Providers,
     Tools,
     Dictation,
@@ -45,10 +46,11 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 11] = [
+    const ALL: [Page; 12] = [
         Page::General,
         Page::Appearance,
         Page::Projects,
+        Page::Memory,
         Page::Providers,
         Page::Tools,
         Page::Dictation,
@@ -64,6 +66,7 @@ impl Page {
             Page::General => "General",
             Page::Appearance => "Appearance",
             Page::Projects => "Projects",
+            Page::Memory => "Memory",
             Page::Providers => "Providers",
             Page::Tools => "Tools",
             Page::Dictation => "Dictation",
@@ -80,6 +83,7 @@ impl Page {
             Page::General => "settings",
             Page::Appearance => "palette",
             Page::Projects => "folder",
+            Page::Memory => "notebook-pen",
             Page::Providers => "plug",
             Page::Tools => "wrench",
             Page::Dictation => "mic",
@@ -136,6 +140,7 @@ pub struct PrefSelects {
     /// The computer the Git page is about.
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
+    pub(crate) memory: crate::memory::MemoryPage,
 }
 
 /// A select's confirmed value, if any.
@@ -394,6 +399,7 @@ impl PrefSelects {
             git_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
+            memory: crate::memory::MemoryPage::new(window, cx),
         }
     }
 }
@@ -474,12 +480,26 @@ fn pick(sel: &Entity<Choice>, w: f32) -> Div {
         .child(Select::new(sel).small().menu_width(px(w.max(220.))))
 }
 
+/// A title strip to drag the window by. At the right of the window it stops short of the caption
+/// buttons: on Windows a drag area under them turns their clicks into title-bar clicks (#2).
+pub(crate) fn title_strip(rightmost: bool) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .h(px(36.))
+        .child(crate::chrome::drag_region(div().flex_1().h_full()))
+        .when(rightmost, |d| {
+            d.child(div().flex_none().w(px(crate::chrome::reserved_right())))
+        })
+}
+
 impl BunshnApp {
     pub(crate) fn open_settings(&mut self, page: Page, cx: &mut Context<Self>) {
         self.view = crate::View::Settings;
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.tools.asked = false;
+        self.prefs.memory.asked = false;
         if page == Page::Environments {
             self.look_at_servers(cx);
         }
@@ -536,6 +556,7 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
+                    app.prefs.memory.asked = false;
                     if p == Page::Environments {
                         app.look_at_servers(cx);
                     }
@@ -595,6 +616,7 @@ impl BunshnApp {
             Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
             Page::Projects => self.page_projects(&pal, window, cx),
+            Page::Memory => self.page_memory(&pal, window, cx),
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
@@ -607,6 +629,10 @@ impl BunshnApp {
         let reset = (self.page == Page::Keybindings)
             .then(|| self.render_reset_keys(cx))
             .flatten();
+        let memory = (self.page == Page::Memory)
+            .then(|| self.memory_switch(cx))
+            .flatten();
+        let note = self.render_open_note(cx);
         let head = div()
             .flex()
             .items_center()
@@ -618,7 +644,8 @@ impl BunshnApp {
                     .text_color(pal.foreground)
                     .child(self.page.label()),
             )
-            .children(reset);
+            .children(reset)
+            .children(memory);
         div()
             .flex()
             .size_full()
@@ -630,17 +657,7 @@ impl BunshnApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    // A title strip to drag the window by. It stops short of the caption
-                    // buttons: on Windows a drag area under them turns their clicks into
-                    // title-bar clicks (#2).
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .h(px(36.))
-                            .child(crate::chrome::drag_region(div().flex_1().h_full()))
-                            .child(div().flex_none().w(px(crate::chrome::reserved_right()))),
-                    )
+                    .child(title_strip(note.is_none()))
                     .child(
                         div()
                             .id("settings-scroll")
@@ -662,6 +679,7 @@ impl BunshnApp {
                             ),
                     ),
             )
+            .children(note)
             .into_any_element()
     }
 
