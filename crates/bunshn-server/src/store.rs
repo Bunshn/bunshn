@@ -12,13 +12,13 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
-    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow, MAX_FRAME,
-    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
-    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
-    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Stash, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Unsent, UnsentFile, Usage, Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
+    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
+    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -125,6 +125,15 @@ impl ThreadCtx {
             .find_map(|f| Some((PathBuf::from(&f), crate::files::inside(&f, path)?)))
             .unwrap_or_else(|| (PathBuf::from(&self.cwd), path.to_owned()))
     }
+}
+
+/// What to tidy up once a pull request is merged.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Tidy {
+    pub how: MergeHow,
+    /// The commit that the host was told to merge, when it still was at it, and since when.
+    /// Otherwise it merges by itself once all is ready.
+    pub merging: Option<(String, i64)>,
 }
 
 /// Which turns of a thread are undone.
@@ -345,6 +354,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
+    // `CheckCounts` as JSON; NULL when it has no checks.
+    ("threads", "pr_checks", "TEXT"),
+    // `Tidy` as JSON: what to tidy up when the host has merged it.
+    ("threads", "pr_tidy", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -562,6 +575,8 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 }
 
 fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    let checks: Option<String> = r.get(27)?;
+    let checks = checks.and_then(|c| serde_json::from_str(&c).ok());
     Ok(Thread {
         id: ThreadId(r.get(0)?),
         project_id: ProjectId(r.get(1)?),
@@ -591,6 +606,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
                 Some(2) => PrState::Closed,
                 _ => PrState::Open,
             },
+            checks,
         }),
         agent: r.get(17)?,
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
@@ -614,7 +630,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools, handoff, unread_at";
+     pinned_at, tools, handoff, unread_at, pr_checks";
 
 const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
 
@@ -1459,6 +1475,12 @@ impl Store {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }
+            | Request::GetPullRequest { .. }
+            | Request::GetCheckLog { .. }
+            | Request::PrepareCheckFix { .. }
+            | Request::MergePullRequest { .. }
+            | Request::SetAutoMerge { .. }
+            | Request::MarkPullRequestReady { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -2258,14 +2280,14 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.handoff, t.unread_at, p.path,
+                        t.pinned_at, t.tools, t.handoff, t.unread_at, t.pr_checks, p.path,
                         t.session_id, t.rewind_note, p.folders,
                         t.session_dir
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(27)?;
+                    let project_path: String = r.get(28)?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2285,17 +2307,17 @@ impl Store {
                     };
                     Ok(ThreadCtx {
                         parent_attachments,
-                        session_dir: r.get::<_, Option<_>>(31)?.unwrap_or_else(|| cwd.clone()),
+                        session_dir: r.get::<_, Option<_>>(32)?.unwrap_or_else(|| cwd.clone()),
                         cwd: cwd.clone(),
                         attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(30)?),
-                        session_id: r.get(28)?,
+                        folders: folder_list(&r.get::<_, String>(31)?),
+                        session_id: r.get(29)?,
                         asked: String::new(),
-                        rewind_note: r.get(29)?,
+                        rewind_note: r.get(30)?,
                     })
                 },
             )
@@ -3335,7 +3357,8 @@ impl Store {
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4,
+                 pr_checks = NULL, pr_tidy = NULL
                  WHERE id = ?1",
                 params![thread_id.0, url, number.map(|n| n as i64), title],
             )
@@ -3350,13 +3373,14 @@ impl Store {
         })
     }
 
-    /// Store a polled pull request's title and state; when the state changed, broadcast
-    /// `ThreadUpdated`.
+    /// Store a polled pull request's title, state and checks; when the state or the checks
+    /// changed, broadcast `ThreadUpdated`.
     pub fn set_pr_state(
         &mut self,
         thread_id: &ThreadId,
         state: PrState,
         title: &str,
+        checks: Option<CheckCounts>,
     ) -> Result<(), ProtoError> {
         self.db
             .execute(
@@ -3364,8 +3388,10 @@ impl Store {
                 params![thread_id.0, title],
             )
             .map_err(internal)?;
-        let pr = self.ctx(thread_id)?.thread.pr;
-        if pr.is_none_or(|p| p.state == state) {
+        let Some(pr) = self.ctx(thread_id)?.thread.pr else {
+            return Ok(());
+        };
+        if (pr.state, pr.checks) == (state, checks) {
             return Ok(());
         }
         let n = match state {
@@ -3374,13 +3400,48 @@ impl Store {
             PrState::Closed => 2,
         };
         self.mutate(|tx, events| {
+            let json = checks.map(|c| serde_json::to_string(&c)).transpose();
             tx.execute(
-                "UPDATE threads SET pr_state = ?2 WHERE id = ?1",
-                params![thread_id.0, n],
+                "UPDATE threads SET pr_state = ?2, pr_checks = ?3 WHERE id = ?1",
+                params![thread_id.0, n, json.map_err(internal)?],
             )
             .map_err(internal)?;
-            touch(tx, events, thread_id)
+            if pr.state != state {
+                return touch(tx, events, thread_id);
+            }
+            // A check that ends is no news of the thread: it keeps its place in the lists.
+            let thread = thread_by_id(tx, thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))
         })
+    }
+
+    /// What to tidy up once the host has merged the thread's pull request.
+    pub fn set_tidy(&self, thread_id: &ThreadId, tidy: Option<&Tidy>) -> Result<(), ProtoError> {
+        let json = tidy.map(|h| serde_json::to_string(&h)).transpose();
+        self.db
+            .execute(
+                "UPDATE threads SET pr_tidy = ?2 WHERE id = ?1",
+                params![thread_id.0, json.map_err(internal)?],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    /// The same, for the one that does it now.
+    pub fn take_tidy(&self, thread_id: &ThreadId) -> Result<Option<MergeHow>, ProtoError> {
+        let tidy = self.tidy_of(thread_id);
+        if tidy.is_some() {
+            self.set_tidy(thread_id, None)?;
+        }
+        Ok(tidy.map(|t| t.how))
+    }
+
+    pub fn tidy_of(&self, thread_id: &ThreadId) -> Option<Tidy> {
+        let sql = "SELECT pr_tidy FROM threads WHERE id = ?1";
+        let json: Option<String> = (self.db)
+            .query_row(sql, [&thread_id.0], |r| r.get(0))
+            .ok()?;
+        serde_json::from_str(&json?).ok()
     }
 
     /// The thread's session is `session_id`, open in the folder `dir`.
@@ -5207,6 +5268,35 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+    }
+
+    #[test]
+    fn checks_that_stand_as_before_are_no_news() {
+        let dir = crate::temp::temp_dir("checks");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        s.set_pr(&t, "https://example.com/1", Some(1), "One")
+            .unwrap();
+        let checks = CheckCounts {
+            failed: 1,
+            running: 0,
+            passed: 2,
+        };
+        let mut looked = || {
+            s.set_pr_state(&t, PrState::Open, "One", Some(checks))
+                .unwrap();
+            s.head().unwrap()
+        };
+        let first = looked();
+        assert_eq!(looked(), first, "nothing changed");
+        assert_eq!(s.ctx(&t).unwrap().thread.pr.unwrap().checks, Some(checks));
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
+        assert_eq!(pr.checks, Some(checks));
     }
 
     #[test]

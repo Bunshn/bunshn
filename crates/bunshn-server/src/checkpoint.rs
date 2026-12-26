@@ -281,7 +281,31 @@ fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
 /// it started (git's ssh, a hook), which would go on and hold the pipes. What git leaves behind
 /// when it is done in time, such as a credential daemon, stays.
 pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
-    spawn_collect(cmd, stdin, timeout, true)
+    spawn_collect(cmd, stdin, timeout, true, drain)
+}
+
+/// [`run_with`] for a command that can print more than is wanted: only the last `max` bytes.
+pub(crate) fn run_tail(
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    max: usize,
+) -> Result<Output> {
+    spawn_collect(cmd, stdin, timeout, true, move |mut pipe, _| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut end, mut buf) = (Vec::new(), [0; 16 * 1024]);
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                end.extend_from_slice(&buf[..n]);
+                if end.len() > 2 * max {
+                    end.drain(..end.len() - max);
+                }
+            }
+            end.drain(..end.len().saturating_sub(max));
+            let _ = tx.send(end);
+        });
+        rx
+    })
 }
 
 /// The system's `curl`, to take its settings on stdin. They hold keys and sign-in details, so never
@@ -294,7 +318,7 @@ pub(crate) fn system_curl() -> Result<Command> {
 
 /// [`run_with`] for a harness: nothing it started outlives it.
 pub(crate) fn run_harness(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
-    spawn_collect(cmd, stdin, timeout, false)
+    spawn_collect(cmd, stdin, timeout, false, drain)
 }
 
 /// Read `pipe` to its end on a thread of its own, which hands over the first `max` bytes.
@@ -315,6 +339,7 @@ fn spawn_collect(
     stdin: Option<&[u8]>,
     timeout: Duration,
     keep: bool,
+    read_out: impl FnOnce(std::process::ChildStdout, usize) -> mpsc::Receiver<Vec<u8>>,
 ) -> Result<Output> {
     #[cfg(windows)]
     {
@@ -341,7 +366,7 @@ fn spawn_collect(
             let _ = pipe.write_all(&data);
         });
     }
-    let out = drain(child.stdout.take().expect("piped stdout"), MAX_OUTPUT);
+    let out = read_out(child.stdout.take().expect("piped stdout"), MAX_OUTPUT);
     let err = drain(child.stderr.take().expect("piped stderr"), 64 * 1024);
     let deadline = Instant::now() + timeout;
     let left = || deadline.saturating_duration_since(Instant::now());

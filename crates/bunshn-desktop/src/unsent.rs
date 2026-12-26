@@ -9,7 +9,9 @@ use async_channel::Receiver;
 use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::review::{Comment, join, split};
 use bunshn_client::unsent::{Saved, all, answers_in, both, unattached};
-use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent};
+use bunshn_protocol::{
+    MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent, UnsentFile,
+};
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
 use gpui_kit::{App, Context, Entity, Window};
 
@@ -241,6 +243,25 @@ impl BunshnApp {
             to: lost.to,
         };
         self.put(u, window, cx);
+    }
+
+    /// Put more into a message box, after what is typed there.
+    pub(crate) fn add_typed(
+        &mut self,
+        to: &MessageTo,
+        text: &str,
+        files: &[UnsentFile],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.typed(to, cx);
+        let u = Unsent {
+            text: both(&now.text, text),
+            files: all(&now.files, files),
+            ..now
+        };
+        self.put(u, window, cx);
+        self.save_unsent(cx);
     }
 
     /// Every message box that was open or has a text.

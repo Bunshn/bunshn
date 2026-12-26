@@ -86,7 +86,12 @@ fn a_commit_is_pushed_and_then_proposed() {
         let number = Some(42);
         let url = url.to_owned();
         let mut t = thread("a", "p", 2);
-        t.pr = Some(PrInfo { url, number, state });
+        t.pr = Some(PrInfo {
+            url,
+            number,
+            state,
+            checks: None,
+        });
         phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
         phone.core.repo().unwrap().pr.unwrap()
     };
@@ -295,7 +300,12 @@ fn a_pull_request_starts_from_the_thread() {
     // It is there, though its host gave it no number.
     let mut t = thread("a", "p", 2);
     let state = PrState::Open;
-    t.pr = Some(PrInfo { url, number, state });
+    t.pr = Some(PrInfo {
+        url,
+        number,
+        state,
+        checks: None,
+    });
     let url = t.pr.as_ref().unwrap().url.clone();
     phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
     let made = open(Ok(Response::PullRequest { url, number })).0;

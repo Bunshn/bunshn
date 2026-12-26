@@ -595,6 +595,7 @@ impl BunshnApp {
                         }),
                 )
             })
+            .children(self.render_pull_line(t, key, cx))
             .when_some(ask, |d, a| {
                 d.child(
                     div()
