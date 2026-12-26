@@ -192,6 +192,7 @@ Who may do what (`notes::Scopes`, `Store::must_wait`):
 - **Text from the web** (`lookup::used_web`): the thread's own calls of the web or a shared tool, what it read of a thread that had, its sub-threads that report to it, what a fork or side chat was made from, and a prompt from a thread or automation that had it (`Store::pass_web`). `threads.web` keeps the mark when the other thread is deleted. Not seen: a shell that reaches the web, and what goes by way of files or the scratchpad.
 - **The list** (`before_prompt`) goes in front of the first prompt of a session, at most 4,000 characters of titles between random marks, pinned ones first, then the most used; again after `/clear`, a compaction, a lost session or a change of harness, and after a turn that failed. Later prompts carry only what changed. Notes unused for 90 days and those whose file is gone are left out, but found by `memory_read`.
 - What looks like a key is refused (`shared::written_key`), and the keys of shared tools become `[secret]`. A new title that says nearly the same as another is refused, with the other's text.
+- **Claude Code's own memory is off** in a thread that has this one (`autoMemoryEnabled` in its `--settings`), and back on when this one is switched off, from the next prompt on. Bunshn does not read or import what Claude kept there. `Handoff.own_memory` says whether Claude's own stays behind.
 - For the sync to come, each note has a lasting id, counts its changes per server, and leaves a marker without text 30 days after it was deleted.
 
 ## Approvals and stalls

@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -305,6 +305,15 @@ pub struct Handoff {
     pub attachments: Vec<String>,
     /// Tool calls whose output stayed behind.
     pub tool_calls: u32,
+    /// `info.from` had a memory of its own, which stayed behind. Not so while Bunshn's is on
+    /// (appended, v27).
+    #[serde(default = "yes")]
+    pub own_memory: bool,
+}
+
+/// For what was stored before the field was there.
+fn yes() -> bool {
+    true
 }
 
 /// The most characters `Project.steering` holds.

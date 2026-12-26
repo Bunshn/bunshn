@@ -371,7 +371,9 @@ pub(crate) async fn handle(
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
-            let notes = line.first().is_some_and(|t| memory(&lock(&core.store), t));
+            let notes = line
+                .first()
+                .is_some_and(|t| crate::notes::has_memory(&lock(&core.store), t));
             tools.retain(|t| {
                 let name = t["name"].as_str().unwrap_or_default();
                 may_use(&line, name) && (notes || !name.starts_with("memory_"))
@@ -534,12 +536,11 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         ""
     };
     let mut text = format!("{INSTRUCTIONS}{more}");
-    let notes = ctx.as_ref().filter(|c| memory(&store, &c.thread));
-    if let Some(ctx) = notes {
+    let notes = ctx
+        .as_ref()
+        .filter(|c| crate::notes::has_memory(&store, &c.thread));
+    if notes.is_some() {
         text += crate::notes::INSTRUCTIONS;
-        if ctx.thread.provider == Provider::ClaudeCode {
-            text += crate::notes::BESIDE_CLAUDES;
-        }
     }
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";
@@ -550,11 +551,6 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
 }
 
 // ---- tools -----------------------------------------------------------------------------------
-
-/// Whether the thread has memory.
-fn memory(store: &Store, t: &Thread) -> bool {
-    crate::notes::Scopes::of(store, t).is_ok_and(|s| s.is_some())
-}
 
 /// The caller's access, and its thread with those above it, which limit its tools.
 fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Vec<Thread>) {

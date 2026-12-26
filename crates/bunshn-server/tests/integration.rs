@@ -16029,6 +16029,44 @@ async fn the_web_read_by_an_agent_below_counts() {
     }
 }
 
+/// While Bunshn's memory is on for a thread, Claude's own is off, also in a session that runs. A
+/// handoff says that Claude's own stays behind only when it had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn claudes_own_memory_is_off_beside_bunshns() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    const OFF: &str = r#""autoMemoryEnabled":false"#;
+    let project = Some(rig.project.id.clone());
+    // Altogether, and for the project.
+    for (set, starts) in [
+        (None, 0),
+        (Some((None, true)), 1),
+        (Some((project.clone(), false)), 1),
+        (Some((project, true)), 2),
+    ] {
+        if let Some((project_id, on)) = set {
+            rig.call(Request::SetMemory { project_id, on }).await;
+        }
+        rig.turn("[text]").await;
+        assert_eq!(rig.fake_log().matches(OFF).count(), starts);
+    }
+    for (on, stays) in [(false, true), (true, false)] {
+        rig.call(Request::SetMemory {
+            project_id: None,
+            on,
+        })
+        .await;
+        switch(&mut rig, Provider::Codex).await;
+        let thread_id = rig.thread.clone();
+        let Response::Handoff(shown) = rig.call(Request::PreviewHandoff { thread_id }).await else {
+            panic!("expected a handoff")
+        };
+        assert_eq!(shown.own_memory, stays);
+        switch(&mut rig, Provider::ClaudeCode).await;
+    }
+}
+
 /// Off until the user switches it on. Then an agent saves a note through the real shim, the chat
 /// has its card, and later sessions of any harness start with its title.
 #[tokio::test(flavor = "multi_thread")]

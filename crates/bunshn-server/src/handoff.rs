@@ -449,6 +449,7 @@ fn write_text(entries: &[Entry], a: &Around, max: usize) -> Handoff {
         tasks_tokens: tokens(sizes[1]),
         attachments: paths.iter().map(|p| file_name(p).to_owned()).collect(),
         tool_calls: a.tool_calls,
+        own_memory: false,
         text,
     }
 }
@@ -954,6 +955,7 @@ fn finish(store: &Mutex<Store>, ctx: &ThreadCtx, g: &Gathered) -> Handoff {
             tasks_tokens: 0,
             attachments: Vec::new(),
             tool_calls: 0,
+            own_memory: false,
         }
     } else {
         let mut around = Around {
@@ -979,6 +981,9 @@ fn finish(store: &Mutex<Store>, ctx: &ThreadCtx, g: &Gathered) -> Handoff {
         write_text(&entries, &around, g.max)
     };
     handoff.info.to = ctx.thread.provider;
+    handoff.own_memory = p.from == Provider::ClaudeCode
+        && ctx.thread.provider != p.from
+        && !crate::notes::has_memory(&lock(store), &ctx.thread);
     handoff
 }
 
