@@ -330,6 +330,19 @@ impl BunshnApp {
             state: State::Uploading,
         });
         cx.notify();
+        self.read_chip(key, None, window, cx, read);
+    }
+
+    /// Get a chip's bytes off the window's thread, keep them on the disk unless they are there
+    /// already (`disk`), and upload them.
+    fn read_chip<N: Into<String> + Send + 'static>(
+        &mut self,
+        key: u64,
+        disk: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        read: impl FnOnce() -> Result<(N, Vec<u8>), String> + Send + 'static,
+    ) {
         let store = self.unsent.store.clone();
         let read = cx.background_executor().spawn(async move {
             let (name, bytes) = read()?;
@@ -337,7 +350,7 @@ impl BunshnApp {
                 return Err(too_large());
             }
             let thumb = thumbnail(&bytes);
-            let disk = store.and_then(|s| s.keep(&bytes));
+            let disk = disk.or_else(|| store?.keep(&bytes));
             Ok((name.into(), thumb, bytes, disk))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -371,9 +384,16 @@ impl BunshnApp {
         let Some(chip) = self.chip(key) else {
             return;
         };
-        if let (Some(_), None, Some(id)) = (&env, &chip.bytes, chip.disk.clone()) {
+        let disk = chip.disk.clone();
+        if let (Some(_), None, Some(id)) = (&env, &chip.bytes, disk.clone()) {
+            // Of the last run.
             chip.state = State::Uploading;
-            return self.upload_from_disk(key, id, window, cx);
+            let (name, store) = (chip.name.clone(), self.unsent.store.clone());
+            let read = move || {
+                let bytes = store.and_then(|s| s.read(&id).ok());
+                Ok((name, bytes.ok_or("Attach it again: it could not be read")?))
+            };
+            return self.read_chip(key, disk, window, cx, read);
         }
         let (Some(env), Some(bytes)) = (env, chip.bytes.clone()) else {
             return self.chip_state(key, State::Waiting, cx);
@@ -394,36 +414,6 @@ impl BunshnApp {
             app.chip_state(key, state, cx);
         });
         cx.notify();
-    }
-
-    /// The same for one of the last run.
-    fn upload_from_disk(
-        &mut self,
-        key: u64,
-        id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let store = self.unsent.store.clone();
-        let read = cx.background_executor().spawn(async move {
-            let bytes = store?.read(&id).ok()?;
-            Some((thumbnail(&bytes), bytes))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let read = read.await;
-            this.update_in(cx, |app, window, cx| {
-                let Some((thumb, bytes)) = read else {
-                    let why = "Attach it again: it could not be read".to_owned();
-                    return app.chip_state(key, State::Failed(why), cx);
-                };
-                if let Some(chip) = app.chip(key) {
-                    (chip.thumb, chip.bytes) = (thumb, Some(Arc::new(bytes)));
-                    app.upload(key, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// A file that the last run had not given to a server.
@@ -547,9 +537,10 @@ impl BunshnApp {
         self.attached.boxes.keys()
     }
 
-    /// How many files no server has yet.
+    /// How many files would be lost with this app: no server has them, nor this computer's disk.
     pub(crate) fn files_only_here(&self) -> usize {
-        let only_here = |c: &&Chip| matches!(c.state, State::Uploading | State::Waiting);
+        let busy = |c: &Chip| matches!(c.state, State::Uploading | State::Waiting);
+        let only_here = |c: &&Chip| busy(c) && c.disk.is_none();
         let chips = self.attached.boxes.values().flatten();
         chips.filter(only_here).count()
     }
@@ -636,10 +627,8 @@ impl BunshnApp {
                 let Some(Ok(Response::Image(bytes))) = reply else {
                     return app.chip_state(key, stays(), cx);
                 };
-                if let Some(chip) = app.chip(key) {
-                    chip.size = bytes.len() as u64;
-                    chip.bytes = Some(Arc::new(bytes));
-                    app.upload(key, window, cx);
+                if let Some(name) = app.chip(key).map(|c| c.name.clone()) {
+                    app.read_chip(key, None, window, cx, move || Ok((name, bytes)));
                 }
             });
         }

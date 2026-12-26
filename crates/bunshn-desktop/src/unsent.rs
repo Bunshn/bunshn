@@ -314,7 +314,7 @@ impl BunshnApp {
     }
 
     /// The list for the disk, if it is not there yet.
-    fn to_write(&mut self, leaving: bool, cx: &App) -> Option<ToWrite> {
+    fn unwritten(&mut self, leaving: bool, cx: &App) -> Option<ToWrite> {
         let store = self.unsent.store.clone()?;
         let here = self.only_here(leaving, cx);
         for to in self.boxes() {
@@ -324,7 +324,9 @@ impl BunshnApp {
         }
         let gone = self.files_gone(&here.files);
         let (last, version) = &mut self.unsent.written;
-        if here == *last && gone.is_empty() && !store.failed() {
+        // The last one may still be on its way to the disk, which the end of the app ends.
+        let same = here == *last && gone.is_empty() && !leaving;
+        if same && !store.failed() {
             return None;
         }
         last.clone_from(&here);
@@ -339,7 +341,7 @@ impl BunshnApp {
 
     /// Send each text that its server does not have yet, and keep here what it cannot have now.
     pub(crate) fn save_unsent(&mut self, cx: &App) {
-        if let Some(w) = self.to_write(false, cx) {
+        if let Some(w) = self.unwritten(false, cx) {
             let write = async move { w.write() };
             cx.background_executor().spawn(write).detach();
         }
@@ -362,7 +364,7 @@ impl BunshnApp {
         self.keep_comment(cx);
         self.save_unsent(cx);
         // At once: there is not always time for the servers to answer.
-        let left = self.to_write(true, cx).map(|mut w| {
+        let left = self.unwritten(true, cx).map(|mut w| {
             w.write();
             let away = |t: &Text| !self.env(&t.env).is_some_and(|e| e.connected());
             w.here.texts.retain(away);

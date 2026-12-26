@@ -484,6 +484,7 @@ impl BunshnApp {
                 let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
+                    app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
                         v.status == ThreadStatus::Working
@@ -1441,11 +1442,8 @@ impl BunshnApp {
             // A remote ask: only the app that started the server that says so restarts.
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
-                    match self.files_only_here() {
-                        0 => updater::restart(window, cx),
-                        // It would lose them: ask.
-                        _ => self.restart_to_update(window, cx),
-                    }
+                    self.updates.asked = Some(std::time::Instant::now());
+                    self.restart_if_asked(window, cx);
                 }
             }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {

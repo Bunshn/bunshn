@@ -294,6 +294,50 @@ fn a_file_that_no_server_has_outlives_the_app(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_restart_from_elsewhere_does_not_lose_a_file(cx: &mut TestAppContext) {
+    use crate::updater::Restart;
+    use bunshn_protocol::MessageTo;
+    use std::time::{Duration, Instant};
+    let dir = folder("file-restart");
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    let (app, cx) = app(cx);
+    let _asked = start(&app, &dir, cx);
+    connect(&app, vec![], cx);
+    let file = dir.join("notes.txt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, "notes").unwrap();
+    let asked = |app: &mut BunshnApp| {
+        app.updates.asked = Some(Instant::now());
+        app.asked_restart()
+    };
+    app.update_in(cx, |app, window, cx| {
+        app.attach_paths(&to, std::slice::from_ref(&file), window, cx);
+        // Still being read: it waits, and in the end the user says.
+        assert_eq!(asked(app), None);
+        app.updates.asked = Instant::now().checked_sub(Duration::from_secs(40));
+        assert_eq!(app.asked_restart(), Some(Restart::Ask));
+        assert_eq!(asked(app), None);
+    });
+    cx.run_until_parked();
+    app.update(cx, |app, cx| {
+        assert!(app.uploading(&to), "no answer from the server yet");
+        assert_eq!(app.asked_restart(), Some(Restart::Now));
+        assert_eq!(app.asked_restart(), None, "once");
+        drop(app.save_unsent_at_quit(cx));
+    });
+    let (_, here) = bunshn_client::here::Store::open(&dir);
+    assert_eq!(here.files.len(), 1, "the next start uploads it");
+    // Without room on the disk it is not safe before the server has it.
+    app.update(cx, |app, _| app.unsent.store = None);
+    app.update_in(cx, |app, window, cx| {
+        app.attach_paths(&to, std::slice::from_ref(&file), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(app.update(cx, |app, _| asked(app)), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui_kit::test]
 fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update(cx, |app, cx| {
