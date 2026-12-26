@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -300,9 +300,10 @@ impl Thread {
 pub enum AgentAccess {
     /// No Bunshn tools.
     Off,
-    /// Its own descendants: spawn children, message, interrupt and wait on them.
+    /// Its own descendants: spawn children, message, interrupt and wait on them. It may also read
+    /// the other threads of its project.
     Tree,
-    /// Any thread in its project.
+    /// Any thread in its project; of a thread without one, as [`Self::Tree`].
     Project,
     /// Any thread in any project, and children in other projects.
     All,
@@ -507,9 +508,9 @@ pub struct Snapshot {
     pub automations: Vec<Automation>,
     /// Every thread's queued prompts, oldest first.
     pub queued: Vec<QueuedPrompt>,
-    /// The threads a usage limit stops (appended, v18).
+    /// The threads a usage limit stops (appended, v19).
     pub limited: Vec<LimitStop>,
-    /// `Request::SetAutoResume` (appended, v18).
+    /// `Request::SetAutoResume` (appended, v19).
     pub auto_resume: bool,
 }
 
@@ -712,6 +713,15 @@ pub enum RunOp {
     Stop,
     /// Take one that has ended off the list.
     Remove,
+    /// As `Open`, to read only: the terminal keeps its size (appended, v17).
+    Watch,
+}
+
+/// A terminal of a thread: its shell, or that of one of its agent's commands (`Run::id`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalOf {
+    pub thread_id: ThreadId,
+    pub run: Option<u64>,
 }
 
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
@@ -1552,32 +1562,47 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// Which live events this connection wants from now on; each one replaces the one before. Of
+    /// `threads`: streamed text and reasoning, and `RunChanged` and `RunRemoved`. Of `terminals`:
+    /// their output. Everything else still comes. Until its first `Follow`, a connection gets all.
+    /// Responds `Ok` (appended, v17).
+    Follow {
+        threads: Vec<ThreadId>,
+        terminals: Vec<TerminalOf>,
+    },
+    /// Read the thread's terminal as it is: this neither starts nor resizes it. A client that
+    /// watches must not answer what programs ask their terminal. Responds `RunOpened`, or
+    /// `BadRequest` when none is open; `TerminalOutput` goes on from there, for a connection that
+    /// follows it (appended, v17).
+    WatchTerminal {
+        thread_id: ThreadId,
+    },
     /// How much of its plan the account of this harness has used. The server asks the harness when
     /// its last reading is older than five minutes, or with `again` (at most every ten seconds).
     /// Without `start` it asks only a harness that runs already, and else answers with what it
-    /// has. Responds `PlanLimits`, also when the harness could not say (appended, v17).
+    /// has. Responds `PlanLimits`, also when the harness could not say (appended, v18).
     PlanLimits {
         provider: Provider,
         again: bool,
         start: bool,
     },
     /// Go on with a thread that a usage limit stopped a minute after the limit resets (`LimitStop`).
-    /// The server does it, also with no client connected. Responds `Ok` (appended, v18).
+    /// The server does it, also with no client connected. Responds `Ok` (appended, v19).
     ResumeAtReset {
         thread_id: ThreadId,
     },
-    /// Take that back. Responds `Ok` (appended, v18).
+    /// Take that back. Responds `Ok` (appended, v19).
     CancelResume {
         thread_id: ThreadId,
     },
     /// Tell the idle thread's agent now to go on where it left off; with `provider`, that
-    /// harness's, which gets the conversation (`SetThreadProvider`). Responds `Ok` (appended, v18).
+    /// harness's, which gets the conversation (`SetThreadProvider`). Responds `Ok` (appended, v19).
     GoOn {
         thread_id: ThreadId,
         provider: Option<Provider>,
     },
     /// Go on after every reset that is less than a day away, without asking. Off at first.
-    /// Responds `Ok` (appended, v18).
+    /// Responds `Ok` (appended, v19).
     SetAutoResume {
         on: bool,
     },
@@ -1760,6 +1785,7 @@ impl Request {
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
             | Request::CloseTerminal { thread_id, .. }
+            | Request::WatchTerminal { thread_id }
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
@@ -1840,6 +1866,7 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::Follow { .. }
             | Request::ListClients => None,
         }
     }
@@ -1959,7 +1986,7 @@ pub enum Response {
     Paths(Vec<String>),
     /// (appended, v16)
     Handoff(Handoff),
-    /// (appended, v17)
+    /// (appended, v18)
     PlanLimits(AccountLimits),
 }
 
@@ -2274,12 +2301,12 @@ pub enum Event {
         handoff: HandedOver,
     },
     /// A usage limit stops the thread, or what is planned for it changed; `None`: it no longer
-    /// does. Comes after the `TurnCompleted` it ended (appended, v18).
+    /// does. Comes after the `TurnCompleted` it ended (appended, v19).
     LimitStopChanged {
         thread_id: ThreadId,
         stop: Option<LimitStop>,
     },
-    /// `Request::SetAutoResume` (appended, v18).
+    /// `Request::SetAutoResume` (appended, v19).
     AutoResumeChanged {
         on: bool,
     },
@@ -2367,7 +2394,7 @@ pub enum EphemeralEvent {
     /// A remote ask updates this computer: the desktop app that started the server restarts.
     /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
     RestartToUpdate,
-    /// A harness was asked how much of its plan is used (appended, v17).
+    /// A harness was asked how much of its plan is used (appended, v18).
     PlanLimitsChanged(AccountLimits),
 }
 

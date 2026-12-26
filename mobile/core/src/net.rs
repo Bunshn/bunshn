@@ -18,7 +18,7 @@ use bunshn_client::{
 };
 use bunshn_protocol::{
     ClientMsg, EphemeralEvent, Event, PAIR_CODE_PREFIX, Pairing, ProtoError, Request, Response,
-    ServerMsg, Snapshot, Unsent, UpdateAsk,
+    ServerMsg, Snapshot, Unsent, UpdateAsk, encode,
 };
 use smol::channel::{Receiver, RecvError, Sender, bounded, unbounded};
 
@@ -34,6 +34,8 @@ pub enum NetMsg {
     Event(Event),
     Ephemeral(EphemeralEvent),
     Response(u64, Result<Response, ProtoError>),
+    /// So many bytes of a large request have gone out.
+    Progress(u64, u64),
     /// The server gave a new token (the first swaps the pairing code): keep this pairing.
     Paired(Pairing),
     /// The pairing code did not get a token; the thread has stopped.
@@ -46,6 +48,8 @@ const PAIR_ID: u64 = 0;
 const PING_ID: u64 = u64::MAX;
 /// How long an attempt to connect may take, and an answer once the user is back.
 const CONNECT: Duration = Duration::from_secs(8);
+/// How much of a file goes out before the screen hears of it.
+const PART: usize = 128 << 10;
 const PING: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2000 });
 
 /// The longest wait between attempts to connect to the computer in use, in seconds.
@@ -290,6 +294,15 @@ async fn session(
                 Next::Late
             };
             match smol::future::or(send, smol::future::or(back, late)).await {
+                Next::Send(Some((id, req @ Request::Upload { .. }))) => {
+                    let frame = encode(&ClientMsg::Request { id, req })?;
+                    let mut sent = 0;
+                    for part in frame.chunks(PART) {
+                        tx.write_raw(part).await?;
+                        sent += part.len() as u64;
+                        sink(NetMsg::Progress(id, sent));
+                    }
+                }
                 Next::Send(Some((id, req))) => {
                     tx.send(&ClientMsg::Request { id, req }).await?;
                 }
