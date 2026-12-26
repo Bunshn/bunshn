@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -163,8 +164,10 @@ fun PrCard(pr: Pr, idle: Boolean, onFix: () -> Unit) = Surface(
                 ChecksAre.PASSED -> R.drawable.circle_check to colours.secondary
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.padding(top = 2.dp).size(17.dp), Alignment.Center) {
-                    if (icon == null) Spinner() else Icon(painterResource(icon), null, tint = tint)
+                // Beside the first line, whatever the size of the text.
+                val line = with(LocalDensity.current) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }
+                Box(Modifier.size(17.dp, line), Alignment.Center) {
+                    if (icon == null) Spinner() else Icon(painterResource(icon), null, Modifier.size(17.dp), tint = tint)
                 }
                 Text(it.line, style = MaterialTheme.typography.bodyMedium)
             }
@@ -416,7 +419,11 @@ fun PrSheet(app: App, chat: Chat, online: Boolean, work: Work, onClose: () -> Un
         name("Title")
         Field(title, { title = it }, "Title", Modifier.fillMaxWidth())
         name("Description")
-        Field(body, { body = it }, "What it changes, and why", Modifier.fillMaxWidth().heightIn(max = 220.dp))
+        // A long one is read from its start.
+        Field(
+            body, { body = it }, "What it changes, and why", Modifier.fillMaxWidth().heightIn(max = 220.dp),
+            caret = { 0 },
+        )
         name("From ${new.branch} into")
         Field(base, { base = it }, "Branch", Modifier.fillMaxWidth())
         Row(

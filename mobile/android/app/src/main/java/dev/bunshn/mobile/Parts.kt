@@ -267,11 +267,12 @@ fun AddComputer(onClick: () -> Unit) = Row(
 @Composable
 fun Field(
     text: String, onText: (String) -> Unit, hint: String, modifier: Modifier = Modifier, secret: Boolean = false,
+    caret: (String) -> Int = { it.length },
 ) = Typing(
     text, onText, hint, modifier,
     Modifier.border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)).heightIn(min = 38.dp)
         .padding(horizontal = 10.dp, vertical = 7.dp),
-    14.5.sp, Alignment.CenterStart, if (secret) 1 else Int.MAX_VALUE, secret,
+    14.5.sp, Alignment.CenterStart, if (secret) 1 else Int.MAX_VALUE, secret, caret = caret,
 )
 
 /** A text field with nothing around it but `box`. */
