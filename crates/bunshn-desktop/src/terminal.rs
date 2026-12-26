@@ -739,6 +739,7 @@ impl BunshnApp {
             | EphemeralEvent::RunChanged { .. }
             | EphemeralEvent::RunRemoved { .. }
             | EphemeralEvent::PlanLimitsChanged(_)
+            | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::RestartToUpdate => return,
         }
         cx.notify();

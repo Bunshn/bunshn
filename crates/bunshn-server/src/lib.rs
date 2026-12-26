@@ -44,6 +44,7 @@ mod speak;
 mod stash;
 pub mod stdio;
 mod store;
+mod suggest;
 #[cfg(test)]
 #[path = "../tests/support/temp.rs"]
 mod temp;
@@ -2104,7 +2105,14 @@ async fn serve_connection(
             ev = ephemeral.recv() => {
                 match ev {
                     Ok(event) if !wants(&follows, &event) => {}
-                    Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
+                    Ok(event) => {
+                        // It is about a reply that has ended: the client hears of that first.
+                        let after = matches!(event, EphemeralEvent::PromptSuggested { .. });
+                        if after && !catch_up(&mut live, &mut last_sent, &mut send, &conn).await? {
+                            return Ok(());
+                        }
+                        write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
+                    }
                     // Deltas are best-effort; the final message covers anything dropped.
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return Ok(()),
@@ -2146,22 +2154,34 @@ async fn serve_connection(
         // Anything the response reflects was broadcast before the store lock was released, so
         // flush those events first: a client can then treat events that arrive before a response
         // as already covered by it.
-        loop {
-            match live.try_recv() {
-                Ok((seq, event)) if seq > last_sent => {
-                    last_sent = seq;
-                    write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
-                }
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Lagged(_)) => {
-                    conn.close(close::LAGGED.into(), b"lagged");
-                    return Ok(());
-                }
-                Err(TryRecvError::Closed) => return Ok(()),
-            }
+        if !catch_up(&mut live, &mut last_sent, &mut send, &conn).await? {
+            return Ok(());
         }
         send.write_all(&response_frame(id, result)?).await?;
+    }
+}
+
+/// Send the events that were broadcast so far; false when the connection is over.
+async fn catch_up(
+    live: &mut tokio::sync::broadcast::Receiver<store::SeqEvent>,
+    last_sent: &mut u64,
+    send: &mut quinn::SendStream,
+    conn: &quinn::Connection,
+) -> anyhow::Result<bool> {
+    loop {
+        match live.try_recv() {
+            Ok((seq, event)) if seq > *last_sent => {
+                *last_sent = seq;
+                write_frame(send, &ServerMsg::Event { seq, event }).await?;
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return Ok(true),
+            Err(TryRecvError::Lagged(_)) => {
+                conn.close(close::LAGGED.into(), b"lagged");
+                return Ok(false);
+            }
+            Err(TryRecvError::Closed) => return Ok(false),
+        }
     }
 }
 
@@ -2192,6 +2212,7 @@ impl Follows {
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
             | EphemeralEvent::RestartToUpdate
+            | EphemeralEvent::PromptSuggested { .. }
             | EphemeralEvent::PlanLimitsChanged(_) => true,
         }
     }

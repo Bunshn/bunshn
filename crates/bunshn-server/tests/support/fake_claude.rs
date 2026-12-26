@@ -17,6 +17,7 @@
 //! messages) is appended to `fake-claude.log` in its working directory (or `$FAKE_CLAUDE_LOG`).
 //! `/goal` works in rounds (`Fake::goal`) and leaves a file `fake-goal` for as long as the session
 //! holds the goal: any other prompt then goes on with it (`LOOSE`), as the real one does.
+//! Started with `--prompt-suggestions` it suggests a prompt after each reply.
 //! With a `fake-claude-forget` file in the working directory, `--resume` fails as for a
 //! session Claude no longer has (as an error result line instead when the file holds
 //! `result`). Started without a session (a probe) it answers `initialize`
@@ -720,6 +721,10 @@ fn main() {
             }
             t if t.contains("[behind]") => fake.behind(&msg["uuid"]),
             _ => fake.emit(&fixture("text_turn")),
+        }
+        if args.iter().any(|a| a == "--prompt-suggestions") {
+            let text = "\u{1b}Add a test for a budget of zero\nand send it";
+            fake.emit(&[json!({"type": "prompt_suggestion", "suggestion": text}).to_string()]);
         }
     }
 }

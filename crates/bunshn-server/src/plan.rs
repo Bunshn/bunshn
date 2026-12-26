@@ -139,7 +139,9 @@ impl Core {
             now,
         };
         *slot = Some(read.clone());
-        lock(&self.store).ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
+        let mut store = lock(&self.store);
+        store.limits_were_read(&read);
+        store.ephemeral(EphemeralEvent::PlanLimitsChanged(read.clone()));
         read
     }
 

@@ -65,6 +65,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod subthread;
+mod suggest;
 mod takeover;
 mod terminal;
 mod theme;
@@ -371,6 +372,7 @@ impl BunshnApp {
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
+                this.suggestion_typed_over(cx);
                 this.complete_typed(cx);
                 this.limits_look(cx);
             }
@@ -1488,6 +1490,7 @@ impl BunshnApp {
                 self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
+                self.flow.suggested.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
                 self.put_goals(&ids, goals);
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1534,6 +1537,9 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
                 return self.run_changed(thread_id, run, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::PromptSuggested { thread_id, text }) => {
+                return self.suggested(thread_id, text, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::PlanLimitsChanged(l)) => {
                 return self.limits_got(&env_id, l, cx);
@@ -1660,6 +1666,12 @@ impl BunshnApp {
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                if matches!(
+                    ev,
+                    Event::TurnStarted { .. } | Event::MessageAppended { .. }
+                ) {
+                    self.flow.suggested.remove(&thread_id);
+                }
                 if let Event::HandedOver { handoff, .. } = &ev {
                     self.handed_over(&thread_id, handoff.id, window, cx);
                 }
@@ -1764,6 +1776,7 @@ fn start_env(
         limits: Vec::new(),
         auto_resume: false,
         goal_cap: Default::default(),
+        suggests: None,
     }
 }
 

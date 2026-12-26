@@ -149,6 +149,7 @@ impl BunshnApp {
         self.agents.retain(|id, _| live(id));
         self.models.retain(|id, _| live(id));
         self.queued.retain(|id, _| live(id));
+        self.flow.suggested.retain(|id, _| live(id));
         self.stops.retain(live);
         self.goals.retain(live);
         self.activity_subs.retain(|id, _| live(id));

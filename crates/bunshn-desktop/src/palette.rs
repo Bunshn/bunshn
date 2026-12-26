@@ -172,7 +172,7 @@ fn all_words(query: &str, text: &str) -> Option<Vec<usize>> {
     (!hits.is_empty()).then_some(hits)
 }
 
-fn kbd_box(pal: &Palette, text: &str) -> Div {
+pub(crate) fn kbd_box(pal: &Palette, text: &str) -> Div {
     div()
         .flex_none()
         .flex()

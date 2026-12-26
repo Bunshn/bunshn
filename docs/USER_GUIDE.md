@@ -237,6 +237,10 @@ sub-threads in any project. It cannot be archived or deleted.
   bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
   strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
   rounds. What you queue meanwhile goes after the goal, unless you send it now.
+- **Suggested next prompt** (Claude Code): turn it on in Settings > Providers. After a reply the
+  empty message box then shows in grey what you may want to ask next. Tab puts it in the box;
+  typing or Esc removes it. It is never sent by itself. Each one is one more request from your
+  plan, so it pauses once a limit of your plan is at 75%.
 - **Queue or steer while a turn runs:** Enter queues the prompt, Ctrl+Enter gives it to the
   running turn at once. Settings > Appearance > Steer the running turn swaps the two; the button beside
   Stop says what Enter does. Grok takes nothing into a running turn: it is stopped, then gets the
@@ -547,7 +551,7 @@ Ctrl+, opens settings. Esc closes them.
 | General | sidebar, details panel, archive settled threads, where new goals stop, [updates](#updates) |
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
-| Providers | each harness per environment: installed version or "not found", on or off |
+| Providers | each harness per environment: installed version or "not found", on or off; for Claude Code, whether it suggests the next prompt |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
 | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
 | Keybindings | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |

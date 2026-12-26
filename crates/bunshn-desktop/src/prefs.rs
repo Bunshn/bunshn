@@ -133,6 +133,8 @@ pub struct PrefSelects {
     forges: Vec<bunshn_protocol::Forge>,
     /// Asked since the Git page was last opened.
     git_asked: bool,
+    /// The same of the Providers page.
+    pub(crate) suggests_asked: bool,
     /// The computer the Git page is about.
     git_env: EnvId,
     pub(crate) tools: crate::tools::ToolsPage,
@@ -392,6 +394,7 @@ impl PrefSelects {
             git: None,
             forges: Vec::new(),
             git_asked: false,
+            suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
             tools: Default::default(),
         }
@@ -479,6 +482,7 @@ impl BunshnApp {
         self.view = crate::View::Settings;
         self.page = page;
         self.prefs.git_asked = false;
+        self.prefs.suggests_asked = false;
         self.prefs.tools.asked = false;
         if page == Page::Environments {
             self.look_at_servers(cx);
@@ -536,6 +540,7 @@ impl BunshnApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.page = p;
                     app.prefs.git_asked = false;
+                    app.prefs.suggests_asked = false;
                     if p == Page::Environments {
                         app.look_at_servers(cx);
                     }
@@ -1812,6 +1817,9 @@ impl BunshnApp {
     }
 
     fn page_providers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if !self.prefs.suggests_asked {
+            self.fetch_suggests(cx);
+        }
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
             let p = h.provider;
@@ -1859,51 +1867,72 @@ impl BunshnApp {
                     cx.notify();
                 }));
             let model = self.render_settings_pick(PickTarget::Default(p), 240., cx);
+            // Below the harness, where its name begins.
+            let suggests = match p == crate::suggest::HARNESS {
+                true => self.suggest_switches(cx),
+                false => Vec::new(),
+            };
+            let suggests = suggests
+                .into_iter()
+                .enumerate()
+                .map(|(i, (title, switch))| {
+                    let what = "One more request after each reply, from your plan";
+                    let row = div()
+                        .ml(px(32.))
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .child(row(pal, &title, (i == 0).then_some(what), switch));
+                    div().ml_4().child(row)
+                });
             rows.push(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .min_h(px(56.))
-                    .px(px(16.))
-                    .py(px(8.))
                     .child(
                         div()
-                            .flex_none()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(pal.accent)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(
-                                icon(crate::providers::glyph(p))
-                                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                    .text_color(pal.muted_fg),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .gap_4()
+                            .min_h(px(56.))
+                            .px(px(16.))
+                            .py(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(crate::theme::text::MD))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(h.name),
+                                    .flex_none()
+                                    .size(px(32.))
+                                    .rounded(px(8.))
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon(crate::providers::glyph(p))
+                                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                                            .text_color(pal.muted_fg),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(crate::theme::text::SM))
-                                    .text_color(pal.muted_fg)
-                                    .child(status),
-                            ),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::text::MD))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(h.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::text::SM))
+                                            .text_color(pal.muted_fg)
+                                            .child(status),
+                                    ),
+                            )
+                            .child(div().flex().flex_col().items_end().child(model))
+                            .child(switch),
                     )
-                    .child(div().flex().flex_col().items_end().child(model))
-                    .child(switch)
+                    .children(suggests)
                     .into_any_element(),
             );
         }

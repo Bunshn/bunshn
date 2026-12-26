@@ -160,6 +160,8 @@ struct Session {
     resumed: bool,
     /// Started for a goal, with what is left of its cap: good for no other prompt.
     goal: bool,
+    /// Started to suggest the next prompt after a reply.
+    suggests: bool,
     stdin: mpsc::UnboundedSender<String>,
     child: Mutex<Child>,
     tree: crate::job::Tree,
@@ -311,6 +313,10 @@ impl ClaudeAdapter {
             let blocks = goal.rounds.saturating_sub(1).max(1);
             cmd.env("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", blocks.to_string());
         }
+        let suggests = self.wants_suggestions(ctx);
+        if suggests {
+            cmd.arg("--prompt-suggestions");
+        }
         match &ctx.session_id {
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
@@ -351,6 +357,7 @@ impl ClaudeAdapter {
             cwd: ctx.cwd.clone(),
             resumed: ctx.session_id.is_some(),
             goal: ctx.goal.is_some(),
+            suggests,
             stdin: tx,
             tree: crate::job::contain(&child),
             stderr_tail: Arc::default(),
@@ -1077,6 +1084,11 @@ impl ClaudeAdapter {
                 }
             }
             Some("result") => self.handle_result(s, v),
+            // Too late once the next turn began.
+            Some("prompt_suggestion") if s.state().turn.is_none() => {
+                let text = v["suggestion"].as_str().unwrap_or_default();
+                lock(&self.0.store).suggest(thread_id, text);
+            }
             _ => {}
         }
     }
@@ -1347,6 +1359,11 @@ impl ClaudeAdapter {
         }
     }
 
+    /// A goal goes on by itself: there is nothing to suggest.
+    fn wants_suggestions(&self, ctx: &ThreadCtx) -> bool {
+        ctx.goal.is_none() && lock(&self.0.store).wants_suggestion(&ctx.thread)
+    }
+
     /// Start a process for `ctx` and send it the turn.
     fn start(&self, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
         match self.spawn(ctx) {
@@ -1500,6 +1517,9 @@ impl ProviderAdapter for ClaudeAdapter {
                     && s.agent == ctx.thread.agent
                     && s.folders == ctx.extra_folders()
                     && s.cwd == ctx.cwd
+                    // Not worth what it runs in the background, which would end with it.
+                    && (s.suggests == self.wants_suggestions(&ctx)
+                        || !s.state().background.is_empty())
                     && !s.goal
                     && ctx.goal.is_none() =>
             {

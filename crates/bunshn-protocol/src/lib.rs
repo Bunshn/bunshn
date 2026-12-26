@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -1963,6 +1963,18 @@ pub enum Request {
     },
     /// The cap of new goals on this machine. Responds `Ok`.
     SetGoalDefaults(GoalCap),
+    // Suggested prompts (appended together, v26).
+    /// Whether the harness suggests the next prompt after a reply, on this machine. Off at first:
+    /// each one is a request more from the user's plan. Responds `Ok`; an error for a harness that
+    /// has none.
+    SetPromptSuggestions {
+        provider: Provider,
+        on: bool,
+    },
+    /// Responds `PromptSuggestions`.
+    GetPromptSuggestions {
+        provider: Provider,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2316,6 +2328,8 @@ impl Request {
             | Request::PlanLimits { .. }
             | Request::SetAutoResume { .. }
             | Request::SetGoalDefaults(_)
+            | Request::SetPromptSuggestions { .. }
+            | Request::GetPromptSuggestions { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2482,6 +2496,8 @@ pub enum Response {
     },
     /// What runs in the thread's background and would end if the goal started (appended, v25).
     GoalWouldEnd(Vec<String>),
+    /// `Request::SetPromptSuggestions` (appended, v26).
+    PromptSuggestions(bool),
 }
 
 /// What `Request::Search` found.
@@ -2910,6 +2926,12 @@ pub enum EphemeralEvent {
     RestartToUpdate,
     /// A harness was asked how much of its plan is used (appended, v19).
     PlanLimitsChanged(AccountLimits),
+    /// What the harness thinks the user will ask next, after the thread's last reply. One line, at
+    /// most 200 characters. Only the user may send it (appended, v26).
+    PromptSuggested {
+        thread_id: ThreadId,
+        text: String,
+    },
 }
 
 /// How much of its plan the account that a harness is signed in to has used.
