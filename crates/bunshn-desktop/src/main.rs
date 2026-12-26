@@ -1584,6 +1584,10 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                if let Event::ApprovalResolved { approval_id, .. } = &ev {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.texts.remove(&begun);
+                }
                 self.notify_event(&ev, window, cx);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {

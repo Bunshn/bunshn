@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use bunshn_protocol::{
-    FileAt, MAX_UNSENT, MAX_UNSENT_FILES, MessageTo, Request, Unsent, UnsentFile,
+    FileAt, HalfAnswer, MAX_UNSENT, MAX_UNSENT_FILES, MessageTo, Request, Unsent, UnsentFile,
     split_attachments, with_attachments,
 };
 
@@ -103,6 +103,8 @@ impl Saved {
             None
         } else if extends(&theirs, now) {
             Some(theirs)
+        } else if let MessageTo::Answer(..) = now.to {
+            Some(answer(now.to.clone(), &answers(&theirs, &answers_in(now))))
         } else {
             // Changed in both places: keep both.
             let text = match (&theirs.text, &now.text) {
@@ -117,6 +119,38 @@ impl Saved {
             })
         }
     }
+}
+
+/// What is filled in on an agent's question, as its box keeps it (`MessageTo::Answer`).
+pub fn answer(to: MessageTo, half: &[HalfAnswer]) -> Unsent {
+    let some = half.iter().any(|h| *h != HalfAnswer::default());
+    let text = some.then(|| serde_json::to_string(half).unwrap_or_default());
+    Unsent {
+        text: text.unwrap_or_default(),
+        ..Unsent::nothing(to)
+    }
+}
+
+/// The other way round: one for each question that has any; the rest have nothing.
+pub fn answers_in(u: &Unsent) -> Vec<HalfAnswer> {
+    serde_json::from_str(&u.text).unwrap_or_default()
+}
+
+/// An answer begun in two places: `ours` where a question has both, and all that was typed.
+fn answers(theirs: &Unsent, ours: &[HalfAnswer]) -> Vec<HalfAnswer> {
+    let mut all = answers_in(theirs);
+    all.resize(all.len().max(ours.len()), HalfAnswer::default());
+    for (its, ours) in all.iter_mut().zip(ours) {
+        if !ours.picks.is_empty() {
+            its.picks.clone_from(&ours.picks);
+        }
+        if ours.typed.starts_with(&its.typed) {
+            its.typed.clone_from(&ours.typed);
+        } else if !its.typed.starts_with(&ours.typed) {
+            its.typed = both(&its.typed, &ours.typed);
+        }
+    }
+    all
 }
 
 /// `new` has all of `old`, and maybe more.
@@ -295,6 +329,32 @@ mod tests {
             message_request(&u, false),
             Request::SendPrompt { text, .. } if text == named
         ));
+    }
+
+    #[test]
+    fn an_answer_begun_in_two_places_has_both() {
+        let to = MessageTo::Answer(
+            bunshn_protocol::ThreadId("t".into()),
+            bunshn_protocol::ApprovalId("a".into()),
+        );
+        let half = |picks: &[&str], typed: &str| HalfAnswer {
+            picks: picks.iter().map(|p| (*p).to_owned()).collect(),
+            typed: typed.to_owned(),
+        };
+        let nothing = answer(to.clone(), &[half(&[], ""), half(&[], "")]);
+        assert!(nothing.is_empty() && answers_in(&nothing).is_empty());
+        let meet = |now: &[HalfAnswer], theirs: &[HalfAnswer]| {
+            let mut s = Saved::default();
+            let now = answer(to.clone(), now);
+            let put = s.arrived(&now, answer(to.clone(), theirs), true);
+            put.map(|u| answers_in(&u))
+        };
+        let ours = [half(&["A"], "here"), half(&[], "")];
+        assert_eq!(meet(&ours, &[]), None);
+        assert_eq!(meet(&[], &ours), Some(ours.to_vec()));
+        let theirs = [half(&["B"], "there"), half(&["C", "D"], "")];
+        let all = [half(&["A"], "there\nhere"), half(&["C", "D"], "")];
+        assert_eq!(meet(&ours, &theirs), Some(all.to_vec()));
     }
 
     #[test]

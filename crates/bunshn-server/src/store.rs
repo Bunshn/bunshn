@@ -672,6 +672,9 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            // The answers begun to them.
+            tx.execute("DELETE FROM unsent WHERE box LIKE '{\"Answer\":%'", [])
+                .map_err(internal)?;
             // MCP tokens of threads deleted before deletion took them along.
             tx.execute(
                 "DELETE FROM config WHERE key LIKE 'mcp:%' AND value NOT IN (SELECT id FROM threads)",
@@ -873,6 +876,15 @@ impl Store {
             | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _) | ChildOf::Side(t)) => {
                 self.thread_exists(t)
             }
+            // Emptied after the answer: nothing is wrong with that.
+            MessageTo::Answer(t, _) if u.is_empty() => self.thread_exists(t),
+            MessageTo::Answer(t, a) => self
+                .db
+                .prepare("SELECT 1 FROM approvals WHERE approval_id = ?1 AND thread_id = ?2")
+                .and_then(|mut s| s.exists([&a.0, &t.0]))
+                .map_err(internal)?
+                .then_some(())
+                .ok_or_else(|| not_found("question")),
         }?;
         let key = box_key(&u.to)?;
         let json = serde_json::to_string(&u).map_err(internal)?;
@@ -4456,7 +4468,15 @@ fn record(
             )
             .map_err(internal)?;
         }
-        Event::ApprovalResolved { approval_id, .. } => {
+        Event::ApprovalResolved {
+            approval_id,
+            thread_id,
+            ..
+        } => {
+            // The clients drop it with the card.
+            let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+            tx.execute("DELETE FROM unsent WHERE box = ?1", [box_key(&begun)?])
+                .map_err(internal)?;
             tx.execute(
                 "DELETE FROM approvals WHERE approval_id = ?1",
                 [&approval_id.0],

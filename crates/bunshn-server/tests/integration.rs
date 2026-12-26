@@ -1160,6 +1160,29 @@ async fn question_round_trips() {
         .unwrap_err();
     assert_eq!(err.code, bunshn_protocol::ErrorCode::BadRequest);
 
+    // An answer that is begun waits for the next start and the other devices, until it is given.
+    let half = [
+        bunshn_protocol::HalfAnswer {
+            picks: vec!["chrono".into()],
+            typed: String::new(),
+        },
+        bunshn_protocol::HalfAnswer {
+            picks: vec!["Parsing".into()],
+            typed: "and zo".into(),
+        },
+    ];
+    let begun = |id: &str| {
+        let id = bunshn_protocol::ApprovalId(id.into());
+        bunshn_client::unsent::answer(MessageTo::Answer(rig.thread.clone(), id), &half)
+    };
+    let (mine, other) = (begun(&approval_id.0), begun("nope"));
+    let r = rig.call(Request::SetUnsent(mine.clone())).await;
+    assert_eq!(r, Response::Ok);
+    assert!(rig.try_call(Request::SetUnsent(other)).await.is_err());
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(bunshn_client::unsent::answers_in(&w.unsent[0]), half);
+    assert_eq!(w.unsent, [mine]);
+
     let r = rig
         .call(Request::AnswerQuestion {
             approval_id,
@@ -1173,6 +1196,8 @@ async fn question_round_trips() {
     let done = rig.wait_idle_after_turn().await;
     assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
     assert!(rig.timeline().await.approvals.is_empty());
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, []);
     let log = rig.fake_log();
     // Key order depends on serde_json's `preserve_order` (feature unification), so check each.
     for pair in [

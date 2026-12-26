@@ -2,7 +2,7 @@
 //! computer can be finished here and the other way round (`bunshn_client::unsent` has the rules).
 
 use bunshn_client::unsent::{all, both};
-use bunshn_protocol::{FileAt, MessageTo, Request, Thread, Unsent};
+use bunshn_protocol::{FileAt, MessageTo, Request, Thread, ThreadId, ThreadStatus, Unsent};
 
 use crate::log::Log;
 use crate::model::State;
@@ -40,6 +40,9 @@ impl State {
     pub fn put(&mut self, u: Unsent) {
         if self.open.as_ref() == Some(&u.to) {
             self.refilled += 1;
+        }
+        if let MessageTo::Answer(..) = u.to {
+            self.filled += 1;
         }
         self.unsent.insert(u.to.clone(), u);
     }
@@ -82,6 +85,12 @@ impl State {
         for theirs in self.saved.listed(list, |_| true) {
             self.unsent_changed(theirs, true);
         }
+        // Answered while the phone was away.
+        let asks = |t: &ThreadId| {
+            let t = self.threads.iter().find(|x| x.id == *t);
+            t.is_none_or(|t| t.status == ThreadStatus::NeedsYou)
+        };
+        (self.unsent).retain(|to, _| !matches!(to, MessageTo::Answer(t, _) if !asks(t)));
     }
 
     /// The message `u` made the thread `t`. If the new thread is still on screen, its chat goes

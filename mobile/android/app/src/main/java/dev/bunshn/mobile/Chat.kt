@@ -676,9 +676,13 @@ private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) 
 /** Each question with its options and a field for an answer of one's own. */
 @Composable
 private fun Questions(app: App, ask: Ask, online: Boolean) {
-    // Also kept while they are scrolled away.
-    var picked by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { listOf<String>() }) }
-    var typed by rememberSaveable(ask.id) { mutableStateOf(ask.questions.map { "" }) }
+    // The core keeps them, also those from another device.
+    var picked by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.picked }) }
+    var typed by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.typed }) }
+    fun filled() {
+        app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+        app.core.fill(ask.id, picked, typed)
+    }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     fun <T> List<T>.with(at: Int, value: T) = mapIndexed { i, old -> if (i == at) value else old }
     ask.questions.forEachIndexed { at, question ->
@@ -692,7 +696,7 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
             val pick = { _: Boolean ->
                 val others = if (question.multi) its - option.label else emptyList()
                 picked = picked.with(at, if (on) others else others + option.label)
-                app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+                filled()
             }
             Row(
                 Modifier.fillMaxWidth().toggleable(on, role = if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
@@ -710,7 +714,7 @@ private fun Questions(app: App, ask: Ask, online: Boolean) {
             Field(
                 typed[at], {
                     typed = typed.with(at, it)
-                    app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+                    filled()
                 }, if (question.options.isEmpty()) "Answer" else "Other",
                 Modifier.fillMaxWidth(),
             )

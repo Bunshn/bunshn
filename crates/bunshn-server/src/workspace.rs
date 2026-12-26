@@ -483,6 +483,7 @@ impl Core {
         };
         let (id, new) = match u.to.clone() {
             MessageTo::Thread(id) => (id, false),
+            MessageTo::Answer(..) => return Err(bad("an answer starts no thread")),
             MessageTo::New(project_id) => {
                 let req = Request::CreateThread {
                     project_id,

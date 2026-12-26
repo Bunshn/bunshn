@@ -1,13 +1,14 @@
 //! Work log (grouped tool calls), approval cards and the plan card.
 //! Sizes follow `docs/design/cards.js`.
 
+use bunshn_client::unsent;
 use bunshn_client::words::{
     Described, Permit, Text, TextKind, bunshn_call, describe, ended_verb, fmt_secs, own_tool,
     permit, run_summary, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Secret, ShownPlace, Thread,
-    TurnInfo, Workspace,
+    ApprovalDecision, ApprovalId, HalfAnswer, MessageTo, PlanEntry, PlanStatus, Request, Secret,
+    ShownPlace, Thread, TurnInfo, Workspace,
 };
 use gpui_kit::component::{
     Icon, Sizable as _, Size,
@@ -1125,7 +1126,7 @@ impl BunshnApp {
             })
     }
 
-    fn toggle_pick(
+    pub(crate) fn toggle_pick(
         &mut self,
         id: &ApprovalId,
         q: usize,
@@ -1143,8 +1144,50 @@ impl BunshnApp {
             } else {
                 picks.push(label.to_owned());
             }
+            self.answer_begun(id, cx);
             cx.notify();
         }
+    }
+
+    /// Keep what is filled in on a card as unsent text (`unsent.rs`).
+    fn answer_begun(&mut self, id: &ApprovalId, cx: &App) {
+        let kids = self.kids.tl.iter();
+        let mut chats = self.selected.iter().map(|t| (t, &self.tl)).chain(kids);
+        let found = chats.find_map(|(thread, tl)| {
+            let card = tl.items.iter().find_map(|i| match i {
+                Item::Approval(a) if &a.id == id && a.resolved.is_none() => Some(a),
+                _ => None,
+            })?;
+            let to = MessageTo::Answer(thread.clone(), id.clone());
+            Some(unsent::answer(to, &card.half(cx)))
+        });
+        if let Some(u) = found {
+            self.unsent.texts.insert(u.to.clone(), u);
+        }
+    }
+
+    /// Show an answer that was begun before, or on another device, on its card.
+    pub(crate) fn fill_card(
+        &mut self,
+        id: &ApprovalId,
+        half: &[HalfAnswer],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self.question_mut(id) else {
+            return;
+        };
+        let nothing = HalfAnswer::default();
+        for (at, picks) in a.picks.iter_mut().enumerate() {
+            let half = half.get(at).unwrap_or(&nothing);
+            picks.clone_from(&half.picks);
+            if let Some(Some(other)) = a.other.get(at)
+                && other.read(cx).value() != half.typed.as_str()
+            {
+                other.update(cx, |i, cx| i.set_value(half.typed.clone(), window, cx));
+            }
+        }
+        cx.notify();
     }
 
     /// Allow once, with the keys that are typed on the card.
@@ -1167,6 +1210,7 @@ impl BunshnApp {
     /// Give pending questions that take free text their "Other" field, and those that ask for keys
     /// a field for each.
     pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut begun = Vec::new();
         for i in self.chats_mut().flat_map(|tl| &mut tl.items) {
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
@@ -1195,6 +1239,8 @@ impl BunshnApp {
                 && a.resolved.is_none()
                 && a.other.len() != a.questions.len()
             {
+                begun.push(a.id.clone());
+                let id = a.id.clone();
                 a.other = a
                     .questions
                     .iter()
@@ -1205,10 +1251,25 @@ impl BunshnApp {
                             } else {
                                 "Other"
                             };
-                            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+                            let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+                            let id = id.clone();
+                            cx.subscribe(&input, move |app, _, ev: &InputEvent, cx| {
+                                if let InputEvent::Change = ev {
+                                    app.answer_begun(&id, cx);
+                                }
+                            })
+                            .detach();
+                            input
                         })
                     })
                     .collect();
+            }
+        }
+        for id in begun {
+            let its = |to: &&MessageTo| matches!(to, MessageTo::Answer(_, a) if *a == id);
+            let half = self.unsent.texts.iter().find(|(to, _)| its(to));
+            if let Some(half) = half.map(|(_, u)| unsent::answers_in(u)) {
+                self.fill_card(&id, &half, window, cx);
             }
         }
     }

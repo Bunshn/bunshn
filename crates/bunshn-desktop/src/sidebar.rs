@@ -384,7 +384,7 @@ impl BunshnApp {
         let mut unsent: Vec<_> = self
             .boxes()
             .into_iter()
-            .filter(|to| !matches!(to, MessageTo::Thread(_)))
+            .filter(|to| !matches!(to, MessageTo::Thread(_) | MessageTo::Answer(..)))
             .map(|to| self.typed(&to, cx))
             .filter(|u| !u.text.trim().is_empty() || !u.files.is_empty())
             .filter_map(|u| Some((self.project_of(&u.to)?.clone(), u)))
@@ -1534,7 +1534,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| match u.to.clone() {
                 MessageTo::New(project) => app.start_draft(project, window, cx),
                 MessageTo::Child(child) => app.child_draft(child, None, window, cx),
-                MessageTo::Thread(id) => app.open_thread(id, window, cx),
+                MessageTo::Thread(id) | MessageTo::Answer(id, _) => app.open_thread(id, window, cx),
             }))
             .child(
                 div()

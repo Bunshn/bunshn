@@ -655,6 +655,20 @@ pub enum MessageTo {
     New(ProjectId),
     /// A new sub-thread or fork.
     Child(ChildOf),
+    /// The question of a thread's agent that waits for the user, by its approval: what is picked
+    /// and typed on its card but not submitted. `Unsent.text` is then a `Vec<HalfAnswer>` as
+    /// JSON, one for each question, without files and setup. Gone once the question is answered
+    /// (appended, v16).
+    Answer(ThreadId, ApprovalId),
+}
+
+/// What is filled in for one question of an agent, not submitted yet (`MessageTo::Answer`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HalfAnswer {
+    /// The labels of the picked options.
+    pub picks: Vec<String>,
+    /// What is typed instead of a pick, or beside it.
+    pub typed: String,
 }
 
 impl MessageTo {
@@ -662,6 +676,7 @@ impl MessageTo {
     pub fn thread(&self) -> Option<&ThreadId> {
         match self {
             MessageTo::Thread(id)
+            | MessageTo::Answer(id, _)
             | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _) | ChildOf::Side(id)) => {
                 Some(id)
             }

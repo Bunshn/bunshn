@@ -32,13 +32,13 @@ use std::{
 };
 
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
-use bunshn_client::unsent::{message_request, unattached};
+use bunshn_client::unsent::{answer as unsent_answer, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode,
-    Event, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProjectId, ProtoError,
-    Provider, QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, TurnId, Unsent,
-    UpdateAsk,
+    Event, HalfAnswer, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProjectId,
+    ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, TurnId,
+    Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -642,6 +642,17 @@ fn connect(
 }
 
 impl Core {
+    /// Give the server what is typed in a second, once for all that is typed until then.
+    fn save_soon(&self, me: &mut Inner) {
+        if !std::mem::replace(&mut me.saving, true) {
+            let inner = self.inner.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                lock(&inner).save();
+            });
+        }
+    }
+
     fn open_child(&self, child: ChildOf) {
         lock(&self.inner).open(MessageTo::Child(child));
         self.listener.changed();
@@ -1489,13 +1500,24 @@ impl Core {
             return;
         };
         me.state.type_text(to, text);
-        if !std::mem::replace(&mut me.saving, true) {
-            let inner = self.inner.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(1));
-                lock(&inner).save();
-            });
-        }
+        self.save_soon(&mut me);
+    }
+
+    /// The card of an agent's questions has this now, not submitted: for each, the options picked
+    /// and what is typed. Kept as unsent text is.
+    pub fn fill(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
+        let mut me = lock(&self.inner);
+        let mut asks = me.state.logs.values().flat_map(|log| &log.asks);
+        let Some(a) = asks.find(|a| a.approval_id.0 == id) else {
+            return;
+        };
+        let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
+        let half = picked.into_iter().zip(typed);
+        let half: Vec<_> = half
+            .map(|(picks, typed)| HalfAnswer { picks, typed })
+            .collect();
+        me.state.unsent.insert(to.clone(), unsent_answer(to, &half));
+        self.save_soon(&mut me);
     }
 
     /// What is in the open chat's message box.
@@ -3278,6 +3300,70 @@ mod tests {
             answers: answers.to_vec(),
         };
         assert_eq!(phone.asked().0, [answer]);
+    }
+
+    #[test]
+    fn an_answer_that_is_begun_is_kept_and_shared() {
+        let question = |multi_select| bunshn_protocol::Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: vec![],
+            multi_select,
+            allow_other: true,
+        };
+        let phone = waiting(vec![
+            wants("AskUserQuestion", "{}"),
+            Event::QuestionAsked {
+                thread_id: tid("kid"),
+                approval_id: ApprovalId("ap".into()),
+                questions: vec![question(false), question(true)],
+            },
+        ]);
+        let core = &phone.core;
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let half = |picks: &[&str], typed: &str| HalfAnswer {
+            picks: picks.iter().map(|p| (*p).to_owned()).collect(),
+            typed: typed.into(),
+        };
+        let filled = |phone: &Phone| {
+            let questions = phone.ask().questions.into_iter();
+            let half = questions.map(|q| HalfAnswer {
+                picks: q.picked,
+                typed: q.typed,
+            });
+            half.collect::<Vec<_>>()
+        };
+        let before = phone.ask().filled;
+        let here = [half(&["1"], ""), half(&["2", "3"], "or fo")];
+        let (picked, typed) = here
+            .iter()
+            .map(|h| (h.picks.clone(), h.typed.clone()))
+            .unzip();
+        core.fill("ap".into(), picked, typed);
+        core.save();
+        let kept = unsent_answer(to.clone(), &here);
+        assert_eq!(phone.asked().0, [Request::SetUnsent(kept.clone())]);
+        assert_eq!(
+            (filled(&phone), phone.ask().filled),
+            (here.to_vec(), before)
+        );
+        // It is no new thread in the list.
+        let rows = core.threads(false, false, false);
+        assert!(!rows.iter().any(|r| matches!(r, ListItem::Unsent { .. })));
+        // The computer goes on with it.
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(kept)));
+        let there = [half(&["1"], ""), half(&["2"], "or four")];
+        let theirs = unsent_answer(to.clone(), &there);
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(theirs)));
+        assert_eq!(filled(&phone), there);
+        assert!(phone.ask().filled > before);
+        // Answered: nothing of it stays.
+        phone.hear(NetMsg::Event(Event::ApprovalResolved {
+            thread_id: tid("kid"),
+            approval_id: ApprovalId("ap".into()),
+            decision: ApprovalDecision::AllowOnce,
+        }));
+        assert!(!lock(&core.inner).state.unsent.contains_key(&to));
     }
 
     #[test]

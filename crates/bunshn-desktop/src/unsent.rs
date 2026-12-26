@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
 use bunshn_client::review::{join, split};
-use bunshn_client::unsent::{Saved, all, both, unattached};
-use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, Unsent};
+use bunshn_client::unsent::{Saved, all, answers_in, both, unattached};
+use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent};
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
 use gpui_kit::{App, Context, Entity, Window};
 
@@ -109,6 +109,9 @@ impl BunshnApp {
     /// Put a text and its files in their message box, or aside until that opens.
     pub(crate) fn put_typed(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         self.put_files(&u.to, u.files.clone());
+        if let MessageTo::Answer(_, id) = &u.to {
+            self.fill_card(id, &answers_in(&u), window, cx);
+        }
         let Some(b) = self.box_for(&u.to).cloned() else {
             self.review.put(&u.to, Vec::new());
             self.unsent.texts.insert(u.to.clone(), u);
@@ -289,6 +292,12 @@ impl BunshnApp {
         for theirs in self.unsent.saved.listed(list, its) {
             self.unsent_changed(theirs, true, window, cx);
         }
+        // Answered while this app was away.
+        let asks = |t: &ThreadId| {
+            let t = self.threads.iter().find(|x| x.id == *t);
+            t.is_none_or(|t| t.status == ThreadStatus::NeedsYou)
+        };
+        (self.unsent.texts).retain(|to, _| !matches!(to, MessageTo::Answer(t, _) if !asks(t)));
         self.upload_waiting(env_id, window, cx);
     }
 }
