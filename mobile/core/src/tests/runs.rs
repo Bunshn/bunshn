@@ -442,3 +442,61 @@ fn stop_is_sent_once_it_is_pressed() {
     };
     assert_eq!(asked, stop);
 }
+
+#[test]
+fn accents_without_end_make_no_huge_line() {
+    let mark = "\u{301}";
+    let lines = Phone::reads(&format!("e{}f", mark.repeat(100_000)), 20);
+    let lines = lines.lines.unwrap();
+    assert_eq!(lines[0].text.trim_end(), format!("e{}f", mark.repeat(8)));
+    // Every place of rows that wrap has some.
+    let cell = format!("e{}", mark.repeat(50));
+    let lines = Phone::reads(&cell.repeat(20 * 200), 20).lines.unwrap();
+    assert!(lines.len() > 1);
+    assert!(lines.iter().all(|l| l.text.len() < 2000 + 20 * 17));
+}
+
+#[test]
+fn accents_that_keep_coming_are_not_all_kept() {
+    let phone = Phone::with_runs(vec![run(1, "go")]);
+    let mut at = 6;
+    // Link and colour of the line stay.
+    let start = "\x1b]8;;https://a.invalid\x07\x1b[31me";
+    for part in [start.to_owned(), "\u{301}".repeat(200_000)] {
+        phone.wrote(1, at, &part);
+        at += part.len() as u64;
+    }
+    let mut me = lock(&phone.core.inner);
+    assert!(me.state.commands.most_marks() < 200_000);
+    drop(me);
+    let line = phone.output().lines.unwrap()[1].clone();
+    assert_eq!(line.text.trim_end().chars().count(), 9);
+    assert!(line.inks[0].colour.is_some());
+}
+
+#[test]
+fn an_update_that_does_not_end_is_shown() {
+    let phone = Phone::with_runs(vec![run(1, "go")]);
+    phone.wrote(1, 6, "\x1b[?2026hhalf");
+    let first = phone.output();
+    assert!(!phone.text().iter().any(|l| l.contains("half")));
+    // Nothing more comes, and it shows all the same.
+    let next = smol::block_on(phone.core.output(first.version, LOOK));
+    assert!(next.lines.unwrap().iter().any(|l| l.text.contains("half")));
+    // One that ends is shown at once.
+    phone.wrote(1, 6 + 12, "\x1b[?2026h and whole\x1b[?2026l");
+    assert!(phone.text().iter().any(|l| l.contains("half and whole")));
+}
+
+#[test]
+fn an_update_that_goes_on_and_on_is_not_held_back() {
+    let phone = Phone::with_runs(vec![run(1, "go")]);
+    // Each start of one puts off its end.
+    let part = format!("\x1b[?2026h{}\r\n", "x".repeat(990));
+    let mut at = 6;
+    for _ in 0..100 {
+        phone.wrote(1, at, &part);
+        at += part.len() as u64;
+    }
+    assert!(phone.text().iter().any(|l| l.contains("xxx")));
+}

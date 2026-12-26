@@ -162,7 +162,7 @@ fun PrCard(pr: Pr, idle: Boolean, onFix: () -> Unit) = Surface(
     Column(Modifier.padding(12.dp), Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(painterResource(R.drawable.git_pull_request), null, Modifier.size(17.dp), tint = tone)
-            Text(pr.title, Modifier.weight(1f), fontWeight = FontWeight.Medium)
+            Text(pr.title, Modifier.weight(1f), fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(word, color = tone, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         }
         pr.checks?.let {

@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -90,7 +91,8 @@ import uniffi.bunshn_mobile_core.Output
 /** What the agent of a thread runs, and the desktop's terminal: to read, and to stop. */
 @Composable
 fun Commands(app: App, chat: Chat, online: Boolean, version: Int, onClose: () -> Unit) =
-    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
+    // Output may hold keys: in no screenshot, and not in the list of recent apps.
+    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
         val id = chat.threadId
         val colours = MaterialTheme.colorScheme
         val life = LocalLifecycleOwner.current

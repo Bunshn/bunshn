@@ -2,13 +2,15 @@
 //! wrote for a terminal of another width, as lines that the phone wraps. The phone types nothing in
 //! them and does not answer what programs ask their terminal; it can stop a command.
 
+use std::time::Instant;
+
 use alacritty_terminal::{
     event::VoidListener,
     grid::Dimensions as _,
     index::{Column, Line as Row},
     term::{
         Config, Term, TermMode,
-        cell::{Flags, LineLength as _},
+        cell::{Cell, Flags, LineLength as _},
         test::TermSize,
     },
     vte::ansi::{Color, NamedColor, Processor, Rgb},
@@ -27,6 +29,12 @@ const TERMINAL: u64 = 0;
 const HISTORY: usize = 2000;
 /// A line that never ends is cut here, as the phone lays a line out whole.
 const LONGEST: usize = 2000;
+/// The most characters without a width of their own, such as accents, on one place.
+const MARKS: usize = 8;
+/// After this many bytes that may be such characters, the terminal is cleared of those over `MARKS`.
+const SWEEP: usize = 256 * 1024;
+/// The most of an unfinished synchronized update that is held back.
+const HELD: usize = 64 * 1024;
 /// The most outputs that are kept of commands that are not looked at.
 const KEPT: usize = 3;
 /// The largest terminal that is believed.
@@ -127,6 +135,9 @@ struct Screen {
     end: u64,
     /// The lines that went out of the history.
     dropped: u64,
+    /// The bytes since the last sweep that are no ASCII: of its plain screen, and of the one for
+    /// programs that draw all of it. Only the one in use can be swept.
+    wide: [usize; 2],
     /// Everything it writes comes here. If not, `seen_at` is when that ended.
     live: bool,
     seen_at: i64,
@@ -153,6 +164,7 @@ impl Screen {
             parser: Processor::new(),
             end: end.saturating_sub(output.len() as u64),
             dropped: 0,
+            wide: [0; 2],
             live: true,
             seen_at: 0,
         };
@@ -171,14 +183,51 @@ impl Screen {
         // A line takes a byte or more, so what goes out of the history is counted.
         for part in new.chunks(HISTORY) {
             self.parser.advance(&mut self.term, part);
-            let over = self.term.history_size().saturating_sub(HISTORY);
-            if over > 0 {
-                self.dropped += over as u64;
-                self.term.grid_mut().update_history(HISTORY);
-                self.term.grid_mut().update_history(2 * HISTORY);
+            if self.parser.sync_bytes_count() > HELD {
+                self.parser.stop_sync(&mut self.term);
+            }
+            self.trim();
+            let wide = part.iter().filter(|b| !b.is_ascii()).count();
+            self.wide = self.wide.map(|n| n + wide);
+            if self.wide[usize::from(self.whole())] > SWEEP {
+                self.sweep();
             }
         }
         true
+    }
+
+    fn trim(&mut self) {
+        let over = self.term.history_size().saturating_sub(HISTORY);
+        if over > 0 {
+            self.dropped += over as u64;
+            self.term.grid_mut().update_history(HISTORY);
+            self.term.grid_mut().update_history(2 * HISTORY);
+        }
+    }
+
+    /// The terminal keeps as many marks in a cell as a program writes.
+    fn sweep(&mut self) {
+        self.wide[usize::from(self.whole())] = 0;
+        let grid = self.term.grid_mut();
+        for row in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+            for col in 0..grid.columns() {
+                let cell = &mut grid[Row(row)][Column(col)];
+                if cell.zerowidth().is_some_and(|z| z.len() > MARKS) {
+                    unburden(cell);
+                }
+            }
+        }
+    }
+
+    /// Until when an unfinished synchronized update is held back.
+    fn held(&self) -> Option<Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
+    /// Show what there is of it.
+    fn release(&mut self) {
+        self.parser.stop_sync(&mut self.term);
+        self.trim();
     }
 
     /// This screen, with what the computer sent of it. When that goes on where this one ends, the
@@ -245,7 +294,9 @@ impl Screen {
                 }
                 let hidden = cell.flags.contains(Flags::HIDDEN) || cell.c.is_control();
                 let from = units;
-                let more = cell.zerowidth().unwrap_or_default().iter();
+                // Whatever it holds, a line gets no longer than `LONGEST` and one row.
+                let most = if line.text.len() < LONGEST { MARKS } else { 0 };
+                let more = cell.zerowidth().unwrap_or_default().iter().take(most);
                 for c in std::iter::once(&cell.c).chain(more) {
                     let c = if hidden { ' ' } else { *c };
                     units += c.len_utf16() as u32;
@@ -311,6 +362,19 @@ impl Screen {
             }
         }
     }
+}
+
+/// Leave the first `MARKS` marks in a cell.
+fn unburden(cell: &mut Cell) {
+    let marks = cell.zerowidth().unwrap_or_default();
+    let marks: Vec<char> = marks.iter().take(MARKS).copied().collect();
+    let (link, line) = (cell.hyperlink(), cell.underline_color());
+    cell.extra = None;
+    for c in marks {
+        cell.push_zerowidth(c);
+    }
+    cell.set_hyperlink(link);
+    cell.set_underline_color(line);
 }
 
 /// They differ only in where they are.
@@ -505,6 +569,30 @@ impl Commands {
             running: on.len() as u32,
             list,
         }
+    }
+
+    fn on_screen(&mut self) -> Option<&mut Screen> {
+        self.screen(self.at?)
+    }
+
+    fn held(&mut self) -> Option<Instant> {
+        self.on_screen()?.held()
+    }
+
+    fn release(&mut self) {
+        if let Some(s) = self.on_screen() {
+            s.release();
+            self.drew();
+        }
+    }
+
+    /// The most marks in one cell of what is on screen.
+    #[cfg(test)]
+    pub fn most_marks(&mut self) -> usize {
+        let Some(s) = self.on_screen() else { return 0 };
+        let cells = s.term.grid().display_iter();
+        let marks = cells.map(|c| c.cell.zerowidth().map_or(0, <[char]>::len));
+        marks.max().unwrap_or(0)
     }
 
     fn draw(&self, look: &Colours) -> Output {
@@ -733,18 +821,36 @@ impl Core {
     /// first).
     pub async fn output(&self, after: u32, look: Colours) -> Output {
         loop {
-            let news = {
+            let (news, held) = {
                 let mut me = lock(&self.inner);
                 let c = &mut me.state.commands;
+                // A program that began to draw, and does not say that it is done, is shown as far
+                // as it is.
+                let mut held = c.held();
+                if held.is_some_and(|until| until <= Instant::now()) {
+                    c.release();
+                    held = None;
+                }
                 if c.version != after {
                     return c.draw(&look);
                 }
                 let (tx, rx) = smol::channel::bounded::<()>(1);
                 c.waiting.retain(|w| !w.is_closed());
                 c.waiting.push(tx);
-                rx
+                (rx, held)
             };
-            let _ = news.recv().await;
+            let news = async {
+                let _ = news.recv().await;
+            };
+            match held {
+                Some(until) => {
+                    let over = async {
+                        smol::Timer::at(until).await;
+                    };
+                    smol::future::or(news, over).await;
+                }
+                None => news.await,
+            }
         }
     }
 
