@@ -96,7 +96,7 @@ fun AskSheet(app: App, version: Int) {
             moment += 1
         }
     }
-    val ask = remember(sheet.id, sheet.loaded) { app.core.sheetAsk() }
+    val ask = remember(sheet.id, sheet.loaded, sheet.filled) { app.core.sheetAsk() }
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
@@ -137,7 +137,7 @@ fun AskSheet(app: App, version: Int) {
                     }
                     if (sheet.over.isEmpty() && waits.isNotEmpty()) Text("Waits for $waits", color = muted, style = small)
                 }
-                Answers(app, ask, sheet.live, sheet.over.isNotEmpty(), sheet.picked, sheet.typed)
+                Answers(app, ask, sheet.live, sheet.over.isNotEmpty())
             }
             if (sheet.over.isNotEmpty()) Row(
                 Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp), Alignment.CenterVertically,

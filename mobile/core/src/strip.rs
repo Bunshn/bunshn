@@ -4,7 +4,10 @@
 use std::time::{Duration, Instant};
 
 use bunshn_client::asks::{self, Asked, QUIET, Reading, Tree, name, waited};
-use bunshn_protocol::{Approval, ApprovalId, ErrorCode, MessageTo, Response, ThreadId, Unsent};
+use bunshn_client::unsent::{answer, answers_in};
+use bunshn_protocol::{
+    Approval, ApprovalId, ErrorCode, HalfAnswer, MessageTo, Response, ThreadId, Unsent,
+};
 
 use crate::chat::{Ask, LineKind};
 use crate::computers::Computer;
@@ -43,9 +46,8 @@ pub struct Sheet {
     pub why: String,
     /// The answer to another request did not arrive, "" if none failed.
     pub failed: String,
-    /// What was picked and typed for the answer that did not arrive.
-    pub picked: Vec<Vec<String>>,
-    pub typed: Vec<String>,
+    /// Goes up when `Core::sheet_ask` has answers that were not filled in on it (`Ask::filled`).
+    pub filled: u32,
     /// Its place in the line, from 1; 0 if it no longer waits.
     pub at: u32,
     pub count: u32,
@@ -64,18 +66,12 @@ pub enum Reach {
     Here,
 }
 
-/// What was picked and typed for an answer.
-#[derive(Debug, Default, Clone)]
-pub struct Said {
-    pub picked: Vec<Vec<String>>,
-    pub typed: Vec<String>,
-}
-
 /// The open sheet.
 #[derive(Debug)]
 pub struct Open {
     pub read: Reading,
-    said: Said,
+    /// What was filled in, to be read also once it is over.
+    said: Unsent,
     /// The answer to another one did not arrive.
     failed: String,
     /// The computer is asked what it says, on this connection.
@@ -84,12 +80,21 @@ pub struct Open {
 
 impl From<Reading> for Open {
     fn from(read: Reading) -> Self {
+        let id = read.id.clone().unwrap_or_else(|| ApprovalId(String::new()));
+        let to = MessageTo::Answer(read.thread.clone(), id);
         Open {
             read,
-            said: Said::default(),
+            said: Unsent::nothing(to),
             failed: String::new(),
             sent: false,
         }
+    }
+}
+
+impl Open {
+    /// Its request, while that can be answered.
+    pub fn asks(&self) -> Option<&Approval> {
+        self.read.ask.as_ref().filter(|_| self.read.over.is_none())
     }
 }
 
@@ -198,8 +203,7 @@ impl State {
             over: r.over.map_or("", |o| o.words()).to_owned(),
             why: r.why.clone(),
             failed: open.failed.clone(),
-            picked: open.said.picked.clone(),
-            typed: open.said.typed.clone(),
+            filled: self.filled,
             at: at.map_or(0, |at| at as u32 + 1),
             count: line.len() as u32,
             next: next.map_or_else(Vec::new, |(t, _)| self.way(t, from)),
@@ -251,10 +255,35 @@ impl State {
         let kept = asked.1.as_ref().and_then(|id| self.unheard.remove(id));
         let mut open = Open::from(Reading::new(asked, now));
         if let Some((said, why)) = kept {
-            open.said = said;
+            let to = open.said.to.clone();
+            if self.typed(&to).is_empty() {
+                self.put(answer(to, &said));
+            }
             open.read.why = why;
         }
         self.reading = Some(open);
+    }
+
+    /// What is filled in goes from `unsent` once its request is over, but not from the sheet.
+    pub fn keep_said(&mut self) {
+        if let Some(open) = &mut self.reading
+            && let Some(id) = &open.read.id
+            && let to = MessageTo::Answer(open.read.thread.clone(), id.clone())
+            && let Some(u) = self.unsent.get(&to)
+        {
+            open.said = u.clone();
+        }
+    }
+
+    /// All that the request of the sheet says, with the answers begun to it.
+    fn sheet_ask(&self) -> Option<Ask> {
+        let open = self.reading.as_ref()?;
+        let a = open.read.ask.as_ref()?;
+        let mut ask = self.ask(a);
+        if open.read.over.is_some() {
+            ask.fill(answers_in(&open.said));
+        }
+        Some(ask)
     }
 
     /// How long no request can be answered yet: what is under the finger now was not there before.
@@ -276,7 +305,7 @@ impl State {
     /// take the place of another one that is read by now, which only says so. Where the open chat
     /// does not have it, what to say there.
     #[must_use]
-    pub fn put_back(&mut self, asked: Asked, said: Said, why: &str) -> Option<String> {
+    pub fn put_back(&mut self, asked: Asked, said: Vec<HalfAnswer>, why: &str) -> Option<String> {
         if let Some(id) = &asked.1 {
             self.answering.remove(id);
         }
@@ -284,8 +313,12 @@ impl State {
         let failed = format!("Your answer to \u{201c}{who}\u{201d} may not have arrived. {why}");
         if self.reach(&asked.0) != Reach::Strip {
             // Another chat is open by now.
-            let text = said.typed.join("\n");
-            if self.thread(&asked.0).is_some() && !text.trim().is_empty() {
+            let kept = asked.1.map(|id| MessageTo::Answer(asked.0.clone(), id));
+            // Else it is still on its card.
+            let gone = kept.is_none_or(|to| self.typed(&to).is_empty());
+            let typed: Vec<_> = said.into_iter().map(|h| h.typed).collect();
+            let text = typed.join("\n");
+            if gone && self.thread(&asked.0).is_some() && !text.trim().is_empty() {
                 let to = MessageTo::Thread(asked.0);
                 self.restore(Unsent {
                     text,
@@ -307,7 +340,7 @@ impl State {
 
 impl Inner {
     /// Get all that the request of the sheet says, if it is not here.
-    pub fn read(&mut self) {
+    pub fn read_sheet(&mut self) {
         if self.state.conn != Link::Online {
             return;
         }
@@ -340,6 +373,7 @@ impl Inner {
 
     /// The connection is gone, and what the sheet shows may no longer be so.
     pub fn unread(&mut self) {
+        self.state.keep_said();
         if let Some(open) = &mut self.state.reading {
             open.read.stale();
             open.sent = false;
@@ -396,10 +430,7 @@ impl Core {
 
     /// All that the request of the sheet says.
     pub fn sheet_ask(&self) -> Option<Ask> {
-        let me = lock(&self.inner);
-        let read = &me.state.reading.as_ref()?.read;
-        let a = read.ask.as_ref()?;
-        Some(Ask::new(a, &me.state.place(&read.thread)))
+        lock(&self.inner).state.sheet_ask()
     }
 
     /// How long the request `id` waits: "4m", "" if that is not known.
@@ -419,7 +450,7 @@ impl Core {
         if let Some(asked) = line.into_iter().next() {
             me.state.read_ask(asked, Instant::now());
         }
-        me.read();
+        me.read_sheet();
         drop(me);
         self.listener.changed();
     }
@@ -439,7 +470,7 @@ impl Core {
         };
         if let Some(asked) = to.and_then(|to| line.get(to)) {
             me.state.read_ask(asked.clone(), Instant::now());
-            me.read();
+            me.read_sheet();
         }
         drop(me);
         self.listener.changed();
@@ -471,7 +502,7 @@ impl Core {
             me.state.go();
             me.error.clear();
             me.load(false);
-            me.read();
+            me.read_sheet();
         }
         drop(me);
         self.listener.changed();

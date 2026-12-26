@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bunshn_client::asks::Tree;
+use bunshn_client::find;
 use bunshn_protocol::{
     ChildOf, MessageTo, PrInfo, Project, ProjectId, Snippet, Thread, ThreadId, ThreadStatus,
     Unsent, Workspace,
@@ -398,7 +399,7 @@ impl BunshnApp {
         let mut unsent: Vec<_> = self
             .boxes()
             .into_iter()
-            .filter(|to| !matches!(to, MessageTo::Thread(_)))
+            .filter(|to| !matches!(to, MessageTo::Thread(_) | MessageTo::Answer(..)))
             .map(|to| self.typed(&to, cx))
             .filter(|u| !u.text.trim().is_empty() || !u.files.is_empty())
             .filter_map(|u| Some((self.project_of(&u.to)?.clone(), u)))
@@ -477,13 +478,16 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         .iter()
         .map(|p| p.default_thread_id.clone())
         .collect();
-    let query = i.query.clone();
-    let filter = i.filter;
+    let (searches, filter) = (!i.query.is_empty(), i.filter);
+    // As the server finds a title.
+    let terms: Vec<_> = find::terms(&i.query).iter().map(|t| t.anywhere()).collect();
     let base = move |t: &Thread| {
-        if query.is_empty() {
-            filter.matches(t)
+        if searches {
+            (filter == Filter::All || filter.matches(t))
+                && !terms.is_empty()
+                && terms.iter().all(|term| term.is_in_name(&t.title))
         } else {
-            (filter == Filter::All || filter.matches(t)) && t.title.to_lowercase().contains(&query)
+            filter.matches(t)
         }
     };
     let mut out = Vec::new();
@@ -1556,7 +1560,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| match u.to.clone() {
                 MessageTo::New(project) => app.start_draft(project, window, cx),
                 MessageTo::Child(child) => app.child_draft(child, None, window, cx),
-                MessageTo::Thread(id) => app.open_thread(id, window, cx),
+                MessageTo::Thread(id) | MessageTo::Answer(id, _) => app.open_thread(id, window, cx),
             }))
             .child(
                 div()
@@ -1619,7 +1623,7 @@ fn below_mark(pal: &Palette, asks: u32) -> Div {
 }
 
 /// A rounded tile with a letter, tinted with `tone`.
-fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
+pub(crate) fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
     div()
         .flex_none()
         .size(px(size))
@@ -1788,6 +1792,7 @@ mod tests {
             pinned_at: None,
             tools: None,
             handoff: None,
+            unread_at: None,
         }
     }
 
@@ -2210,6 +2215,13 @@ mod tests {
         c.filter = Filter::All;
         c.query = "y".into();
         assert_eq!(c.lines(), ["[p1 0]", "[p2 1]", "y"]);
+        // The words of a title in any order, or parts of them.
+        c.threads[0].title = "Explain the entry point".into();
+        for query in ["entry point", "point entry", "entry-point", "ntry"] {
+            c.query = query.into();
+            let found: Vec<_> = c.lines().into_iter().filter(|l| !l.contains('[')).collect();
+            assert_eq!(found, [c.threads[0].id.0.as_str()], "{query}");
+        }
     }
 
     #[core::prelude::v1::test]

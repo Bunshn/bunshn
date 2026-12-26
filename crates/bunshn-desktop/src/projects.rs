@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::prefs::{Page, card, heading, row};
 use crate::settings::NewOpens;
@@ -318,10 +319,11 @@ impl BunshnApp {
             )
             // One main thread decides it.
             .when(!p.single_thread, |d| {
+                let new = hint(Cmd::NewThread).unwrap_or_default();
                 d.child(row(
                     pal,
                     "New thread opens",
-                    Some("Ctrl+N in this project"),
+                    Some(&format!("{new} in this project")),
                     opens,
                 ))
             })

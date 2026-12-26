@@ -79,6 +79,17 @@ class App : Application(), Listener {
 
     /** The activity is on screen. */
     var visible = false
+        set(on) {
+            field = on
+            core.reading(on && chatUp)
+        }
+
+    /** The screen of the open chat is up. */
+    var chatUp = false
+        set(on) {
+            field = on
+            core.reading(on && visible)
+        }
 
     val dictation = Dictation(this)
 

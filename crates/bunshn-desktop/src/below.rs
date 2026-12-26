@@ -161,6 +161,13 @@ pub(crate) fn way(path: &[String], pal: &Palette) -> Div {
 }
 
 impl BunshnApp {
+    /// The thread of the request above the message box and its card, while that can be answered.
+    pub(crate) fn card_below(&self) -> Option<(&ThreadId, &TimelineState)> {
+        let open = self.below.open.as_ref();
+        let open = open.filter(|o| o.read.over.is_none())?;
+        Some((&open.read.thread, &open.tl))
+    }
+
     fn off(&self) -> &HashSet<ProjectId> {
         &self.settings.quiet_projects
     }
@@ -811,9 +818,10 @@ impl BunshnApp {
 mod tests {
     use std::time::Duration;
 
+    use bunshn_client::unsent;
     use bunshn_protocol::{
-        Approval, ApprovalDecision, ApprovalId, Event, Request, Response, Thread, ThreadId,
-        ThreadStatus, Timeline,
+        Approval, ApprovalDecision, ApprovalId, EphemeralEvent, Event, HalfAnswer, MessageTo,
+        Question, Request, Response, Thread, ThreadId, ThreadStatus, Timeline,
     };
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
@@ -1294,6 +1302,52 @@ mod tests {
         };
         assert_eq!(go(false, cx), (id(1), Some(ask(2))));
         assert_eq!(go(true, cx), (id(4), None));
+        rig.end(cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_that_is_begun_in_the_strip_is_kept(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        let half = |pick: &str| HalfAnswer {
+            picks: vec![pick.into()],
+            typed: String::new(),
+        };
+        let to = MessageTo::Answer(id(3), ask(1));
+        rig.asks[1].questions = vec![Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: true,
+        }];
+        // Begun on another device.
+        let theirs = unsent::answer(to.clone(), &[half("small")]);
+        rig.net(
+            NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(theirs)),
+            cx,
+        );
+        rig.serve(cx);
+        rig.app
+            .update(cx, |app, cx| app.show_ask((id(3), Some(ask(1))), cx));
+        rig.serve(cx);
+        rig.draw(cx);
+        let card = |rig: &Rig, cx: &mut VisualTestContext| {
+            rig.app.read_with(cx, |app, cx| {
+                let open = app.below.open.as_ref().unwrap();
+                open.tl.first_approval().unwrap().half(cx)
+            })
+        };
+        assert_eq!(card(&rig, cx), [half("small")]);
+        let pick = |rig: &Rig, label: &str, cx: &mut VisualTestContext| {
+            rig.app.update(cx, |app, cx| {
+                app.toggle_pick(&ask(1), 0, label, false, cx);
+                app.unsent.texts.get(&to).map(unsent::answers_in)
+            })
+        };
+        assert_eq!(pick(&rig, "large", cx), Some(vec![half("large")]));
+        // Over, nothing more of it is kept.
+        rig.event(resolved(3, 1), cx);
+        assert_eq!(pick(&rig, "small", cx), None);
         rig.end(cx);
     }
 

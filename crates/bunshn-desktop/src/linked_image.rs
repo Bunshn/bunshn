@@ -808,6 +808,8 @@ impl BunshnApp {
         let root = self.image_workspace();
         let click_root = root.clone();
         let click_folders = self.thread_folders();
+        // Also for a thread on another machine, whose files Bunshn's viewer can show.
+        let menu_root = PathBuf::from(self.thread_root());
         let inline_root = root.clone();
         let cache = self.linked_images.clone();
         let inline_cache = cache.clone();
@@ -849,10 +851,22 @@ impl BunshnApp {
                     ClickEvent::Keyboard(_) => true,
                     ClickEvent::Touch(click) => !click.long_press,
                 };
+                let url = &click_link(url);
+                if let ClickEvent::Mouse(click) = event
+                    && click.up.button == MouseButton::Right
+                    && let Some((path, line)) = workspace_file(url, Some(&menu_root))
+                        .or_else(|| folder_file(url, &click_folders))
+                {
+                    let place = crate::open_in::Place {
+                        path: Some(path),
+                        at: Some((line + 1, 1)),
+                    };
+                    let at = click.up.position;
+                    let _ = app.update(cx, |app, cx| app.open_in_menu(place, None, at, window, cx));
+                }
                 if !open {
                     return;
                 }
-                let url = &click_link(url);
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
                     let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
                 } else if let Some((path, line)) = workspace_file(url, click_root.as_deref())

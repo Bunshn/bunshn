@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HandedOver,
-    PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HalfAnswer,
+    HandedOver, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -20,6 +20,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
+use crate::keymap::{Cmd, hint};
 use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -91,6 +92,21 @@ impl ApprovalItem {
     fn ask(&mut self, questions: Vec<Question>) {
         self.picks = vec![Vec::new(); questions.len()];
         self.questions = questions;
+    }
+
+    /// What is filled in so far, for each question.
+    pub(crate) fn half(&self, cx: &App) -> Vec<HalfAnswer> {
+        let typed = |at: usize| {
+            let input = self.other.get(at).and_then(Option::as_ref);
+            input.map_or_else(String::new, |e| e.read(cx).value().to_string())
+        };
+        let picks = self.picks.iter().enumerate();
+        picks
+            .map(|(at, picks)| HalfAnswer {
+                picks: picks.clone(),
+                typed: typed(at),
+            })
+            .collect()
     }
 
     /// One answer list per question: the picks, then any typed "Other" text (which replaces
@@ -1667,11 +1683,10 @@ impl BunshnApp {
                     .text_color(pal.foreground)
                     .child("No thread selected"),
             )
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::MD))
-                    .child("Pick one from the sidebar, or press Ctrl+N to start a new thread."),
-            )
+            .child(div().text_size(px(crate::theme::text::MD)).child(format!(
+                "Pick one from the sidebar, or press {} to start a new thread.",
+                hint(Cmd::NewThread).unwrap_or_default()
+            )))
             .into_any_element()
     }
 
@@ -1740,9 +1755,12 @@ impl BunshnApp {
                     .flex_col()
                     .gap(px(8.))
                     .text_size(px(crate::theme::text::SM))
-                    .child(key("Ctrl+N", "New thread"))
+                    .child(key(hint(Cmd::NewThread).unwrap_or_default(), "New thread"))
                     .child(key("Enter", "Send, Shift+Enter for a new line"))
-                    .child(key("Ctrl+K", "Command palette")),
+                    .child(key(
+                        hint(Cmd::Palette).unwrap_or_default(),
+                        "Command palette",
+                    )),
             )
             .into_any_element()
     }

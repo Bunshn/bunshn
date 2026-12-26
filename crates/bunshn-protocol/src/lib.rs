@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -36,6 +36,24 @@ pub const ALPN: &[u8] = b"bunshn/1";
 /// A running server holds an exclusive lock on this file in its data dir, so one data dir has at
 /// most one server and a client can tell at once whether one is running.
 pub const SERVER_LOCK: &str = "server.lock";
+/// The folder in a client's data dir with what no server has yet (`bunshn_client::here`). An
+/// update keeps a copy of it, as of the database.
+pub const UNSENT_HERE: &str = "unsent-here";
+/// Beside it: the names of the folders that undoing an update set aside, one a line, until the
+/// client has told the user.
+pub const UNSENT_UNDONE: &str = "unsent-here.undone";
+
+/// Where `UNSENT_HERE` goes when it must make room and nothing may be lost: a name that is free.
+pub fn unsent_aside(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let mut n = 1;
+    loop {
+        let aside = data_dir.join(format!("{UNSENT_HERE}-unread-{n}"));
+        if !aside.exists() {
+            return aside;
+        }
+        n += 1;
+    }
+}
 
 /// Application close codes used when the server rejects a connection.
 pub mod close {
@@ -43,6 +61,8 @@ pub mod close {
     pub const VERSION_MISMATCH: u32 = 2;
     pub const BAD_HELLO: u32 = 3;
     pub const LAGGED: u32 = 4;
+    /// No hello in time; before protocol 18 that was `BAD_HELLO` too.
+    pub const HELLO_LATE: u32 = 5;
 }
 
 /// Why a server of protocol `server` refuses a client of protocol `client`, in words for the
@@ -229,6 +249,10 @@ pub struct Thread {
     /// message: why (`Request::PreviewHandoff`). `None` once the agent has answered (appended,
     /// v16).
     pub handoff: Option<HandoffReason>,
+    /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
+    /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
+    /// report to their parent (appended, v18).
+    pub unread_at: Option<i64>,
 }
 
 /// Why an agent gets the conversation from Bunshn.
@@ -727,6 +751,21 @@ pub enum MessageTo {
     New(ProjectId),
     /// A new sub-thread or fork.
     Child(ChildOf),
+    /// The question of a thread's agent that waits for the user, by its approval: what is picked
+    /// and typed on its card but not submitted. `Unsent.text` is then a `Vec<HalfAnswer>` as
+    /// JSON, one for each question, or one without picks for a permission: what to say
+    /// with a no. Without files and setup. Gone once the question is answered
+    /// (appended, v18).
+    Answer(ThreadId, ApprovalId),
+}
+
+/// What is filled in for one question of an agent, not submitted yet (`MessageTo::Answer`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HalfAnswer {
+    /// The labels of the picked options.
+    pub picks: Vec<String>,
+    /// What is typed instead of a pick, or beside it.
+    pub typed: String,
 }
 
 impl MessageTo {
@@ -734,6 +773,7 @@ impl MessageTo {
     pub fn thread(&self) -> Option<&ThreadId> {
         match self {
             MessageTo::Thread(id)
+            | MessageTo::Answer(id, _)
             | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _) | ChildOf::Side(id)) => {
                 Some(id)
             }
@@ -1557,6 +1597,11 @@ pub enum Request {
     WatchTerminal {
         thread_id: ThreadId,
     },
+    /// The user has the thread on screen: clears `Thread.unread_at` for all their devices.
+    /// Broadcast as `ThreadUpdated` if it was set; responds `Ok` (appended, v18).
+    MarkRead {
+        thread_id: ThreadId,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1754,6 +1799,7 @@ impl Request {
             | Request::QueuePrompt { thread_id, .. }
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
+            | Request::MarkRead { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }

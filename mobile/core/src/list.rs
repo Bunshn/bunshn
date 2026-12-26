@@ -125,7 +125,7 @@ impl State {
         let forest = Forest(kept);
         let roots = forest.roots();
         let new = |u: &&Unsent| {
-            !matches!(u.to, MessageTo::Thread(_))
+            !matches!(u.to, MessageTo::Thread(_) | MessageTo::Answer(..))
                 && !(u.text.trim().is_empty() && self.attached(&u.to).is_empty())
         };
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();

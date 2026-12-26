@@ -812,8 +812,20 @@ impl BunshnApp {
                     app.drag_line(at, cx);
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                    let comment = app.diff.files.get(at.file).and_then(|f| at.comment(f));
+                    let line = (at.file, at.hunk, at.to);
+                    app.diff_line_menu(line, comment, ev.position, window, cx)
+                }),
+            )
             .when(open, |d| {
                 d.child(div().absolute().inset_0().bg(pal.primary.opacity(0.16)))
+            })
+            .when(self.menu_line() == Some((at.file, at.hunk, at.to)), |d| {
+                let edge = div().absolute().inset_0().border_1();
+                d.child(edge.border_color(pal.primary))
             })
             .when(said, |d| {
                 d.child(
@@ -1394,6 +1406,20 @@ impl BunshnApp {
         }
     }
 
+    /// Whether a hunk is there to take back.
+    pub(crate) fn can_undo(&self, i: usize, j: usize) -> bool {
+        let Some(f) = self.diff.files.get(i) else {
+            return false;
+        };
+        let Some(h) = f.hunks.get(j) else {
+            return false;
+        };
+        // The end of a cut diff can be half a hunk.
+        let cut = f.truncated && j + 1 == f.hunks.len();
+        let key = (f.path.clone(), h.old_start, h.new_start);
+        !cut && !self.diff.is_reverted(&f.path) && !self.diff.undone.contains(&key)
+    }
+
     /// The button that takes a hunk back, or that it was.
     fn render_undo_hunk(
         &self,
@@ -1407,9 +1433,7 @@ impl BunshnApp {
         if self.diff.undone.contains(&key) {
             return Some(reverted_tag(&palette(cx)).into_any_element());
         }
-        // The end of a cut diff can be half a hunk.
-        let cut = f.truncated && j + 1 == f.hunks.len();
-        if cut || self.diff.is_reverted(&f.path) {
+        if !self.can_undo(i, j) {
             return None;
         }
         let row = i as u64 * 100_000 + j as u64;

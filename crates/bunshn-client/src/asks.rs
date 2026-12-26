@@ -301,6 +301,7 @@ mod tests {
             project_id: ProjectId(project.into()),
             title: id.into(),
             pinned_at: None,
+            unread_at: None,
             created_at: 0,
             updated_at: 0,
             status: match waits {

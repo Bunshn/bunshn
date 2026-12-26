@@ -32,6 +32,8 @@ fn config(data_dir: &Path) -> Config {
         // Tests of an agent that ignores Stop sit this out.
         timeouts: Timeouts {
             stop_grace: Duration::from_secs(1),
+            // A busy computer is no stranger; `a_stranger_gets_little` tests the limit.
+            hello: Duration::from_secs(60),
             ..Default::default()
         },
     }
@@ -462,10 +464,8 @@ async fn a_stranger_gets_little() {
         let connecting = endpoint.connect_with(config.clone(), addr, "bunshn");
         connecting.unwrap().await.unwrap()
     };
-    let sent_away = |e: quinn::ConnectionError| match e {
-        quinn::ConnectionError::ApplicationClosed(c) => {
-            c.error_code == bunshn_protocol::close::BAD_HELLO.into()
-        }
+    let sent_away = |e: quinn::ConnectionError, why: u32| match e {
+        quinn::ConnectionError::ApplicationClosed(c) => c.error_code == why.into(),
         _ => false,
     };
     let soon = Duration::from_millis(500);
@@ -485,10 +485,48 @@ async fn a_stranger_gets_little() {
     let junk = vec![7u8; 1_000_000];
     let sent = tokio::time::timeout(soon, send.write_all(&junk)).await;
     assert!(!matches!(sent, Ok(Ok(()))));
-    assert!(sent_away(conn.closed().await));
+    use bunshn_protocol::close::{BAD_HELLO, HELLO_LATE};
+    assert!(sent_away(conn.closed().await, BAD_HELLO));
 
-    assert!(sent_away(silent.await.unwrap()));
+    assert!(sent_away(silent.await.unwrap(), HELLO_LATE));
     assert!(start.elapsed() < Duration::from_secs(8));
+    server.shutdown().await;
+}
+
+/// A slow connection is not an old server: nobody is told to update that by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_first_message_is_told_from_a_wrong_one() {
+    let data = temp_dir("late");
+    let mut short = fake_config(&data, None);
+    short.timeouts.hello = Duration::from_millis(500);
+    let server = Server::start(short).await.unwrap();
+    let p = server.pairing();
+    let (mut tx, mut rx) = bunshn_client::open_quic(p).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let ask = bunshn_protocol::UpdateAsk::Look;
+    let e = bunshn_client::ask_update(&mut tx, &mut rx, &p.token, ask).await;
+    let e = e.unwrap_err();
+    assert!(!e.is::<bunshn_client::TooOld>(), "{e:#}");
+    assert_eq!(e.to_string(), "the connection was too slow");
+    server.shutdown().await;
+}
+
+/// On Windows both could listen, and the one on a single address would get what comes from this
+/// computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_takes_no_port_from_another_one() {
+    let (one, two) = (temp_dir("port-one"), temp_dir("port-two"));
+    let server = start(&one).await;
+    let port = server.local_addr().port();
+    let mut beside = config(&two);
+    // The first one is on 127.0.0.1.
+    beside.addr = ([0, 0, 0, 0], port).into();
+    let e = Server::start(beside)
+        .await
+        .err()
+        .expect("the port is taken");
+    let said = format!("Port {port} is in use on this computer");
+    assert!(e.to_string().starts_with(&said), "{e:#}");
     server.shutdown().await;
 }
 
@@ -1161,6 +1199,29 @@ async fn question_round_trips() {
         .unwrap_err();
     assert_eq!(err.code, bunshn_protocol::ErrorCode::BadRequest);
 
+    // An answer that is begun waits for the next start and the other devices, until it is given.
+    let half = [
+        bunshn_protocol::HalfAnswer {
+            picks: vec!["chrono".into()],
+            typed: String::new(),
+        },
+        bunshn_protocol::HalfAnswer {
+            picks: vec!["Parsing".into()],
+            typed: "and zo".into(),
+        },
+    ];
+    let begun = |id: &str| {
+        let id = bunshn_protocol::ApprovalId(id.into());
+        bunshn_client::unsent::answer(MessageTo::Answer(rig.thread.clone(), id), &half)
+    };
+    let (mine, other) = (begun(&approval_id.0), begun("nope"));
+    let r = rig.call(Request::SetUnsent(mine.clone())).await;
+    assert_eq!(r, Response::Ok);
+    assert!(rig.try_call(Request::SetUnsent(other)).await.is_err());
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(bunshn_client::unsent::answers_in(&w.unsent[0]), half);
+    assert_eq!(w.unsent, [mine]);
+
     let r = rig
         .call(Request::AnswerQuestion {
             approval_id,
@@ -1174,6 +1235,8 @@ async fn question_round_trips() {
     let done = rig.wait_idle_after_turn().await;
     assert!(matches!(done, Event::TurnCompleted { ok: true, .. }));
     assert!(rig.timeline().await.approvals.is_empty());
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, []);
     let log = rig.fake_log();
     // Key order depends on serde_json's `preserve_order` (feature unification), so check each.
     for pair in [
@@ -8091,6 +8154,54 @@ async fn automation_loop_guard_stops_a_chain() {
     server.shutdown().await;
 }
 
+/// Opened from the Dock: the `PATH` has only the system's folders, and the agent is in one that
+/// the user's shell knows.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_found_through_the_login_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (data, home) = (temp_dir("dock"), temp_dir("dock-home"));
+    let claude = home.join("tools/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(&claude, "#!/bin/sh\necho 1.2.3\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.join(".zshrc"),
+        "echo hello\nPATH=$ZDOTDIR/tools:$PATH\n",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--addr", "127.0.0.1:0", "--owned"])
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("SHELL", "/bin/zsh")
+        .env("ZDOTDIR", &home)
+        .env_remove("BUNSHN_CLAUDE_BIN")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let pairing = loop {
+        if let Ok(p) = load_pairing(&data) {
+            break p;
+        }
+        assert!(std::time::Instant::now() < until, "it did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (mut tx, mut rx, _) = welcome(&pairing, None).await;
+    let (res, _) = call(&mut tx, &mut rx, 1, Request::ListHarnesses, 0).await;
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let Response::Harnesses(list) = res else {
+        panic!("{res:?}")
+    };
+    let found = list.iter().find(|h| h.provider == Provider::ClaudeCode);
+    let found = found.unwrap();
+    assert_eq!(found.path, claude.to_str().unwrap());
+    assert!(found.version.is_some());
+}
+
 /// `--owned`: the server exits once its stdin (the desktop) closes, releasing the data dir.
 #[tokio::test(flavor = "multi_thread")]
 async fn owned_server_exits_when_stdin_closes() {
@@ -10575,6 +10686,17 @@ async fn an_owed_reply_is_sent_once() {
     server.shutdown().await;
 }
 
+/// Until an agent waits for `thread` in `wait_thread`.
+async fn waited_on(server: &Server, thread: &ThreadId) {
+    let begun = async {
+        while !server.is_waited_on(thread) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let begun = tokio::time::timeout(Duration::from_secs(60), begun).await;
+    begun.expect("nobody waits for it");
+}
+
 /// What `wait_thread` returns is not sent to the main thread a second time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_main_thread_gets_the_reply_once() {
@@ -10589,8 +10711,7 @@ async fn a_waiting_main_thread_gets_the_reply_once() {
     send(&mut rig, &child, "[slow]").await;
     let args = serde_json::json!({"thread_id": child.0});
     let interrupt = async {
-        // For the wait to be under way.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited_on(&server, &child).await;
         rig.call(Request::Interrupt {
             thread_id: child.clone(),
         })
@@ -10621,7 +10742,7 @@ async fn another_threads_wait_does_not_keep_the_report_from_the_parent() {
     send(&mut rig, &child, "[slow]").await;
     let args = serde_json::json!({"thread_id": child.0});
     let interrupt = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited_on(&server, &child).await;
         rig.call(Request::Interrupt {
             thread_id: child.clone(),
         })
@@ -10657,7 +10778,7 @@ async fn a_stopped_wait_does_not_keep_the_report_from_the_parent() {
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &main));
     let args = serde_json::json!({"thread_id": child.0});
     let stop_both = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited_on(&server, &child).await;
         rig.events.clear();
         rig.call(Request::Interrupt {
             thread_id: main.clone(),
@@ -12642,67 +12763,78 @@ async fn handoffs(rig: &mut Rig) -> Vec<Handoff> {
 
 /// Never silently empty: a harness that lost its session gets the conversation, and the chat says
 /// so. The other way a session starts, by asking for the agents or models, does not hide it.
+async fn lost_session(provider: Provider) {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    if provider != Provider::ClaudeCode {
+        switch(&mut rig, provider).await;
+    }
+    rig.prompt("zero means never retry [text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    assert!(handoffs(&mut rig).await.is_empty(), "{provider:?}");
+    let thread = rig.thread.clone();
+    drop(rig);
+    server.shutdown().await;
+
+    for forget in ["fake-forget", "fake-claude-forget"] {
+        std::fs::write(dir.join(forget), "").unwrap();
+    }
+    let server = start_all(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    if matches!(provider, Provider::OpenCode | Provider::Grok) {
+        let thread_id = rig.thread.clone();
+        rig.call(Request::ListModels { thread_id }).await;
+        let reason = thread_now(&rig).await.handoff;
+        assert_eq!(reason, Some(HandoffReason::SessionLost), "{provider:?}");
+    }
+    rig.prompt("go on [text]").await;
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+    let log = told(&rig, provider);
+    let after = log.rsplit("zero means never retry").next().unwrap();
+    assert!(after.contains("go on [text]"), "{provider:?}: {log}");
+    assert!(log.contains("the session you had in it is gone"), "{log}");
+    let got = handoffs(&mut rig).await;
+    assert_eq!(got.len(), 1, "{provider:?}");
+    let info = &got[0].info;
+    assert_eq!((info.from, info.to), (provider, provider));
+    assert_eq!(info.reason, HandoffReason::SessionLost);
+    assert_eq!(info.messages, 2);
+    assert!(got[0].text.contains("User: zero means never retry [text]"));
+    let note = rig.timeline().await.messages;
+    let note = note
+        .iter()
+        .find(|m| m.role == Role::System && m.text.contains("no longer had"));
+    assert!(note.is_some_and(|m| m.text.contains("got the conversation (2 messages")));
+    assert_eq!(thread_now(&rig).await.handoff, None);
+
+    // It has a session again: nothing more to hand over.
+    rig.prompt("and on [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(handoffs(&mut rig).await.len(), 1, "{provider:?}");
+    server.shutdown().await;
+}
+
+// A test each: together in one, what blocks in one of them held up the hello of the others until
+// their server gave up on it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_lost_session_starts_with_the_conversation() {
-    let harnesses = [
-        Provider::ClaudeCode,
-        Provider::Codex,
-        Provider::OpenCode,
-        Provider::Grok,
-    ];
-    let one = async |provider: Provider| {
-        let (data, dir) = (temp_dir("data"), temp_dir("project"));
-        let server = start_all(&data).await;
-        let mut rig = Rig::new(server.pairing(), &dir).await;
-        if provider != Provider::ClaudeCode {
-            switch(&mut rig, provider).await;
-        }
-        rig.prompt("zero means never retry [text]").await;
-        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
-        assert!(handoffs(&mut rig).await.is_empty(), "{provider:?}");
-        let thread = rig.thread.clone();
-        drop(rig);
-        server.shutdown().await;
+async fn a_lost_session_starts_with_the_conversation_claude() {
+    lost_session(Provider::ClaudeCode).await;
+}
 
-        for forget in ["fake-forget", "fake-claude-forget"] {
-            std::fs::write(dir.join(forget), "").unwrap();
-        }
-        let server = start_all(&data).await;
-        let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
-        if matches!(provider, Provider::OpenCode | Provider::Grok) {
-            let thread_id = rig.thread.clone();
-            rig.call(Request::ListModels { thread_id }).await;
-            let reason = thread_now(&rig).await.handoff;
-            assert_eq!(reason, Some(HandoffReason::SessionLost), "{provider:?}");
-        }
-        rig.prompt("go on [text]").await;
-        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
-        let log = told(&rig, provider);
-        let after = log.rsplit("zero means never retry").next().unwrap();
-        assert!(after.contains("go on [text]"), "{provider:?}: {log}");
-        assert!(log.contains("the session you had in it is gone"), "{log}");
-        let got = handoffs(&mut rig).await;
-        assert_eq!(got.len(), 1, "{provider:?}");
-        let info = &got[0].info;
-        assert_eq!((info.from, info.to), (provider, provider));
-        assert_eq!(info.reason, HandoffReason::SessionLost);
-        assert_eq!(info.messages, 2);
-        assert!(got[0].text.contains("User: zero means never retry [text]"));
-        let note = rig.timeline().await.messages;
-        let note = note
-            .iter()
-            .find(|m| m.role == Role::System && m.text.contains("no longer had"));
-        assert!(note.is_some_and(|m| m.text.contains("got the conversation (2 messages")));
-        assert_eq!(thread_now(&rig).await.handoff, None);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_codex() {
+    lost_session(Provider::Codex).await;
+}
 
-        // It has a session again: nothing more to hand over.
-        rig.prompt("and on [text]").await;
-        rig.wait_idle_after_turn().await;
-        assert_eq!(handoffs(&mut rig).await.len(), 1, "{provider:?}");
-        server.shutdown().await;
-    };
-    let [a, b, c, d] = harnesses.map(one);
-    tokio::join!(a, b, c, d);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_opencode() {
+    lost_session(Provider::OpenCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation_grok() {
+    lost_session(Provider::Grok).await;
 }
 
 /// Run a turn in a worktree of its own, with `flag` in the project's folder, and remove it. What

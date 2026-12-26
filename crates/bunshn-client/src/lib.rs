@@ -6,6 +6,7 @@ pub mod asks;
 pub mod choices;
 pub mod complete;
 pub mod find;
+pub mod here;
 pub mod review;
 pub mod scratch;
 pub mod server_update;
@@ -52,6 +53,12 @@ pub fn default_data_dir() -> Option<PathBuf> {
             .or_else(|| home().map(|h| h.join(".local/share")))
     };
     base.map(|d| d.join("bunshn"))
+}
+
+/// Whether `dir` is where the Bunshn that people install keeps its data.
+pub fn is_default_data_dir(dir: &Path) -> bool {
+    let real = |d: &Path| d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+    default_data_dir().is_some_and(|d| real(&d) == real(dir))
 }
 
 /// Read `pairing.json` from `dir`.

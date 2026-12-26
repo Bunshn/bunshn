@@ -49,7 +49,7 @@ const PARTS: [&str; 3] = [SERVER, "licences", DESKTOP];
 
 // ---- versions ----
 
-pub use bunshn_protocol::Version;
+pub use bunshn_protocol::{UNSENT_HERE, UNSENT_UNDONE, Version};
 
 /// The version of this build, unless it is a local one or has no key to check updates with.
 pub fn current() -> Option<Version> {
@@ -400,11 +400,14 @@ impl Folder {
         &self.dir
     }
 
-    /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), and
-    /// not where the user may not write.
+    /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), not
+    /// inside a macOS app, whose signature any new file breaks, and not where the user may not
+    /// write.
     pub fn own(&self) -> bool {
         let system = cfg!(unix) && self.dir.starts_with("/usr");
+        let app = self.dir.ends_with("Contents/MacOS");
         !system
+            && !app
             && fs::create_dir_all(self.at("")).is_ok()
             && fs::write(self.at("probe"), "").is_ok()
             && fs::remove_file(self.at("probe")).is_ok()
@@ -763,7 +766,25 @@ fn plain_files(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     Ok(found)
 }
 
-/// Copy the database, the settings and the keys. No server may run.
+/// Copy `UNSENT_HERE` as it is now. A new version gives what is in it to its server and deletes it;
+/// undone, the database of before does not have it.
+fn copy_unsent(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (from.join(UNSENT_HERE), to.join(UNSENT_HERE));
+    if !from.is_dir() {
+        return Ok(());
+    }
+    fresh_dir(&to)?;
+    #[cfg(unix)]
+    fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    for (path, name) in plain_files(&from)? {
+        let copy = to.join(name);
+        fs::copy(path, &copy)?;
+        sync(&copy)?;
+    }
+    Ok(())
+}
+
+/// Copy the database, the settings, the keys and what is not sent. No server may run.
 fn back_up(data: &Path) -> io::Result<()> {
     if !data.is_dir() {
         return Ok(());
@@ -780,6 +801,7 @@ fn back_up(data: &Path) -> io::Result<()> {
         fs::copy(path, &copy)?;
         sync(&copy)
     });
+    let copied = copied.and_then(|()| copy_unsent(data, &to));
     if copied.is_err() {
         let _ = fs::remove_dir_all(&to);
     }
@@ -801,7 +823,36 @@ fn put_back(data: &Path) -> io::Result<()> {
     for (path, name) in plain_files(&from)? {
         fs::copy(path, data.join(name))?;
     }
-    Ok(())
+    if from.join(UNSENT_HERE).is_dir() {
+        set_unsent_aside(&from, data)?;
+    }
+    copy_unsent(&from, data)
+}
+
+/// Keep what was typed or attached while the new version was on trial, for the user: only that
+/// version is sure to read it.
+fn set_unsent_aside(backup: &Path, data: &Path) -> io::Result<()> {
+    let (old, now) = (backup.join(UNSENT_HERE), data.join(UNSENT_HERE));
+    if !now.is_dir() {
+        return Ok(());
+    }
+    let mut new = false;
+    for (path, name) in plain_files(&now)? {
+        let old = old.join(name);
+        new |= !old.is_file() || fs::read(path)? != fs::read(old)?;
+    }
+    if !new {
+        return Ok(());
+    }
+    let aside = bunshn_protocol::unsent_aside(data);
+    // First, so that no folder is set aside without a word.
+    let mut told = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join(UNSENT_UNDONE))?;
+    let name = aside.file_name().unwrap_or_default().to_string_lossy();
+    io::Write::write_all(&mut told, format!("{name}\n").as_bytes())?;
+    rename(&now, &aside)
 }
 
 // ---- starts ----
@@ -1027,6 +1078,9 @@ mod tests {
             fs::create_dir_all(data.join("threads")).unwrap();
             fs::write(data.join("bunshn.db"), "old db").unwrap();
             fs::write(data.join("bunshn.db-wal"), "old wal").unwrap();
+            fs::create_dir_all(data.join(UNSENT_HERE)).unwrap();
+            fs::write(data.join(UNSENT_HERE).join("list.json"), "old list").unwrap();
+            fs::write(data.join(UNSENT_HERE).join("a"), "a file").unwrap();
 
             let to = v("0.6.0");
             write(&root.join(package_folder(to)), "new");
@@ -1096,6 +1150,11 @@ mod tests {
             fs::write(self.data.join("bunshn.db"), "new db").unwrap();
             fs::write(self.data.join("bunshn.db-wal"), "new wal").unwrap();
             fs::write(self.data.join("bunshn.db-shm"), "new shm").unwrap();
+            // Its server has them now, in the database that goes.
+            let unsent = self.data.join(UNSENT_HERE);
+            fs::remove_dir_all(&unsent).unwrap();
+            fs::create_dir(&unsent).unwrap();
+            fs::write(unsent.join("b"), "new").unwrap();
         }
 
         fn programs(&self) -> String {
@@ -1110,6 +1169,11 @@ mod tests {
             assert_eq!(read("bunshn.db").as_deref(), Some("old db"));
             assert_eq!(read("bunshn.db-wal").as_deref(), Some("old wal"));
             assert_eq!(read("bunshn.db-shm"), None);
+            let unsent = plain_files(&self.data.join(UNSENT_HERE)).unwrap();
+            let mut unsent: Vec<_> = unsent.into_iter().map(|(_, name)| name).collect();
+            unsent.sort();
+            assert_eq!(unsent, ["a", "list.json"]);
+            assert_eq!(read("unsent-here/list.json").as_deref(), Some("old list"));
             assert!(!self.data.join(BACKUP).exists() && !self.here.at("swap").exists());
         }
     }
@@ -1134,6 +1198,18 @@ mod tests {
             sleep
         };
         Ok(quiet(&mut cmd).stdout(Stdio::null()).spawn()?)
+    }
+
+    #[test]
+    fn nothing_is_written_inside_a_macos_app() {
+        let app = format!("bunshn-update-bundle-{}.app", std::process::id());
+        let app = std::env::temp_dir().join(app);
+        let dir = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&dir).unwrap();
+        let own = Folder::at_dir(dir.clone()).own();
+        let empty = fs::read_dir(&dir).unwrap().next().is_none();
+        fs::remove_dir_all(&app).unwrap();
+        assert!(!own && empty);
     }
 
     #[test]
@@ -1207,6 +1283,34 @@ mod tests {
             // Not tried again at the next start.
             assert!(!i.ready() && i.here.bad().unwrap().0 == v("0.6.0"));
         }
+    }
+
+    #[test]
+    fn what_was_typed_on_trial_is_set_aside() {
+        let i = Install::new("typed");
+        for n in 1..=2 {
+            i.keep(&i.package).unwrap();
+            let end = i.swap(&|_| {
+                i.migrate();
+                ends_at_once()
+            });
+            assert!(matches!(end.unwrap(), Swapped::Back(_)));
+            i.is_as_before();
+            let aside = i.data.join(format!("unsent-here-unread-{n}"));
+            assert_eq!(fs::read_to_string(aside.join("b")).unwrap(), "new");
+        }
+        let told = || fs::read_to_string(i.data.join(UNSENT_UNDONE)).unwrap();
+        assert_eq!(told(), "unsent-here-unread-1\nunsent-here-unread-2\n");
+
+        // Nothing new in it, also when an undo that was cut off runs again: nothing to keep.
+        back_up(&i.data).unwrap();
+        fs::remove_file(i.data.join(UNSENT_HERE).join("a")).unwrap();
+        put_back(&i.data).unwrap();
+        put_back(&i.data).unwrap();
+        assert!(!i.data.join("unsent-here-unread-3").exists());
+        assert_eq!(told().lines().count(), 2);
+        fs::remove_dir_all(i.data.join(BACKUP)).unwrap();
+        i.is_as_before();
     }
 
     /// It may hold the database of the new version open.

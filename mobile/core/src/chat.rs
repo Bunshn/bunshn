@@ -1,11 +1,12 @@
 //! What the chat screen draws.
 
+use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
     Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
 };
 use bunshn_protocol::{
-    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, ThreadStatus,
-    TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId,
+    ThreadStatus, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -156,6 +157,10 @@ pub struct Ask {
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
+    /// What is typed under a permission, to say with a no (`Core::deny`).
+    pub instead: String,
+    /// Goes up when `questions` or `instead` have what was not filled in here (`Core::fill`).
+    pub filled: u32,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -181,6 +186,9 @@ pub struct Question {
     pub multi: bool,
     /// An answer of one's own is allowed.
     pub other: bool,
+    /// The options picked and what is typed so far, here or on another device.
+    pub picked: Vec<String>,
+    pub typed: String,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -402,7 +410,7 @@ impl Inner {
             last(Item::Failed { why, again });
         }
         for a in &log.asks {
-            let ask = Ask::new(a, &self.state.place(&a.thread_id));
+            let ask = self.state.ask(a);
             last(Item::Asks { ask });
         }
         sum_up(&mut items);
@@ -607,14 +615,33 @@ impl State {
             steps: log.map_or(String::new(), |log| run_summary(&log.done())),
             line,
             question,
-            ask: ask.map(|a| Ask::new(a, &self.place(id))),
+            ask: ask.map(|a| self.ask(a)),
             below,
             asking,
         })
     }
+
+    /// What an agent asks, with the answers begun to it.
+    pub fn ask(&self, a: &Approval) -> Ask {
+        let mut ask = Ask::new(a, &self.place(&a.thread_id));
+        let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
+        let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
+        ask.fill(begun);
+        ask.filled = self.filled;
+        ask
+    }
 }
 
 impl Ask {
+    pub fn fill(&mut self, begun: Vec<HalfAnswer>) {
+        if self.questions.is_empty() {
+            self.instead = begun.first().map_or(String::new(), |h| h.typed.clone());
+        }
+        for (q, half) in self.questions.iter_mut().zip(begun) {
+            (q.picked, q.typed) = (half.picks, half.typed);
+        }
+    }
+
     pub fn new(a: &Approval, at: &Place) -> Self {
         let label = |id: &str| at.label(id);
         let permit = match a.questions.is_empty() {
@@ -627,6 +654,8 @@ impl Ask {
             options: q.options.iter().map(choice).collect(),
             multi: q.multi_select,
             other: q.allow_other || q.options.is_empty(),
+            picked: Vec::new(),
+            typed: String::new(),
         };
         Ask {
             id: a.approval_id.0.clone(),
@@ -634,6 +663,8 @@ impl Ask {
             title: permit.title,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
+            instead: String::new(),
+            filled: 0,
         }
     }
 }

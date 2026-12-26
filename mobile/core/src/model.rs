@@ -8,15 +8,15 @@ use std::time::Instant;
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
-    ApprovalId, ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId,
-    Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    ApprovalId, ChildOf, EphemeralEvent, Event, HalfAnswer, MAX_SPEAK_CHARS, MessageTo, Project,
+    ProjectId, Provider, QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
 };
 
 use crate::Link;
 use crate::attach::{Staged, Wait};
 use crate::log::{self, Log, Place, Row};
 use crate::setup::Offers;
-use crate::strip::{Open, Reach, Said};
+use crate::strip::{Open, Reach};
 use crate::watch::{Asks, Unasked};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,10 +64,10 @@ pub struct State {
     pub store: PathBuf,
     /// The messages that go once their files are there.
     pub waits: HashMap<MessageTo, Wait>,
-    /// The texts that `store` has because the computer does not.
-    pub kept_texts: Vec<Unsent>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    /// Goes up when the card of a question gets answers that were not filled in on it.
+    pub filled: u32,
     pub offers: Offers,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
@@ -80,7 +80,7 @@ pub struct State {
     /// The requests whose answer is on its way.
     pub answering: HashSet<ApprovalId>,
     /// What was said to requests whose answer did not arrive, and why, until they are read again.
-    pub unheard: HashMap<ApprovalId, (Said, String)>,
+    pub unheard: HashMap<ApprovalId, (Vec<HalfAnswer>, String)>,
     /// When the last answer was given, or the sheet was closed.
     pub moved: Option<Instant>,
 }
@@ -113,7 +113,7 @@ impl State {
                 open.or(above.first()).map(|t| t.id.clone())
             }
             MessageTo::Child(_) => to.thread().cloned(),
-            MessageTo::New(_) => None,
+            MessageTo::New(_) | MessageTo::Answer(..) => None,
         };
         // A new one that is made now takes its own place.
         let made = matches!(&self.open, Some(MessageTo::Child(_)));
@@ -228,6 +228,7 @@ impl State {
         if let Some(open) = &mut self.reading {
             open.read.hear(&e);
         }
+        self.keep_said();
         if let Event::ApprovalResolved { approval_id, .. } = &e {
             self.answering.remove(approval_id);
             self.unheard.remove(approval_id);
@@ -271,6 +272,15 @@ impl State {
                     if let Some(log) = parent.and_then(|p| self.logs.get_mut(&p)) {
                         log.moved_here(thread_id);
                     }
+                }
+                if let Event::ApprovalResolved {
+                    thread_id,
+                    approval_id,
+                    ..
+                } = &e
+                {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.remove(&begun);
                 }
                 if let Some(id) = log::of(&e).cloned() {
                     self.note_ask(&id, &e);
@@ -685,6 +695,7 @@ pub mod tests {
             project_id: ProjectId(project.into()),
             title: id.into(),
             pinned_at: None,
+            unread_at: None,
             created_at: 0,
             updated_at,
             status: ThreadStatus::Idle,

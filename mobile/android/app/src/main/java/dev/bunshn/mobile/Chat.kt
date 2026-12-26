@@ -108,6 +108,11 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     Peek.thread = chat.threadId
     Peeks(app)
     val core = app.core
+    // While this screen is up, its thread is read.
+    DisposableEffect(Unit) {
+        app.chatUp = true
+        onDispose { app.chatUp = false }
+    }
     val online = link == Link.Online
     // The core keeps what is typed, as it may change elsewhere too.
     var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
@@ -617,16 +622,13 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
 }
 
 /** What an agent asks, without its title, and what can be answered. Once it is `over` nothing can,
- * but what was typed stays. `picked` and `said`: an answer to begin with. */
+ * but what was typed stays. */
 @Composable
-fun Answers(
-    app: App, ask: Ask, online: Boolean, over: Boolean = false, picked: List<List<String>> = emptyList(),
-    said: List<String> = emptyList(),
-) {
+fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false) {
     if (ask.lines.isNotEmpty()) Allows(ask.lines)
-    if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, picked, said)
+    if (ask.questions.isNotEmpty()) Questions(app, ask, online, over)
     else if (ask.keys.isNotEmpty()) Keys(app, ask, online, over)
-    else Instead(app, ask.id, online, over, said.firstOrNull() ?: "") {
+    else Instead(app, ask, online, over) {
         Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }
         FilledTonalButton(
             { app.core.answer(ask.id, Answer.ALWAYS) }, Modifier.height(BUTTON), online, BOX,
@@ -639,13 +641,14 @@ fun Answers(
 /** Under what an agent asks: `answers`, and a field for what it should do instead. With something in
  * that, the answer is a no with those words. */
 @Composable
-private fun Instead(
-    app: App, id: String, online: Boolean, over: Boolean, said: String, answers: @Composable RowScope.() -> Unit,
-) {
-    var typed by rememberSaveable(id) { mutableStateOf(said) }
+private fun Instead(app: App, ask: Ask, online: Boolean, over: Boolean, answers: @Composable RowScope.() -> Unit) {
+    val id = ask.id
+    // The core keeps it, also what another device typed.
+    var typed by remember(id, ask.filled) { mutableStateOf(ask.instead) }
     val type = { text: String ->
         typed = text
         app.typing(id, text.isNotBlank())
+        app.core.fill(id, listOf(emptyList()), listOf(text))
     }
     if (over && typed.isBlank()) return
     if (typed.isBlank()) Actions(answers)
@@ -728,14 +731,14 @@ private fun RowScope.Quiet(text: String, enabled: Boolean, onClick: () -> Unit) 
 
 /** Each question with its options and a field for an answer of one's own. */
 @Composable
-private fun Questions(
-    app: App, ask: Ask, online: Boolean, over: Boolean, before: List<List<String>>, said: List<String>,
-) {
-    // Also kept while they are scrolled away.
-    var picked by rememberSaveable(ask.id) {
-        mutableStateOf(ask.questions.indices.map { before.getOrElse(it) { listOf<String>() } })
+private fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean) {
+    // The core keeps them, also those from another device.
+    var picked by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.picked }) }
+    var typed by remember(ask.id, ask.filled) { mutableStateOf(ask.questions.map { it.typed }) }
+    fun filled() {
+        app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+        app.core.fill(ask.id, picked, typed)
     }
-    var typed by rememberSaveable(ask.id) { mutableStateOf(ask.questions.indices.map { said.getOrElse(it) { "" } }) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     fun <T> List<T>.with(at: Int, value: T) = mapIndexed { i, old -> if (i == at) value else old }
     ask.questions.forEachIndexed { at, question ->
@@ -749,7 +752,7 @@ private fun Questions(
             val pick = { _: Boolean ->
                 val others = if (question.multi) its - option.label else emptyList()
                 picked = picked.with(at, if (on) others else others + option.label)
-                app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+                filled()
             }
             Row(
                 Modifier.fillMaxWidth().toggleable(on, role = if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
@@ -767,7 +770,7 @@ private fun Questions(
             Field(
                 typed[at], {
                     typed = typed.with(at, it)
-                    app.typing(ask.id, picked.any { it.isNotEmpty() } || typed.any { it.isNotBlank() })
+                    filled()
                 }, if (question.options.isEmpty()) "Answer" else "Other",
                 Modifier.fillMaxWidth(),
             )
