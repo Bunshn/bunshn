@@ -382,6 +382,10 @@ impl BunshnApp {
             Place::Composer => theme::glyph::MD,
             Place::Header => theme::glyph::SM,
         };
+        let id = match place {
+            Place::Composer => "branch-label",
+            Place::Header => "branch-label-top",
+        };
         let label = div()
             .flex()
             .items_center()
@@ -393,17 +397,26 @@ impl BunshnApp {
             })
             .text_color(if open { pal.foreground } else { pal.muted_fg })
             .child(icon(glyph).with_size(Size::Size(px(size))))
-            .child(div().min_w_0().truncate().child(branch))
+            .child(
+                div()
+                    .debug_selector(|| format!("{id}-name"))
+                    .min_w_0()
+                    .truncate()
+                    .child(branch),
+            )
             .child(icon("chevron-down").with_size(Size::Size(px(theme::glyph::SM))));
-        let id = match place {
-            Place::Composer => "branch-label",
-            Place::Header => "branch-label-top",
-        };
         let trigger = Button::new(id)
             .ghost()
             .small()
             .disabled(!self.connected())
+            .when(place == Place::Header, |b| b.flex_shrink(1.).min_w_0())
             .child(label);
+        let slot = StyleRefinement::default().max_w(px(320.));
+        let slot = match place {
+            Place::Composer => slot,
+            // In a narrow window the branch gets shorter before the thread's title does.
+            Place::Header => slot.flex().min_w(px(72.)).flex_shrink(1000.),
+        };
         let app = cx.entity();
         let toggle = app.clone();
         Popover::new(SharedString::from(format!("{id}-pop")))
@@ -423,7 +436,7 @@ impl BunshnApp {
                     cx.notify();
                 });
             })
-            .trigger_style(StyleRefinement::default().max_w(px(320.)))
+            .trigger_style(slot)
             .trigger(trigger)
             .track_focus(&self.branch_menu.search.read(cx).focus_handle(cx))
             .content(move |_, window, cx| app.update(cx, |a, cx| a.render_branch_menu(window, cx)))

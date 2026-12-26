@@ -212,13 +212,17 @@ fn main() {
                 }
             }
             "session/cancel" => log("cancel (idle)"),
-            "_x.ai/billing" => fake.reply(
-                &id,
-                json!({"config": {"creditUsagePercent":
-                    if std::path::Path::new("limited").exists() { 100.0 } else { 42.5 },
-                    "currentPeriod": {
-                    "type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2099-12-30T20:00:00Z"}}}),
-            ),
+            // It works on meanwhile, for as long as the test wants the answer to take.
+            "_x.ai/billing" => drop(std::thread::spawn(move || {
+                let there = |name: &str| std::path::Path::new(name).exists();
+                while there("hold-billing") {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let used = if there("limited") { 100.0 } else { 42.5 };
+                send(&json!({"jsonrpc": "2.0", "id": id, "result": {"config": {
+                    "creditUsagePercent": used, "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2099-12-30T20:00:00Z"}}}}));
+            })),
             _ if !id.is_null() => {
                 send(&json!({"jsonrpc": "2.0", "id": id,
                                   "error": {"code": -32601, "message": "Method not found"}}));

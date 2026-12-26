@@ -124,7 +124,7 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
 3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
 4. ~~Theme/visual direction~~ → decided, see §8.
-5. Keyboard shortcuts: one fixed table (`keymap.rs`), listed in Settings > Keybindings. Rebinding is open.
+5. Keyboard shortcuts: one table of defaults (`keymap.rs`), changed in Settings > Keybindings.
 
 ## 8. UI design (decided)
 

@@ -519,15 +519,16 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 
 ## Notifications and tray
 
-Windows only.
-
-- **Close button:** hides Bunshn to the tray (default). The server and its agents keep running.
-  Settings > General > Close button can make it quit instead.
-- **Tray menu:** Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
-- **Notifications:** while the window is hidden or not focused, Bunshn shows a tray balloon and
-  flashes the taskbar. Needs you only (default): approvals and questions. All: also finished or
-  failed turns on top-level threads. Off. Click the balloon to open
-  that thread; for a request, the top thread with the request open.
+- **Close button** (Windows): hides Bunshn to the tray. The server and its agents keep running.
+  Turn off Settings > Notifications > Keep running in the tray to make it quit instead.
+- **Tray menu** (Windows): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
+  finished (off at first), a turn failed, a limit stops a thread or it goes on again. Sub-threads tell
+  you only when they need you. Click a notification to open its thread; for a request, the top
+  thread with the request open.
+- **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
+- **Sound** (Windows) and **Mark the taskbar button** (Windows, and Linux with X11) are on the same page.
+  On Linux the desktop decides about the sound.
 
 ## Settings
 
@@ -535,12 +536,13 @@ Ctrl+, opens settings. Esc closes them.
 
 | Page | Contains |
 |---|---|
-| General | sidebar, details panel, close button and notifications (Windows), archive settled threads, [updates](#updates) |
+| General | sidebar, details panel, archive settled threads, [updates](#updates) |
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
-| Keybindings | the shortcuts below (read-only) |
+| Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
+| Keybindings | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
 | Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine, encrypted where it has a keychain |
 | Advanced | versions, data folder, reset desktop settings |
@@ -562,8 +564,8 @@ A check asks GitHub for the list of releases, and says nothing about you or your
 
 ## Keyboard shortcuts
 
-App shortcuts, from `crates/bunshn-desktop/src/keymap.rs`. On macOS the zoom keys also work
-with Cmd.
+These are the defaults; change them in Settings > Keybindings. On macOS they have Cmd in place of
+Ctrl, except Ctrl+` for the terminal.
 
 | Shortcut | Action |
 |---|---|
@@ -616,5 +618,5 @@ build on macOS, but these features are Windows-only today:
 | Dictation (microphone capture) | not available |
 | HTML snapshots and the Preview tab (WebView2) | shows an error card |
 | Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
-| OS notifications | none |
+| The sound of notifications | the desktop decides |
 | Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |
