@@ -214,6 +214,7 @@ impl BunshnApp {
             let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
             c = c.child(self.card("changes", "Changes", summary, true, block, cx));
         }
+        c = c.children(self.render_pull(t, cx));
         if let Some((summary, rows)) = self.render_stashes(t, cx) {
             c = c.child(self.card("stashed", "Stashed", summary, true, rows, cx));
         }
@@ -345,7 +346,7 @@ impl BunshnApp {
     pub(crate) fn card(
         &self,
         key: &'static str,
-        title: &'static str,
+        title: impl IntoElement,
         summary: String,
         open_by_default: bool,
         body: AnyElement,
@@ -372,7 +373,15 @@ impl BunshnApp {
                     .px_3()
                     .cursor_pointer()
                     .text_size(px(crate::theme::text::MD))
-                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .flex_1()
+                            // Only a title from outside is cut: a heading stays whole beside a
+                            // long summary.
+                            .when(key == "pull", |d| d.min_w_0())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
                     .when(!open, |d| {
                         d.child(
                             div()
