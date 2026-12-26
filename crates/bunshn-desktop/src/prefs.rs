@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::env::EnvId;
-use crate::keymap::KEYMAP;
+use crate::keymap::{Cmd as Key, KEYMAP, OTHER_ENTER, hint};
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
@@ -678,7 +678,7 @@ impl BunshnApp {
     fn page_keys(&self, pal: &Palette) -> AnyElement {
         let fixed = [
             ("Send the message", "Enter"),
-            ("Steer instead of queue, or the other way", "Ctrl+Enter"),
+            ("Steer instead of queue, or the other way", OTHER_ENTER),
             ("New line", "Shift+Enter"),
             ("Earlier prompts (empty composer)", "Up"),
             ("Allow the pending approval (empty composer)", "Enter"),
@@ -1320,8 +1320,8 @@ impl BunshnApp {
             |a, v, _, _| a.settings.sidebar_open = v,
         );
         let mut rows = vec![
-            row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
-            row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
+            row(pal, "Sidebar", hint(Key::ToggleSidebar), sidebar),
+            row(pal, "Details panel", hint(Key::ToggleDetails), details),
         ];
         if cfg!(windows) {
             let close = RadioGroup::horizontal("close-action")
@@ -1821,10 +1821,10 @@ impl BunshnApp {
                     row(
                         pal,
                         "Steer the running turn",
-                        Some(
+                        Some(&format!(
                             "Enter gives a working agent your message at once instead of queuing \
-                             it. Ctrl+Enter does the other. Grok is stopped first",
-                        ),
+                             it. {OTHER_ENTER} does the other. Grok is stopped first"
+                        )),
                         steer,
                     ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),

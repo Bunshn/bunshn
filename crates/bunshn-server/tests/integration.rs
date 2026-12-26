@@ -8018,6 +8018,54 @@ async fn automation_loop_guard_stops_a_chain() {
     server.shutdown().await;
 }
 
+/// Opened from the Dock: the `PATH` has only the system's folders, and the agent is in one that
+/// the user's shell knows.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_found_through_the_login_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (data, home) = (temp_dir("dock"), temp_dir("dock-home"));
+    let claude = home.join("tools/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(&claude, "#!/bin/sh\necho 1.2.3\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.join(".zshrc"),
+        "echo hello\nPATH=$ZDOTDIR/tools:$PATH\n",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bunshn-server"))
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--addr", "127.0.0.1:0", "--owned"])
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("SHELL", "/bin/zsh")
+        .env("ZDOTDIR", &home)
+        .env_remove("BUNSHN_CLAUDE_BIN")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    let pairing = loop {
+        if let Ok(p) = load_pairing(&data) {
+            break p;
+        }
+        assert!(std::time::Instant::now() < until, "it did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (mut tx, mut rx, _) = welcome(&pairing, None).await;
+    let (res, _) = call(&mut tx, &mut rx, 1, Request::ListHarnesses, 0).await;
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let Response::Harnesses(list) = res else {
+        panic!("{res:?}")
+    };
+    let found = list.iter().find(|h| h.provider == Provider::ClaudeCode);
+    let found = found.unwrap();
+    assert_eq!(found.path, claude.to_str().unwrap());
+    assert!(found.version.is_some());
+}
+
 /// `--owned`: the server exits once its stdin (the desktop) closes, releasing the data dir.
 #[tokio::test(flavor = "multi_thread")]
 async fn owned_server_exits_when_stdin_closes() {

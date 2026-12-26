@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::keymap::OTHER_ENTER;
 use crate::sidebar::icon;
 use crate::timeline::Item;
 use crate::{BunshnApp, View};
@@ -198,7 +199,7 @@ impl BunshnApp {
         };
         let tip = match does == other {
             true => enter,
-            false => format!("{enter}. Ctrl+Enter: {}", other.does()),
+            false => format!("{enter}. {OTHER_ENTER}: {}", other.does()),
         };
         Some(button(does.glyph(), does.label(), tip))
     }
@@ -214,7 +215,11 @@ impl BunshnApp {
         });
         let says = match acts {
             Some((enter, other)) => {
-                let mut says = format!("Enter to {}, Ctrl+Enter to {}", enter.does(), other.does());
+                let mut says = format!(
+                    "Enter to {}, {OTHER_ENTER} to {}",
+                    enter.does(),
+                    other.does()
+                );
                 // Not twice the same long words.
                 if other == Busy::StopAndSend {
                     says = says.replace("the turn", "it");

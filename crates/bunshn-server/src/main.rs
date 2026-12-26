@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod shell_path;
+
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result, bail};
@@ -24,6 +27,8 @@ fn main() -> Result<()> {
     }));
     #[cfg(windows)]
     win_path::refresh();
+    #[cfg(target_os = "macos")]
+    shell_path::refresh();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

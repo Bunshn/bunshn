@@ -400,11 +400,14 @@ impl Folder {
         &self.dir
     }
 
-    /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), and
-    /// not where the user may not write.
+    /// Whether Bunshn may replace its own files here: not a package manager's (the `.deb`), not
+    /// inside a macOS app, whose signature any new file breaks, and not where the user may not
+    /// write.
     pub fn own(&self) -> bool {
         let system = cfg!(unix) && self.dir.starts_with("/usr");
+        let app = self.dir.ends_with("Contents/MacOS");
         !system
+            && !app
             && fs::create_dir_all(self.at("")).is_ok()
             && fs::write(self.at("probe"), "").is_ok()
             && fs::remove_file(self.at("probe")).is_ok()
@@ -1134,6 +1137,18 @@ mod tests {
             sleep
         };
         Ok(quiet(&mut cmd).stdout(Stdio::null()).spawn()?)
+    }
+
+    #[test]
+    fn nothing_is_written_inside_a_macos_app() {
+        let app = format!("bunshn-update-bundle-{}.app", std::process::id());
+        let app = std::env::temp_dir().join(app);
+        let dir = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&dir).unwrap();
+        let own = Folder::at_dir(dir.clone()).own();
+        let empty = fs::read_dir(&dir).unwrap().next().is_none();
+        fs::remove_dir_all(&app).unwrap();
+        assert!(!own && empty);
     }
 
     #[test]

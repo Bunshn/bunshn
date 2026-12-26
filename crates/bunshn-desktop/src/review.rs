@@ -505,7 +505,12 @@ mod tests {
             app.edit_comment(&to, first.clone(), window, cx)
         });
         draw(cx);
-        cx.simulate_keystrokes("ctrl-a");
+        let all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(all);
         cx.simulate_input("Why?");
         cx.simulate_keystrokes("enter");
         first.text = "Why?".into();

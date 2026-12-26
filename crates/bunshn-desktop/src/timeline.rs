@@ -20,6 +20,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
+use crate::keymap::{Cmd, hint};
 use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -1651,11 +1652,10 @@ impl BunshnApp {
                     .text_color(pal.foreground)
                     .child("No thread selected"),
             )
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::MD))
-                    .child("Pick one from the sidebar, or press Ctrl+N to start a new thread."),
-            )
+            .child(div().text_size(px(crate::theme::text::MD)).child(format!(
+                "Pick one from the sidebar, or press {} to start a new thread.",
+                hint(Cmd::NewThread).unwrap_or_default()
+            )))
             .into_any_element()
     }
 
@@ -1724,9 +1724,12 @@ impl BunshnApp {
                     .flex_col()
                     .gap(px(8.))
                     .text_size(px(crate::theme::text::SM))
-                    .child(key("Ctrl+N", "New thread"))
+                    .child(key(hint(Cmd::NewThread).unwrap_or_default(), "New thread"))
                     .child(key("Enter", "Send, Shift+Enter for a new line"))
-                    .child(key("Ctrl+K", "Command palette")),
+                    .child(key(
+                        hint(Cmd::Palette).unwrap_or_default(),
+                        "Command palette",
+                    )),
             )
             .into_any_element()
     }

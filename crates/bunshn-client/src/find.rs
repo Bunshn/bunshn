@@ -446,13 +446,14 @@ mod tests {
             let got: Vec<_> = got.split_whitespace().collect();
             assert_eq!(got.join(" "), text, "{markdown}");
         }
-        // Signs without end, as an agent could send them, take no time.
+        // Signs without end, as an agent could send them, take time in step with their length: 4 s
+        // here unoptimised, 7 s on a CI Mac.
         let start = std::time::Instant::now();
         for signs in ["_a ", "[", "`a ``b ", "**a "] {
             plain(&signs.repeat(300_000));
             plain(&format!("{}\n", signs.repeat(500)).repeat(200));
         }
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]
