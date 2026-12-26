@@ -23,6 +23,7 @@ pub enum Cmd {
     Overview,
     Stop,
     PickModel,
+    Find,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -45,6 +46,7 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::Overview, "ctrl-shift-o", "Ctrl+Shift+O"),
     (Cmd::Stop, "ctrl-.", "Ctrl+."),
     (Cmd::PickModel, "ctrl-shift-m", "Ctrl+Shift+M"),
+    (Cmd::Find, "ctrl-f", "Ctrl+F"),
     // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
@@ -69,7 +71,8 @@ actions!(
         ZoomReset,
         Overview,
         Stop,
-        PickModel
+        PickModel,
+        Find
     ]
 );
 
@@ -78,8 +81,8 @@ pub fn hint(cmd: Cmd) -> Option<&'static str> {
     KEYMAP.iter().find(|(c, ..)| *c == cmd).map(|(.., l)| *l)
 }
 
-/// Keys a shell needs (readline's Ctrl+N/P/B/K): inside the terminal they go to the shell.
-const SHELL_KEYS: [&str; 4] = ["ctrl-n", "ctrl-p", "ctrl-b", "ctrl-k"];
+/// Keys a shell needs (readline's Ctrl+N/P/B/K/F): inside the terminal they go to the shell.
+const SHELL_KEYS: [&str; 5] = ["ctrl-n", "ctrl-p", "ctrl-b", "ctrl-k", "ctrl-f"];
 
 fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
     let ctx = SHELL_KEYS.contains(&keys).then_some("!Terminal");
@@ -99,6 +102,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::Overview => KeyBinding::new(keys, Overview, ctx),
         Cmd::Stop => KeyBinding::new(keys, Stop, ctx),
         Cmd::PickModel => KeyBinding::new(keys, PickModel, ctx),
+        Cmd::Find => KeyBinding::new(keys, Find, ctx),
     }
 }
 
@@ -126,7 +130,8 @@ pub fn handlers(root: Div, cx: &mut Context<BunshnApp>) -> Div {
     let root = on::<ZoomReset>(root, Cmd::ZoomReset, cx);
     let root = on::<Overview>(root, Cmd::Overview, cx);
     let root = on::<Stop>(root, Cmd::Stop, cx);
-    on::<PickModel>(root, Cmd::PickModel, cx)
+    let root = on::<PickModel>(root, Cmd::PickModel, cx);
+    on::<Find>(root, Cmd::Find, cx)
 }
 
 #[cfg(test)]

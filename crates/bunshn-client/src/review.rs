@@ -155,6 +155,18 @@ pub fn brief(text: &str) -> String {
     }
 }
 
+/// Between the [`parts`] of a message where it is looked through as one text.
+pub const GAP: &str = "\n\n";
+
+/// What is drawn of a message as text: what was typed, unless that is nothing, and each comment.
+pub fn parts(typed: String, comments: &[Comment]) -> Vec<String> {
+    let typed = (!typed.is_empty()).then_some(typed);
+    typed
+        .into_iter()
+        .chain(comments.iter().map(|c| c.text.clone()))
+        .collect()
+}
+
 /// One block of comments at the start of `text`, and what follows it.
 fn block(text: &str) -> Option<(Vec<Comment>, &str)> {
     let end = text.find(&format!("\n{CLOSE}"))?;

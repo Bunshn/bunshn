@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bunshn_protocol::{
-    ChildOf, MessageTo, PrInfo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent,
-    Workspace,
+    ChildOf, MessageTo, PrInfo, Project, ProjectId, Snippet, Thread, ThreadId, ThreadStatus,
+    Unsent, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, Size,
@@ -22,6 +22,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
+use crate::search::{Place, marked, near};
 use crate::settings::{Density, Group, InboxMode, SubThreads};
 use crate::theme::{Palette, palette};
 
@@ -135,6 +136,15 @@ enum Row {
     Thread(Box<ThreadRow>),
     /// A new thread that is written but not sent, and the row's left padding.
     Unsent(Unsent, f32),
+    /// A thread in which the search found something, and one of the lines that match.
+    Found(ThreadId),
+    FoundLine {
+        thread: ThreadId,
+        message: Option<i64>,
+        glyph: &'static str,
+        text: Snippet,
+    },
+    Note(&'static str),
     Gap,
 }
 
@@ -380,7 +390,7 @@ impl BunshnApp {
             .collect();
         // Always in the same order.
         unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
-        rows(&RowsIn {
+        let mut out = rows(&RowsIn {
             threads: &self.threads,
             projects: &self.projects,
             unsent,
@@ -397,7 +407,39 @@ impl BunshnApp {
             dots: (pal.warning_fg, pal.primary),
             selected: self.selected.as_ref(),
             subs: self.settings.sub_threads,
-        })
+        });
+        if self.searching {
+            self.found_rows(&mut out);
+        }
+        out
+    }
+
+    /// Below the threads whose title matches: where the search found something, by thread.
+    fn found_rows(&self, out: &mut Vec<Row>) {
+        let listed = out.iter().filter_map(|r| match r {
+            Row::Thread(t) => Some(t.id.clone()),
+            _ => None,
+        });
+        let mut found = self.finds(Place::Sidebar, &listed.collect());
+        found.retain(|(t, _)| self.filter == Filter::All || self.filter.matches(t));
+        if !found.is_empty() {
+            out.push(Row::Gap);
+            out.push(Row::Label {
+                text: "In threads",
+                dot: None,
+                count: found.len(),
+            });
+        }
+        for (t, hits) in found {
+            out.push(Row::Found(t.id.clone()));
+            out.extend(crate::search::lines(hits).map(|l| Row::FoundLine {
+                thread: t.id.clone(),
+                message: l.message,
+                glyph: l.glyph,
+                text: near(l.snippet, 16),
+            }));
+        }
+        out.extend(self.lookup(Place::Sidebar).note().map(Row::Note));
     }
 }
 
@@ -595,7 +637,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
 }
 
 impl BunshnApp {
-    fn search_text(&self, cx: &App) -> String {
+    pub(crate) fn search_text(&self, cx: &App) -> String {
         if self.searching {
             self.search.read(cx).value().trim().to_lowercase()
         } else {
@@ -617,8 +659,114 @@ impl BunshnApp {
             } => self.project_row(&pal, *ix, project, *open, *count, *env_chip, cx),
             Row::Thread(t) => self.thread_row(&pal, ix, t, cx),
             Row::Unsent(u, lp) => self.unsent_row(&pal, ix, u.clone(), *lp, cx),
+            Row::Found(id) => self.found_row(&pal, ix, id, cx),
+            Row::FoundLine {
+                thread,
+                message,
+                glyph,
+                text,
+            } => {
+                let (thread, message) = (thread.clone(), *message);
+                let hover = pal.accent.opacity(0.5);
+                div()
+                    .id(("found-line", ix))
+                    .flex()
+                    .gap(px(6.))
+                    .pl(px(20.))
+                    .pr_2()
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.muted_fg)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        let query = app.lookup(Place::Sidebar).query.clone();
+                        app.open_hit(thread.clone(), message, &query, window, cx);
+                    }))
+                    .child(
+                        icon(glyph)
+                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                            .text_color(pal.muted_fg)
+                            .mt(px(3.)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(marked(&pal, text)),
+                    )
+                    .into_any_element()
+            }
+            Row::Note(text) => div()
+                .px_2()
+                .py(px(6.))
+                .text_size(px(crate::theme::text::XS))
+                .text_color(pal.muted_fg)
+                .child(*text)
+                .into_any_element(),
             Row::Gap => div().h(px(6.)).into_any_element(),
         }
+    }
+
+    /// The heading of the lines that a search found in a thread.
+    fn found_row(
+        &self,
+        pal: &Palette,
+        ix: usize,
+        id: &ThreadId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(t) = self.threads.iter().find(|t| &t.id == id) else {
+            return div().into_any_element();
+        };
+        let (project, env) = self.home_of(t);
+        let hover = pal.accent.opacity(0.5);
+        let id = id.clone();
+        div()
+            .id(("found", ix))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_thread(id.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(t.archived, |d| d.text_color(pal.muted_fg))
+                    .child(t.title.clone()),
+            )
+            .when(t.archived, |d| {
+                d.child(
+                    div()
+                        .id(("found-archived", ix))
+                        .flex_none()
+                        .tooltip(crate::panel::tip("Archived".into()))
+                        .child(
+                            icon("archive")
+                                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                                .text_color(pal.muted_fg),
+                        ),
+                )
+            })
+            .child(div().flex_1())
+            .children(
+                project
+                    .filter(|p| *p != t.title)
+                    .map(|p| tag_icon(pal, p, None)),
+            )
+            .children(env.map(|e| tag(pal, e)))
+            .into_any_element()
     }
 
     /// Hides or shows the sidebar. It sits at the window's top-left in both states: in the
@@ -782,6 +930,7 @@ impl BunshnApp {
                             app.search.update(cx, |i, cx| i.focus(window, cx));
                         } else {
                             app.search.update(cx, |i, cx| i.set_value("", window, cx));
+                            app.look_up(Place::Sidebar, "", cx);
                         }
                         cx.notify();
                     })),
@@ -1694,6 +1843,9 @@ mod tests {
                 if *open { "" } else { " closed" },
                 if *env_chip { " env" } else { "" }
             ),
+            Row::Found(id) => format!("? {}", id.0),
+            Row::FoundLine { text, .. } => format!("?   {}", text.text),
+            Row::Note(text) => format!("? {text}"),
             Row::Gap => "-".into(),
             Row::Unsent(u, _) => format!("~{}", u.text),
             Row::Thread(t) => {

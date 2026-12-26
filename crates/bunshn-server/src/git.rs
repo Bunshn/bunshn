@@ -1010,14 +1010,14 @@ pub fn parse_pr_state(json: &serde_json::Value) -> Option<PrState> {
     }
 }
 
-/// Pull request `number`'s state through the REST API; `None` on any failure.
+/// Pull request `number`'s state and title through the REST API; `None` on any failure.
 pub fn api_pr_state(
     cwd: &Path,
     api_base: &str,
     repo: &GithubRepo,
     number: u64,
     token: &str,
-) -> Option<PrState> {
+) -> Option<(PrState, String)> {
     let req = PrRequest {
         url: format!(
             "{}/repos/{}/{}/pulls/{number}",
@@ -1032,7 +1032,9 @@ pub fn api_pr_state(
     if code.trim() != "200" {
         return None;
     }
-    parse_pr_state(&serde_json::from_str(body).ok()?)
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let title = json["title"].as_str().unwrap_or_default().to_owned();
+    Some((parse_pr_state(&json)?, title))
 }
 
 #[cfg(test)]

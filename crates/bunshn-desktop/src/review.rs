@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use bunshn_client::review::{Comment, split};
+use bunshn_client::review::{Comment, parts, split};
 use bunshn_protocol::{DiffLine, MessageTo};
 use gpui_kit::component::{
     Sizable as _,
@@ -80,11 +80,18 @@ fn place(c: &Comment) -> String {
     format!("{name}:{}", c.lines())
 }
 
-/// A message of the user: what was typed, and under it the comments that came with it.
-pub(crate) fn said(text: &str, pal: &Palette) -> Vec<Div> {
+/// A message of the user: what was typed, and under it the comments that came with it. `draw`
+/// makes an element of each of its texts.
+pub(crate) fn said(
+    text: &str,
+    pal: &Palette,
+    draw: impl FnOnce(&[String]) -> Vec<AnyElement>,
+) -> Vec<Div> {
     let (typed, comments) = split(text);
-    let typed = (!typed.is_empty()).then(|| div().child(typed));
-    let comments = comments.into_iter().map(|c| {
+    let has_typed = !typed.is_empty();
+    let mut drawn = draw(&parts(typed, &comments)).into_iter();
+    let typed = has_typed.then(|| div().children(drawn.next()));
+    let comments = comments.into_iter().zip(drawn).map(|(c, text)| {
         div()
             .mt(px(6.))
             .pl(px(8.))
@@ -97,7 +104,7 @@ pub(crate) fn said(text: &str, pal: &Palette) -> Vec<Div> {
                     .text_color(pal.muted_fg)
                     .child(place(&c)),
             )
-            .child(c.text)
+            .child(text)
     });
     typed.into_iter().chain(comments).collect()
 }

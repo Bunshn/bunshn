@@ -684,19 +684,26 @@ pub fn create_pr(
     }
 }
 
-/// Pull request `number`'s state; `None` on any failure.
-pub fn pr_state(data: &Path, remote: &Remote, acct: &Account, number: u64) -> Option<PrState> {
+/// Pull request `number`'s state and title; `None` on any failure.
+pub fn pr_state(
+    data: &Path,
+    remote: &Remote,
+    acct: &Account,
+    number: u64,
+) -> Option<(PrState, String)> {
     let path = pr_path(acct.kind, remote)?;
     let url = format!("{}{path}/{number}", api(acct.kind, &remote.host));
     let (200, v) = http(data, &url, Some(acct), Body::Get)? else {
         return None;
     };
-    match v["state"].as_str()?.to_ascii_lowercase().as_str() {
-        "opened" | "open" | "locked" => Some(PrState::Open),
-        "merged" => Some(PrState::Merged),
-        "closed" | "declined" | "superseded" => Some(PrState::Closed),
-        _ => None,
-    }
+    let state = match v["state"].as_str()?.to_ascii_lowercase().as_str() {
+        "opened" | "open" | "locked" => PrState::Open,
+        "merged" => PrState::Merged,
+        "closed" | "declined" | "superseded" => PrState::Closed,
+        _ => return None,
+    };
+    let title = v["title"].as_str().unwrap_or_default().to_owned();
+    Some((state, title))
 }
 
 #[cfg(test)]

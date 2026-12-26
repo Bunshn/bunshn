@@ -2,7 +2,9 @@
 //! (`filterable(false)`), highlighted matches, grouped rows and a hint footer. Sub-pickers
 //! (model, harness, grouping) replace the list in the same palette; Esc goes back, then closes.
 
-use bunshn_protocol::{ProjectId, Provider, Thread, ThreadId, ThreadStatus};
+use std::collections::HashSet;
+
+use bunshn_protocol::{ProjectId, Provider, Snippet, Thread, ThreadHits, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -14,6 +16,7 @@ use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::providers::HARNESSES;
+use crate::search;
 use crate::settings::Group;
 use crate::sidebar::{icon, rel_time};
 use crate::theme::{Palette, palette};
@@ -39,6 +42,8 @@ pub struct PaletteUi {
 #[derive(Clone)]
 enum Act {
     Thread(ThreadId),
+    /// A message that the search found in a thread.
+    Message(ThreadId, i64),
     Project(ProjectId),
     Run(Cmd),
     Rename,
@@ -82,7 +87,12 @@ struct RowSpec {
     hits: Vec<usize>,
     sub: Option<String>,
     right: Right,
+    /// Text of a message, in place of the label: it takes the whole row.
+    line: Option<Snippet>,
 }
+
+/// Threads with matches in what they say that are listed.
+const FOUND: usize = 20;
 
 /// Case-insensitive subsequence match. Returns a score (higher is better) and the matched
 /// char indices of `text`. Consecutive runs and word starts score more; late starts less.
@@ -166,6 +176,16 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
                 .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD)))
                 .text_color(pal.muted_fg),
         )
+        .when_some(r.line.as_ref(), |d, line| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(crate::theme::text::MD))
+                    .child(search::marked(pal, line)),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -194,7 +214,9 @@ fn row_el(pal: &Palette, r: &RowSpec) -> AnyElement {
                     .child(s),
             )
         })
-        .when(r.sub.is_none(), |d| d.child(div().flex_1()))
+        .when(r.sub.is_none() && r.line.is_none(), |d| {
+            d.child(div().flex_1())
+        })
         .child(match &r.right {
             Right::None => div().into_any_element(),
             Right::Text(t) => div()
@@ -224,6 +246,7 @@ pub fn short_path(path: &str) -> String {
 impl BunshnApp {
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
+        self.look_up(search::Place::Palette, "", cx);
         self.palette = Some(PaletteUi {
             state,
             mode: Mode::Root,
@@ -252,7 +275,7 @@ impl BunshnApp {
         }
     }
 
-    fn rows(&self, mode: Mode, query: &str) -> Vec<(&'static str, Vec<(Act, RowSpec)>)> {
+    fn rows(&self, mode: Mode, query: &str) -> Vec<(SharedString, Vec<(Act, RowSpec)>)> {
         let mut groups: Vec<Scored> = Vec::new();
         let mut add = |group: &'static str, scored: Option<(i32, Act, RowSpec)>| {
             let Some(item) = scored else { return };
@@ -371,18 +394,21 @@ impl BunshnApp {
                 for t in threads {
                     let project = self.project(&t.project_id);
                     let pname = project.map(|p| p.name.as_str()).unwrap_or_default();
-                    let sub = project.map(|p| {
-                        if p.default_thread_id == t.id {
-                            format!("{pname} · default")
-                        } else {
-                            pname.to_owned()
-                        }
-                    });
+                    let main = project.is_some_and(|p| p.default_thread_id == t.id);
+                    let env = self.home_of(t).1;
+                    let sub = [
+                        project.map(|p| p.name.as_str()),
+                        env,
+                        main.then_some("default"),
+                        t.archived.then_some("archived"),
+                    ];
+                    let sub = sub.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let sub = (!sub.is_empty()).then_some(sub);
                     let mut item = self.score(
                         query,
                         &t.title,
                         "message-square",
-                        sub,
+                        sub.clone(),
                         Right::Text(rel_time(t.updated_at)),
                         Act::Thread(t.id.clone()),
                     );
@@ -395,7 +421,7 @@ impl BunshnApp {
                                 "",
                                 &t.title,
                                 "message-square",
-                                Some(pname.to_string()),
+                                sub,
                                 Right::Text(rel_time(t.updated_at)),
                                 Act::Thread(t.id.clone()),
                             )
@@ -673,15 +699,73 @@ impl BunshnApp {
             }
         }
         // Best match first inside a group; groups keep their order. Without a query, list order.
-        groups
+        let mut out: Vec<(SharedString, Vec<(Act, RowSpec)>)> = groups
             .into_iter()
             .map(|(g, mut v)| {
                 if !query.is_empty() {
                     v.sort_by_key(|(s, ..)| std::cmp::Reverse(*s));
                 }
-                (g, v.into_iter().map(|(_, a, r)| (a, r)).collect())
+                (g.into(), v.into_iter().map(|(_, a, r)| (a, r)).collect())
             })
-            .collect()
+            .collect();
+        if mode == Mode::Root {
+            let listed = out
+                .iter()
+                .flat_map(|(_, v)| v)
+                .filter_map(|(a, _)| match a {
+                    Act::Thread(id) => Some(id.clone()),
+                    _ => None,
+                });
+            // Last, as they come later: nothing moves away from under the selection.
+            out.extend(self.found_groups(&listed.collect()));
+        }
+        out
+    }
+
+    /// The threads in which the search found something, each with the lines that match.
+    fn found_groups(&self, listed: &HashSet<ThreadId>) -> Vec<(SharedString, Vec<(Act, RowSpec)>)> {
+        let group = |(t, hits): (&Thread, &ThreadHits)| {
+            let (project, env) = self.home_of(t);
+            let title = [
+                Some(t.title.as_str()),
+                project.filter(|p| *p != t.title),
+                env,
+                t.archived.then_some("archived"),
+            ];
+            let row = |act, glyph, at: Option<i64>, line: Snippet| {
+                let spec = RowSpec {
+                    glyph,
+                    label: String::new(),
+                    hits: Vec::new(),
+                    sub: None,
+                    right: at.map_or(Right::None, |at| Right::Text(rel_time(at))),
+                    line: Some(line),
+                };
+                (act, spec)
+            };
+            let mut rows: Vec<_> = search::lines(hits)
+                .map(|l| {
+                    let act = l.message.map_or(Act::Thread(t.id.clone()), |id| {
+                        Act::Message(t.id.clone(), id)
+                    });
+                    row(act, l.glyph, l.at, l.snippet.clone())
+                })
+                .collect();
+            // Only its title matches, and no other group has it.
+            if let (true, Some(about)) = (rows.is_empty(), &hits.about) {
+                let act = Act::Thread(t.id.clone());
+                rows.push(row(
+                    act,
+                    "message-square",
+                    Some(t.updated_at),
+                    about.snippet.clone(),
+                ));
+            }
+            let title = title.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            (title.into(), rows)
+        };
+        let found = self.finds(search::Place::Palette, listed);
+        found.into_iter().take(FOUND).map(group).collect()
     }
 
     fn score(
@@ -703,6 +787,7 @@ impl BunshnApp {
                 hits,
                 sub,
                 right,
+                line: None,
             },
         ))
     }
@@ -730,6 +815,8 @@ impl BunshnApp {
                 .map(|(_, v)| v.iter().map(|(a, _)| a.clone()).collect())
                 .collect();
         }
+        let lookup = self.lookup(search::Place::Palette);
+        let (waiting, note) = (lookup.waiting(), lookup.note());
         let weak = cx.entity().downgrade();
         let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
         let mut cmd = Command::new(&state)
@@ -738,14 +825,20 @@ impl BunshnApp {
             .filterable(false)
             .max_h(px(380.))
             .placeholder(match mode {
-                Mode::Root => "Search threads, commands, projects…",
+                Mode::Root => "Search threads, messages, commands, projects…",
                 Mode::Models => "Switch model…",
                 Mode::Harnesses => "Switch harness…",
                 Mode::Groups => "Group sidebar by…",
                 Mode::Agents => "Switch agent…",
             })
-            .on_query(move |_, _, cx| {
-                w1.update(cx, |_, cx| cx.notify()).ok();
+            .on_query(move |query, _, cx| {
+                w1.update(cx, |app, cx| {
+                    if mode == Mode::Root {
+                        app.look_up(search::Place::Palette, query, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
             })
             .on_confirm(move |ix: IndexPath, window, cx| {
                 w2.update(cx, |app, cx| app.palette_confirm(ix, window, cx))
@@ -763,7 +856,11 @@ impl BunshnApp {
                     .flex()
                     .justify_center()
                     .text_size(px(crate::theme::text::MD))
-                    .child("No results")
+                    .child(if waiting {
+                        "Searching…"
+                    } else {
+                        "No results"
+                    })
             })
             .footer(move |_, _, cx| {
                 let pal = palette(cx);
@@ -791,6 +888,8 @@ impl BunshnApp {
                         "esc",
                         if mode == Mode::Root { "close" } else { "back" },
                     ))
+                    .child(div().flex_1())
+                    .children(note.filter(|_| mode == Mode::Root))
             });
         for (label, items) in rows {
             let mut g = CommandGroup::new().label(label);
@@ -870,6 +969,10 @@ impl BunshnApp {
     fn exec(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             Act::Thread(id) => self.open_thread(id, window, cx),
+            Act::Message(thread, id) => {
+                let query = self.lookup(search::Place::Palette).query.clone();
+                self.open_hit(thread, Some(id), &query, window, cx);
+            }
             Act::Project(id) => {
                 let main = self.projects.iter().find(|p| p.id == id);
                 match main.map(|p| p.main_thread().cloned()) {

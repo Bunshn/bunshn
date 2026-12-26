@@ -1185,6 +1185,7 @@ mod tests {
             text: String::new(),
             at,
             prepared: Default::default(),
+            id: None,
             key: 0,
         }
     }

@@ -1519,6 +1519,8 @@ impl BunshnApp {
     pub(crate) fn render_report(
         &self,
         state: String,
+        // Its message in the chat, where find looks.
+        key: Option<u64>,
         report: ChildReport<'_>,
         prepared: &MessageCache,
         at: i64,
@@ -1588,12 +1590,12 @@ impl BunshnApp {
         let body = report.reply.filter(|_| open).map(|body| {
             let workspace = self.image_workspace().map(Rc::<Path>::from);
             let message = prepared.prepare(body, workspace.as_ref(), false);
-            div().pl(px(20.)).child(self.rich_text(
-                format!("{state}-body"),
-                message.markdown(body),
-                &pal,
-                cx,
-            ))
+            let id = format!("{state}-body");
+            let text = self.rich_text(id.clone(), message.markdown(body), &pal, cx);
+            if let Some(key) = key {
+                self.mark_message(&id, key, message.markdown(body), cx);
+            }
+            div().pl(px(20.)).child(text)
         });
         div()
             .flex()
@@ -1608,7 +1610,7 @@ impl BunshnApp {
     /// for a reverted turn, a tag.
     pub(crate) fn render_user_msg(
         &self,
-        ix: usize,
+        crate::timeline::At { ix, key }: crate::timeline::At,
         n: u32,
         text: &str,
         at: i64,
@@ -1670,7 +1672,9 @@ impl BunshnApp {
                         .py(px(10.))
                         .rounded(px(16.))
                         .bg(pal.message_surface)
-                        .children(crate::review::said(&said, &pal)),
+                        .children(crate::review::said(&said, &pal, |parts| {
+                            self.marked_text(key, parts, cx)
+                        })),
                 )
             });
         if files.is_empty() {

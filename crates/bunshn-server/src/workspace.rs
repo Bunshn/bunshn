@@ -875,7 +875,7 @@ fn create_pr(
     }
 
     let created = |url: String, number: Option<u64>| -> Result<Response, ProtoError> {
-        lock(store).set_pr(thread_id, &url, number)?;
+        lock(store).set_pr(thread_id, &url, number, title)?;
         Ok(Response::PullRequest { url, number })
     };
     if kind != ForgeKind::GitHub {
@@ -975,8 +975,8 @@ fn poll_pr(store: &Arc<Mutex<Store>>, api: &str, clients: &[forge::Client], thre
         Some(_) => acct.and_then(|a| forge::pr_state(&data, &remote, &a, number)),
         None => None,
     };
-    if let Some(state) = state
-        && let Err(e) = lock(store).set_pr_state(thread_id, state)
+    if let Some((state, title)) = state
+        && let Err(e) = lock(store).set_pr_state(thread_id, state, &title)
     {
         eprintln!("git: failed to store pull request state: {}", e.message);
     }

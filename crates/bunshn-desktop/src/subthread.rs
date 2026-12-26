@@ -642,7 +642,7 @@ impl BunshnApp {
                     let state = format!("kid-report-{}-{key}", t.id.0);
                     return div()
                         .pb(px(10.))
-                        .child(self.render_report(state, report, prepared, *at, false, cx))
+                        .child(self.render_report(state, None, report, prepared, *at, false, cx))
                         .into_any_element();
                 }
                 let (files, text) = bunshn_protocol::split_attachments(text);
@@ -662,7 +662,9 @@ impl BunshnApp {
                                 .py(px(6.))
                                 .rounded(px(12.))
                                 .bg(pal.message_surface)
-                                .children(crate::review::said(&text, &pal)),
+                                .children(crate::review::said(&text, &pal, |parts| {
+                                    parts.iter().map(|p| p.clone().into_any_element()).collect()
+                                })),
                         )
                     })
                     .into_any_element()

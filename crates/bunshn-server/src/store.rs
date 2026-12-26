@@ -289,6 +289,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "tools", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
+    // The pull request's title, for the search.
+    ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -606,6 +608,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS tool_calls_page ON tool_calls(thread_id, after_message_id);
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
+        crate::search::set_up(&db)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -1251,6 +1254,8 @@ impl Store {
             | Request::LspHover { .. }
             | Request::CodeOutline { .. }
             | Request::CodeSearch { .. }
+            | Request::Search { .. }
+            | Request::FindInThread { .. }
             | Request::CodeMap { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
@@ -2589,6 +2594,16 @@ impl Store {
     }
 
     /// For `devices`: the paired devices live in the same database.
+    /// One step of what [`crate::search::tend`] does; `false` when nothing is left.
+    pub fn tend_index(&mut self) -> Result<bool, ProtoError> {
+        use crate::search::{clean_more, index_more};
+        self.mutate(|tx, _| {
+            index_more(tx)
+                .and_then(|more| Ok(more || clean_more(tx)?))
+                .map_err(internal)
+        })
+    }
+
     pub(crate) fn db(&self) -> &Connection {
         &self.db
     }
@@ -2700,11 +2715,13 @@ impl Store {
         thread_id: &ThreadId,
         url: &str,
         number: Option<u64>,
+        title: &str,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0 WHERE id = ?1",
-                params![thread_id.0, url, number.map(|n| n as i64)],
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4
+                 WHERE id = ?1",
+                params![thread_id.0, url, number.map(|n| n as i64), title],
             )
             .map_err(internal)?;
             let ev = Event::PullRequestCreated {
@@ -2717,8 +2734,20 @@ impl Store {
         })
     }
 
-    /// Store a polled pull request state; on a change broadcast `ThreadUpdated`.
-    pub fn set_pr_state(&mut self, thread_id: &ThreadId, state: PrState) -> Result<(), ProtoError> {
+    /// Store a polled pull request's title and state; when the state changed, broadcast
+    /// `ThreadUpdated`.
+    pub fn set_pr_state(
+        &mut self,
+        thread_id: &ThreadId,
+        state: PrState,
+        title: &str,
+    ) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "UPDATE threads SET pr_title = ?2 WHERE id = ?1 AND pr_title != ?2 AND ?2 != ''",
+                params![thread_id.0, title],
+            )
+            .map_err(internal)?;
         let pr = self.ctx(thread_id)?.thread.pr;
         if pr.is_none_or(|p| p.state == state) {
             return Ok(());
@@ -4564,12 +4593,13 @@ mod tests {
         };
         // The other thread's message names the deleted one.
         say(&p.default_thread_id, format!("about {}", gone.id.0));
-        say(&gone.id, "a secret text".into());
+        say(&gone.id, "a secret text quicksilver".into());
         s.hold_queue(&gone.id, true).unwrap();
 
         let last = s.head().unwrap();
         let doomed = s.doom_thread(&gone.id).unwrap();
         s.delete_rows(&doomed).unwrap();
+        while s.tend_index().unwrap() {}
         let log = s.events_after(before).unwrap();
         assert!(matches!(&log[..], [
             (_, Event::MessageAppended { thread_id, .. }),
@@ -4582,6 +4612,8 @@ mod tests {
         let bytes = std::fs::read(&file).unwrap();
         let has = |text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
         assert!(has("about ") && !has("a secret text") && !has("secret title"));
+        // Nor are its words in the index of the search.
+        assert!(!has("quicksilver"));
     }
 
     #[test]

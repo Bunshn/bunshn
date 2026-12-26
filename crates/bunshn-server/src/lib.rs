@@ -30,6 +30,7 @@ mod polish;
 mod provider;
 mod review;
 mod runs;
+mod search;
 mod shared;
 mod speak;
 pub mod stdio;
@@ -576,6 +577,27 @@ impl Core {
                 .map_err(|e| crate::store::bad(e.to_string()))?
                 .map_err(crate::store::bad)
             }
+            // On a connection of their own: a search keeps nobody else from the store.
+            req @ (Request::Search { .. } | Request::FindInThread { .. }) => {
+                let file = lock(&self.store).data_dir().join("bunshn.db");
+                tokio::task::spawn_blocking(move || {
+                    let db = search::open(&file)?;
+                    match req {
+                        Request::FindInThread {
+                            thread_id,
+                            text,
+                            before,
+                        } => search::in_thread(&db, &thread_id, &text, before).map(Response::Found),
+                        Request::Search { query } => {
+                            search::threads(&db, &query).map(Response::Search)
+                        }
+                        _ => unreachable!("matched above"),
+                    }
+                })
+                .await
+                .map_err(internal)?
+                .map_err(internal)
+            }
             Request::SaveAutomation(a) => self.save_automation(*a).await.map(Response::Automation),
             Request::RunAutomation { id } => {
                 let a = lock(&self.store).automation(&id)?;
@@ -1091,6 +1113,7 @@ impl Core {
                 return Err(bad(format!("{e:#}")));
             }
             lock(&store).delete_rows(&doomed)?;
+            search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
                 let _ = std::fs::remove_file(claude::mcp_file(&data_dir, id));
@@ -1393,6 +1416,7 @@ impl Server {
                 defs: core.shared.defs(),
             });
         }
+        search::tend(Arc::downgrade(&core.store));
         tokio::spawn(automation::run(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
@@ -1806,6 +1830,8 @@ fn lane(req: &Request) -> Lane {
         | Request::CodeOutline { .. }
         | Request::CodeSearch { .. }
         | Request::CodeMap { .. }
+        | Request::Search { .. }
+        | Request::FindInThread { .. }
         | Request::PolishText { .. }
         | Request::Transcribe { .. }
         | Request::Speak { .. }

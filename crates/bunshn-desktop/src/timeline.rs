@@ -125,6 +125,8 @@ pub enum Item {
         text: String,
         at: i64,
         prepared: MessageCache,
+        /// The server's id; none for one that came since the page was loaded.
+        id: Option<i64>,
         /// Unique for the app's life (see [`Item::key`]).
         key: u64,
     },
@@ -141,6 +143,7 @@ impl Item {
             text,
             at,
             prepared: MessageCache::default(),
+            id: None,
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -249,16 +252,17 @@ pub fn splice<T: PartialEq>(old: &[T], new: &[T]) -> Option<(std::ops::Range<usi
 }
 
 /// Where the row at the top of the view went when a splice replaces `range` of `old` and a card is
-/// in it: its index in `new`, and whether it is that same row. A card that was at the top is not
-/// followed; the row after it is.
+/// in it, or it is to stay in view (`hold`): its index in `new`, and whether it is that same row.
+/// A card that was at the top is not followed; the row after it is.
 fn moved_top(
     old: &[TlRow],
     new: &[TlRow],
     range: &Range<usize>,
     top: usize,
+    hold: bool,
 ) -> Option<(usize, bool)> {
     let card = |r: &TlRow| matches!(r.row, Row::Kid(_));
-    if !range.contains(&top) || !old[range.clone()].iter().any(card) {
+    if !range.contains(&top) || !(hold || old[range.clone()].iter().any(card)) {
         return None;
     }
     old[top..].iter().enumerate().find_map(|(i, r)| {
@@ -420,7 +424,10 @@ fn pared(
         let start = out.len();
         for (i, r) in chunk.iter().enumerate() {
             let r = *r;
-            let keep = if !body[i] {
+            let sought = matches!(r.row, Row::Item(a) if tl.shown == Some(a.key));
+            let keep = if sought {
+                true
+            } else if !body[i] {
                 // Minimal shows a reply only once its turn has ended.
                 !(r.row == Row::Live && minimal && running)
             } else {
@@ -567,6 +574,8 @@ pub struct TimelineState {
     pub group_open: std::collections::HashMap<String, bool>,
     /// Ended turns the user opened or closed, by the [`Item::key`] of their user message.
     pub turn_open: std::collections::HashMap<u64, bool>,
+    /// The message that a search went to, by its [`Item::key`]: listed whatever is folded.
+    pub shown: Option<u64>,
     /// The scroll place of each opened run of steps, by first call id.
     pub run_scroll: std::cell::RefCell<std::collections::HashMap<String, ScrollHandle>>,
     /// Older messages exist on the server; `first_id` (the oldest loaded) is the cursor for them.
@@ -615,8 +624,11 @@ impl TimelineState {
         }
         place(&mut st, &t, &mut placed, 0);
         for m in &t.messages {
-            st.items
-                .push(Item::message(m.role, m.text.clone(), m.created_at));
+            let mut item = Item::message(m.role, m.text.clone(), m.created_at);
+            if let Item::Msg { id, .. } = &mut item {
+                *id = Some(m.id);
+            }
+            st.items.push(item);
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -1192,11 +1204,12 @@ impl BunshnApp {
             },
         );
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
+            let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
             // would jump to the first of them: stay on the row that was at the top.
             let top = self.tl_list.logical_scroll_top();
             let keep = (!self.tl_list.is_following_tail())
-                .then(|| moved_top(&self.tl_rows, &rows, &range, top.item_ix))
+                .then(|| moved_top(&self.tl_rows, &rows, &range, top.item_ix, hold))
                 .flatten();
             self.tl_list.splice(range, count);
             if let Some((item_ix, same)) = keep {
@@ -1224,6 +1237,7 @@ impl BunshnApp {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .children(self.render_find(cx))
             .child(
                 list(
                     self.tl_list.clone(),
@@ -1292,13 +1306,14 @@ impl BunshnApp {
                 }) => match ChildReport::parse(text) {
                     Some(report) => self.render_report(
                         format!("report-{:?}-{}", self.selected, a.key),
+                        Some(a.key),
                         report,
                         prepared,
                         *at,
                         self.turns.get(n).is_some_and(|t| t.reverted),
                         cx,
                     ),
-                    None => self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx),
+                    None => self.render_user_msg(a, n as u32, text, *at, self.turns.get(n), cx),
                 },
                 _ => div().into_any_element(),
             },
@@ -1363,19 +1378,15 @@ impl BunshnApp {
                 }) => {
                     let group = SharedString::from(format!("amsg-{}", a.key));
                     let message = prepared.prepare(text, image_workspace().as_ref(), true);
+                    let id = format!("msg{}", a.key);
+                    let shown = self.gallery_message(id, text, &message, visible_images, &pal, cx);
+                    self.mark_message(&format!("msg{}", a.key), a.key, message.markdown(text), cx);
                     div()
                         .group(group.clone())
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(self.gallery_message(
-                            format!("msg{}", a.key),
-                            text,
-                            &message,
-                            visible_images,
-                            &pal,
-                            cx,
-                        ))
+                        .child(shown)
                         .when(self.settings.show_timestamps, |d| {
                             d.child(hover_time(*at, group, &pal))
                         })
@@ -2211,10 +2222,10 @@ mod tests {
         );
         let (range, _) = splice(&old, &new).unwrap();
         // Reading at the second prompt, which stays at the top.
-        assert_eq!(moved_top(&old, &new, &range, 3), Some((2, true)));
+        assert_eq!(moved_top(&old, &new, &range, 3, false), Some((2, true)));
         // The card itself was at the top: the view does not go with it.
-        assert_eq!(moved_top(&old, &new, &range, 1), Some((1, false)));
-        assert_eq!(moved_top(&old, &new, &range, 0), None);
+        assert_eq!(moved_top(&old, &new, &range, 1, false), Some((1, false)));
+        assert_eq!(moved_top(&old, &new, &range, 0, false), None);
     }
 
     #[core::prelude::v1::test]
