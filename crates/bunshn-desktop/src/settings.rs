@@ -215,12 +215,11 @@ pub enum Density {
     Comfortable,
 }
 
-/// Which events raise an OS notification while the window is in the background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// The one setting about notifications in files of older versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Notifications {
+pub enum OldNotifications {
     All,
-    #[default]
     NeedsYou,
     Off,
 }
@@ -465,8 +464,10 @@ pub struct Settings {
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
     pub files_tree_right: bool,
-    /// OS notifications while the window is in the background (Windows).
-    pub notifications: Notifications,
+    pub notify: crate::notify::Notify,
+    /// Read once: [`Settings::load`] makes `notify` of it.
+    #[serde(skip_serializing)]
+    pub notifications: Option<OldNotifications>,
     /// The server this desktop starts listens on every network, not just this computer.
     pub listen_public: bool,
     pub sub_threads: SubThreads,
@@ -543,7 +544,8 @@ impl Default for Settings {
             keys: Default::default(),
             auto_archive_days: 7,
             files_tree_right: true,
-            notifications: Notifications::default(),
+            notify: Default::default(),
+            notifications: None,
             listen_public: false,
             sub_threads: SubThreads::default(),
             cards_flipped: Vec::new(),
@@ -621,6 +623,9 @@ impl Settings {
             s.look_reset = true;
         }
         s.version = SETTINGS_VERSION;
+        if let Some(old) = s.notifications.take() {
+            s.notify = crate::notify::Notify::from_old(old);
+        }
         // These show something of this session; the selected tab is always in the strip.
         let gone =
             |t: PanelTab| matches!(t, PanelTab::Preview | PanelTab::Thread | PanelTab::Handoff);
@@ -674,6 +679,27 @@ mod tests {
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn the_old_notification_setting_becomes_switches_once() {
+        let dir = std::env::temp_dir().join(format!("bunshn-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |old: &str| {
+            let file = format!(r#"{{"version":1,"notifications":"{old}"}}"#);
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            let n = Settings::load(&dir).notify;
+            [n.needs_you, n.finished, n.failed, n.goal, n.limit]
+        };
+        assert_eq!(load("all"), [true; 5]);
+        assert_eq!(load("needsyou"), [true, false, false, false, false]);
+        assert_eq!(load("off"), [false; 5]);
+        // A later choice sticks.
+        let mut s = Settings::load(&dir);
+        s.notify.limit = true;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[core::prelude::v1::test]

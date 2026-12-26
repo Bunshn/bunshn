@@ -52,6 +52,24 @@ fn now() -> i64 {
     chrono::Local::now().timestamp_millis()
 }
 
+/// When the thread goes on by itself.
+pub(crate) fn goes_on(s: &LimitStop) -> Option<i64> {
+    if s.held { s.resets_at } else { s.resume_at }
+}
+
+/// "5-hour limit, goes on at 16:40".
+pub(crate) fn in_a_line(s: &LimitStop) -> String {
+    let limit = match s.name.as_str() {
+        "" => "Usage limit".to_owned(),
+        name => format!("{name} limit"),
+    };
+    match (goes_on(s), s.resets_at) {
+        (Some(t), _) => format!("{limit}, goes on {}", at(t)),
+        (None, Some(t)) => format!("{limit}, resets {}", at(t)),
+        (None, None) => limit,
+    }
+}
+
 /// "at 16:40", "on Wed 21:00".
 fn at(ms: i64) -> String {
     let when = when(ms, chrono::Local::now());
@@ -108,11 +126,20 @@ impl BunshnApp {
         self.stops.by.extend(new);
     }
 
-    pub(crate) fn stop_changed(&mut self, id: ThreadId, stop: Option<LimitStop>) {
+    /// Gives back the stop there was before.
+    pub(crate) fn stop_changed(
+        &mut self,
+        id: ThreadId,
+        stop: Option<LimitStop>,
+    ) -> Option<LimitStop> {
         match stop {
-            Some(s) => drop(self.stops.by.insert(id, s)),
-            None => drop(self.stops.by.remove(&id)),
+            Some(s) => self.stops.by.insert(id, s),
+            None => self.stops.by.remove(&id),
         }
+    }
+
+    pub(crate) fn stop_of(&self, id: &ThreadId) -> Option<&LimitStop> {
+        self.stops.by.get(id)
     }
 
     /// The limit that stops the thread on screen.
@@ -124,8 +151,7 @@ impl BunshnApp {
     /// In place of the age on the thread's row: when it goes on, or that the user has to say so.
     pub(crate) fn stop_mark(&self, id: &ThreadId, pal: &Palette) -> Option<AnyElement> {
         let s = self.stops.by.get(id)?;
-        let goes_on = if s.held { s.resets_at } else { s.resume_at };
-        let (glyph_name, label, tone) = match goes_on {
+        let (glyph_name, label, tone) = match goes_on(s) {
             Some(t) => ("clock", when(t, chrono::Local::now()), pal.muted_fg),
             None => ("hourglass", "limit".to_owned(), pal.warning_fg),
         };

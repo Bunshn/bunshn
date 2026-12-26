@@ -136,6 +136,11 @@ fn neighbour(items: &[Item], from: Option<u64>, older: bool) -> Option<(u64, Str
     (to < sent.len()).then(|| sent.swap_remove(to))
 }
 
+/// Its turns are news for the user. The others report to their parent, or show in its chat.
+pub(crate) fn own(t: &Thread) -> bool {
+    matches!(t.origin, None | Some(ThreadOrigin::Fork))
+}
+
 /// Where the shortcut goes next: through `needs`, then `unseen`, then round again.
 fn next_up(needs: &[ThreadId], unseen: &[ThreadId], open: Option<&ThreadId>) -> Option<ThreadId> {
     let all: Vec<&ThreadId> = needs.iter().chain(unseen).collect();
@@ -394,10 +399,8 @@ impl BunshnApp {
         match ev {
             Event::TurnCompleted { thread_id, .. } => {
                 let open = self.view == View::Chat && self.selected.as_ref() == Some(thread_id);
-                // The others report to their parent, or show in its chat.
-                let own = |t: &&Thread| matches!(t.origin, None | Some(ThreadOrigin::Fork));
                 let mut its = self.threads.iter().filter(|t| &t.id == thread_id);
-                if !open && its.any(|t| own(&t)) && !self.flow.unseen.contains(thread_id) {
+                if !open && its.any(own) && !self.flow.unseen.contains(thread_id) {
                     self.flow.unseen.push(thread_id.clone());
                 }
             }

@@ -37,6 +37,7 @@ pub enum Page {
     Providers,
     Tools,
     Dictation,
+    Notifications,
     Keybindings,
     Environments,
     Git,
@@ -44,13 +45,14 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 10] = [
+    const ALL: [Page; 11] = [
         Page::General,
         Page::Appearance,
         Page::Projects,
         Page::Providers,
         Page::Tools,
         Page::Dictation,
+        Page::Notifications,
         Page::Keybindings,
         Page::Environments,
         Page::Git,
@@ -65,6 +67,7 @@ impl Page {
             Page::Providers => "Providers",
             Page::Tools => "Tools",
             Page::Dictation => "Dictation",
+            Page::Notifications => "Notifications",
             Page::Keybindings => "Keybindings",
             Page::Environments => "Environments",
             Page::Git => "Git & worktrees",
@@ -80,6 +83,7 @@ impl Page {
             Page::Providers => "plug",
             Page::Tools => "wrench",
             Page::Dictation => "mic",
+            Page::Notifications => "bell",
             Page::Keybindings => "keyboard",
             Page::Environments => "server",
             Page::Git => "git-branch",
@@ -571,6 +575,7 @@ impl BunshnApp {
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
+            Page::Notifications => self.page_notifications(&pal, cx),
             Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
@@ -1282,46 +1287,6 @@ impl BunshnApp {
                 details,
             ),
         ];
-        if cfg!(windows) {
-            let close = RadioGroup::horizontal("close-action")
-                .child(Radio::new("close-tray").label("Hide to tray"))
-                .child(Radio::new("close-quit").label("Quit Bunshn"))
-                .selected_index(Some(usize::from(!self.settings.close_to_tray)))
-                .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                    app.settings.close_to_tray = *ix == 0;
-                    app.save_settings();
-                    cx.notify();
-                }));
-            rows.push(row(
-                pal,
-                "Close button",
-                Some("Hiding keeps the server and its agents running; Quit stops them"),
-                close,
-            ));
-            use crate::settings::Notifications as N;
-            const NOTIFY: [(N, &str); 3] = [
-                (N::All, "All"),
-                (N::NeedsYou, "Needs you only"),
-                (N::Off, "Off"),
-            ];
-            let notify = NOTIFY
-                .iter()
-                .enumerate()
-                .fold(RadioGroup::horizontal("notifications"), |g, (i, (_, l))| {
-                    g.child(Radio::new(("notifications", i)).label(*l))
-                })
-                .selected_index(
-                    NOTIFY
-                        .iter()
-                        .position(|(n, _)| *n == self.settings.notifications),
-                )
-                .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                    app.settings.notifications = NOTIFY[*ix].0;
-                    app.save_settings();
-                    cx.notify();
-                }));
-            rows.push(row(pal, "Notifications", None, notify));
-        }
         const ARCHIVE_DAYS: [(u32, &str); 4] =
             [(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")];
         let auto = ARCHIVE_DAYS

@@ -1521,7 +1521,8 @@ impl BunshnApp {
                 self.project_removed(&project_id, window, cx);
             }
             NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
-                self.stop_changed(thread_id, stop);
+                let was = self.stop_changed(thread_id.clone(), stop);
+                self.notify_limit(&thread_id, was, window, cx);
             }
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -2303,6 +2304,8 @@ fn main() {
             keymap::bind(&view.read(cx).settings.keys.clone(), cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            #[cfg(not(windows))]
+            notify::listen(weak.clone(), window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {
