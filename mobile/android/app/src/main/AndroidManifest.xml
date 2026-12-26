@@ -35,6 +35,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="bunshn" android:host="pair" />
             </intent-filter>
+            <!-- What other apps share fills a draft, and never sends (Picks.kt). -->
+            <intent-filter android:label="Bunshn">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
         <!-- Shows a page an agent wrote. It keeps the page when the phone turns. -->
         <activity
@@ -48,6 +55,16 @@
                 <deny-permission android:name="android.permission.INTERNET" />
             </process>
         </processes>
+        <!-- Only for the camera app, and only the photo it is asked for. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.camera"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/camera" />
+        </provider>
         <receiver android:name=".AnswerAlert" android:exported="false" />
         <receiver android:name=".InstallStatus" android:exported="false" />
         <receiver android:name=".Replaced" android:exported="false">

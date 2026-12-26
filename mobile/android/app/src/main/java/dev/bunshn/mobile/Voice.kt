@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
@@ -82,8 +83,12 @@ class Dictation(private val app: App) {
             "custom" -> Polish.CUSTOM
             else -> Polish.CLEAN
         }
+        // What was picked before is a part of what is said.
+        val key = app.here()?.key
+        val copies = app.copying.filterValues { it == key }.keys.toList()
         val clip = scope.launch {
             try {
+                copies.joinAll()
                 app.core.dictate(pcm, mode, app.prefs.polishCustom, send)
             } catch (e: CoreException.Failed) {
                 error = e.why

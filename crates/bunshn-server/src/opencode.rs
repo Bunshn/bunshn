@@ -19,6 +19,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         bin: bin.unwrap_or_else(|| resolve_program("BUNSHN_OPENCODE_BIN", "opencode")),
         args: vec!["acp".into()],
         folder_arg: None,
+        fork: None,
         env,
         mode,
         after_open: |_| Vec::new(),
@@ -156,6 +157,13 @@ impl ProviderAdapter for OpenCode {
         match self {
             Self::Http(a) => a.has_approval(approval_id),
             Self::Acp(a) => a.has_approval(approval_id),
+        }
+    }
+
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        match self {
+            Self::Http(a) => a.move_session(ctx).await,
+            Self::Acp(a) => a.move_session(ctx).await,
         }
     }
 

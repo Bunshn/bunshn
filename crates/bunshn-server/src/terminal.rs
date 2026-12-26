@@ -81,11 +81,15 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     /// To the thread that writes: it waits while no program reads.
     pub typed: Sender<Vec<u8>>,
+    /// Its columns and rows.
+    size: (u16, u16),
 }
 
 impl Pty {
-    pub fn resize(&self, size: PtySize) -> Result<()> {
-        self.master.resize(size)
+    pub fn resize(&mut self, size: PtySize) -> Result<()> {
+        self.master.resize(size)?;
+        self.size = (size.cols, size.rows);
+        Ok(())
     }
 }
 
@@ -97,8 +101,9 @@ pub fn start(
     rows: u16,
     mut on_output: impl FnMut(Vec<u8>) + Send + 'static,
 ) -> Result<(Pty, Box<dyn Child + Send + Sync>, Receiver<()>)> {
+    let size = size(cols, rows);
     let pair = native_pty_system()
-        .openpty(size(cols, rows))
+        .openpty(size)
         .context("opening a pseudo-terminal")?;
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -139,8 +144,12 @@ pub fn start(
         }
         drop(open);
     });
-    let master = pair.master;
-    Ok((Pty { master, typed }, child, written))
+    let pty = Pty {
+        master: pair.master,
+        typed,
+        size: (size.cols, size.rows),
+    };
+    Ok((pty, child, written))
 }
 
 struct Term {
@@ -261,6 +270,15 @@ impl Terminals {
             .get(thread_id)
             .cloned()
             .context("the thread has no terminal open")
+    }
+
+    /// The scrollback, its end offset, and the columns and rows it is written for. Nothing about
+    /// the terminal changes.
+    pub fn watch(&self, thread_id: &ThreadId) -> Result<(Vec<u8>, u64, (u16, u16))> {
+        let t = self.get(thread_id)?;
+        let size = lock(&t.pty).size;
+        let out = lock(&t.out);
+        Ok((out.bytes(), out.end, size))
     }
 
     /// Write input, once the programs have read what came before it.

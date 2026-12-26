@@ -73,6 +73,14 @@ fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
     Ok(c)
 }
 
+/// Whether two paths name the same folder. One that is gone is only itself.
+pub fn same_dir(a: &str, b: &str) -> bool {
+    match (dunce_canon(Path::new(a)), dunce_canon(Path::new(b))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.replace('\\', "/") == b.replace('\\', "/"),
+    }
+}
+
 /// Directories first, then files, each by name (case-insensitive).
 pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>> {
     let dir = resolve(root, rel)?;

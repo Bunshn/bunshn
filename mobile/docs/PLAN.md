@@ -22,7 +22,7 @@ The phone is one more thin client. The server holds all state, unsent text inclu
 
 In: what the README lists under "What works".
 
-Out: undoing changes, a file browser (a file that a reply points to opens), terminal, git actions, the scratchpad, the settings of shared tools.
+Out: undoing changes, a file browser (a file that a reply points to opens), the settings of shared tools.
 
 ## Status
 
