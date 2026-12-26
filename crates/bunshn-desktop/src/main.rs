@@ -31,6 +31,7 @@ mod image_gallery;
 mod keymap;
 mod layout;
 mod limits;
+mod limitstop;
 mod linked_image;
 mod menus;
 mod modelpick;
@@ -152,6 +153,8 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The threads that a usage limit stops.
+    stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
@@ -615,6 +618,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
@@ -1425,9 +1429,15 @@ impl BunshnApp {
                 threads,
                 automations,
                 queued,
+                limited,
+                auto_resume,
             }) => {
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
+                self.put_stops(&ids, limited);
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = auto_resume;
+                }
                 for p in queued {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
                 }
@@ -1505,6 +1515,14 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
+            }
+            NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
+                self.stop_changed(thread_id, stop);
+            }
+            NetEvent::Event(Event::AutoResumeChanged { on }) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = on;
+                }
             }
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
                 self.queue_changed(thread_id, prompts, window, cx);
@@ -1659,6 +1677,7 @@ fn start_env(
         harnesses: None,
         defaults: Vec::new(),
         limits: Vec::new(),
+        auto_resume: false,
     }
 }
 

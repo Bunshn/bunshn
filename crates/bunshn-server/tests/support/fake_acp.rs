@@ -163,6 +163,8 @@ fn main() {
                         eprintln!("boom");
                         std::process::exit(1);
                     }
+                    t if t.contains("[limit]") => send(&json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32603, "message": "out of credits"}})),
                     t if t.contains("[tool]") => fake.play("tool_turn", &id),
                     t if t.contains("[allow]") => fake.play("approval_allow", &id),
                     t if t.contains("[deny]") => fake.play("approval_deny", &id),
@@ -180,7 +182,9 @@ fn main() {
             "session/cancel" => log("cancel (idle)"),
             "_x.ai/billing" => fake.reply(
                 &id,
-                json!({"config": {"creditUsagePercent": 42.5, "currentPeriod": {
+                json!({"config": {"creditUsagePercent":
+                    if std::path::Path::new("limited").exists() { 100.0 } else { 42.5 },
+                    "currentPeriod": {
                     "type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2099-12-30T20:00:00Z"}}}),
             ),
             _ if !id.is_null() => {

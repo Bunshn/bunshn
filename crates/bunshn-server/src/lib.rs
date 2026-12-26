@@ -30,6 +30,7 @@ mod opencode_http;
 mod plan;
 mod polish;
 mod provider;
+mod resume;
 mod review;
 mod runs;
 mod search;
@@ -121,6 +122,8 @@ pub struct Timeouts {
     pub hello: Duration,
     /// How soon a harness is asked again for the limits of its plan when the user wants that.
     pub limits_again: Duration,
+    /// How often what is due is looked for.
+    pub tick: Duration,
 }
 
 impl Default for Timeouts {
@@ -130,6 +133,7 @@ impl Default for Timeouts {
             stop_grace: acp_adapter::CANCEL_GRACE,
             hello: HELLO_TIMEOUT,
             limits_again: Duration::from_secs(10),
+            tick: Duration::from_secs(20),
         }
     }
 }
@@ -140,6 +144,9 @@ enum IfRestarting {
     Queue { user: bool },
     /// It came from the queue: back to its place.
     PutBack(bunshn_protocol::QueuedPrompt),
+    /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
+    /// stands.
+    Resume,
 }
 
 pub struct Server {
@@ -291,10 +298,17 @@ impl Core {
         let (mut ctx, turn_id) = {
             let mut store = lock(&self.store);
             // Kept for the server that starts after the update.
+            if matches!(keep, IfRestarting::Resume) {
+                if store.restarting {
+                    return Err(bad("Bunshn is restarting to update"));
+                }
+                store.may_resume(&thread_id)?;
+            }
             if store.restarting {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                    IfRestarting::Resume => Ok(()),
                 };
             }
             let begun = if compact {
@@ -382,6 +396,7 @@ impl Core {
 
     /// Stop the thread's running turn, also one whose agent does not have its prompt yet.
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.cancel_resume(thread_id);
         let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
         if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
             *stopped = true;
@@ -685,6 +700,28 @@ impl Core {
             Request::RunAutomation { id } => {
                 let a = lock(&self.store).automation(&id)?;
                 self.run_automation(a, None).await;
+                Ok(Response::Ok)
+            }
+            Request::CancelResume { thread_id } => {
+                self.cancel_resume(&thread_id);
+                Ok(Response::Ok)
+            }
+            Request::GoOn {
+                thread_id,
+                provider,
+            } => {
+                if let Some(provider) = provider {
+                    let switch = Request::SetThreadProvider {
+                        thread_id: thread_id.clone(),
+                        provider,
+                        model: None,
+                    };
+                    Box::pin(self.handle(switch)).await?;
+                }
+                lock(&self.store).user_wrote(&thread_id)?;
+                let keep = IfRestarting::Queue { user: false };
+                self.start_prompt(thread_id, resume::GO_ON.to_owned(), keep)
+                    .await?;
                 Ok(Response::Ok)
             }
             Request::Interrupt { thread_id } => {
@@ -1968,6 +2005,7 @@ fn lane(req: &Request) -> Lane {
         | Request::EditQueuedPrompt { .. }
         | Request::MoveQueuedPrompt { .. }
         | Request::Interrupt { .. }
+        | Request::GoOn { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
         | Request::RevertFile { .. }

@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 17`.
+Current version: `PROTOCOL_VERSION = 18`.
 
 ## Transports
 
@@ -55,7 +55,7 @@ enum ServerMsg {
    - the token is none of: the local token (`pairing.json`, new each server start, from loopback only), an unused pairing code (`PAIR_CODE_PREFIX`, 5 minutes, one connection) or a paired device's unexpired token: close code `UNAUTHORIZED` (1), reason `bad token`. Tokens compare in constant time; device tokens are stored hashed. A client on another machine sends `PairToken` after every hello and keeps the answer.
 3. The server sends `Welcome`. `seq` is the event log head. Then either:
    - **Replay** (`snapshot: None`): the missed events follow as `Event` frames, oldest first. Chosen when `last_seq` is at most the head, no more than 5,000 events behind, and every event after it is still stored (the log keeps the newest 20,000) and decodes.
-   - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
+   - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations, queued prompts, the threads a usage limit stops (`limited`) and whether they go on by themselves (`auto_resume`). Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
 
    Both carry `unsent`: what every message box holds that is not sent: its text and its attached files. Changes to it are not in the log, so a replay cannot bring them.
 
@@ -151,7 +151,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.handoff`, inside the snapshot lists; v17: clients send `PlanLimits` for each thread they open, which an older server cannot decode). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.handoff`, inside the snapshot lists; v17: clients send `PlanLimits` for each thread they open, which an older server cannot decode; v18: `Snapshot.limited` and `Snapshot.auto_resume`, inside `Welcome`). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -367,6 +367,10 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `SetHandoff{thread_id, empty}` | `Ok` | `ThreadUpdated`. Whether the agent takes the conversation along or starts empty. Idle threads only (v16) |
 | `GetHandoff{thread_id, id}` | `Handoff` | none. What an agent got, byte for byte (v16) |
 | `PlanLimits{provider, again, start}` | `PlanLimits(AccountLimits)` | `PlanLimitsChanged` (ephemeral), when the harness was asked. How much of its plan the harness's account has used: `state` is `Unknown(reason)`, `None` (an API key or own provider: nothing to use up) or `Known` windows, `used` in tenths of a percent. A reading under 5 minutes old is answered from memory; `again` asks anew, at most every 10 seconds. `start: false` asks only a harness that runs already. A failed reading replaces the last one: a client never shows an old number, and treats one read over 10 minutes ago, or past its reset, as unknown (`bunshn_client::limits`). `now` is the server's clock (v17) |
+| `ResumeAtReset{thread_id}` | `Ok`; an error unless a usage limit stops the thread and its reset is known | `LimitStopChanged`. The server sends the thread "[Bunshn] Continue where you left off." one minute after the reset, whether or not a client is connected; its queue waits until then and follows (v18) |
+| `CancelResume{thread_id}` | `Ok` | `LimitStopChanged`. The thread stays stopped (v18) |
+| `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v18) |
+| `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now, goes on after the reset if that is less than a day away (v18) |
 
 ### Events
 
@@ -395,6 +399,8 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `AutomationSaved(Automation)` | Created, edited or run. |
 | `AutomationDeleted{id}` | Removed. |
 | `QueueChanged{thread_id, prompts}` | The thread's whole queue, oldest first. |
+| `LimitStopChanged{thread_id, stop}` | A usage limit stops the thread, a plan to go on was made or dropped, or (`stop: None`) the thread moved on. `LimitStop{name, resets_at, resume_at, held, tries}`: `name` is empty when the harness did not say which limit; `held` means that the harness waits by itself and its turn still runs; `tries` counts the times it went on in vain, and after three Bunshn no longer goes on by itself (v18). |
+| `AutoResumeChanged{on}` | See `SetAutoResume` (v18). |
 | `HandedOver{thread_id, handoff}` | An agent got the conversation from Bunshn (v16). Comes after the user's message, and right before a `MessageAppended` (System, `message_id` = `HANDOFF` + its id) that says the same in words. |
 
 ### Ephemeral events

@@ -4,8 +4,8 @@ use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     AccountLimits, ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope,
     Effort, EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff,
-    HandoffReason, LimitState, MAX_STEERING, MAX_UNSENT, MergeOutcome, MessageTo, Pairing,
-    PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
+    HandoffReason, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOutcome, MessageTo,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Request,
     Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin,
     ThreadSetup, ThreadStatus, Unsent, Workspace,
 };
@@ -12757,5 +12757,429 @@ async fn the_pace_of_a_limit() {
     say(40);
     let l = plan_limits(&mut rig, Provider::ClaudeCode, true).await;
     assert_eq!(full_at(l), None);
+    server.shutdown().await;
+}
+
+/// What Bunshn sends after a usage limit.
+const GO_ON: &str = "[Bunshn] Continue where you left off.";
+
+/// The stand-in is at its 5-hour limit from now on. It resets so many seconds from now; Bunshn
+/// goes on a minute after that.
+fn limited(dir: &Path, resets_in: i64) {
+    let at = chrono::Utc::now().timestamp() + resets_in;
+    std::fs::write(dir.join("limited"), at.to_string()).unwrap();
+}
+
+fn not_limited(dir: &Path) {
+    std::fs::remove_file(dir.join("limited")).unwrap();
+}
+
+async fn limits_rig(data: &Path, dir: &Path) -> (Server, Rig) {
+    std::fs::create_dir_all(dir).unwrap();
+    let server = Server::start(limits_config(data)).await.unwrap();
+    let rig = Rig::new(server.pairing(), dir).await;
+    (server, rig)
+}
+
+fn limits_config(data: &Path) -> Config {
+    let mut config = fake_config(data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.timeouts.limits_again = Duration::ZERO;
+    config.timeouts.tick = Duration::from_millis(500);
+    config
+}
+
+/// The next thing said of the limit that stops `thread`.
+async fn next_stop(rig: &mut Rig, thread: &ThreadId) -> Option<LimitStop> {
+    let e = rig
+        .wait_event(
+            |e| matches!(e, Event::LimitStopChanged { thread_id, .. } if thread_id == thread),
+        )
+        .await;
+    let at = rig.events.iter().position(|(_, x)| *x == e).unwrap();
+    rig.events.drain(..=at);
+    let Event::LimitStopChanged { stop, .. } = e else {
+        unreachable!()
+    };
+    stop
+}
+
+async fn plan(rig: &mut Rig, thread: &ThreadId) -> LimitStop {
+    rig.call(Request::ResumeAtReset {
+        thread_id: thread.clone(),
+    })
+    .await;
+    next_stop(rig, thread).await.unwrap()
+}
+
+/// The planned times are `ago` ms past.
+fn plans_due(data: &Path, ago: i64) {
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let at = chrono::Utc::now().timestamp_millis() - ago;
+    let sql = "UPDATE limit_stops SET resume_at = ?1 WHERE resume_at IS NOT NULL";
+    db.execute(sql, [at]).unwrap();
+}
+
+/// How often Bunshn went on with `thread`.
+async fn resumed(rig: &mut Rig, thread: &ThreadId) -> usize {
+    let prompts = prompts_of(rig, thread).await;
+    prompts.iter().filter(|p| *p == GO_ON).count()
+}
+
+async fn new_thread(rig: &mut Rig, title: &str) -> ThreadId {
+    let Response::Thread(t) = rig
+        .call(Request::CreateThread {
+            project_id: rig.project.id.clone(),
+            title: title.into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    t.id
+}
+
+/// A limit stops the thread instead of an error to read; the server goes on once, with nobody
+/// connected, and what was queued follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_goes_on_once_after_its_limit() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let id = rig.thread.clone();
+    limited(&dir, -57);
+    rig.prompt("[text] first").await;
+    rig.call(Request::QueuePrompt {
+        thread_id: id.clone(),
+        text: "[text] queued".into(),
+    })
+    .await;
+    let s = next_stop(&mut rig, &id).await.unwrap();
+    assert_eq!((s.name.as_str(), s.held, s.tries), ("5-hour", false, 0));
+    assert_eq!(s.resume_at, None, "it asks");
+    let reset = s.resets_at.unwrap();
+    // Claude's own words for it are not a reply.
+    let said = rig.timeline().await.messages;
+    assert!(!said.iter().any(|m| m.text.contains("session limit")));
+    not_limited(&dir);
+    assert_eq!(plan(&mut rig, &id).await.resume_at, Some(reset + 60_000));
+    drop(rig);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    let mut rig = Rig::new_existing(server.pairing(), &dir, id.clone()).await;
+    let prompts = prompts_of(&mut rig, &id).await;
+    assert_eq!(prompts, ["[text] first", GO_ON, "[text] queued"]);
+    server.shutdown().await;
+}
+
+/// Whatever moves a thread on takes its plan away. A last one shows that the time has come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_is_off_once_the_thread_moved_on() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    limited(&dir, 3600);
+    let mut ids = Vec::new();
+    for title in [
+        "cancel", "stop", "archive", "settle", "write", "switch", "clear", "go",
+    ] {
+        let id = new_thread(&mut rig, title).await;
+        send(&mut rig, &id, "[text]").await;
+        assert!(next_stop(&mut rig, &id).await.is_some());
+        assert!(plan(&mut rig, &id).await.resume_at.is_some());
+        ids.push(id);
+    }
+    not_limited(&dir);
+    let id = |i: usize| ids[i].clone();
+    for req in [
+        Request::CancelResume { thread_id: id(0) },
+        Request::Interrupt { thread_id: id(1) },
+        Request::ArchiveThread {
+            thread_id: id(2),
+            archived: true,
+        },
+        Request::SettleThread {
+            thread_id: id(3),
+            settled: true,
+        },
+        Request::SendPrompt {
+            thread_id: id(4),
+            text: "[text] mine".into(),
+        },
+        Request::SetThreadProvider {
+            thread_id: id(5),
+            provider: Provider::Codex,
+            model: None,
+        },
+        Request::ClearContext { thread_id: id(6) },
+    ] {
+        // Stop has nothing to stop there.
+        let _ = rig.try_call(req).await;
+    }
+    plans_due(&data, 0);
+    let went = |e: &Event| matches!(e, Event::MessageAppended { thread_id, text, .. } if *thread_id == ids[7] && text == GO_ON);
+    rig.wait_event(went).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for id in &ids[..7] {
+        assert_eq!(resumed(&mut rig, id).await, 0, "{id:?}");
+    }
+    assert_eq!(resumed(&mut rig, &ids[7]).await, 1);
+    server.shutdown().await;
+}
+
+/// "Always" plans by itself, but nothing that is a day away: that only the user does.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_goes_on_after_a_reset_within_a_day() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let id = rig.thread.clone();
+    let always = |on| Request::SetAutoResume { on };
+    limited(&dir, 3600);
+    rig.prompt("[text]").await;
+    assert_eq!(next_stop(&mut rig, &id).await.unwrap().resume_at, None);
+    // Also the one that waits now.
+    rig.call(always(true)).await;
+    rig.wait_event(|e| matches!(e, Event::AutoResumeChanged { on: true }))
+        .await;
+    assert!(next_stop(&mut rig, &id).await.unwrap().resume_at.is_some());
+
+    let later = new_thread(&mut rig, "later").await;
+    send(&mut rig, &later, "[text]").await;
+    let s = next_stop(&mut rig, &later).await.unwrap();
+    assert!(s.resume_at.is_some());
+    let (_, _, w) = connect(server.pairing(), None).await.unwrap();
+    let snap = w.snapshot.unwrap();
+    assert!(snap.auto_resume && snap.limited.contains(&s));
+
+    let far = new_thread(&mut rig, "far").await;
+    limited(&dir, 25 * 3600);
+    send(&mut rig, &far, "[text]").await;
+    assert_eq!(next_stop(&mut rig, &far).await.unwrap().resume_at, None);
+    assert!(plan(&mut rig, &far).await.resume_at.is_some());
+
+    rig.call(always(false)).await;
+    let off = new_thread(&mut rig, "off").await;
+    limited(&dir, 3600);
+    send(&mut rig, &off, "[text]").await;
+    assert_eq!(next_stop(&mut rig, &off).await.unwrap().resume_at, None);
+    server.shutdown().await;
+}
+
+/// Three times without getting anywhere, then it asks. A tool call is getting somewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_gives_up_after_three_tries() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let id = rig.thread.clone();
+    limited(&dir, -59);
+    rig.prompt("[text]").await;
+    next_stop(&mut rig, &id).await.unwrap();
+    plan(&mut rig, &id).await;
+    for tries in 1..=3 {
+        assert_eq!(next_stop(&mut rig, &id).await, None, "it goes on");
+        let s = next_stop(&mut rig, &id).await.unwrap();
+        assert_eq!((s.tries, s.resume_at.is_some()), (tries, tries < 3));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(resumed(&mut rig, &id).await, 3);
+    server.shutdown().await;
+}
+
+/// Still full at the planned time: nothing is sent, and the plan moves to the new reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_is_still_full_is_waited_for() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let id = rig.thread.clone();
+    let again = chrono::Utc::now() + chrono::Duration::hours(2);
+    let usage = serde_json::json!({"subscription_type": "max", "rate_limits_available": true,
+        "rate_limits": {"five_hour": {"utilization": 100, "resets_at": again.to_rfc3339()}}});
+    std::fs::write(dir.join("usage.json"), usage.to_string()).unwrap();
+    limited(&dir, -58);
+    rig.prompt("[text]").await;
+    next_stop(&mut rig, &id).await.unwrap();
+    not_limited(&dir);
+    plan(&mut rig, &id).await;
+    let s = next_stop(&mut rig, &id).await.unwrap();
+    assert_eq!(s.resets_at.unwrap() / 1000, again.timestamp());
+    assert_eq!(
+        (s.resume_at, s.tries),
+        (Some(s.resets_at.unwrap() + 60_000), 1)
+    );
+    assert_eq!(resumed(&mut rig, &id).await, 0);
+    server.shutdown().await;
+}
+
+/// The plan outlives the server, which goes on when it is back; more than twelve hours late it
+/// asks. Threads of one account go one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_outlives_a_restart() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let mut ids = Vec::new();
+    limited(&dir, 3600);
+    for title in ["one", "two", "late"] {
+        let id = new_thread(&mut rig, title).await;
+        send(&mut rig, &id, "[text]").await;
+        next_stop(&mut rig, &id).await.unwrap();
+        plan(&mut rig, &id).await;
+        ids.push(id);
+    }
+    not_limited(&dir);
+    drop(rig);
+    server.shutdown().await;
+    plans_due(&data, 11 * 3_600_000);
+    let db = rusqlite::Connection::open(data.join("bunshn.db")).unwrap();
+    db.execute(
+        "UPDATE limit_stops SET resume_at = resume_at - 2 * 3600000 WHERE thread_id = ?1",
+        [&ids[2].0],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut config = limits_config(&data);
+    config.timeouts.tick = Duration::from_secs(2);
+    let server = Server::start(config).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, ids[0].clone()).await;
+    let mut at = Vec::new();
+    for id in &ids[..2] {
+        assert_eq!(resumed(&mut rig, id).await, 1);
+        let said = rig.timeline().await.messages;
+        at.push(said.iter().find(|m| m.text == GO_ON).unwrap().created_at);
+    }
+    assert!(at[1] - at[0] >= 1500, "{at:?}");
+    assert_eq!(resumed(&mut rig, &ids[2]).await, 0);
+    let (_, _, w) = connect(server.pairing(), None).await.unwrap();
+    let left = w.snapshot.unwrap().limited;
+    assert_eq!(left.len(), 1);
+    assert_eq!((&left[0].thread_id, left[0].resume_at), (&ids[2], None));
+    server.shutdown().await;
+}
+
+/// A parent hears of the turn that finishes, not of the limit in between; once the plan is
+/// cancelled it hears that its child failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_does_not_hear_of_a_limit_that_is_waited_for() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    rig.call(Request::SetAutoResume { on: true }).await;
+    let main = one_main_thread(&mut rig).await;
+    let child = child_of(&mut rig, &main).await;
+    limited(&dir, -57);
+    send(&mut rig, &child, "[text]").await;
+    assert!(
+        next_stop(&mut rig, &child)
+            .await
+            .unwrap()
+            .resume_at
+            .is_some()
+    );
+    not_limited(&dir);
+    turn_of(&mut rig, &main).await;
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].contains("pong"), "{prompts:?}");
+    let notes = |m: &[bunshn_protocol::Message]| {
+        let notes = m.iter().filter(|m| m.role == Role::System);
+        notes.filter(|m| m.text.contains("stopped without")).count()
+    };
+    assert_eq!(notes(&rig.timeline().await.messages), 0);
+
+    limited(&dir, 3600);
+    rig.events.clear();
+    send(&mut rig, &child, "[text]").await;
+    next_stop(&mut rig, &child).await.unwrap();
+    rig.settle().await;
+    assert_eq!(prompts_of(&mut rig, &main).await.len(), 1);
+    rig.events.clear();
+    rig.call(Request::CancelResume { thread_id: child }).await;
+    turn_of(&mut rig, &main).await;
+    assert_eq!(prompts_of(&mut rig, &main).await.len(), 2);
+    assert_eq!(notes(&rig.timeline().await.messages), 1);
+    server.shutdown().await;
+}
+
+/// Each harness says it its own way. Codex and OpenCode leave open when it resets, and Grok that
+/// it is a limit at all: their account says that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_of_each_harness() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let mut config = limits_config(&data);
+    config.opencode_acp = false;
+    config.opencode_bin = Some(env!("CARGO_BIN_EXE_fake-opencode").into());
+    let server = Server::start(config).await.unwrap();
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+
+    // Claude waits by itself, with the turn open.
+    let id = rig.thread.clone();
+    rig.prompt("[waits]").await;
+    let s = next_stop(&mut rig, &id).await.unwrap();
+    assert_eq!(
+        (s.name.as_str(), s.held, s.resume_at),
+        ("7-day", true, None)
+    );
+    rig.go_on();
+    assert_eq!(next_stop(&mut rig, &id).await, None);
+    assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+
+    let codex = new_thread(&mut rig, "codex").await;
+    let opencode = new_thread(&mut rig, "opencode").await;
+    let grok = new_thread(&mut rig, "grok").await;
+    for (id, provider) in [
+        (&codex, Provider::Codex),
+        (&opencode, Provider::OpenCode),
+        (&grok, Provider::Grok),
+    ] {
+        rig.call(Request::SetThreadProvider {
+            thread_id: id.clone(),
+            provider,
+            model: None,
+        })
+        .await;
+    }
+    send(&mut rig, &codex, "[limit]").await;
+    let s = next_stop(&mut rig, &codex).await.unwrap();
+    assert_eq!((s.name.as_str(), s.resets_at, s.held), ("", None, false));
+    send(&mut rig, &opencode, "[waits]").await;
+    let s = next_stop(&mut rig, &opencode).await.unwrap();
+    assert!(s.held && s.resets_at.is_some(), "{s:?}");
+    assert_eq!(next_stop(&mut rig, &opencode).await, None);
+    turn_of(&mut rig, &opencode).await;
+    send(&mut rig, &opencode, "[limit]").await;
+    assert!(!next_stop(&mut rig, &opencode).await.unwrap().held);
+
+    send(&mut rig, &grok, "[limit]").await;
+    turn_of(&mut rig, &grok).await;
+    rig.settle().await;
+    let none =
+        |e: &Event| matches!(e, Event::LimitStopChanged { thread_id, .. } if *thread_id == grok);
+    assert_eq!(rig.count(none), 0, "that was no limit");
+    std::fs::write(dir.join("limited"), "0").unwrap();
+    send(&mut rig, &grok, "[limit]").await;
+    let s = next_stop(&mut rig, &grok).await.unwrap();
+    assert_eq!(s.name, "7-day");
+    server.shutdown().await;
+}
+
+/// "Use another harness": the thread itself goes on there.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_harness_goes_on_with_a_limited_thread() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (server, mut rig) = limits_rig(&data, &dir).await;
+    let id = rig.thread.clone();
+    limited(&dir, 3600);
+    rig.prompt("[text] first").await;
+    next_stop(&mut rig, &id).await.unwrap();
+    rig.call(Request::GoOn {
+        thread_id: id.clone(),
+        provider: Some(Provider::Codex),
+    })
+    .await;
+    assert_eq!(next_stop(&mut rig, &id).await, None);
+    turn_of(&mut rig, &id).await;
+    assert_eq!(rig.snapshot_thread(&id).await.provider, Provider::Codex);
+    assert_eq!(resumed(&mut rig, &id).await, 1);
     server.shutdown().await;
 }

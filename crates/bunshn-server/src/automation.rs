@@ -26,7 +26,6 @@ use crate::{
 
 /// Automatic prompts a thread takes before the user must write to it again.
 pub const MAX_AUTO_TURNS: u32 = 25;
-const TICK: Duration = Duration::from_secs(20);
 /// How often a held report looks at its thread, and how often in a row it must find it done:
 /// Claude is briefly idle between the end of a command and its reply to it.
 const HELD_POLL: Duration = Duration::from_millis(500);
@@ -164,6 +163,7 @@ impl Core {
             st.charge_auto(thread)?;
             // Restarting: queued here, or `send_prompt` would keep it as the user's own.
             !st.restarting
+                && !st.resume_planned(thread)
                 && st.ctx(thread)?.thread.status == ThreadStatus::Idle
                 && !st.has_queued(thread)
         };
@@ -269,7 +269,7 @@ impl Core {
         text: String,
     ) -> Result<(), ProtoError> {
         let (idle, held) = {
-            let st = lock(&self.store);
+            let mut st = lock(&self.store);
             let held = st.queue_held(thread);
             st.user_wrote(thread)?;
             (st.ctx(thread)?.thread.status == ThreadStatus::Idle, held)
@@ -312,7 +312,7 @@ impl Core {
         user: bool,
     ) -> Result<(), ProtoError> {
         let (mut ctx, restarting) = {
-            let st = lock(&self.store);
+            let mut st = lock(&self.store);
             st.user_wrote(thread)?;
             (st.ctx(thread)?, st.restarting)
         };
@@ -408,6 +408,19 @@ impl Core {
         {
             eprintln!("automation: holding the queue: {}", e.message);
         }
+        if !ok && error.as_deref() != Some("interrupted") {
+            self.limit_facts(thread_id).await;
+            let mut st = lock(&self.store);
+            if st.limit_stop(thread_id).is_some() {
+                // It goes on by itself: whoever waits for it hears of the turn that finishes.
+                if st.resume_planned(thread_id) {
+                    return;
+                }
+                if st.tell_stop(thread_id) {
+                    st.report_to_parent(thread_id, false);
+                }
+            }
+        }
         // Before the next one is taken off the queue.
         let more = lock(&self.store).more_asked(thread_id);
         self.send_queued(thread_id).await;
@@ -448,6 +461,10 @@ impl Core {
             )
         };
         for (id, turn, ok) in due {
+            // Cancelled, it is told then.
+            if lock(&self.store).resume_planned(&id) {
+                continue;
+            }
             if let Some(t) = threads.iter().find(|t| t.id == id) {
                 self.report_turn(&threads, t, &turn, ok, false).await;
             }
@@ -608,6 +625,7 @@ impl Core {
             Ok(_) => self.end_archived_sessions().await,
             Err(e) => eprintln!("auto-archive: {}", e.message),
         }
+        self.resume_due().await;
         let due: Vec<Automation> = lock(&self.store)
             .automations()
             .unwrap_or_default()
@@ -672,6 +690,15 @@ impl Stalls {
             | Event::ApprovalRequested { thread_id, .. } => (thread_id, 1),
             Event::ToolCallFinished { thread_id, .. }
             | Event::ApprovalResolved { thread_id, .. } => (thread_id, -1),
+            // Its harness waits for a usage limit to reset, and is quiet until then.
+            Event::LimitStopChanged { thread_id, stop } => (
+                thread_id,
+                if stop.as_ref().is_some_and(|s| s.held) {
+                    1
+                } else {
+                    -1
+                },
+            ),
             Event::MessageAppended { thread_id, .. } | Event::PlanUpdated { thread_id, .. } => {
                 (thread_id, 0)
             }
@@ -728,7 +755,7 @@ pub async fn run(core: Arc<Core>) {
     };
     let Some(mut ends) = ends else { return };
     let mut stop = core.auto.stop.subscribe();
-    let mut tick = tokio::time::interval(TICK);
+    let mut tick = tokio::time::interval(core.timeouts.tick);
     let mut stalls = Stalls::default();
     // Handlers can wait on a prompt's before-snapshot; run them beside the loop, so it keeps
     // reading events (a lagging receiver drops turn ends). One tick at a time.

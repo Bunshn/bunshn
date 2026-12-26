@@ -87,6 +87,10 @@ struct SessionState {
     compacted: Option<Option<u64>>,
     /// Our control requests that wait for their answer.
     asks: HashMap<String, oneshot::Sender<Value>>,
+    /// The usage limit that refused the last model call: its name, and when it resets (Unix ms).
+    limit: Option<(String, Option<i64>)>,
+    /// Claude waits for that reset itself, in the open turn.
+    waits: bool,
 }
 
 impl SessionState {
@@ -97,6 +101,8 @@ impl SessionState {
         self.usage = None;
         self.woke = None;
         self.compacted = None;
+        self.limit = None;
+        self.waits = false;
     }
 
     /// Whether the open turn has its reply and only waits for background agents.
@@ -114,6 +120,19 @@ impl SessionState {
             ThreadStatus::Idle
         }
     }
+}
+
+/// A usage limit as Claude names it, and its reset, from Unix seconds.
+fn limit_of(kind: &Value, resets: &Value) -> (String, Option<i64>) {
+    let name = match kind.as_str().unwrap_or_default() {
+        "five_hour" => "5-hour",
+        "seven_day" => "7-day",
+        "seven_day_opus" => "7-day Opus",
+        "seven_day_sonnet" => "7-day Sonnet",
+        _ => "",
+    };
+    let at = resets.as_f64().map(|s| (s * 1000.) as i64);
+    (name.to_owned(), at)
 }
 
 struct Session {
@@ -496,6 +515,9 @@ impl ClaudeAdapter {
             return;
         };
         st.interrupting = false;
+        let stopped = (st.limit.take())
+            .filter(|_| error.as_deref().is_some_and(|e| e != "interrupted"))
+            .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
         // The process ended in the middle of a reply: keep what it said so far.
         let text = std::mem::take(&mut st.said);
@@ -514,6 +536,7 @@ impl ClaudeAdapter {
             error,
             usage: st.usage.take(),
         });
+        events.extend(stopped);
         drop(st);
         self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
     }
@@ -679,6 +702,25 @@ impl ClaudeAdapter {
                 self.background_changed(s, &v["tasks"]);
             }
             Some("system") if v["subtype"] == "task_notification" => self.task_ended(s, v),
+            Some("rate_limit_event") => {
+                let info = &v["rate_limit_info"];
+                if info["status"] == "rejected" {
+                    s.state().limit = Some(limit_of(&info["rateLimitType"], &info["resetsAt"]));
+                }
+            }
+            // It waits for a limit to reset. The field that says so has no documented name.
+            Some("system") if v["subtype"] == "api_retry" => {
+                let wait = v.as_object().into_iter().flat_map(|o| o.values());
+                if let Some(w) = wait.into_iter().find(|w| w["resets_at"].is_number()) {
+                    let (name, at) = limit_of(&w["rate_limit_type"], &w["resets_at"]);
+                    let mut st = s.state();
+                    if st.turn.is_some() && !std::mem::replace(&mut st.waits, true) {
+                        drop(st);
+                        let held = crate::resume::stopped(thread_id, name, at, true);
+                        self.emit(thread_id, None, vec![held]);
+                    }
+                }
+            }
             // What became of a prompt: ours, named by its turn, or one Claude gave itself.
             Some("command_lifecycle") => {
                 let mut st = s.state();
@@ -720,6 +762,16 @@ impl ClaudeAdapter {
                         st.said.clear();
                         if let Some(id) = ev["message"]["id"].as_str() {
                             st.stream_message = id.to_owned();
+                        }
+                        // The model answers again.
+                        st.limit = None;
+                        if std::mem::take(&mut st.waits) {
+                            drop(st);
+                            let over = Event::LimitStopChanged {
+                                thread_id: thread_id.clone(),
+                                stop: None,
+                            };
+                            self.emit(thread_id, None, vec![over]);
                         }
                     }
                     // An empty delta still opens the "Thinking…" row when the summary is omitted.
@@ -772,6 +824,8 @@ impl ClaudeAdapter {
                     _ => {}
                 }
             }
+            // Not the model's words but Claude's, for a limit that the thread's card tells of.
+            Some("assistant") if v["error"].is_string() && s.state().limit.is_some() => {}
             Some("assistant") if !nested => {
                 let message_id = v["message"]["id"].as_str().map(str::to_owned);
                 let mut events = Vec::new();

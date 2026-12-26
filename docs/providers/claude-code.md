@@ -42,7 +42,8 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 | `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
 | `control_request` | Permission prompt, see below. |
 | `control_response` | Reply to a request Bunshn sent (interrupt). |
-| `rate_limit_event` | Ignored. |
+| `rate_limit_event {rate_limit_info: {status, resetsAt, rateLimitType}}` | `status: "rejected"` and a turn that ends in an error: the thread is stopped by that limit (`LimitStop`), and Claude's own words about it are not shown as a reply. Otherwise ignored. From the program's text and a fake, not from a real limit. |
+| `system/api_retry` with an object that holds `resets_at` | Claude waits for the limit by itself: the same card, until the next `message_start`. The field's name is not documented, so it is recognised by its contents. |
 | `result` | End of turn, see below. |
 
 Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Bunshn ignores them (the Task tool call is the card).

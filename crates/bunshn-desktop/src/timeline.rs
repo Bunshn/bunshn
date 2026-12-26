@@ -1261,7 +1261,16 @@ impl BunshnApp {
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
         let kids = self.kid_cards();
-        let rows = with_cards(self.tl.rows(&self.turns, working), &self.tl, &kids);
+        let mut rows = self.tl.rows(&self.turns, working);
+        // Its card stands where the error does. After a start of the app, or while the harness
+        // waits by itself, there is none.
+        if self.stop_on_screen().is_some() && !rows.iter().any(|r| r.row == Row::Error) {
+            rows.push(TlRow {
+                row: Row::Error,
+                muted: false,
+            });
+        }
+        let rows = with_cards(rows, &self.tl, &kids);
         let detail = self.settings.chat_detail;
         let root = self.thread_root();
         let rows = pared(
@@ -1584,6 +1593,9 @@ impl BunshnApp {
     }
 
     fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(s) = self.stop_on_screen() {
+            return self.render_stop(s, cx);
+        }
         let pal = palette(cx);
         let Some(err) = &self.tl.turn_error else {
             return div().into_any_element();

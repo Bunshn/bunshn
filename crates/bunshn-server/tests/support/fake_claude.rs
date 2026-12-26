@@ -264,6 +264,44 @@ impl Fake {
         self.emit(&lines[at + 1..]);
     }
 
+    /// The plan's 5-hour limit is used up; the file `limited` says when it resets (Unix s).
+    fn limited(&self) {
+        std::thread::sleep(Duration::from_millis(300));
+        let resets: i64 = fs::read_to_string("limited")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut lines = fixture("text_turn");
+        lines.retain(|l| l.contains(r#""init""#));
+        let words = "You've hit your session limit";
+        lines.extend([
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
+                "resetsAt": resets, "rateLimitType": "five_hour"}})
+            .to_string(),
+            json!({"type": "assistant", "error": "rate_limit", "message": {"id": "msg_limit",
+                "content": [{"type": "text", "text": words}]}})
+            .to_string(),
+            json!({"type": "result", "subtype": "success", "is_error": true, "result": words,
+                "session_id": self.session_id})
+            .to_string(),
+        ]);
+        self.emit(&lines);
+    }
+
+    /// Claude waits for the reset itself, then goes on.
+    fn waits(&self) {
+        let lines = fixture("text_turn");
+        let resets = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 3600;
+        let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "usage_limit": {"rate_limit_type": "seven_day", "resets_at": resets}});
+        self.emit(&[lines[0].clone(), retry.to_string()]);
+        while !Path::new("go-on").exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.emit(&lines[1..]);
+    }
+
     fn slow(&mut self) {
         let lines = fixture("interrupt");
         let at = lines
@@ -451,6 +489,8 @@ fn main() {
         let text = text.unwrap_or_default();
         apply_fs_ops(text);
         match text {
+            _ if Path::new("limited").exists() => fake.limited(),
+            t if t.contains("[waits]") => fake.waits(),
             t if t.contains("[crash]") => {
                 eprintln!("boom");
                 std::process::exit(1);

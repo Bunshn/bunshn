@@ -136,6 +136,8 @@ pub struct Env {
     )>,
     /// The last reading of each harness's plan there.
     pub limits: Vec<bunshn_client::limits::Reading>,
+    /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).
+    pub auto_resume: bool,
 }
 
 impl Env {

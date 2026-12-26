@@ -68,6 +68,8 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage` (input includes cache read and write); context = the last step's input + output, window = the model's `limit.context` |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
 | `session.execution.succeeded` / `interrupted {reason}` / `failed` | `TurnCompleted` (a rejected permission ends `interrupted` and counts as ok) |
+| `session.execution.failed` with an error `provider.*-limit` (not the rate or context ones) | the thread is stopped by a usage limit (from the program's text, not from a real limit) |
+| `session.retry.scheduled` for such an error | OpenCode waits by itself: the same card, until the next `session.step.started` |
 | `session.reasoning.delta {assistantMessageID, delta}` | `ReasoningDelta` (fields assumed like `session.text.delta`, not verified live) |
 | `session.inbox.delivered` | the steered message was read; until then `succeeded` does not end the turn |
 | other `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |

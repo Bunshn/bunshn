@@ -187,6 +187,7 @@ fn main() {
                         continue;
                     }
                     t if t.contains("[fail]") => "model_error",
+                    t if t.contains("[limit]") => "usage_limit",
                     _ => "text_turn",
                 };
                 fake.play(name, &thread, &turn, &cwd);

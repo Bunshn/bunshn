@@ -76,6 +76,8 @@ Same ACP updates as OpenCode, with these differences:
 
 ACP request `x.ai/billing` after `initialize`, no session needed. From Grok Build's source only, **not tried**: `config: {creditUsagePercent, currentPeriod: {type, end}, monthlyLimit, used}`, `subscription_tier`. Zeros can be left out, so an answer without a percentage is shown as unknown.
 
+Grok's errors do not say that a limit was reached. After a failed turn Bunshn reads the account the same way, and shows the stop card only if it is full.
+
 ## Known open issues
 
 - A deny ends the turn; a typed reply starts the next one (ACP has no field for it).

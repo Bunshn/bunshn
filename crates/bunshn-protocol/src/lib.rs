@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -507,6 +507,26 @@ pub struct Snapshot {
     pub automations: Vec<Automation>,
     /// Every thread's queued prompts, oldest first.
     pub queued: Vec<QueuedPrompt>,
+    /// The threads a usage limit stops (appended, v18).
+    pub limited: Vec<LimitStop>,
+    /// `Request::SetAutoResume` (appended, v18).
+    pub auto_resume: bool,
+}
+
+/// A usage limit of the harness's account stops a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitStop {
+    pub thread_id: ThreadId,
+    /// "5-hour", "7-day Fable"; empty when the harness did not say.
+    pub name: String,
+    /// Unix ms.
+    pub resets_at: Option<i64>,
+    /// When the server goes on with the thread (Unix ms); `None`: once the user says so.
+    pub resume_at: Option<i64>,
+    /// The harness itself waits for the reset, with the turn still open.
+    pub held: bool,
+    /// How often in a row the server went on without getting anywhere.
+    pub tries: u32,
 }
 
 /// A prompt waiting for its thread's running turn to end.
@@ -1541,6 +1561,26 @@ pub enum Request {
         again: bool,
         start: bool,
     },
+    /// Go on with a thread that a usage limit stopped a minute after the limit resets (`LimitStop`).
+    /// The server does it, also with no client connected. Responds `Ok` (appended, v18).
+    ResumeAtReset {
+        thread_id: ThreadId,
+    },
+    /// Take that back. Responds `Ok` (appended, v18).
+    CancelResume {
+        thread_id: ThreadId,
+    },
+    /// Tell the idle thread's agent now to go on where it left off; with `provider`, that
+    /// harness's, which gets the conversation (`SetThreadProvider`). Responds `Ok` (appended, v18).
+    GoOn {
+        thread_id: ThreadId,
+        provider: Option<Provider>,
+    },
+    /// Go on after every reset that is less than a day away, without asking. Off at first.
+    /// Responds `Ok` (appended, v18).
+    SetAutoResume {
+        on: bool,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1706,6 +1746,9 @@ impl Request {
             | Request::PreviewHandoff { thread_id }
             | Request::SetHandoff { thread_id, .. }
             | Request::GetHandoff { thread_id, .. }
+            | Request::ResumeAtReset { thread_id }
+            | Request::CancelResume { thread_id }
+            | Request::GoOn { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1766,6 +1809,7 @@ impl Request {
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
+            | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2228,6 +2272,16 @@ pub enum Event {
     HandedOver {
         thread_id: ThreadId,
         handoff: HandedOver,
+    },
+    /// A usage limit stops the thread, or what is planned for it changed; `None`: it no longer
+    /// does. Comes after the `TurnCompleted` it ended (appended, v18).
+    LimitStopChanged {
+        thread_id: ThreadId,
+        stop: Option<LimitStop>,
+    },
+    /// `Request::SetAutoResume` (appended, v18).
+    AutoResumeChanged {
+        on: bool,
     },
 }
 

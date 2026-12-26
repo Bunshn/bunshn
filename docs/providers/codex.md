@@ -48,6 +48,7 @@ Notifications (all carry `threadId`; the adapter routes by it):
 | `turn/plan/updated {plan:[{step,status}]}` | `PlanUpdated` (not observed yet) |
 | `thread/tokenUsage/updated {tokenUsage:{last,total,modelContextWindow}}` | `last` is one model call; their sum is the turn's `Usage` (input = `inputTokens` + `cacheWriteInputTokens`; cost unknown, 0). Context: the latest `last.totalTokens` of `modelContextWindow` |
 | `error {error:{message}, willRetry}` | the turn's error text when not retried |
+| `error.codexErrorInfo: "usageLimitExceeded"` | the thread is stopped by a usage limit; which one and its reset come from `account/rateLimits/read` (from the schema, not from a real limit) |
 | `serverRequest/resolved {requestId}` | an approval still open for that request is resolved as denied |
 | `item/reasoning/summaryTextDelta` / `item/reasoning/textDelta {itemId, delta}` | `ReasoningDelta` (not verified live) |
 | `userMessage`/`reasoning` items, `thread/status/changed`, `turn/diff/updated`, `item/commandExecution/outputDelta`, other `item/reasoning/*` | ignored |
