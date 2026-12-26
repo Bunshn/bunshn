@@ -1274,6 +1274,12 @@ impl BunshnApp {
             })
     }
 
+    /// The card of this question is here, and can be answered.
+    pub(crate) fn has_question(&mut self, id: &ApprovalId) -> bool {
+        self.question_mut(id)
+            .is_some_and(|a| !a.questions.is_empty())
+    }
+
     pub(crate) fn toggle_pick(
         &mut self,
         id: &ApprovalId,
