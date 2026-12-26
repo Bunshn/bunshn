@@ -4559,7 +4559,7 @@ mod tests {
         let core = &phone.core;
         let strip = core.strip().unwrap();
         assert_eq!(strip.path, ["build", "emu"]);
-        assert_eq!(strip.what, "Run command?  $ adb install");
+        assert_eq!(strip.what, "Run command?  adb install");
         assert_eq!(strip.count, 3);
         // The card between the two is not done.
         let cards: Vec<_> = phone.items().into_iter().collect();

@@ -90,8 +90,12 @@ impl From<Reading> for Open {
 
 /// The first line of what is asked.
 fn what(ask: Ask) -> String {
-    let said = |l: &crate::chat::AskLine| l.kind != LineKind::Name && !l.text.trim().is_empty();
-    let line = ask.lines.into_iter().find(said).map(|l| l.text);
+    let said = |l: &&crate::chat::AskLine| l.kind != LineKind::Name && !l.text.trim().is_empty();
+    // The command says more than its description, which comes before it.
+    let code = |l: &&crate::chat::AskLine| l.kind == LineKind::Code && said(l);
+    let lines = &ask.lines;
+    let line = lines.iter().find(code).or_else(|| lines.iter().find(said));
+    let line = line.map(|l| l.text.trim_start_matches("$ ").to_owned());
     let question = ask.questions.into_iter().next().map(|q| q.text);
     let parts = [Some(ask.title), line, question];
     let parts: Vec<_> = parts
