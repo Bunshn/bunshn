@@ -131,7 +131,8 @@ the rule that only admins update `main`.
 Whoever may write to the repository can still:
 
 - create `v*` and `mobile-v*` tags (only changing and deleting them is restricted), which upsets the
-  numbering;
+  numbering: a release tag that `main` never released stops every release run until an admin deletes
+  it (`packaging/release/stray-tags.mjs`; one put straight on a commit of `main` is not noticed);
 - create, edit and delete releases, mark one "latest", and replace the files of a published one;
 - push other branches, open pull requests, and run, cancel or re-run workflows.
 

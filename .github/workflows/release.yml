@@ -36,6 +36,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # A release tag that main never released would set the next version.
+      - run: node packaging/release/stray-tags.mjs
       # Nothing is built or published on dev while a release from main is missing there.
       - if: github.ref == 'refs/heads/dev'
         run: node packaging/release/merged-back.mjs
