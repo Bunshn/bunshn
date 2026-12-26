@@ -4190,7 +4190,8 @@ mod tests {
         phone.core.save();
         assert_eq!(list(&phone)[0].now, text(to("a"), "half a day"));
 
-        // The next start, with the same folder.
+        // The next start, with the same folder: nothing writes there any more.
+        kept::settled(&phone.core);
         lock(&phone.core.inner).store = None;
         let next = Phone::new(vec![]);
         let _ = std::fs::remove_dir_all(&next.core.dir);
