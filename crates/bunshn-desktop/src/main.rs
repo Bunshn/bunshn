@@ -173,6 +173,7 @@ struct BunshnApp {
     /// Composer completions per project and harness (`ListCommands`).
     cmds: HashMap<(ProjectId, &'static str), Vec<bunshn_protocol::CommandInfo>>,
     cmds_loading: HashSet<(ProjectId, &'static str)>,
+    found: Option<complete::Found>,
     /// The `/`, `$` or `@` word being completed in the composer.
     complete: Option<complete::Complete>,
     complete_scroll: ScrollHandle,
@@ -325,7 +326,7 @@ impl BunshnApp {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Ask anything, / for commands, @ for agents, $ for skills")
+                .placeholder("Ask anything, / for commands, @ for files and agents, $ for skills")
                 .submit_on_enter(true)
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -585,6 +586,7 @@ impl BunshnApp {
             models_loading: None,
             cmds: HashMap::new(),
             cmds_loading: HashSet::new(),
+            found: None,
             complete: None,
             complete_scroll: ScrollHandle::new(),
             mode_sel,
@@ -708,6 +710,10 @@ impl BunshnApp {
                 ..
             }
             | Request::Upload {
+                to: MessageTo::New(project_id),
+                ..
+            }
+            | Request::FindFiles {
                 to: MessageTo::New(project_id),
                 ..
             }

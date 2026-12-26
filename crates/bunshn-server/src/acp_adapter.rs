@@ -21,7 +21,7 @@ use crate::{
     acp::{AcpProcess, Incoming, RpcError},
     checkpoint::fail_turn,
     limits::only_reads,
-    provider::{Left, ProviderAdapter, plan_mode, still_running, unused},
+    provider::{Left, ProviderAdapter, note, plan_mode, still_running, unused},
     store::{Store, ThreadCtx, bad, lock},
 };
 
@@ -488,11 +488,18 @@ impl AcpAdapter {
             st.session_id.clone().unwrap_or_default()
         };
         let mut prompt = vec![json!({"type": "text", "text": text})];
+        let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
         if session.images.load(std::sync::atomic::Ordering::Relaxed) {
-            for i in crate::attachments::images(&ctx.attachments, &ctx.asked) {
+            for i in images {
                 let data = crate::http::base64(&i.bytes);
                 prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
             }
+        } else if !images.is_empty() {
+            let blind = format!(
+                "{} takes no pictures. It was told where the files are.",
+                self.0.spec.name
+            );
+            self.emit(&thread_id, None, vec![note(&thread_id, &blind)]);
         }
         let res = session
             .proc()

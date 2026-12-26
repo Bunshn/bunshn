@@ -10278,6 +10278,53 @@ async fn a_forks_first_image_goes_along() {
     server.shutdown().await;
 }
 
+/// An agent that takes no images gets their paths, and the user is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_without_picture_input_says_so() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join("no-pictures"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "[text] look").await;
+    let log = rig.acp_log();
+    assert!(log.contains(&paths[0]), "{log}");
+    assert!(!log.contains(r#"part: "image""#), "{log}");
+    let shown = rig.timeline().await.messages;
+    let told = |m: &bunshn_protocol::Message| {
+        m.role == Role::System && m.text.contains("takes no pictures")
+    };
+    assert_eq!(shown.iter().filter(|m| told(m)).count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_files_are_found_for_a_mention() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir_all(dir.join("src/ui")).unwrap();
+    std::fs::write(dir.join("src/ui/composer.rs"), "").unwrap();
+    std::fs::write(dir.join("readme.md"), "").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let to = MessageTo::Thread(rig.thread.clone());
+    let new = MessageTo::New(rig.project.id.clone());
+    for (to, query, first) in [
+        (to.clone(), "composer", "src/ui/composer.rs"),
+        (to, "READ", "readme.md"),
+        (new, "src/ui/c", "src/ui/composer.rs"),
+    ] {
+        let find = Request::FindFiles {
+            to,
+            query: query.into(),
+            limit: 20,
+        };
+        let Response::Paths(paths) = rig.call(find).await else {
+            panic!("expected paths")
+        };
+        assert_eq!(paths.first().map(String::as_str), Some(first), "{query}");
+    }
+    server.shutdown().await;
+}
+
 /// A log as the harness got it, with JSON's doubled backslashes undone.
 fn plain(log: String) -> String {
     log.replace("\\\\", "\\")
