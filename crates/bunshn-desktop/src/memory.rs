@@ -430,6 +430,9 @@ impl BunshnApp {
         on: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Off everywhere, a project's own switch changes nothing.
+        let list = self.prefs.memory.list.as_ref();
+        let moot = project_id.is_some() && list.is_some_and(|l| !l.on);
         self.switch(id, on, cx, move |app, on, window, cx| {
             if let Some(list) = &mut app.prefs.memory.list {
                 match project_id {
@@ -441,6 +444,7 @@ impl BunshnApp {
             let req = Request::SetMemory { project_id, on };
             app.memory_do(req, window, cx);
         })
+        .disabled(moot)
         .into_any_element()
     }
 
@@ -596,6 +600,7 @@ impl BunshnApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.))
                     .mt(px(12.))
@@ -604,7 +609,7 @@ impl BunshnApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(140.))
                             .child(Input::new(&page.find).prefix(search)),
                     )
                     .child(new),
