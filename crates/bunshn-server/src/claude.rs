@@ -63,6 +63,8 @@ struct SessionState {
     started: bool,
     /// The current turn's prompt, resent once if a resume fails before the session starts.
     prompt: Option<String>,
+    /// The same as the user wrote it.
+    asked: String,
     /// An error result said the resumed conversation is gone.
     resume_missing: bool,
     /// When it last wrote a line (Unix ms).
@@ -152,6 +154,8 @@ impl Session {
 #[derive(Default)]
 struct ThreadState {
     session: Option<Arc<Session>>,
+    /// Its turn starts again in a new session: whether Stop was pressed before it has one.
+    again: Option<bool>,
     /// Tools the user chose "allow always" for.
     always: HashSet<String>,
 }
@@ -392,25 +396,37 @@ impl ClaudeAdapter {
             && (st.resume_missing || stderr.contains("No conversation found"))
             && let Some(turn_id) = st.turn.take()
         {
-            // An interrupt between here and the new session's spawn finds no session and is
-            // dropped; accepted, as the window is only the spawn.
             let text = st.prompt.take().unwrap_or_default();
+            let asked = std::mem::take(&mut st.asked);
             drop(st);
             eprintln!("claude: resume failed; starting a new session");
             let ctx = {
                 let mut store = lock(&self.0.store);
-                if let Err(e) = store.clear_session_id(&s.thread_id) {
-                    eprintln!("claude: failed to clear session id: {e}");
-                }
+                store.lost_session(&s.thread_id);
                 store.ctx(&s.thread_id)
             };
-            match ctx {
-                Ok(mut ctx) => {
-                    ctx.session_id = None;
-                    self.start(&ctx, turn_id, text);
+            let ctx = match ctx {
+                Ok(ctx) => ThreadCtx { asked, ..ctx },
+                Err(e) => return fail_turn(&self.0.store, &s.thread_id, turn_id, e.message),
+            };
+            let again = |on: Option<bool>| {
+                let mut threads = lock(&self.0.threads);
+                let t = threads.entry(s.thread_id.clone()).or_default();
+                std::mem::replace(&mut t.again, on)
+            };
+            again(Some(false));
+            let this = self.clone();
+            tokio::spawn(async move {
+                let text = crate::handoff::carry(&this.0.store, &ctx, &turn_id, text).await;
+                let stopped = lock(&this.0.threads)
+                    .get_mut(&ctx.thread.id)
+                    .and_then(|t| t.again.take());
+                if stopped == Some(true) {
+                    let why = "interrupted".to_owned();
+                    return fail_turn(&this.0.store, &ctx.thread.id, turn_id, why);
                 }
-                Err(e) => fail_turn(&self.0.store, &s.thread_id, turn_id, e.message),
-            }
+                this.start(&ctx, turn_id, text);
+            });
             return;
         }
         // Its background agents ended with it.
@@ -1212,6 +1228,7 @@ impl ClaudeAdapter {
 impl ProviderAdapter for ClaudeAdapter {
     async fn send_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
+        let text = crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await;
         // Reuse the live process unless its start-up options are stale. `end_unused` leaves it
         // alone: the thread is marked working by now.
         let existing = lock(&self.0.threads)
@@ -1261,9 +1278,14 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
-        let session = lock(&self.0.threads)
-            .get(thread_id)
-            .and_then(|t| t.session.clone());
+        let session = {
+            let mut threads = lock(&self.0.threads);
+            let t = threads.get_mut(thread_id);
+            t.and_then(|t| {
+                t.again = t.again.map(|_| true);
+                t.session.clone()
+            })
+        };
         let Some(session) = session else {
             return Ok(());
         };
@@ -1386,6 +1408,7 @@ fn begin(s: &Session, ctx: &ThreadCtx, turn_id: TurnId, text: String) {
         st.open(turn_id);
         st.replying = true;
         st.prompt = Some(text);
+        st.asked = ctx.asked.clone();
     }
     s.send(message);
 }

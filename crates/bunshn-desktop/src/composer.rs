@@ -566,6 +566,7 @@ impl BunshnApp {
                     .filter(|_| !view.draft)
                     .and_then(|id| self.render_queued(id, cx)),
             )
+            .children((!view.draft).then(|| self.render_takeover(cx)).flatten())
             .child(self.complete_keys(card, cx))
             // Without a project there is no checkout to choose.
             .children(self.project(&view.project_id).map(|_| ws_row))

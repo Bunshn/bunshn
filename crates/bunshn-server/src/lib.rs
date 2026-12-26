@@ -17,6 +17,7 @@ mod folders;
 mod forge;
 mod git;
 mod grok;
+mod handoff;
 mod harness;
 mod http;
 mod identity;
@@ -540,12 +541,19 @@ impl Core {
             }
             Request::ClearContext { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                if ctx.session_id.is_none() && ctx.rewind_note.is_none() {
+                let nothing = ctx.rewind_note.is_none() && ctx.thread.handoff.is_none();
+                if ctx.session_id.is_none() && nothing {
                     return Err(bad("the agent already starts fresh"));
                 }
                 self.clear_context(&thread_id, "").await?;
                 self.send_queued(&thread_id).await;
                 Ok(Response::Ok)
+            }
+            Request::PreviewHandoff { thread_id } => {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || handoff::preview(&store, &thread_id))
+                    .await
+                    .map_err(internal)?
             }
             Request::RestartAgent { thread_id } => {
                 self.restart_agent(&thread_id).await?;
@@ -1969,6 +1977,7 @@ fn lane(req: &Request) -> Lane {
         | Request::HarnessDefault { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
+        | Request::PreviewHandoff { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
         | Request::StartWithFiles { .. }
@@ -2015,6 +2024,7 @@ fn lane(req: &Request) -> Lane {
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }
+        | Request::SetHandoff { .. }
         | Request::SetThreadAgent { .. }
         | Request::SetThreadEffort { .. }
         | Request::SetAgentAccess { .. } => Lane::Work,

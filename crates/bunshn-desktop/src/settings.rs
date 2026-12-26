@@ -160,6 +160,8 @@ pub enum PanelTab {
     /// A sub-thread's chat beside its parent; shown only while one is picked.
     Thread,
     Scratch,
+    /// What an agent that took over got; shown only while one is picked.
+    Handoff,
 }
 
 /// How the Scratchpad tab shows a page.
@@ -616,11 +618,12 @@ impl Settings {
             s.look_reset = true;
         }
         s.version = SETTINGS_VERSION;
-        // Preview needs a page from this session; the selected tab is always in the strip.
-        s.panel_tabs
-            .retain(|&t| t != PanelTab::Preview && t != PanelTab::Thread);
+        // These show something of this session; the selected tab is always in the strip.
+        let gone =
+            |t: PanelTab| matches!(t, PanelTab::Preview | PanelTab::Thread | PanelTab::Handoff);
+        s.panel_tabs.retain(|&t| !gone(t));
         s.panel_tabs.dedup();
-        if matches!(s.panel_tab, PanelTab::Preview | PanelTab::Thread) {
+        if gone(s.panel_tab) {
             s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
         }
         if !s.panel_tabs.contains(&s.panel_tab) {

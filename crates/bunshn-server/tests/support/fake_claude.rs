@@ -338,6 +338,8 @@ impl Fake {
 /// Apply `[fs op; op]` from the prompt to the working directory: `write P=TEXT`, `rm P`,
 /// `mv A B` or `bin P`, so tests can have a turn change files.
 fn apply_fs_ops(text: &str) {
+    // A handoff before the message repeats what earlier ones asked for.
+    let text = text.rsplit("(End of the earlier").next().unwrap();
     let Some(start) = text.find("[fs ") else {
         return;
     };

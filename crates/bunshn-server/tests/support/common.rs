@@ -37,6 +37,12 @@ pub fn hangs() -> bool {
     Path::new("hang-start").exists()
 }
 
+/// Whether the test wants an agent that no longer has any session, in the folder `cwd`.
+#[allow(dead_code)]
+pub fn forgets(cwd: &str) -> bool {
+    Path::new(cwd).join("fake-forget").exists()
+}
+
 /// Stay for ever, and say so in the log for as long as this process lives.
 pub fn hang(log: &str) -> ! {
     loop {
