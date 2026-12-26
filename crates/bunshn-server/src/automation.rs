@@ -20,7 +20,7 @@ use chrono::{Datelike as _, Local, NaiveTime, TimeZone as _};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
 use crate::{
-    Core,
+    Core, IfRestarting,
     store::{bad, files_line, lock, now_ms, provider_name},
 };
 
@@ -168,7 +168,8 @@ impl Core {
                 && !st.has_queued(thread)
         };
         if idle {
-            match self.send_prompt(thread.clone(), text.clone()).await {
+            let keep = IfRestarting::Queue { user: false };
+            match self.start_prompt(thread.clone(), text.clone(), keep).await {
                 Ok(()) => return Ok(true),
                 // Raced with another turn starting: queue it.
                 Err(e) if e.code == ErrorCode::BadRequest => {}
@@ -318,7 +319,11 @@ impl Core {
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            match self.send_prompt(thread_id.clone(), next.text.clone()).await {
+            let keep = IfRestarting::PutBack(next.clone());
+            match self
+                .start_prompt(thread_id.clone(), next.text.clone(), keep)
+                .await
+            {
                 // `/clear` starts no turn, so the one behind it goes now.
                 Ok(()) if crate::commands::is_clear(&next.text) => continue,
                 Ok(()) => {}

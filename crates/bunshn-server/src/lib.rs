@@ -127,6 +127,14 @@ impl Default for Timeouts {
     }
 }
 
+/// What becomes of a prompt that meets a server restarting to update: kept for the next one.
+enum IfRestarting {
+    /// Queued at the back; `user`: the user wrote it.
+    Queue { user: bool },
+    /// It came from the queue: back to its place.
+    PutBack(bunshn_protocol::QueuedPrompt),
+}
+
 pub struct Server {
     endpoint: Endpoint,
     pairing: Pairing,
@@ -222,11 +230,22 @@ impl Core {
         }
     }
 
-    /// Start a turn: snapshot, then hand the prompt to the thread's harness.
+    /// Start a turn with a prompt the user sent.
     async fn send_prompt(
         &self,
         thread_id: bunshn_protocol::ThreadId,
         text: String,
+    ) -> Result<(), ProtoError> {
+        self.start_prompt(thread_id, text, IfRestarting::Queue { user: true })
+            .await
+    }
+
+    /// Start a turn: snapshot, then hand the prompt to the thread's harness.
+    async fn start_prompt(
+        &self,
+        thread_id: bunshn_protocol::ThreadId,
+        text: String,
+        keep: IfRestarting,
     ) -> Result<(), ProtoError> {
         // It is for the harness, not the model: nothing may stand before it, and what the next
         // prompt has to tell the agent waits for that one.
@@ -249,7 +268,10 @@ impl Core {
             let mut store = lock(&self.store);
             // Kept for the server that starts after the update.
             if store.restarting {
-                return store.queue_prompt(&thread_id, &text, true);
+                return match keep {
+                    IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
+                    IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                };
             }
             let begun = if compact {
                 store.begin_own_turn(&thread_id, &text)?
@@ -1988,6 +2010,61 @@ mod tests {
             .query_row("SELECT user FROM prompt_queue", [], |r| r.get(0))
             .unwrap();
         assert!(!user);
+        server.shutdown().await;
+    }
+
+    /// A queued prompt or report on its way when an update restarts the server keeps its place
+    /// and whose it is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_caught_by_a_restart_keeps_its_place_and_kind() {
+        let dir = temp::temp_dir("restart-queued");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let (thread, popped) = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let thread = p.default_thread_id;
+            st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
+            st.queue_prompt(&thread, "mine", true).unwrap();
+            let popped = st.pop_prompt(&thread).unwrap().unwrap();
+            // The update starts between the queue being read and the prompt being sent.
+            st.restarting = true;
+            (thread, popped)
+        };
+        let text = popped.text.clone();
+        let keep = IfRestarting::PutBack(popped);
+        server.core.start_prompt(thread, text, keep).await.unwrap();
+        let queue: Vec<(String, bool)> = {
+            let st = lock(&server.core.store);
+            let mut q = st
+                .db()
+                .prepare("SELECT text, user FROM prompt_queue ORDER BY seq")
+                .unwrap();
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(
+            queue,
+            [("[Bunshn] report".into(), false), ("mine".into(), true)]
+        );
         server.shutdown().await;
     }
 
