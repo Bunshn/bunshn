@@ -4002,13 +4002,18 @@ impl Store {
     }
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
-    pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+    /// `users`: only one of the user, whatever is before it.
+    pub fn pop_prompt(
+        &mut self,
+        thread: &ThreadId,
+        users: bool,
+    ) -> Result<Option<QueuedPrompt>, ProtoError> {
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
             let Some(p) = queue_of(tx, Some(thread))
                 .map_err(internal)?
                 .into_iter()
-                .find(|p| !(held && p.user))
+                .find(|p| if p.user { !held } else { !users })
             else {
                 return Ok(None);
             };
@@ -5469,18 +5474,18 @@ mod tests {
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         assert!(s.queue_held(&a) && s.has_queued(&a));
-        let two = s.pop_prompt(&a).unwrap().unwrap();
+        let two = s.pop_prompt(&a, false).unwrap().unwrap();
         assert_eq!((two.text.as_str(), two.user), ("two", false));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a));
         s.hold_queue(&a, false).unwrap();
         assert!(s.has_queued(&a));
-        let one = s.pop_prompt(&a).unwrap().unwrap();
+        let one = s.pop_prompt(&a, false).unwrap().unwrap();
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
         s.requeue(&one).unwrap();
-        assert_eq!(s.pop_prompt(&a).unwrap(), Some(one));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some(one));
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);
         assert!(s.cancel_queued(&a, other.id).is_err());

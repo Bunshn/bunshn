@@ -278,8 +278,17 @@ impl Core {
                 return Err(crate::store::bad("there is nothing to compact yet"));
             }
         }
-        // A prompt answers (and closes) Codex's open async question.
-        self.codex.dismiss_question(&thread_id);
+        // A prompt of the user answers (and closes) Codex's open async question. No other may: it
+        // waits in the queue.
+        let user = match &keep {
+            IfRestarting::Queue { user } => *user,
+            IfRestarting::PutBack(prompt) => prompt.user,
+        };
+        if user {
+            self.codex.dismiss_question(&thread_id);
+        } else if self.codex.asks(&thread_id) {
+            return Err(bad("the agent waits for the user's answer"));
+        }
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
@@ -707,9 +716,16 @@ impl Core {
                         .answer_approval(&approval_id, decision, message)
                         .await?
                 } else if self.codex.has_approval(&approval_id) {
-                    self.codex
+                    let asked = self.codex.asker(&approval_id);
+                    let left = self
+                        .codex
                         .answer_approval(&approval_id, decision, message)
-                        .await?
+                        .await?;
+                    // No turn will end to send what waited for the answer.
+                    if let (Some(thread_id), None) = (asked, &left) {
+                        self.send_queued(&thread_id).await;
+                    }
+                    left
                 } else if self.grok.has_approval(&approval_id) {
                     self.grok
                         .answer_approval(&approval_id, decision, message)
@@ -2194,7 +2210,7 @@ mod tests {
             let thread = p.default_thread_id;
             st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
             st.queue_prompt(&thread, "mine", true).unwrap();
-            let popped = st.pop_prompt(&thread).unwrap().unwrap();
+            let popped = st.pop_prompt(&thread, false).unwrap().unwrap();
             // The update starts between the queue being read and the prompt being sent.
             st.restarting = true;
             (thread, popped)

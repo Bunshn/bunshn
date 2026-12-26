@@ -351,7 +351,9 @@ impl Core {
             if lock(&self.store).restarting {
                 return;
             }
-            let next = match lock(&self.store).pop_prompt(thread_id) {
+            // While the agent asks the user something, only the user's own prompts go.
+            let asks = self.codex.asks(thread_id);
+            let next = match lock(&self.store).pop_prompt(thread_id, asks) {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),

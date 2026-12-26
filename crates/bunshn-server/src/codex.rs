@@ -1020,6 +1020,19 @@ impl CodexAdapter {
             .await
     }
 
+    /// The thread has an open async question: its turn is over, and it waits for the user.
+    pub fn asks(&self, thread_id: &ThreadId) -> bool {
+        let runs = lock(&self.0.runs);
+        runs.get(thread_id).is_some_and(|r| r.waiting.is_some())
+    }
+
+    /// The thread whose open async question this is.
+    pub fn asker(&self, approval_id: &ApprovalId) -> Option<ThreadId> {
+        let runs = lock(&self.0.runs);
+        let its = |r: &Run| r.waiting.as_ref().is_some_and(|(id, _)| id == approval_id);
+        runs.iter().find(|(_, r)| its(r)).map(|(id, _)| id.clone())
+    }
+
     /// Close the thread's open async question (the user wrote a prompt instead).
     pub fn dismiss_question(&self, thread_id: &ThreadId) {
         let Some((approval_id, _)) = lock(&self.0.runs)

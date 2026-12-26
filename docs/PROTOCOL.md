@@ -380,7 +380,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `TurnStarted{thread_id, turn_id}` | A turn began. |
 | `ToolCallStarted{thread_id, call_id, name, input_summary, input_json}` | `input_json` is cut when very large. |
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
-| `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. |
+| `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. The id is a UUID v7: ids sort by when they were made, and say when. |
 | `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
 | `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`, `steering`). |
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |

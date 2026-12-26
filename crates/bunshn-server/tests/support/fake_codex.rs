@@ -3,7 +3,7 @@
 //! Replays the transcripts in `tests/fixtures/codex`, picking the scenario from a tag in the
 //! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
 //! the thread's next turn first gets late events of it, an approval request among them),
-//! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`; anything else
+//! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`, any of them a second late with `[slow]`; anything else
 //! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
 //! `[left]` starts a command that goes on after the turn and
 //! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
@@ -189,6 +189,9 @@ fn main() {
                     t if t.contains("[fail]") => "model_error",
                     _ => "text_turn",
                 };
+                if text.contains("[slow]") {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
                 fake.play(name, &thread, &turn, &cwd);
                 // Requests that come when their turn is over.
                 if text.contains("[after]") {
