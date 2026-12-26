@@ -370,7 +370,10 @@ impl CodexAdapter {
                 }
                 Err(e) if e.code == -1 => anyhow::bail!("thread/resume: {e}"),
                 // Codex no longer has the thread: start over.
-                Err(e) => eprintln!("codex: resume {id} failed ({e}); starting a new thread"),
+                Err(e) => {
+                    eprintln!("codex: resume {id} failed ({e}); starting a new thread");
+                    lock(&self.0.store).lost_session(&ctx.thread.id);
+                }
             }
         }
         let res = proc
@@ -413,6 +416,7 @@ impl CodexAdapter {
                 return;
             }
         };
+        let text = crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await;
         lock(&self.0.by_codex).insert(codex_thread.clone(), thread_id.clone());
         let interrupted = self.run(&thread_id, |r| {
             r.starting = false;

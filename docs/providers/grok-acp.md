@@ -19,7 +19,7 @@ grok agent --no-leader stdio
 - Effort: `session/set_config_option {configId:"reasoning_effort"}` with the offered value nearest Bunshn's level (`acp_adapter::pick_effort`: `Max` → `xhigh`), set after the model.
 - Agents: `ListAgents` shows the session's ACP modes (`modes.availableModes`), if Grok sends any; the recorded handshake has none. Grok's agent profiles (`_meta.agentProfile`, `grok inspect --json` `.agents`) are not used.
 - `session/load {sessionId, cwd, mcpServers}` replays history as `session/update` (`user_message_chunk`, `agent_message_chunk`, `tool_call` with final status) before answering; ignored while loading. Verified across processes (the model named the file it created).
-- **Resume fallback:** if `session/load` fails with an agent error, Bunshn opens a new session (the earlier context is lost); if the process dies during the load, the turn fails.
+- **Resume fallback:** if `session/load` fails with an agent error, Bunshn opens a new session (the prompt then has the conversation from Bunshn's log in front, `handoff.rs`); if the process dies during the load, the turn fails.
 - **Restart triggers:** a change of model, permission mode, effort, picked agent or the project's other folders (`grok --add-dir DIR … agent …`: accepted, not tried in a turn) kills the process at the next turn; the new one loads the session.
 
 ## Permissions
