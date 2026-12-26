@@ -1,0 +1,82 @@
+name: macOS
+# Whether Bunshn builds, passes its tests and starts on Apple Silicon. A check of its own: nothing
+# waits for it, a release does not use it, and what it builds is not kept. It may be red.
+on:
+  push:
+    branches: [dev, 'parity/p2-macos-*']
+    # The phone app is a workspace of its own.
+    paths-ignore: ['mobile/**', 'docs/**', '**/*.md']
+
+permissions:
+  contents: read
+
+# A new push stops the run of the old one.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Not named `check`: the "main" ruleset goes by that name (ci.yml).
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      # The oldest macOS that GPUI builds for.
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
+      # No build cache: it would push the Windows and Linux ones out of GitHub's 10 GB.
+      - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      # Each step runs even if one before it failed, so that one run shows all there is to mend.
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --no-fail-fast
+      # Apart from the tests, which build GPUI with its test support.
+      - id: build
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p bunshn-server -p bunshn-desktop --bin bunshn-server --bin bunshn-desktop
+      # With an empty data folder and the few variables that an app opened from the Dock gets.
+      - name: Start the app
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          data="$RUNNER_TEMP/data"
+          mkdir "$data"
+          env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL=/bin/zsh TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            target/debug/bunshn-desktop --data-dir "$data" > "$RUNNER_TEMP/app.log" 2>&1 &
+          app=$!
+          fail() {
+            echo "::error::$1"
+            tail -n 100 "$RUNNER_TEMP/app.log" "$data"/*.log || true
+            kill -9 "$app" 2> /dev/null || true
+            exit 1
+          }
+          connected() { grep -qs '^client connected' "$data/server.log"; }
+          for _ in {1..60}; do
+            if connected || ! kill -0 "$app" 2> /dev/null; then break; fi
+            sleep 1
+          done
+          connected || fail 'the app did not reach its server'
+          sleep 10
+          kill -0 "$app" 2> /dev/null || fail 'the app ended by itself'
+          # Only a warning: whether these Macs always let a job see the screen is not known yet.
+          perl -e 'alarm 30; exec @ARGV' screencapture -x "$RUNNER_TEMP/screen.png" || echo '::warning::no screenshot'
+          # It ends when told to, and its server with it.
+          kill "$app"
+          for _ in {1..30}; do
+            if ! kill -0 "$app" 2> /dev/null && ! pgrep -x bunshn-server > /dev/null; then exit 0; fi
+            sleep 1
+          done
+          fail 'the app or its server did not end'
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-screen
+          path: ${{ runner.temp }}/screen.png
+          if-no-files-found: ignore
+          retention-days: 7
