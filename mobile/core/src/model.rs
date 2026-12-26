@@ -227,16 +227,24 @@ impl State {
 
     /// Apply what is not logged. True if the open chat shows it.
     pub fn apply_ephemeral(&mut self, e: EphemeralEvent) -> bool {
-        let EphemeralEvent::TextDelta {
-            thread_id,
-            message_id,
-            text,
-        } = e
-        else {
-            return false;
-        };
-        self.on_log(&thread_id, |log, _| log.stream(message_id, &text));
-        self.is_open(&thread_id)
+        match e {
+            EphemeralEvent::TextDelta {
+                thread_id,
+                message_id,
+                text,
+            } => {
+                self.on_log(&thread_id, |log, _| log.stream(message_id, &text));
+                self.is_open(&thread_id)
+            }
+            // No card shows it.
+            EphemeralEvent::ReasoningDelta {
+                thread_id, text, ..
+            } if self.is_open(&thread_id) => {
+                self.on_log(&thread_id, |log, _| log.think(&text));
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {
@@ -244,13 +252,19 @@ impl State {
     }
 }
 
-/// A reply as one row per paragraph (split at blank lines outside code fences). The list can
-/// only follow its end row by row, so one tall row would hide the newest text.
+/// A reply as one row per paragraph (split at blank lines outside code fences, and around
+/// tables). The list can only follow its end row by row, so one tall row would hide the newest
+/// text.
 pub fn blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut block = String::new();
     let mut fenced = false;
+    let in_table = |line: &str| line.trim_start().starts_with('|');
     for line in text.lines() {
+        let last = block.lines().last();
+        if !fenced && last.is_some_and(|l| in_table(l) != in_table(line)) {
+            out.push(table(&std::mem::take(&mut block)));
+        }
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
         }
@@ -302,11 +316,11 @@ fn table(block: &str) -> String {
                 .filter(|(c, _)| !c.is_empty())
                 .map(|(c, h)| format!("{h}: {c}"))
                 .collect();
-            format!(
-                "- **{}**: {}",
-                row.first().map_or("", |c| c),
-                rest.join("; ")
-            )
+            let rest = rest.join("; ");
+            match row.first().filter(|c| !c.is_empty()) {
+                Some(first) => format!("- **{first}**: {rest}"),
+                None => format!("- {rest}"),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -456,8 +470,8 @@ pub fn relative(path: &str, root: &str) -> String {
     }
 }
 
-/// For each row, whether it is the agent's work rather than its answer: a tool call, or what
-/// the agent wrote before the last tool call of the turn.
+/// For each row, whether it is the agent's work rather than its answer: a tool call, reasoning, or
+/// what the agent wrote before the last tool call of the turn.
 pub fn work(rows: &[Row]) -> Vec<bool> {
     let mut tool_follows = false;
     let mut out: Vec<bool> = rows
@@ -472,6 +486,7 @@ pub fn work(rows: &[Row]) -> Vec<bool> {
                 tool_follows = true;
                 true
             }
+            Row::Thought(_) => true,
             Row::Assistant(_) | Row::Diagram { .. } => tool_follows,
             Row::Note(_) | Row::Kid(_) => false,
         })
@@ -691,6 +706,20 @@ pub mod tests {
         s.show(new);
         s.apply_snapshot(Snapshot::default());
         assert!(s.open.is_none());
+    }
+
+    #[test]
+    fn a_table_is_a_list_also_right_under_a_heading() {
+        assert_eq!(
+            blocks("## Cost\n| Part | Days |\n|---|---|\n| UI | 2 |\n| | 3 in all |\nThat is it."),
+            [
+                "## Cost",
+                "- **UI**: Days: 2\n- Days: 3 in all",
+                "That is it."
+            ]
+        );
+        let code = "```\nls\n| wc\n```";
+        assert_eq!(blocks(code), [code]);
     }
 
     #[test]

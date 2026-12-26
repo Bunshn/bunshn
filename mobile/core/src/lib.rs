@@ -5,6 +5,7 @@
 uniffi::setup_scaffolding!();
 
 mod chat;
+mod code;
 mod computers;
 mod diagram;
 mod folders;
@@ -12,6 +13,7 @@ mod list;
 mod log;
 mod model;
 mod net;
+mod review;
 mod scan;
 mod setup;
 mod unsent;
@@ -30,9 +32,9 @@ use std::{
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
+    Approval, ApprovalDecision, ApprovalId, DiffScope, Effort, EphemeralEvent, ErrorCode, Event,
     MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProtoError, Provider,
-    QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk,
+    QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, TurnId, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -40,6 +42,7 @@ use list::{ListRow, Menu};
 use log::{Log, Row};
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
+use review::{FileChange, StepView};
 use setup::{Learn, Offers, Part, Pick};
 
 const VOICE: &str = "bf_emma";
@@ -848,6 +851,13 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
+                // It says what its turn changed. Asked for whole, as the turns before it may not be
+                // known here.
+                if let Event::TurnCheckpointed { thread_id, .. } = &e
+                    && me.state.logs.contains_key(thread_id)
+                {
+                    me.ask_turns(thread_id.clone());
+                }
                 me.state.apply_event(e);
                 // Of a sub-thread that has just been started.
                 me.load(false);
@@ -1470,6 +1480,15 @@ impl Core {
         lock(&self.inner).chat(detail)
     }
 
+    /// A step of the open thread, with what went in and came back.
+    pub fn step(&self, id: String) -> Option<StepView> {
+        let me = lock(&self.inner);
+        let steps = me.state.log()?.rows.iter().rev().filter_map(log::step);
+        let step = steps.into_iter().find(|s| s.call_id == id)?;
+        let at = me.state.place(&me.state.open_thread()?.id);
+        Some(StepView::new(step, &at))
+    }
+
     /// The open chat is that of this thread, or has its card.
     pub fn on_screen(&self, thread_id: String) -> bool {
         let me = lock(&self.inner);
@@ -1665,6 +1684,32 @@ impl Core {
                 }),
                 None => Err(failed("Not a text file")),
             },
+            _ => Err(failed("Unexpected answer")),
+        }
+    }
+
+    /// The files that a turn of the open thread changed, or all of its turns.
+    pub async fn changes(&self, turn_id: Option<String>) -> Result<Vec<FileChange>, CoreError> {
+        let (thread_id, folders) = {
+            let me = lock(&self.inner);
+            let t = me
+                .state
+                .open_thread()
+                .ok_or_else(|| failed("No thread is open"))?;
+            let mut projects = me.state.projects.iter();
+            let project = projects.find(|p| p.id == t.project_id);
+            let folders = project.map_or(Vec::new(), |p| p.folders.clone());
+            (t.id.clone(), folders)
+        };
+        let scope = match turn_id {
+            Some(id) => DiffScope::Turn(TurnId(id)),
+            None => DiffScope::Thread,
+        };
+        match self.ask(Request::GetDiff { thread_id, scope }).await? {
+            Response::Diff(files) => {
+                let file = |f| FileChange::new(f, &folders);
+                Ok(files.into_iter().map(file).collect())
+            }
             _ => Err(failed("Unexpected answer")),
         }
     }
@@ -2077,7 +2122,7 @@ mod tests {
             title: "Review",
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
-            reply: Some("**done**"),
+            reply: Some("## Done\n| A | B |\n|---|---|\n| x | y |"),
         };
         phone.hear(NetMsg::Event(Event::MessageAppended {
             thread_id: tid("a"),
@@ -2088,7 +2133,7 @@ mod tests {
         let shown = Item::Report {
             heading: "Review finished".into(),
             ok: true,
-            text: "**done**".into(),
+            text: "## Done\n\n- **x**: B: y".into(),
             images: vec![],
             files: vec![],
             thread_id: None,
@@ -2436,6 +2481,112 @@ mod tests {
         let turns = [false, true].map(|reverted| log::tests::turn(Some(true), reverted));
         phone.hear(NetMsg::Response(id, Ok(Response::Turns(turns.to_vec()))));
         assert!(undone().eq([false, true]));
+    }
+
+    #[test]
+    fn what_a_turn_did_can_be_looked_into() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.asked();
+        let tell = |e| phone.hear(NetMsg::Event(e));
+        let say = |role, text: &str| {
+            tell(Event::MessageAppended {
+                thread_id: tid("a"),
+                role,
+                text: text.into(),
+                message_id: None,
+            });
+        };
+        let think = |text: &str| {
+            phone.hear(NetMsg::Ephemeral(EphemeralEvent::ReasoningDelta {
+                thread_id: tid("a"),
+                message_id: "m".into(),
+                text: text.into(),
+            }));
+        };
+        say(Role::User, "one");
+        think("Let me ");
+        think("look");
+        let thought = |heading: &str| Item::Thought {
+            heading: heading.into(),
+            text: "Let me look".into(),
+        };
+        assert_eq!(phone.items(), [user("one"), thought("Thinking\u{2026}")]);
+        tell(Event::ToolCallStarted {
+            thread_id: tid("a"),
+            call_id: "c".into(),
+            name: "Bash".into(),
+            input_summary: "ls".into(),
+            input_json: r#"{"command":"ls"}"#.into(),
+        });
+        tell(Event::ToolCallFinished {
+            thread_id: tid("a"),
+            call_id: "c".into(),
+            ok: true,
+            output_excerpt: "a.rs".into(),
+        });
+        say(Role::Assistant, "Done");
+        // The turn that changed files, once the server has compared them.
+        let turn = bunshn_protocol::TurnInfo {
+            finished_at: Some(1),
+            has_checkpoint: true,
+            files_changed: 2,
+            additions: 5,
+            deletions: 1,
+            ..log::tests::turn(Some(true), false)
+        };
+        phone.asked();
+        tell(Event::TurnCheckpointed {
+            thread_id: tid("a"),
+            turn: turn.clone(),
+        });
+        let (id, req) = phone.requests.try_recv().unwrap();
+        let thread_id = tid("a");
+        assert_eq!(req, Request::GetTurns { thread_id });
+        phone.hear(NetMsg::Response(id, Ok(Response::Turns(vec![turn]))));
+        say(Role::User, "two");
+
+        let items = phone.items();
+        assert_eq!(items[1], thought("Thought for 0s"));
+        let changed = Item::Changed {
+            turn_id: "x".into(),
+            title: "Turn 1".into(),
+            files: 2,
+            additions: 5,
+            deletions: 1,
+        };
+        assert_eq!(items[4..], [changed, user("two")]);
+        assert_eq!(phone.chat().changes, 1);
+        // The answers alone: no reasoning and no steps, but the files.
+        let brief = phone.core.chat(Detail::Minimal).unwrap().items;
+        let keys: Vec<_> = brief.iter().map(|i| &*i.key).collect();
+        assert_eq!(keys, ["0", "3", "changed x", "4"]);
+
+        let step = phone.core.step("c".into()).unwrap();
+        assert_eq!(
+            (&*step.input[0].text, &*step.output[0].text),
+            ("$ ls", "a.rs")
+        );
+        assert_eq!(phone.core.step("d".into()), None);
+
+        // The files of the turn.
+        let ask = |turn: Option<&str>| {
+            let answer = phone.core.changes(turn.map(Into::into));
+            let serve = async {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                phone.hear(NetMsg::Response(id, Ok(Response::Diff(vec![]))));
+                req
+            };
+            let (files, req) = smol::block_on(smol::future::zip(answer, serve));
+            assert_eq!(files.unwrap(), []);
+            req
+        };
+        let diff = |scope| Request::GetDiff {
+            thread_id: tid("a"),
+            scope,
+        };
+        assert_eq!(ask(Some("x")), diff(DiffScope::Turn(TurnId("x".into()))));
+        assert_eq!(ask(None), diff(DiffScope::Thread));
     }
 
     #[test]
