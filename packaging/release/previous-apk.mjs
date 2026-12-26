@@ -31,8 +31,9 @@ function main(version) {
   ).split("\n");
   const branch = version.includes("-dev.") ? "dev" : "main";
   for (const tag of older(tags, version)) {
-    gh("release", "download", tag, "-R", repo, "-p", `bunshn-mobile-${tag.slice(TAG.mobile.length)}-arm64.apk`, "-D", "previous", "--clobber");
-    const apk = `previous/bunshn-${tag}-arm64.apk`;
+    const name = `bunshn-mobile-${tag.slice(TAG.mobile.length)}-arm64.apk`;
+    const apk = `previous/${name}`;
+    gh("release", "download", tag, "-R", repo, "-p", name, "-D", "previous", "--clobber");
     try {
       gh("attestation", "verify", apk, "-R", repo, "--signer-workflow", `${repo}/.github/workflows/release.yml`, "--source-ref", `refs/heads/${branch}`);
       console.log(`over: ${tag}`);
