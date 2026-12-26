@@ -492,6 +492,25 @@ async fn a_stranger_gets_little() {
     server.shutdown().await;
 }
 
+/// On Windows both could listen, and the one on a single address would get what comes from this
+/// computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_takes_no_port_from_another_one() {
+    let (one, two) = (temp_dir("port-one"), temp_dir("port-two"));
+    let server = start(&one).await;
+    let port = server.local_addr().port();
+    let mut beside = config(&two);
+    // The first one is on 127.0.0.1.
+    beside.addr = ([0, 0, 0, 0], port).into();
+    let e = Server::start(beside)
+        .await
+        .err()
+        .expect("the port is taken");
+    let said = format!("Port {port} is in use on this computer");
+    assert!(e.to_string().starts_with(&said), "{e:#}");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn version_mismatch_fails_fast_with_both_versions() {
     let data = temp_dir("version");

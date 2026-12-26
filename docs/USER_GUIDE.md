@@ -41,7 +41,8 @@ flowchart LR
 - The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
   `grok`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
 - Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
-  Pass `--data-dir DIR` to use another one.
+  Pass `--data-dir DIR` to use another one. Its server then listens on a free port, which it keeps
+  if it can, so it can run beside the normal Bunshn on 7878.
 - On Windows a second launch shows the window that is already running.
 
 ## The window

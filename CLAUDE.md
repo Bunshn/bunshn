@@ -56,7 +56,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p bunshn-server                        # fake harnesses; real smokes are #[ignore]d
 cargo test -p bunshn-server --test integration NAME
 cargo test --workspace                             # before a PR; builds the whole desktop
-cargo run -p bunshn-server                         # QUIC on udp 127.0.0.1:7878
+cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # own data and a free port, never 7878: the installed Bunshn has it
 CARGO_TARGET_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/../target-ui" cargo run -p bunshn-desktop   # pwsh: set $env:CARGO_TARGET_DIR first
 pwsh -File scripts/check.ps1                       # before a push: what CI checks, Linux through WSL
 pwsh -File scripts/try.ps1                         # build this checkout and start it beside the Bunshn you work in (own data)
