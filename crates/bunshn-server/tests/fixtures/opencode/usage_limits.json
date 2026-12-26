@@ -1,0 +1,1 @@
+{"data":{"workspace":{"id":"wrk_redacted","name":"redacted","usageURL":"https://example.invalid/usage"},"budgets":[{"id":"rule_redacted","limit":50,"spent":0.72795918,"scope":"combined","per":"set","coverage":"all","models":[],"vendors":[],"picked":false,"shared":true,"resetsAt":1798761600000}]}}

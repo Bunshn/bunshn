@@ -144,7 +144,7 @@ Further limits:
 - Side chats, and what is below them, are reached only from inside.
 - No thread may message, interrupt or wait on itself.
 - The existing depth limit (3) and busy-children limit (8) still apply.
-- Loop guard: after 25 automatic prompts to a thread without the user writing to it or to a thread above it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`). Only a prompt the user wrote starts the count again, for that thread and the sub-threads below it, but not through forks and side chats (`Store::user_wrote`). When the user sends on a queued prompt of an agent, it starts again for that thread alone.
+- Loop guard: after 25 automatic prompts to a thread without the user writing to it or to a thread above it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`). Only a prompt the user wrote starts the count again, for that thread and the sub-threads below it, but not through forks and side chats (`Store::user_wrote`). When the user sends on a queued prompt of an agent, or presses Go on after a usage limit, it starts again for that thread alone.
 
 ## Automations (`automation.rs`)
 

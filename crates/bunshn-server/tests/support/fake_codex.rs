@@ -3,7 +3,7 @@
 //! Replays the transcripts in `tests/fixtures/codex`, picking the scenario from a tag in the
 //! prompt: `[allow]`, `[deny]`, `[edit_deny]`, `[question]`, `[ask]` (async questions), `[cancel]`, `[hang]` (ignores `turn/interrupt`;
 //! the thread's next turn first gets late events of it, an approval request among them),
-//! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`; anything else
+//! `[hang_approval]` (the same with an approval left open), `[fail]` or `[crash]`, any of them a second late with `[slow]`; anything else
 //! is a plain text turn, after which `[after]` asks for an approval and an answer, and in which
 //! `[left]` starts a command that goes on after the turn and
 //! `[left_ends]` ends it. In a transcript, `< ` lines are sent to the client and `> ` lines are
@@ -187,8 +187,12 @@ fn main() {
                         continue;
                     }
                     t if t.contains("[fail]") => "model_error",
+                    t if t.contains("[limit]") => "usage_limit",
                     _ => "text_turn",
                 };
+                if text.contains("[slow]") {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
                 fake.play(name, &thread, &turn, &cwd);
                 // Requests that come when their turn is over.
                 if text.contains("[after]") {
@@ -228,6 +232,13 @@ fn main() {
                 let known = json!({"good": {"command": "x"}});
                 fake.reply(&id, json!({"config": {"mcp_servers": known}}))
             }
+            "account/rateLimits/read" => match common::usage("codex", "rate_limits.json") {
+                Some(u) => fake.reply(&id, u),
+                None => send(&json!({"id": id, "error": {"code": -32600,
+                    "message": "codex account authentication required to read rate limits"}})),
+            },
+            // Without a plan: signed out.
+            "account/read" => fake.reply(&id, json!({"account": null, "requiresOpenaiAuth": true})),
             "config/mcpServer/reload" => fake.reply(&id, json!({})),
             // As Codex 0.179 answers.
             "mcpServerStatus/list" => fake.reply(&id, json!({"data": [

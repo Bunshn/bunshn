@@ -12,7 +12,9 @@ usage: bunshn-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
        bunshn-server --version
        bunshn-server mcp [--data-dir DIR]   (started by agent harnesses; needs BUNSHN_MCP_TOKEN)
 
-  --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
+  --addr     where QUIC listens (default 127.0.0.1:7878, or a free port with a --data-dir of your
+             own; 0.0.0.0:7878 for other machines; port 0 is a free one, the same as last time if
+             it can)
   --stdio    speak the protocol on stdin/stdout (for `ssh host bunshn-server --stdio`)
   --owned    exit when stdin closes (the desktop that started it has quit)
   pair       print what another machine needs to pair with this server, and a QR code for the
@@ -38,14 +40,14 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     let mut data_dir =
         bunshn_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
-    let mut addr: SocketAddr = bunshn_protocol::DEFAULT_ADDR.parse()?;
+    let mut addr: Option<SocketAddr> = None;
     let (mut stdio, mut pair, mut mcp, mut owned) = (false, false, false, false);
     let mut host = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = args.next().context(USAGE)?.into(),
-            "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
+            "--addr" => addr = Some(args.next().context(USAGE)?.parse().context("bad --addr")?),
             "--host" => host = Some(args.next().context(USAGE)?),
             "--stdio" => stdio = true,
             "--owned" => owned = true,
@@ -71,7 +73,7 @@ async fn run() -> Result<()> {
     }
     let config = Config {
         data_dir: data_dir.clone(),
-        addr,
+        addr: bunshn_server::port::choose(addr, &data_dir),
         claude_bin: None,
         opencode_bin: None,
         opencode_acp: std::env::var("BUNSHN_OPENCODE_TRANSPORT").is_ok_and(|t| t == "acp"),

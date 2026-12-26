@@ -293,6 +293,13 @@ impl BunshnApp {
 
     fn reset_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.pick.open = Some(target);
+        // Which of them have no room.
+        if let (PickTarget::View, Some(view)) = (target, self.cview()) {
+            let env = self.env_of_project(&view.project_id).cfg.id.clone();
+            for (_, p) in self.enabled_providers(Some(view.provider)) {
+                self.limits_ask(&env, p, false, true, cx);
+            }
+        }
         self.pick.browse = None;
         self.pick.cursor = None;
         self.pick
@@ -492,6 +499,13 @@ impl BunshnApp {
                 .when(missing, |d| d.text_color(pal.muted_fg).opacity(0.6))
                 .child(icon(crate::providers::glyph(p)).with_size(Size::Size(px(theme::glyph::MD))))
                 .child(div().flex_1().min_w_0().truncate().child(name))
+                .children(self.full_until(env, p).map(|s| {
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::text::XS))
+                        .text_color(pal.error_fg)
+                        .child(s)
+                }))
                 .when(p == own, |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(pal.primary))
                 })

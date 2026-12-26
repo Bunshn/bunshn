@@ -2,7 +2,12 @@
 
 pub(crate) use bunshn_client::words::cost;
 use bunshn_protocol::{Thread, ThreadOrigin};
-use gpui_kit::component::{Sizable as _, Size, input::Input, status_bar::StatusBar};
+use gpui_kit::component::{
+    Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    input::Input,
+    status_bar::StatusBar,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -38,6 +43,23 @@ impl BunshnApp {
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
         let branch = thread.and_then(|t| self.branch_of(t));
+        // The project's name opens the thread's folder elsewhere.
+        let opens = thread.and(project_row).map(|_| {
+            let name = project.clone().unwrap_or_else(|| "default".into());
+            let glyph = icon("folder-git-2")
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(pal.muted_fg);
+            let button = Button::new("header-project")
+                .ghost()
+                .small()
+                .icon(glyph)
+                .label(name)
+                .text_color(pal.muted_fg)
+                .tooltip("Open in");
+            self.open_in_button(button, |_, _| Default::default(), cx)
+        });
+        let default_tag = is_default && (opens.is_none() || project.is_some());
+        let project = project.filter(|_| opens.is_none());
         let chip = |glyph: Option<&str>, text: String| {
             div()
                 .flex_none()
@@ -62,7 +84,6 @@ impl BunshnApp {
         // a long title left nothing to drag by.
         let named = chrome::drag_region(div())
             .flex()
-            .flex_1()
             .h_full()
             .min_w_0()
             // Not while renaming: it would cut the field's focus ring.
@@ -125,9 +146,29 @@ impl BunshnApp {
                     .into_any_element()
             })
             // Same chip as project and branch, so the header row reads as one set.
-            .when(is_default, |d| d.child(chip(None, "default".into())))
-            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)))
-            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)));
+            .when(default_tag, |d| d.child(chip(None, "default".into())))
+            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
+        let branch = branch.map(|b| chip(Some("git-branch"), b));
+        // A button cannot be in the area that drags, so with one there is an area on each side.
+        let named = match opens {
+            None => div().child(named.flex_1().children(branch)),
+            Some(opens) => div().child(named).child(opens).child(
+                chrome::drag_region(div())
+                    .flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .children(branch),
+            ),
+        }
+        .flex()
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .items_center()
+        .gap_2();
         div()
             .flex()
             .items_center()

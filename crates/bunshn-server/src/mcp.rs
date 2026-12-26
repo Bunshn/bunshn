@@ -1982,7 +1982,11 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             .thread
             .status;
         let settled = match status {
-            ThreadStatus::Idle => !lock(&core.store).has_queued(thread),
+            // One that waits for a usage limit goes on by itself.
+            ThreadStatus::Idle => {
+                let st = lock(&core.store);
+                !st.has_queued(thread) && !st.resume_planned(thread)
+            }
             ThreadStatus::NeedsYou => true,
             ThreadStatus::Working => false,
         };

@@ -108,6 +108,23 @@ impl Term {
         self.matches(text).next().is_some()
     }
 
+    /// Whether a name, such as a title, has it. The signs between its words are not held against
+    /// it: `entry-point` finds "Entry point".
+    pub fn is_in_name(&self, text: &str) -> bool {
+        if self.is_in(text) || self.ends_word {
+            return self.is_in(text);
+        }
+        let all = self.text();
+        let said = all.trim_end_matches([',', '.', ';', ':', '!', '?']);
+        let words: Vec<_> = said
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|w| Term::new(w, true, false))
+            .collect();
+        // Of `#12` and `c++` the signs count.
+        let plain = words.len() > 1 || said.chars().all(char::is_alphanumeric);
+        plain && !words.is_empty() && words.iter().all(|w| w.is_in(text))
+    }
+
     fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         let first = self.text[0];
         let mut at = 0;
@@ -243,6 +260,11 @@ fn inline(line: &str, out: &mut String) {
         let run = &rest[..rest.len() - rest.trim_start_matches(c).len()];
         let after = &rest[run.len()..];
         let next = after.chars().next().unwrap_or(' ');
+        #[cfg(test)]
+        if "`*_~![".contains(c) {
+            // The most that the look for its other half can read.
+            tests::READ.set(tests::READ.get() + rest.len());
+        }
         // What is written instead of the sign, and what goes on after it.
         let (text, tail) = match c {
             '\\' if rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) => {
@@ -348,6 +370,11 @@ pub fn snippet(text: &str, terms: &[Term]) -> Snippet {
 mod tests {
     use super::*;
 
+    std::thread_local! {
+        /// Bytes that `inline` may have read again for the signs in a text.
+        pub static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn found<'a>(query: &str, text: &'a str) -> Vec<&'a str> {
         marks(text, &terms(query))
             .into_iter()
@@ -369,6 +396,37 @@ mod tests {
         assert_eq!(found("get", "get_timeline(target)"), ["get"]);
         assert_eq!(found("straße ÉCOLE", "STRAßE école"), ["STRAßE", "école"]);
         assert!(terms(" \"\" ").is_empty());
+    }
+
+    #[test]
+    fn a_name_is_found_whatever_the_signs_in_it() {
+        let named = |query: &str, name: &str| {
+            let terms = terms(query);
+            terms.iter().all(|t| t.anywhere().is_in_name(name))
+        };
+        let title = "Explain the entry point";
+        for query in [
+            "entry point",
+            "point entry",
+            "ntry poi",
+            "entry-point",
+            "the/entry",
+            "entry, point",
+        ] {
+            assert!(named(query, title), "{query}");
+        }
+        assert!(named("entry point", "Entry-point, again"));
+        for query in [
+            "entry points",
+            "\"point entry\"",
+            "\"entry-point\"",
+            "exit-point",
+        ] {
+            assert!(!named(query, title), "{query}");
+        }
+        // One word with a sign is no less than that.
+        assert!(!named("#12", "12 fixes") && named("#12", "#12 Faster lexer"));
+        assert!(!named("c++", "Clean up"));
     }
 
     #[test]
@@ -446,14 +504,25 @@ mod tests {
             let got: Vec<_> = got.split_whitespace().collect();
             assert_eq!(got.join(" "), text, "{markdown}");
         }
-        // Signs without end, as an agent could send them, take time in step with their length: 4 s
-        // here unoptimised, 7 s on a CI Mac.
-        let start = std::time::Instant::now();
+    }
+
+    /// Signs without end, as an agent could send them, take no time. Counted, not timed: a busy
+    /// computer takes longer for the same work.
+    #[test]
+    fn signs_without_end_are_read_a_few_times_only() {
         for signs in ["_a ", "[", "`a ``b ", "**a "] {
-            plain(&signs.repeat(300_000));
-            plain(&format!("{}\n", signs.repeat(500)).repeat(200));
+            // One long line, and many that are just short enough to be looked through.
+            let most = LONG / signs.len();
+            for text in [
+                signs.repeat(30_000),
+                format!("{}\n", signs.repeat(most)).repeat(10),
+            ] {
+                READ.set(0);
+                plain(&text);
+                let times = READ.get() / text.len();
+                assert!(times <= LONG, "{signs}: each byte read {times} times");
+            }
         }
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]

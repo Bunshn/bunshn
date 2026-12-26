@@ -170,6 +170,7 @@ pub(crate) mod tests {
             pinned_at: None,
             tools: None,
             handoff: None,
+            unread_at: None,
         })
         .collect()
     }

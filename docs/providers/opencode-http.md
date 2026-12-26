@@ -68,6 +68,8 @@ Each event is a line `data: {id, type, data, location?, durable?}`, with `: hear
 | `session.step.ended {cost, tokens{input, output, cache{read, write}}}` | summed into `Usage` (input includes cache read and write); context = the last step's input + output, window = the model's `limit.context` |
 | `session.step.failed {error{type, message}}` | turn error unless `aborted` |
 | `session.execution.succeeded` / `interrupted {reason}` / `failed` | `TurnCompleted` (a rejected permission ends `interrupted` and counts as ok) |
+| `session.execution.failed` with an error `provider.*-limit` (not the rate or context ones) | the thread is stopped by a usage limit (from the program's text, not from a real limit) |
+| `session.retry.scheduled` for such an error | OpenCode waits by itself: the same card, until the next `session.step.started` |
 | `session.reasoning.delta {assistantMessageID, delta}` | `ReasoningDelta` (fields assumed like `session.text.delta`, not verified live) |
 | `session.inbox.delivered` | the steered message was read; until then `succeeded` does not end the turn |
 | other `session.reasoning.*`, `session.usage.updated`, `session.inbox.*` | ignored |
@@ -88,6 +90,10 @@ Questions: none (OpenCode has no question request here).
 - Defaults (`defaults.rs`): a short-lived `opencode serve` answers `/api/model/default` once providers load. No effort.
 - Completions (`commands.rs`): a short-lived `opencode serve` in the project folder: `/api/command` as `/name`, `/api/skill` as `$id`, subagents from `/api/agent` as `@name`.
 - Dictation rewrite (`polish.rs`): `opencode run --standalone [-m provider/model[#variant]]` with `OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}`, prompt on stdin, run in `<data>/polish`. A variant needs a model; its word is `low`, `medium` or `high`.
+
+## Plan limits
+
+`GET /api/experimental/usage/limits` (2.6.7, tried live): `data: null` when OpenCode is not signed in to its Console, else `budgets: [{limit, spent, coverage: "all" | "models", models, resetsAt}]` in dollars and, with the Go plan, `go: {rolling, weekly, monthly}` with `{percent, limited, resetsAt}` (from the schema, not seen). They count for models of `opencode/` and `opencode-go/` only. A thread's server is asked, else a short-lived one (about 2 s). Recorded in `tests/fixtures/opencode/usage_limits.json`.
 
 ## Known open issues
 
