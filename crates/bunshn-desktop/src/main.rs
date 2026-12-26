@@ -41,6 +41,7 @@ mod preview;
 mod projects;
 mod providers;
 mod remote;
+mod review;
 mod runs;
 mod scratchpad;
 mod session;
@@ -216,11 +217,14 @@ struct BunshnApp {
     /// Turns of the selected thread, oldest first.
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
+    review: review::Review,
     offers: panel::Offers,
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
     turn_sel: Entity<Choice>,
+    /// The branch that the changes are compared with.
+    diff_base_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
     /// The turn the Activity tab is narrowed to; `None` covers the whole thread.
@@ -382,6 +386,17 @@ impl BunshnApp {
             }
         })
         .detach();
+        let diff_base_sel = choice(opts([]), window, cx);
+        cx.subscribe_in(
+            &diff_base_sel,
+            window,
+            |this, _, ev: &SelectEvent<_>, _, cx| {
+                if let SelectEvent::Confirm(Some(v)) = ev {
+                    this.pick_diff_base(v.as_ref(), cx);
+                }
+            },
+        )
+        .detach();
         let ws_sel = choice(opts([git::LOCAL]), window, cx);
         cx.subscribe_in(
             &ws_sel,
@@ -491,6 +506,7 @@ impl BunshnApp {
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
             turn_sel,
+            diff_base_sel,
             latest: None,
             activity_turn: None,
             activity_subs: HashMap::new(),
@@ -562,6 +578,7 @@ impl BunshnApp {
             error: None,
             input,
             unsent: Default::default(),
+            review: Default::default(),
             host_sel,
             project_sel,
             pick: modelpick::PickState::new(window, cx),
@@ -955,6 +972,7 @@ impl BunshnApp {
             s.set_items(SearchableVec::new(ws_items), window, cx);
             s.set_selected_value(&ws_cur, window, cx);
         });
+        self.sync_diff_base(window, cx);
         let base = self.base_label();
         let items = git::branch_opts(&self.branches, base.as_deref());
         self.base_sel.update(cx, |s, cx| {
@@ -1352,7 +1370,11 @@ impl BunshnApp {
                 }
             }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
+                let shown = self.selected.as_ref() == Some(&thread_id);
                 self.git.insert(thread_id, status);
+                if shown && self.diff.view.git() {
+                    self.refresh_diff(cx);
+                }
             }
             NetEvent::Event(
                 ev @ (Event::TurnCheckpointed { .. }
@@ -1375,7 +1397,7 @@ impl BunshnApp {
                         Event::FilesReverted { paths, .. } => {
                             self.diff.reverted.extend(paths.iter().cloned())
                         }
-                        Event::ThreadRewound { .. } => self.diff.reverted.clear(),
+                        Event::ThreadRewound { .. } => self.diff.forget_reverts(),
                         _ => {}
                     }
                     self.fetch_turns(window, cx);

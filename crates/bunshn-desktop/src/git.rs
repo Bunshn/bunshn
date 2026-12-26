@@ -2,7 +2,8 @@
 //! remove-worktree dialogs, and the composer's "new worktree" choice.
 
 use bunshn_protocol::{
-    DirtyFile, DirtyStatus, GitStatus, PrState, Request, Response, Role, ThreadId, Workspace,
+    CommitFile, DiffScope, DirtyFile, DirtyStatus, FileDiff, FileStatus, GitStatus, Hunk, PrState,
+    Request, Response, Role, ThreadId, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -406,14 +407,9 @@ impl BunshnApp {
     }
 
     fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(st) = self.git.get(&thread_id) else {
+        let Some(view) = self.commit_view(thread_id, window, cx) else {
             return;
         };
-        let files: Vec<(DirtyFile, bool)> =
-            st.dirty_files.iter().cloned().map(|f| (f, true)).collect();
-        let can_push = st.remote_url.is_some() && st.branch.is_some();
-        let app = cx.entity().downgrade();
-        let view = cx.new(|cx| CommitView::new(app, thread_id, files, can_push, window, cx));
         let focus = std::cell::Cell::new(true);
         let msg = view.read(cx).msg.clone();
         window.open_dialog(cx, move |d, window, cx| {
@@ -422,6 +418,35 @@ impl BunshnApp {
             }
             d.title("Commit").w(px(560.)).child(view.clone())
         });
+    }
+
+    pub(crate) fn commit_view(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CommitView>> {
+        let st = self.git.get(&thread_id)?;
+        let files = st.dirty_files.iter().cloned().map(Pick::new).collect();
+        let can_push = st.remote_url.is_some() && st.branch.is_some();
+        let app = cx.entity().downgrade();
+        let req = Request::GetDiff {
+            thread_id: thread_id.clone(),
+            scope: DiffScope::Uncommitted,
+        };
+        let view = cx.new(|cx| CommitView::new(app, thread_id, files, can_push, window, cx));
+        let hunks = view.downgrade();
+        // Without an answer whole files can still be picked.
+        self.request(req, cx, move |_, reply, cx| {
+            if let Some(Ok(Response::Diff(files))) = reply {
+                let put = |v: &mut CommitView, cx: &mut Context<CommitView>| {
+                    v.put_hunks(files);
+                    cx.notify();
+                };
+                hunks.update(cx, put).ok();
+            }
+        });
+        Some(view)
     }
 
     fn open_pr(
@@ -477,11 +502,73 @@ impl BunshnApp {
 
 // ---- commit dialog --------------------------------------------------------------------------
 
-struct CommitView {
+/// A file in the commit dialog.
+struct Pick {
+    file: DirtyFile,
+    on: bool,
+    /// Its hunks, if there is more than one to choose from.
+    hunks: Vec<(Hunk, bool)>,
+    open: bool,
+}
+
+impl Pick {
+    fn new(file: DirtyFile) -> Self {
+        Self {
+            file,
+            on: true,
+            hunks: Vec::new(),
+            open: false,
+        }
+    }
+
+    fn set(&mut self, on: bool) {
+        self.on = on;
+        self.hunks.iter_mut().for_each(|h| h.1 = on);
+    }
+
+    fn set_hunk(&mut self, ix: usize, on: bool) {
+        self.hunks[ix].1 = on;
+        self.on = self.hunks.iter().any(|h| h.1);
+    }
+
+    /// Only some of its hunks are picked.
+    fn part(&self) -> bool {
+        self.on && self.hunks.iter().any(|h| !h.1)
+    }
+}
+
+/// The request for what is picked; `None` when nothing is.
+fn commit_request(thread_id: ThreadId, message: String, files: &[Pick]) -> Option<Request> {
+    if !files.iter().any(Pick::part) {
+        let checks: Vec<_> = files.iter().map(|p| (p.file.path.clone(), p.on)).collect();
+        return Some(Request::Commit {
+            thread_id,
+            message,
+            paths: commit_paths(&checks)?,
+        });
+    }
+    let picked = |p: &Pick| {
+        let hunks = p.hunks.iter().filter(|h| h.1).map(|h| h.0.clone());
+        CommitFile {
+            path: p.file.path.clone(),
+            hunks: p.part().then(|| hunks.collect()),
+        }
+    };
+    Some(Request::CommitHunks {
+        thread_id,
+        message,
+        files: files.iter().filter(|p| p.on).map(picked).collect(),
+    })
+}
+
+/// Lines of a hunk shown in the commit dialog; the Diff tab has them all.
+const HUNK_LINES: usize = 30;
+
+pub(crate) struct CommitView {
     app: WeakEntity<BunshnApp>,
     thread_id: ThreadId,
     msg: Entity<TextareaState>,
-    files: Vec<(DirtyFile, bool)>,
+    files: Vec<Pick>,
     can_push: bool,
     generating: bool,
     busy: bool,
@@ -492,7 +579,7 @@ impl CommitView {
     fn new(
         app: WeakEntity<BunshnApp>,
         thread_id: ThreadId,
-        files: Vec<(DirtyFile, bool)>,
+        files: Vec<Pick>,
         can_push: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -512,6 +599,127 @@ impl CommitView {
             busy: false,
             error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|p| p.file.path.clone()).collect()
+    }
+
+    fn put_hunks(&mut self, files: Vec<FileDiff>) {
+        for f in files {
+            // Changed since the git status was read: "all files" would commit it unseen.
+            if !self.files.iter().any(|p| p.file.path == f.path) {
+                self.files.push(Pick::new(DirtyFile {
+                    path: f.path.clone(),
+                    status: match f.status {
+                        FileStatus::Added => DirtyStatus::Added,
+                        FileStatus::Modified => DirtyStatus::Modified,
+                        FileStatus::Deleted => DirtyStatus::Deleted,
+                        FileStatus::Renamed => DirtyStatus::Renamed,
+                    },
+                    staged: false,
+                }));
+            }
+            // Of a renamed file or half a diff nothing can be picked.
+            if f.hunks.len() < 2 || f.truncated || f.old_path.is_some() {
+                continue;
+            }
+            if let Some(p) = self.files.iter_mut().find(|p| p.file.path == f.path) {
+                p.hunks = f.hunks.into_iter().map(|h| (h, p.on)).collect();
+            }
+        }
+    }
+
+    /// A file of the list, and its hunks while it is open.
+    fn render_pick(&self, i: usize, p: &Pick, pal: &Palette, cx: &mut Context<Self>) -> Div {
+        let small = px(crate::theme::text::SM);
+        let part = p.part();
+        let fold = (!p.hunks.is_empty()).then(|| {
+            Button::new(("file-open", i))
+                .ghost()
+                .xsmall()
+                .icon(icon(if p.open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                }))
+                .tooltip("Pick hunks")
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.files[i].open ^= true;
+                    cx.notify();
+                }))
+        });
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .child(
+                Checkbox::new(("file", i))
+                    .checked(p.on && !part)
+                    .indeterminate(part)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                        v.files[i].set(*checked);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_none()
+                    .text_size(px(crate::theme::text::XS))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted_fg)
+                    .child(status_letter(p.file.status)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(small)
+                    .child(p.file.path.clone()),
+            )
+            .children(fold);
+        let hunks = p.hunks.iter().enumerate().filter(|_| p.open);
+        let hunks = hunks.map(|(j, (h, on))| {
+            let head = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(24.))
+                .child(
+                    Checkbox::new(SharedString::from(format!("hunk-{i}-{j}")))
+                        .checked(*on)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                            v.files[i].set_hunk(j, *checked);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(crate::theme::mono())
+                        .text_size(small)
+                        .text_color(pal.muted_fg)
+                        .child(h.header.clone()),
+                );
+            let lines = h.lines.iter().take(HUNK_LINES);
+            div()
+                .pl(px(24.))
+                .child(head)
+                .children(lines.map(|l| crate::diff::render_line(l, false, pal)))
+                .when(h.lines.len() > HUNK_LINES, |d| {
+                    let more = h.lines.len() - HUNK_LINES;
+                    let more = format!("+ {more} more lines");
+                    d.child(div().text_size(small).text_color(pal.muted_fg).child(more))
+                })
+        });
+        div().child(row).children(hunks)
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,22 +755,12 @@ impl CommitView {
             cx.notify();
             return;
         }
-        let checks: Vec<(String, bool)> = self
-            .files
-            .iter()
-            .map(|(f, on)| (f.path.clone(), *on))
-            .collect();
-        let Some(paths) = commit_paths(&checks) else {
+        let Some(req) = commit_request(self.thread_id.clone(), message, &self.files) else {
             return;
         };
         self.busy = true;
         self.error = None;
         cx.notify();
-        let req = Request::Commit {
-            thread_id: self.thread_id.clone(),
-            message,
-            paths,
-        };
         let app = self.app.clone();
         let thread_id = self.thread_id.clone();
         ask(
@@ -612,41 +810,13 @@ impl CommitView {
 impl Render for CommitView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = palette(cx);
-        let picked = self.files.iter().filter(|(_, on)| *on).count();
+        let picked = self.files.iter().filter(|p| p.on).count();
         let busy = self.busy;
         let none = picked == 0;
-        let files = self.files.iter().enumerate().map(|(i, (f, on))| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(24.))
-                .child(
-                    Checkbox::new(("file", i))
-                        .checked(*on)
-                        .disabled(busy)
-                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                            v.files[i].1 = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_none()
-                        .text_size(px(crate::theme::text::XS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.muted_fg)
-                        .child(status_letter(f.status)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(crate::theme::text::SM))
-                        .child(f.path.clone()),
-                )
-        });
+        let mut files = Vec::new();
+        for (i, p) in self.files.iter().enumerate() {
+            files.push(self.render_pick(i, p, &pal, cx));
+        }
         div()
             .flex()
             .flex_col()
@@ -675,7 +845,11 @@ impl Render for CommitView {
                     .id("commit-files")
                     .flex()
                     .flex_col()
-                    .max_h(px(180.))
+                    .max_h(px(if self.files.iter().any(|p| p.open) {
+                        360.
+                    } else {
+                        180.
+                    }))
                     .overflow_y_scroll()
                     .px(px(4.))
                     .rounded(px(6.))
@@ -1087,6 +1261,57 @@ mod tests {
             pr_badge(PrState::Closed),
             ("git-pull-request-closed", Tone::Muted)
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn picked_hunks_make_another_request_than_whole_files() {
+        let hunk = |at| Hunk {
+            header: format!("@@ -{at} +{at} @@"),
+            old_start: at,
+            new_start: at,
+            lines: Vec::new(),
+        };
+        let pick = |path: &str, hunks: Vec<Hunk>| Pick {
+            hunks: hunks.into_iter().map(|h| (h, true)).collect(),
+            ..Pick::new(DirtyFile {
+                path: path.into(),
+                status: DirtyStatus::Modified,
+                staged: false,
+            })
+        };
+        let mut files = [
+            pick("a", vec![hunk(1), hunk(9)]),
+            pick("b", vec![]),
+            pick("c", vec![]),
+        ];
+        let req = |files: &[Pick]| commit_request(ThreadId("t".into()), "m".into(), files);
+        assert!(matches!(
+            req(&files),
+            Some(Request::Commit { paths: None, .. })
+        ));
+
+        files[0].set_hunk(0, false);
+        files[2].set(false);
+        assert!(files[0].part());
+        let Some(Request::CommitHunks { files: sent, .. }) = req(&files) else {
+            panic!("a part of a file is picked");
+        };
+        let want = [("a", Some(vec![hunk(9)])), ("b", None)];
+        let want = want.map(|(path, hunks)| CommitFile {
+            path: path.into(),
+            hunks,
+        });
+        assert_eq!(sent, want);
+
+        // The last hunk goes: so does the file.
+        files[0].set_hunk(1, false);
+        assert!(!files[0].on && !files[0].part());
+        assert!(matches!(
+            req(&files),
+            Some(Request::Commit { paths: Some(p), .. }) if p == ["b"]
+        ));
+        files[1].set(false);
+        assert_eq!(req(&files), None);
     }
 
     #[core::prelude::v1::test]

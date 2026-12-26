@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use bunshn_client::review::{brief, split};
 use bunshn_client::words::{UNFINISHED, describe, error_text, fmt_secs, one_line, shorten};
 use bunshn_protocol::{
     MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
@@ -71,7 +72,8 @@ fn prompt(tl: &TimelineState) -> Option<String> {
             text,
             ..
         } => Some(
-            text.split_whitespace()
+            brief(text)
+                .split_whitespace()
                 .take(60)
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -329,13 +331,15 @@ impl BunshnApp {
     ) {
         if !self.kids.inputs.contains_key(&id) {
             let to = MessageTo::Thread(id.clone());
-            let typed = self.unsent.texts.remove(&to).map(|u| u.text);
+            let left = self.unsent.texts.remove(&to);
+            let (typed, comments) = split(&left.map(|u| u.text).unwrap_or_default());
+            self.review.put(&to, comments);
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 6)
                     .placeholder("Message this sub-thread")
                     .submit_on_enter(true)
-                    .default_value(typed.unwrap_or_default())
+                    .default_value(typed)
             });
             cx.subscribe_in(
                 &input,
@@ -390,7 +394,18 @@ impl BunshnApp {
             )
             .children(queued.map(|q| q.flex_none().px_3().pt_2()))
             .when_some(self.kids.inputs.get(&t.id), |d, input| {
-                d.child(div().flex_none().p_3().child(Textarea::new(input)))
+                let to = MessageTo::Thread(t.id.clone());
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_2()
+                        .p_3()
+                        .children(self.render_comment_editor(&to, cx))
+                        .children(self.render_comments(&to, cx))
+                        .child(Textarea::new(input)),
+                )
             })
             .into_any_element()
     }
@@ -622,7 +637,7 @@ impl BunshnApp {
                         .py(px(6.))
                         .rounded(px(12.))
                         .bg(pal.message_surface)
-                        .child(text.clone()),
+                        .children(crate::review::said(text, &pal)),
                 )
                 .into_any_element(),
             (

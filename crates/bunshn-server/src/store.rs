@@ -128,6 +128,7 @@ pub struct Attach {
 
 /// A thread title from a prompt: its first non-empty line, at most 60 characters.
 pub fn title_from(prompt: &str) -> String {
+    let prompt = bunshn_client::review::brief(prompt);
     let line = prompt
         .lines()
         .map(str::trim)
@@ -1091,6 +1092,8 @@ impl Store {
             | Request::AllowWithKeys { .. }
             | Request::GetDiff { .. }
             | Request::RevertFile { .. }
+            | Request::RevertHunk { .. }
+            | Request::CommitHunks { .. }
             | Request::RewindToTurn { .. }
             | Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
@@ -2160,6 +2163,9 @@ impl Store {
                     from,
                     to.ok_or_else(|| bad("no checkpoints in this thread"))?,
                 )
+            }
+            DiffScope::Uncommitted | DiffScope::Base(_) => {
+                return Err(internal("a git scope has no checkpoints"));
             }
         };
         Ok(Range { target, from, to })

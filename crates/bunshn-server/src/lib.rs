@@ -27,6 +27,7 @@ mod opencode;
 mod opencode_http;
 mod polish;
 mod provider;
+mod review;
 mod runs;
 mod shared;
 mod speak;
@@ -51,9 +52,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
-    ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close, encode,
-    read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, DiffScope, FrameError, MAX_FRAME, MessageTo, PROTOCOL_VERSION,
+    Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId, ThreadStatus, close,
+    encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -145,6 +146,22 @@ impl Core {
         tokio::task::spawn_blocking(move || f(&store, &cp))
             .await
             .map_err(internal)?
+    }
+
+    /// Tell the clients the git status once files were put back.
+    async fn after_revert(
+        &self,
+        id: ThreadId,
+        res: Result<Response, ProtoError>,
+    ) -> Result<Response, ProtoError> {
+        if res.is_ok() {
+            let store = self.store.clone();
+            let refresh = move || workspace::refresh_quiet(&store, &id);
+            tokio::task::spawn_blocking(refresh)
+                .await
+                .map_err(internal)?;
+        }
+        res
     }
 
     /// `Request::ListClients`: the newest connections first.
@@ -665,10 +682,29 @@ impl Core {
                 scope,
                 path,
             } => {
-                self.blocking(move |s, cp| {
-                    checkpoint::revert_file(s, cp, &thread_id, &scope, &path)
-                })
-                .await
+                let id = thread_id.clone();
+                let res = self
+                    .blocking(move |s, cp| {
+                        checkpoint::revert_file(s, cp, &thread_id, &scope, &path)
+                    })
+                    .await;
+                self.after_revert(id, res).await
+            }
+            Request::RevertHunk {
+                thread_id,
+                scope,
+                path,
+                old_path,
+                hunk,
+            } => {
+                let id = thread_id.clone();
+                let res = self
+                    .blocking(move |s, cp| {
+                        let old = old_path.as_deref().unwrap_or(&path);
+                        checkpoint::revert_hunk(s, cp, &thread_id, &scope, &path, old, &hunk)
+                    })
+                    .await;
+                self.after_revert(id, res).await
             }
             Request::RewindToTurn { thread_id, turn_id } => {
                 self.blocking(move |s, cp| checkpoint::rewind(s, cp, &thread_id, &turn_id))
@@ -680,6 +716,7 @@ impl Core {
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
             | Request::Commit { .. }
+            | Request::CommitHunks { .. }
             | Request::Push { .. }
             | Request::CreatePullRequest { .. }
             | Request::RemoveWorktree { .. }
@@ -1544,6 +1581,11 @@ fn lane(req: &Request) -> Lane {
         | Request::AnswerQuestion { .. }
         | Request::AllowWithKeys { .. } => Lane::Free,
         Request::Commit { .. }
+        | Request::CommitHunks { .. }
+        | Request::GetDiff {
+            scope: DiffScope::Uncommitted | DiffScope::Base(_),
+            ..
+        }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
@@ -1553,6 +1595,7 @@ fn lane(req: &Request) -> Lane {
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
         | Request::RevertFile { .. }
+        | Request::RevertHunk { .. }
         | Request::RewindToTurn { .. }
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }

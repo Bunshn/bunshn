@@ -115,7 +115,9 @@ impl BunshnApp {
         let Some(typed) = self.unsent.to.clone().map(|to| self.typed(&to, cx)) else {
             return;
         };
-        match (typed.text.trim().is_empty(), question) {
+        // Comments alone answer nothing: they wait for the next message.
+        let nothing = self.input.read(cx).value().trim().is_empty();
+        match (nothing, question) {
             (true, true) => self.submit_question(id, cx),
             (true, false) => self.allow(id, cx),
             (false, _) => self.deny_with(id, typed, window, cx),

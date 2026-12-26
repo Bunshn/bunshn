@@ -557,6 +557,12 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .children(self.render_complete(cx))
+            .children(
+                self.unsent
+                    .to
+                    .as_ref()
+                    .and_then(|to| self.render_comments(to, cx)),
+            )
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
@@ -591,9 +597,10 @@ impl BunshnApp {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
-                    let first = p.text.lines().next().unwrap_or_default();
+                    let text = bunshn_client::review::brief(&p.text);
+                    let first = text.lines().next().unwrap_or_default();
                     let label: String = first.chars().take(48).collect();
-                    let label = if label.len() < p.text.len() {
+                    let label = if label.len() < text.len() {
                         format!("{label}…")
                     } else {
                         label

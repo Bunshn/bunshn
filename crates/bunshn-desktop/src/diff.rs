@@ -4,13 +4,15 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use bunshn_client::review::Comment;
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, FileStatus, Request, Response, ThreadId, ThreadStatus,
-    TurnId, TurnInfo,
+    DiffLine, DiffLineKind, DiffScope, FileDiff, FileStatus, Hunk, Request, Response, ThreadId,
+    ThreadStatus, TurnId, TurnInfo,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
     searchable_list::SearchableVec,
     select::Select,
 };
@@ -28,8 +30,9 @@ use crate::theme::{self, palette};
 
 /// What the diff panel shows and has fetched.
 pub struct DiffPanel {
-    /// "All changes" instead of "This turn".
-    pub all: bool,
+    pub view: View,
+    /// The branch picked for `View::Base`; `None` is the repository's default branch.
+    pub base: Option<String>,
     /// A turn picked by hand (or from the timeline); `None` follows the latest live turn.
     pub picked: Option<TurnId>,
     pub files: Vec<FileDiff>,
@@ -44,11 +47,83 @@ pub struct DiffPanel {
     pub collapsed: HashSet<String>,
     /// Files restored since the panel was last re-scoped.
     pub reverted: HashSet<String>,
+    /// Hunks taken back since then: the path and where they begin.
+    undone: HashSet<(String, u32, u32)>,
+    /// The lines that are being picked for a comment, or were last.
+    sel: Option<Sel>,
     /// The flattened sections; only the rows on screen are built (`list`).
     rows: Vec<Row>,
     pub list: ListState,
     /// Bumped per fetch so a stale reply is dropped.
     generation: u64,
+}
+
+/// Which changes the panel shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Turn,
+    Thread,
+    Uncommitted,
+    Base,
+}
+
+impl View {
+    /// A comparison by git and not of checkpoints.
+    pub fn git(self) -> bool {
+        matches!(self, Self::Uncommitted | Self::Base)
+    }
+}
+
+/// Lines of one hunk, by index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sel {
+    file: usize,
+    hunk: usize,
+    /// Where it began; `to` can be before it.
+    from: usize,
+    to: usize,
+    /// One side of the split view: the old one?
+    old: Option<bool>,
+    dragging: bool,
+    /// More lines for the comment that is open.
+    more: bool,
+}
+
+impl Sel {
+    fn has(&self, file: usize, hunk: usize, line: usize, l: &DiffLine) -> bool {
+        let (a, b) = (self.from.min(self.to), self.from.max(self.to));
+        let side = match self.old {
+            Some(true) => l.old_line.is_some(),
+            Some(false) => l.new_line.is_some(),
+            None => true,
+        };
+        (self.file, self.hunk) == (file, hunk) && (a..=b).contains(&line) && side
+    }
+
+    /// The lines as they go into a comment.
+    fn comment(&self, f: &FileDiff) -> Option<Comment> {
+        let h = f.hunks.get(self.hunk)?;
+        let lines = h.lines.iter().enumerate();
+        let lines: Vec<&DiffLine> = lines
+            .filter(|(k, l)| self.has(self.file, self.hunk, *k, l))
+            .map(|(_, l)| l)
+            .collect();
+        // Numbers of the file as it is now, unless nothing of it is left there.
+        let gone = lines.iter().any(|l| l.kind == DiffLineKind::Del);
+        let old = gone && (self.old == Some(true) || lines.iter().all(|l| l.new_line.is_none()));
+        let at = |l: &&DiffLine| if old { l.old_line } else { l.new_line };
+        let first = lines.iter().find_map(at)?;
+        let last = lines.iter().rev().find_map(at)?;
+        let code = lines.iter().map(|l| {
+            let mark = match l.kind {
+                DiffLineKind::Add => '+',
+                DiffLineKind::Del => '-',
+                DiffLineKind::Context => ' ',
+            };
+            format!("{mark}{}", l.text)
+        });
+        Some(Comment::new(&f.path, first..=last, old, code.collect()))
+    }
 }
 
 /// One row of the virtualised diff body: indices into `files`, its hunks and their lines.
@@ -64,7 +139,8 @@ enum Row {
 impl DiffPanel {
     pub fn new() -> Self {
         Self {
-            all: false,
+            view: View::Turn,
+            base: None,
             picked: None,
             files: Vec::new(),
             scope: None,
@@ -74,9 +150,48 @@ impl DiffPanel {
             go_to: None,
             collapsed: HashSet::new(),
             reverted: HashSet::new(),
+            undone: HashSet::new(),
+            sel: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             generation: 0,
+        }
+    }
+
+    pub fn forget_reverts(&mut self) {
+        self.reverted.clear();
+        self.undone.clear();
+    }
+
+    #[cfg(test)]
+    pub fn took_back(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
+    /// Whether a file was put back though the diff still lists it, as one of checkpoints does.
+    fn is_reverted(&self, path: &str) -> bool {
+        !self.view.git() && self.reverted.contains(path)
+    }
+
+    /// Bring the line a comment ends on into view.
+    pub fn reveal(&mut self, c: &Comment, split: bool) {
+        if self.collapsed.remove(&c.path) {
+            self.layout(split);
+        }
+        let is_it = |i: usize, j: usize, k: usize| {
+            let Some(f) = self.files.get(i).filter(|f| f.path == c.path) else {
+                return false;
+            };
+            let l = f.hunks.get(j).and_then(|h| h.lines.get(k));
+            l.and_then(|l| if c.old { l.old_line } else { l.new_line }) == Some(c.last)
+        };
+        let row = self.rows.iter().position(|r| match *r {
+            Row::Line(i, j, k) => is_it(i, j, k),
+            Row::Split(i, j, l, r) => (if c.old { l } else { r }).is_some_and(|k| is_it(i, j, k)),
+            _ => false,
+        });
+        if let Some(ix) = row {
+            self.list.scroll_to_reveal_item(ix);
         }
     }
 
@@ -257,15 +372,18 @@ impl BunshnApp {
     }
 
     fn diff_scope(&self) -> Option<DiffScope> {
-        if self.diff.all {
-            self.turns
+        match self.diff.view {
+            View::Thread => self
+                .turns
                 .iter()
                 .any(|t| t.has_checkpoint && !t.reverted)
-                .then_some(DiffScope::Thread)
-        } else {
-            self.diff_turn()
+                .then_some(DiffScope::Thread),
+            View::Turn => self
+                .diff_turn()
                 .filter(|t| t.has_checkpoint)
-                .map(|t| DiffScope::Turn(t.turn_id.clone()))
+                .map(|t| DiffScope::Turn(t.turn_id.clone())),
+            View::Uncommitted => Some(DiffScope::Uncommitted),
+            View::Base => Some(DiffScope::Base(self.diff.base.clone())),
         }
     }
 
@@ -332,8 +450,8 @@ impl BunshnApp {
             .and_then(|n| n.checked_sub(1));
         if let Some(t) = ix.and_then(|i| self.turns.get(i)) {
             self.diff.picked = Some(t.turn_id.clone());
-            self.diff.all = false;
-            self.diff.reverted.clear();
+            self.diff.view = View::Turn;
+            self.diff.forget_reverts();
             self.refresh_diff(cx);
             cx.notify();
         }
@@ -358,19 +476,62 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diff.all = false;
-        self.diff.reverted.clear();
+        self.diff.view = View::Turn;
+        self.diff.forget_reverts();
         self.diff.picked = turn;
         self.set_panel_tab(PanelTab::Diff, window, cx);
     }
 
-    pub(crate) fn set_diff_all(&mut self, all: bool, cx: &mut Context<Self>) {
-        if self.diff.all != all {
-            self.diff.all = all;
-            self.diff.reverted.clear();
+    pub(crate) fn set_diff_view(
+        &mut self,
+        view: View,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff.view != view {
+            self.diff.view = view;
+            self.diff.forget_reverts();
+            // Never the changes of one scope under the name of another.
+            self.clear_diff();
             self.refresh_diff(cx);
+            if view == View::Base {
+                self.fetch_branches(window, cx);
+            }
             cx.notify();
         }
+    }
+
+    fn clear_diff(&mut self) {
+        self.diff.files.clear();
+        self.diff.scope = None;
+        self.diff.sel = None;
+        self.diff.error = None;
+        self.diff.layout(self.settings.diff_split);
+    }
+
+    /// The branch that `View::Base` compares with, if it is known.
+    fn diff_base(&self) -> Option<String> {
+        let status = self.selected.as_ref().and_then(|id| self.git.get(id));
+        let base = self.diff.base.clone();
+        base.or_else(|| status?.default_branch.clone())
+    }
+
+    pub(crate) fn sync_diff_base(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.diff_base();
+        let items = crate::git::branch_opts(&self.branches, cur.as_deref());
+        self.diff_base_sel.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            if let Some(c) = cur {
+                s.set_selected_value(&c.into(), window, cx);
+            }
+        });
+    }
+
+    pub(crate) fn pick_diff_base(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.diff.base = Some(name.to_owned());
+        self.clear_diff();
+        self.refresh_diff(cx);
+        cx.notify();
     }
 
     /// Fetch the diff of the current scope (no-op while the panel is closed).
@@ -384,11 +545,8 @@ impl BunshnApp {
         self.diff.generation += 1;
         let generation = self.diff.generation;
         let Some(scope) = self.diff_scope() else {
-            self.diff.files.clear();
-            self.diff.layout(self.settings.diff_split);
-            self.diff.scope = None;
+            self.clear_diff();
             self.diff.loading = false;
-            self.diff.error = None;
             return;
         };
         self.diff.loading = true;
@@ -405,6 +563,10 @@ impl BunshnApp {
                 app.diff.loading = false;
                 match reply {
                     Some(Ok(Response::Diff(files))) => {
+                        // Lines being picked are indices; the answer can come during a drag.
+                        if app.diff.files != files {
+                            app.diff.sel = None;
+                        }
                         app.diff.selected = app.diff.selected.min(files.len().saturating_sub(1));
                         app.diff.files = files;
                         app.diff.scope = Some(scope);
@@ -412,6 +574,7 @@ impl BunshnApp {
                     }
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => {
+                        app.diff.sel = None;
                         app.diff.files.clear();
                         app.diff.error = Some(e);
                     }
@@ -481,7 +644,7 @@ impl BunshnApp {
     }
 
     /// Restore the selected file (both paths of a rename), one request at a time.
-    fn revert_selected(&mut self, cx: &mut Context<Self>) {
+    fn revert_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(f), Some(scope), Some(thread_id)) = (
             self.diff.files.get(self.diff.selected),
             self.diff.scope.clone(),
@@ -491,7 +654,205 @@ impl BunshnApp {
         };
         let mut paths = vec![f.path.clone()];
         paths.extend(f.old_path.clone());
-        self.revert_paths(thread_id, scope, paths, cx);
+        self.sure_to_revert(window, cx, move |app, cx| {
+            app.revert_paths(thread_id.clone(), scope.clone(), paths.clone(), cx)
+        });
+    }
+
+    /// Checkpoints still have what a revert takes back. With a comparison by git nothing may have
+    /// it, so ask first.
+    fn sure_to_revert(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        revert: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        if !self.diff.view.git() {
+            return revert(self, cx);
+        }
+        let app = cx.entity();
+        let revert = std::rc::Rc::new(revert);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, revert) = (app.clone(), revert.clone());
+            alert
+                .title("Discard these changes?")
+                .description("This cannot be undone.")
+                .confirm()
+                .ok_text("Discard")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    app.update(cx, |app, cx| revert(app, cx));
+                    true
+                })
+        });
+    }
+
+    /// Take one hunk back. The server refuses if its lines are not as they are shown.
+    pub(crate) fn revert_hunk(
+        &mut self,
+        i: usize,
+        j: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(f), Some(scope), Some(thread_id)) = (
+            self.diff.files.get(i),
+            self.diff.scope.clone(),
+            self.selected.clone(),
+        ) else {
+            return;
+        };
+        let Some(hunk) = f.hunks.get(j).cloned() else {
+            return;
+        };
+        let key = (f.path.clone(), hunk.old_start, hunk.new_start);
+        let req = Request::RevertHunk {
+            thread_id: thread_id.clone(),
+            scope: scope.clone(),
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            hunk,
+        };
+        self.sure_to_revert(window, cx, move |app, cx| {
+            let (key, id, scope) = (key.clone(), thread_id.clone(), scope.clone());
+            app.request(req.clone(), cx, move |app, reply, cx| {
+                let failed = matches!(reply, Some(Err(_)));
+                app.on_reply(reply, cx);
+                if app.selected.as_ref() != Some(&id) || app.diff.scope.as_ref() != Some(&scope) {
+                    return;
+                }
+                if !failed && !app.diff.view.git() {
+                    app.diff.undone.insert(key);
+                } else {
+                    app.refresh_diff(cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    // ---- comments ---------------------------------------------------------------------------
+
+    /// The button went down beside a line: a comment on it, or on all up to it with Shift.
+    fn pick_line(&mut self, at: Sel, shift: bool, cx: &mut Context<Self>) {
+        let place = |s: &Sel| (s.file, s.hunk, s.old);
+        self.diff.sel = Some(match self.diff.sel {
+            Some(s) if shift && place(&s) == place(&at) => Sel {
+                from: s.from,
+                more: true,
+                ..at
+            },
+            _ => at,
+        });
+        cx.notify();
+    }
+
+    fn drag_line(&mut self, at: Sel, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.diff.sel
+            && s.dragging
+            && (s.file, s.hunk, s.old) == (at.file, at.hunk, at.old)
+            && s.to != at.to
+        {
+            s.to = at.to;
+            cx.notify();
+        }
+    }
+
+    fn picked_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.diff.sel.as_mut().filter(|s| s.dragging) else {
+            return;
+        };
+        s.dragging = false;
+        let s = *s;
+        if let Some(c) = self.diff.files.get(s.file).and_then(|f| s.comment(f)) {
+            let lines = c.clone();
+            if s.more {
+                self.move_comment(c, window, cx);
+            } else {
+                self.start_comment(c, window, cx);
+            }
+            // The box takes its room from the diff, perhaps where the lines are. It is drawn with the
+            // next frame, so the diff has its new height in the one after.
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.on_next_frame(window, move |app, _, cx| {
+                    app.diff.reveal(&lines, app.settings.diff_split);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        }
+    }
+
+    /// A line of the diff as something to comment on: a press beside it, and a drag over more.
+    fn pickable(
+        &self,
+        line: Div,
+        gutter: f32,
+        at: Sel,
+        l: &DiffLine,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pal = palette(cx);
+        let path = self.diff.files.get(at.file).map_or("", |f| &f.path);
+        let open = match &self.diff.sel {
+            Some(s) if s.dragging => s.has(at.file, at.hunk, at.to, l) && s.old == at.old,
+            _ => self.review.writing_on(path, l),
+        };
+        let said = self.unsent.to.as_ref();
+        let said = said.is_some_and(|to| self.review.said_on(to, path, l));
+        line.relative()
+            .group("diff-line")
+            .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    app.drag_line(at, cx);
+                }
+            }))
+            .when(open, |d| {
+                d.child(div().absolute().inset_0().bg(pal.primary.opacity(0.16)))
+            })
+            .when(said, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(pal.primary),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(gutter))
+                    .pl(px(4.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                            app.pick_line(at, ev.modifiers.shift, cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(16.))
+                            .rounded(px(4.))
+                            .bg(pal.primary)
+                            .text_color(pal.background)
+                            .opacity(0.)
+                            .group_hover("diff-line", |s| s.opacity(1.))
+                            .child(icon("plus").with_size(Size::Size(px(crate::theme::glyph::SM)))),
+                    ),
+            )
     }
 
     fn revert_paths(
@@ -583,35 +944,73 @@ impl BunshnApp {
 
     // ---- rendering --------------------------------------------------------------------------
 
+    /// Two choices, and two more in a git repository.
+    fn render_scope(&self, view: View, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let pick = move |view: View, window: &mut Window, cx: &mut App| {
+            app.update(cx, |a, cx| a.set_diff_view(view, window, cx));
+        };
+        let git = self.selected.as_ref().and_then(|id| self.git.get(id));
+        if git.is_none() {
+            let all = view == View::Thread;
+            return ButtonGroup::new("diff-scope")
+                .small()
+                .child(Button::new("scope-turn").label("This turn").selected(!all))
+                .child(Button::new("scope-all").label("All changes").selected(all))
+                .on_click(move |ix, window, cx| {
+                    let all = ix.contains(&1);
+                    pick(if all { View::Thread } else { View::Turn }, window, cx)
+                })
+                .into_any_element();
+        }
+        let name = |v: View| match v {
+            View::Turn => "This turn",
+            View::Thread => "All changes",
+            View::Uncommitted => "Uncommitted",
+            View::Base => "Against",
+        };
+        Button::new("diff-scope")
+            .outline()
+            .small()
+            .label(name(view))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let item = |v: View, label: &'static str| {
+                    let pick = pick.clone();
+                    PopupMenuItem::new(label)
+                        .checked(v == view)
+                        .on_click(move |_, window, cx| pick(v, window, cx))
+                };
+                menu.item(item(View::Turn, "This turn"))
+                    .item(item(View::Thread, "All changes"))
+                    .separator()
+                    .item(item(View::Uncommitted, "Uncommitted"))
+                    .item(item(View::Base, "Against a branch"))
+            })
+            .into_any_element()
+    }
+
     /// The Diff tab's toolbar: scope and turn on the left, view toggles on the right.
     fn render_diff_actions(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
-        let app = cx.entity();
-        let all = self.diff.all;
+        let view = self.diff.view;
         let live_turns = self.turns.iter().filter(|t| t.has_checkpoint).count();
-        let seg = ButtonGroup::new("diff-scope")
-            .small()
-            .child(Button::new("scope-turn").label("This turn").selected(!all))
-            .child(Button::new("scope-all").label("All changes").selected(all))
-            .on_click({
-                let app = app.clone();
-                move |ix, _, cx| {
-                    let all = ix.contains(&1);
-                    app.update(cx, |a, cx| a.set_diff_all(all, cx));
-                }
+        let seg = self.render_scope(view, cx);
+        let left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(seg)
+            .when(view == View::Turn && live_turns > 1, |d| {
+                d.child(
+                    div()
+                        .w(px(104.))
+                        .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
+                )
+            })
+            .when(view == View::Base, |d| {
+                let select = Select::new(&self.diff_base_sel).small();
+                d.child(div().w(px(150.)).child(select.menu_width(px(260.))))
             });
-        let left =
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(seg)
-                .when(!all && live_turns > 1, |d| {
-                    d.child(
-                        div()
-                            .w(px(104.))
-                            .child(Select::new(&self.turn_sel).small().menu_width(px(140.))),
-                    )
-                });
         let right = div()
             .flex()
             .items_center()
@@ -669,7 +1068,7 @@ impl BunshnApp {
     /// The Diff tab: file list, per-file sections and the revert / rewind footer.
     pub(crate) fn render_diff_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let all = self.diff.all;
+        let by_turn = self.diff.view == View::Turn;
 
         let body: AnyElement = if self.diff.files.is_empty() {
             self.render_diff_empty(&pal)
@@ -690,9 +1089,9 @@ impl BunshnApp {
                 .diff
                 .files
                 .get(self.diff.selected)
-                .is_some_and(|f| !self.diff.reverted.contains(&f.path));
+                .is_some_and(|f| !self.diff.is_reverted(&f.path));
         let can_rewind =
-            self.idle() && !all && viewed.is_some_and(|t| t.has_checkpoint && !t.reverted);
+            self.idle() && by_turn && viewed.is_some_and(|t| t.has_checkpoint && !t.reverted);
         let rewind_turn = viewed.map(|t| t.turn_id.clone());
         let footer = div()
             .flex()
@@ -726,9 +1125,9 @@ impl BunshnApp {
                     .icon(icon("undo-2"))
                     .label("Revert file")
                     .disabled(!can_revert)
-                    .on_click(cx.listener(|app, _, _, cx| app.revert_selected(cx))),
+                    .on_click(cx.listener(|app, _, window, cx| app.revert_selected(window, cx))),
             )
-            .when(!all, |d| {
+            .when(by_turn, |d| {
                 d.child(
                     Button::new("rewind-turn")
                         .outline()
@@ -755,6 +1154,7 @@ impl BunshnApp {
             .bg(pal.background)
             .child(toolbar)
             .child(body)
+            .children(self.render_comment_dock(&pal, cx))
             .child(footer)
             .into_any_element()
     }
@@ -764,8 +1164,13 @@ impl BunshnApp {
             ("loader", "Loading…".to_owned())
         } else if let Some(e) = &self.diff.error {
             ("circle-alert", e.clone())
-        } else if self.diff.all {
-            ("file-diff", "No changes yet".to_owned())
+        } else if self.diff.view != View::Turn {
+            let text = match self.diff.view {
+                View::Uncommitted => "Nothing uncommitted",
+                View::Base => "No changes",
+                _ => "No changes yet",
+            };
+            ("file-diff", text.to_owned())
         } else if let Some(t) = self.diff_turn() {
             if t.has_checkpoint {
                 ("file-diff", "No changes in this turn".to_owned())
@@ -881,7 +1286,7 @@ impl BunshnApp {
                         _ => shown_path(f, folders),
                     }),
             )
-            .when(self.diff.reverted.contains(&f.path), |d| {
+            .when(self.diff.is_reverted(&f.path), |d| {
                 d.child(reverted_tag(&pal))
             })
             .child(counts(&pal, f.additions, f.deletions, 12.))
@@ -890,16 +1295,22 @@ impl BunshnApp {
     }
 
     fn render_sections(&self, cx: &mut Context<Self>) -> AnyElement {
-        list(
+        let rows = list(
             self.diff.list.clone(),
             // In a block, so a row is as wide as the tab and not as its text.
             cx.processor(|app: &mut Self, ix: usize, _, cx| {
                 div().child(app.render_diff_row(ix, cx)).into_any_element()
             }),
         )
-        .flex_1()
-        .min_h_0()
-        .into_any_element()
+        .size_full();
+        let up = || cx.listener(|app, _: &MouseUpEvent, window, cx| app.picked_lines(window, cx));
+        div()
+            .flex_1()
+            .min_h_0()
+            .on_mouse_up(MouseButton::Left, up())
+            .on_mouse_up_out(MouseButton::Left, up())
+            .child(rows)
+            .into_any_element()
     }
 
     fn render_diff_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -909,6 +1320,15 @@ impl BunshnApp {
         };
         let hunk = |i: usize, j: usize| self.diff.files.get(i).and_then(|f| f.hunks.get(j));
         let wrap = self.settings.wrap_code;
+        let at = |file, hunk, line, old| Sel {
+            file,
+            hunk,
+            from: line,
+            to: line,
+            old,
+            dragging: true,
+            more: false,
+        };
         match row {
             Row::File(i) => match self.diff.files.get(i) {
                 Some(f) => self.render_file_header(i, f, &pal, cx),
@@ -933,22 +1353,70 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::SM))
                     .bg(pal.code_bg)
                     .text_color(pal.muted_fg)
-                    .child(h.header.clone())
+                    .child(div().flex_1().min_w_0().truncate().child(h.header.clone()))
+                    .children(self.render_undo_hunk(i, j, h, cx))
                     .into_any_element(),
                 None => div().into_any_element(),
             },
             Row::Line(i, j, k) => match hunk(i, j).and_then(|h| h.lines.get(k)) {
-                Some(l) => render_line(l, wrap, &pal).into_any_element(),
+                Some(l) => self
+                    .pickable(render_line(l, wrap, &pal), 116., at(i, j, k, None), l, cx)
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             Row::Split(i, j, l, r) => match hunk(i, j) {
                 Some(h) => {
-                    let get = |k: Option<usize>| k.and_then(|k| h.lines.get(k));
-                    render_split_line(get(l), get(r), wrap, &pal).into_any_element()
+                    let mut half = |k: Option<usize>, old: bool| {
+                        let line = k.and_then(|k| Some((k, h.lines.get(k)?)));
+                        let el = split_half(line.map(|(_, l)| l), old, wrap, &pal);
+                        match line {
+                            Some((k, l)) => self.pickable(el, 44., at(i, j, k, Some(old)), l, cx),
+                            None => el,
+                        }
+                    };
+                    div()
+                        .flex()
+                        .w_full()
+                        .line_height(px(20.))
+                        .font_family(theme::mono())
+                        .text_size(px(crate::theme::text::SM))
+                        .child(half(l, true))
+                        .child(div().w(px(1.)).bg(pal.border))
+                        .child(half(r, false))
+                        .into_any_element()
                 }
                 None => div().into_any_element(),
             },
         }
+    }
+
+    /// The button that takes a hunk back, or that it was.
+    fn render_undo_hunk(
+        &self,
+        i: usize,
+        j: usize,
+        h: &Hunk,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let f = self.diff.files.get(i)?;
+        let key = (f.path.clone(), h.old_start, h.new_start);
+        if self.diff.undone.contains(&key) {
+            return Some(reverted_tag(&palette(cx)).into_any_element());
+        }
+        // The end of a cut diff can be half a hunk.
+        let cut = f.truncated && j + 1 == f.hunks.len();
+        if cut || self.diff.is_reverted(&f.path) {
+            return None;
+        }
+        let row = i as u64 * 100_000 + j as u64;
+        let undo = Button::new(("revert-hunk", row))
+            .ghost()
+            .xsmall()
+            .icon(icon("undo-2"))
+            .tooltip("Revert hunk")
+            .disabled(!self.idle())
+            .on_click(cx.listener(move |app, _, window, cx| app.revert_hunk(i, j, window, cx)));
+        Some(undo.into_any_element())
     }
 
     fn render_file_header(
@@ -997,7 +1465,7 @@ impl BunshnApp {
                     .child(shown_path(f, &self.thread_folders())),
             )
             .child(badge(pal, f.status))
-            .when(self.diff.reverted.contains(&f.path), |d| {
+            .when(self.diff.is_reverted(&f.path), |d| {
                 d.child(reverted_tag(pal))
             })
             .child(div().flex_1())
@@ -1105,7 +1573,7 @@ impl BunshnApp {
                     .py(px(10.))
                     .rounded(px(16.))
                     .bg(pal.message_surface)
-                    .child(text.to_owned()),
+                    .children(crate::review::said(text, &pal)),
             )
             .into_any_element()
     }
@@ -1206,7 +1674,7 @@ fn line_text(text: &str, wrap: bool) -> Div {
 }
 
 /// One unified-view line: both line numbers, the mark, the text.
-fn render_line(l: &bunshn_protocol::DiffLine, wrap: bool, pal: &theme::Palette) -> Div {
+pub(crate) fn render_line(l: &DiffLine, wrap: bool, pal: &theme::Palette) -> Div {
     let gutter = |n: Option<u32>, bg: Option<Hsla>| {
         div()
             .flex_none()
@@ -1242,60 +1710,44 @@ fn render_line(l: &bunshn_protocol::DiffLine, wrap: bool, pal: &theme::Palette) 
         .child(line_text(&l.text, wrap))
 }
 
-/// One split-view row: old on the left, new on the right.
-fn render_split_line(
-    l: Option<&bunshn_protocol::DiffLine>,
-    r: Option<&bunshn_protocol::DiffLine>,
-    wrap: bool,
-    pal: &theme::Palette,
-) -> Div {
-    let half = |l: Option<&bunshn_protocol::DiffLine>, left: bool| {
-        let (tint, n) = match l {
-            Some(l) => (
-                match l.kind {
-                    DiffLineKind::Add => Some(pal.success),
-                    DiffLineKind::Del => Some(pal.error),
-                    DiffLineKind::Context => None,
-                },
-                if left { l.old_line } else { l.new_line },
-            ),
-            // Nothing on this side: a hatched-looking muted cell.
-            None => (None, None),
-        };
-        div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
-            .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(44.))
-                    .pr(px(8.))
-                    .text_right()
-                    .text_color(pal.muted_fg)
-                    .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
-                    .child(n.map(|n| n.to_string()).unwrap_or_default()),
-            )
-            .child(line_text(l.map_or("", |l| &l.text), wrap).pl(px(6.)))
+/// A line of the split view: old on the left, new on the right.
+fn split_half(l: Option<&DiffLine>, left: bool, wrap: bool, pal: &theme::Palette) -> Div {
+    let (tint, n) = match l {
+        Some(l) => (
+            match l.kind {
+                DiffLineKind::Add => Some(pal.success),
+                DiffLineKind::Del => Some(pal.error),
+                DiffLineKind::Context => None,
+            },
+            if left { l.old_line } else { l.new_line },
+        ),
+        // Nothing on this side: a hatched-looking muted cell.
+        None => (None, None),
     };
     div()
         .flex()
-        .w_full()
-        .line_height(px(20.))
-        .font_family(theme::mono())
-        .text_size(px(crate::theme::text::SM))
-        .child(half(l, true))
-        .child(div().w(px(1.)).bg(pal.border))
-        .child(half(r, false))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .when_some(tint, |d, c| d.bg(c.opacity(0.13)))
+        .when(l.is_none(), |d| d.bg(pal.code_bg.opacity(0.6)))
+        .child(
+            div()
+                .flex_none()
+                .w(px(44.))
+                .pr(px(8.))
+                .text_right()
+                .text_color(pal.muted_fg)
+                .when_some(tint, |d, c| d.bg(c.opacity(0.1)))
+                .child(n.map(|n| n.to_string()).unwrap_or_default()),
+        )
+        .child(line_text(l.map_or("", |l| &l.text), wrap).pl(px(6.)))
 }
 
 /// Rows for the split view, as indices into `lines`: context on both sides; each run of
 /// deletions is paired line by line with the additions that follow it, the shorter side padded
 /// with blanks.
-pub fn split_rows(lines: &[bunshn_protocol::DiffLine]) -> Vec<(Option<usize>, Option<usize>)> {
+pub fn split_rows(lines: &[DiffLine]) -> Vec<(Option<usize>, Option<usize>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {

@@ -3972,6 +3972,116 @@ async fn a_slow_push_holds_up_only_its_own_thread() {
     server.shutdown().await;
 }
 
+/// The scopes from git, one hunk undone and one committed, and the same without a repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_scopes_and_single_hunks() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    repo_with_origin(&dir);
+    let lines = |changed: &[usize]| -> String {
+        let line = |n| match changed.contains(&n) {
+            true => format!("changed {n}\n"),
+            false => format!("line {n}\n"),
+        };
+        (1..=40).map(line).collect()
+    };
+    std::fs::write(dir.join("long.txt"), lines(&[])).unwrap();
+    git_in(&dir, &["add", "long.txt"]);
+    git_in(&dir, &["commit", "-qm", "long"]);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    std::fs::write(dir.join("long.txt"), lines(&[3, 20, 37])).unwrap();
+    let base = DiffScope::Base(None);
+    let f = rig.diff(DiffScope::Uncommitted).await.remove(0);
+    assert_eq!((f.path.as_str(), f.hunks.len()), ("long.txt", 3));
+    // `origin/main` does not have the last commit.
+    let all = rig.diff(base.clone()).await;
+    assert_eq!((all[0].status, all[0].additions), (FileStatus::Added, 40));
+
+    let undo = |rig: &Rig, scope: &DiffScope, hunk: usize| Request::RevertHunk {
+        thread_id: rig.thread.clone(),
+        scope: scope.clone(),
+        path: "long.txt".into(),
+        old_path: None,
+        hunk: f.hunks[hunk].clone(),
+    };
+    let req = undo(&rig, &DiffScope::Uncommitted, 1);
+    rig.events.clear();
+    assert_eq!(rig.call(req.clone()).await, Response::Ok);
+    assert_eq!(read(&dir, "long.txt"), lines(&[3, 37]));
+    rig.wait_event(|e| matches!(e, Event::GitStatusChanged { .. }))
+        .await;
+    let gone = rig.try_call(req).await.unwrap_err();
+    assert!(gone.message.contains("has changed since"), "{gone:?}");
+    // Not a hunk of the other diff.
+    let req = undo(&rig, &base, 0);
+    assert!(rig.try_call(req).await.is_err());
+    assert_eq!(read(&dir, "long.txt"), lines(&[3, 37]));
+
+    let now = rig.diff(DiffScope::Uncommitted).await.remove(0);
+    let commit = |rig: &Rig, path: &str| Request::CommitHunks {
+        thread_id: rig.thread.clone(),
+        message: "half".into(),
+        files: vec![bunshn_protocol::CommitFile {
+            path: path.into(),
+            hunks: Some(vec![now.hunks[1].clone()]),
+        }],
+    };
+    assert!(rig.try_call(commit(&rig, "../long.txt")).await.is_err());
+    let req = commit(&rig, "long.txt");
+    assert_eq!(rig.call(req).await, Response::Ok);
+    let committed = git_in(&dir, &["show", "HEAD:long.txt"]);
+    assert_eq!(committed.trim(), lines(&[37]).trim());
+    let left = rig.diff(DiffScope::Uncommitted).await;
+    assert_eq!(left[0].hunks.len(), 1);
+
+    // A file of that scope, and not while a turn runs.
+    let file = Request::RevertFile {
+        thread_id: rig.thread.clone(),
+        scope: DiffScope::Uncommitted,
+        path: "long.txt".into(),
+    };
+    rig.prompt("[slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    assert!(rig.try_call(file.clone()).await.is_err());
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(rig.call(file).await, Response::Ok);
+    // Git checks it out, with the line endings it is set to.
+    let back = read(&dir, "long.txt").replace('\r', "");
+    assert_eq!(back, lines(&[37]));
+
+    // Without git the turns still have hunks to undo.
+    let plain = temp_dir("plain");
+    std::fs::write(plain.join("a.txt"), "a\n").unwrap();
+    let mut rig = Rig::new(server.pairing(), &plain).await;
+    let t = rig.turn("[fs write a.txt=b] [text]").await;
+    let refused = rig.try_call(Request::GetDiff {
+        thread_id: rig.thread.clone(),
+        scope: DiffScope::Uncommitted,
+    });
+    let refused = refused.await.unwrap_err();
+    assert!(refused.message.contains("not a git repository"));
+    let scope = DiffScope::Turn(t.turn_id);
+    let f = rig.diff(scope.clone()).await;
+    let f = f.into_iter().find(|f| f.path == "a.txt").unwrap();
+    rig.call(Request::RevertHunk {
+        thread_id: rig.thread.clone(),
+        scope,
+        path: f.path,
+        old_path: None,
+        hunk: f.hunks[0].clone(),
+    })
+    .await;
+    assert_eq!(read(&plain, "a.txt"), "a\n");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn worktree_turn_commit_push_pull_request_remove() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

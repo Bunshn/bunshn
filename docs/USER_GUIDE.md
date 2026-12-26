@@ -373,6 +373,14 @@ flowchart LR
 
 - **This turn / All changes:** switch the diff scope. Unified or split view. Long lines wrap, here
   and in the Files tab, until you turn off the wrap button.
+- **Uncommitted / Against a branch:** in a git repository, also what is not committed yet, and
+  everything since the branch left another one (the default branch, or one you pick).
+- **Comments:** press the **+** beside a line, or drag over several, and write. In the Files tab,
+  select lines and use the comment button. Comments wait as chips above the message box (click to
+  edit, x to remove) and go to the agent with your next message. They are kept when you change
+  thread or restart.
+- **Revert hunk:** the arrow on a hunk's header takes back only that change. Bunshn refuses if the
+  file has changed there since.
 - **Revert file:** restores one file to before the turn (under All changes: to before the
   thread's first turn; a file the agent added is deleted). A reverted file stays listed with a
   "Reverted" tag.
@@ -391,7 +399,7 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 
 | Command | What it does |
 |---|---|
-| Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
+| Commit… | pick files, or open a file to pick hunks, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
 | Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
