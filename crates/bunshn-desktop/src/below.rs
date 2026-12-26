@@ -463,7 +463,6 @@ impl BunshnApp {
 
     /// Open the top thread with a request of a thread below it, or the thread itself where its
     /// project shows none above it.
-    #[cfg(any(windows, test))]
     pub(crate) fn go_to_ask(&mut self, asked: Asked, window: &mut Window, cx: &mut Context<Self>) {
         let its = self.threads.iter().find(|t| t.id == asked.0);
         let above = its.is_some_and(|t| !self.off().contains(&t.project_id));

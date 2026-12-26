@@ -31,6 +31,7 @@ mod git;
 mod html;
 mod image_gallery;
 mod keymap;
+mod keys;
 mod layout;
 mod limits;
 mod limitstop;
@@ -233,6 +234,7 @@ struct BunshnApp {
     page: prefs::Page,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
+    keys: keys::KeysPage,
     /// The project that is unfolded in Settings > Projects.
     open_project: Option<ProjectId>,
     /// Keeps keyboard focus inside the window so shortcuts always reach the root.
@@ -469,6 +471,7 @@ impl BunshnApp {
         })
         .detach();
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
+        let keys = keys::KeysPage::new(window, cx);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
         cx.subscribe_in(
             &rename_input,
@@ -559,6 +562,7 @@ impl BunshnApp {
             page: prefs::Page::Appearance,
             palette: None,
             prefs,
+            keys,
             open_project: None,
             focus,
             renaming: false,
@@ -1561,7 +1565,8 @@ impl BunshnApp {
                 self.project_removed(&project_id, window, cx);
             }
             NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
-                self.stop_changed(thread_id, stop);
+                let was = self.stop_changed(thread_id.clone(), stop);
+                self.notify_limit(&thread_id, was, window, cx);
             }
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -2365,9 +2370,13 @@ fn main() {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
             view.update(cx, |app, cx| app.start_updates(cx));
             let weak = view.downgrade();
-            keymap::bind(cx);
+            #[cfg(target_os = "macos")]
+            mac::keys(cx);
+            keymap::bind(&view.read(cx).settings.keys.clone(), cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            #[cfg(not(windows))]
+            notify::listen(weak.clone(), window, cx);
             #[cfg(target_os = "macos")]
             mac::install(weak.clone(), window, cx);
             window

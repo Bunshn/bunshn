@@ -791,11 +791,11 @@ mod tests {
             cx,
         );
         cx.update(|window, cx| {
-            crate::keymap::bind(cx);
+            crate::keymap::bind(&Default::default(), cx);
             let chat = app.read(cx).chat_focus.clone();
             window.focus(&chat, cx);
         });
-        cx.simulate_keystrokes(crate::keymap::keys(crate::keymap::Cmd::Find));
+        cx.simulate_keystrokes(crate::keymap::Cmd::Find.defaults()[0]);
         draw(cx);
         assert!(app.read_with(cx, |app, _| app.find.open));
         assert!(cx.update(|window, cx| {

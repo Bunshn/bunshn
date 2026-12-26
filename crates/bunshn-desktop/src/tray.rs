@@ -10,8 +10,8 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+            NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -139,13 +139,16 @@ type Told = (
 );
 static BALLOON: std::sync::Mutex<Option<Told>> = std::sync::Mutex::new(None);
 
-/// Show a notification balloon (a toast on Windows 10 and later) from the tray icon, and
-/// flash the taskbar button while the window is not in front.
+/// Show a notification balloon (a toast on Windows 10 and later) from the tray icon, and with
+/// `mark` flash the taskbar button while the window is not in front.
+#[cfg_attr(test, allow(dead_code))]
 pub fn balloon(
     title: &str,
     text: &str,
     thread: bunshn_protocol::ThreadId,
     ask: Option<bunshn_protocol::ApprovalId>,
+    sound: bool,
+    mark: bool,
 ) {
     let hwnd = TRAY.load(Ordering::SeqCst);
     if hwnd.is_null() {
@@ -154,14 +157,14 @@ pub fn balloon(
     *BALLOON.lock().unwrap_or_else(|e| e.into_inner()) = Some((thread, ask));
     let mut nid = notify_data(hwnd);
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | if sound { 0 } else { NIIF_NOSOUND };
     fill(&mut nid.szInfoTitle, title);
     fill(&mut nid.szInfo, text);
     let main = MAIN.load(Ordering::SeqCst);
     // SAFETY: `nid` names our icon; `main` is the app window (or null, then nothing flashes).
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
-        if !main.is_null() && GetForegroundWindow() != main {
+        if mark && !main.is_null() && GetForegroundWindow() != main {
             FlashWindowEx(&FLASHWINFO {
                 cbSize: size_of::<FLASHWINFO>() as u32,
                 hwnd: main,
