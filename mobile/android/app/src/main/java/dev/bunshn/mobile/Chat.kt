@@ -600,7 +600,7 @@ private fun Allows(lines: List<AskLine>) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Actions(content: @Composable RowScope.() -> Unit) =
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
 
 /** The way out, at the other end of the line. */
 @Composable

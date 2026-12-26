@@ -244,13 +244,19 @@ impl State {
     }
 }
 
-/// A reply as one row per paragraph (split at blank lines outside code fences). The list can
-/// only follow its end row by row, so one tall row would hide the newest text.
+/// A reply as one row per paragraph (split at blank lines outside code fences, and around
+/// tables). The list can only follow its end row by row, so one tall row would hide the newest
+/// text.
 pub fn blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut block = String::new();
     let mut fenced = false;
+    let in_table = |line: &str| line.trim_start().starts_with('|');
     for line in text.lines() {
+        let last = block.lines().last();
+        if !fenced && last.is_some_and(|l| in_table(l) != in_table(line)) {
+            out.push(table(&std::mem::take(&mut block)));
+        }
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
         }
@@ -302,11 +308,11 @@ fn table(block: &str) -> String {
                 .filter(|(c, _)| !c.is_empty())
                 .map(|(c, h)| format!("{h}: {c}"))
                 .collect();
-            format!(
-                "- **{}**: {}",
-                row.first().map_or("", |c| c),
-                rest.join("; ")
-            )
+            let rest = rest.join("; ");
+            match row.first().filter(|c| !c.is_empty()) {
+                Some(first) => format!("- **{first}**: {rest}"),
+                None => format!("- {rest}"),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -691,6 +697,20 @@ pub mod tests {
         s.show(new);
         s.apply_snapshot(Snapshot::default());
         assert!(s.open.is_none());
+    }
+
+    #[test]
+    fn a_table_is_a_list_also_right_under_a_heading() {
+        assert_eq!(
+            blocks("## Cost\n| Part | Days |\n|---|---|\n| UI | 2 |\n| | 3 in all |\nThat is it."),
+            [
+                "## Cost",
+                "- **UI**: Days: 2\n- Days: 3 in all",
+                "That is it."
+            ]
+        );
+        let code = "```\nls\n| wc\n```";
+        assert_eq!(blocks(code), [code]);
     }
 
     #[test]

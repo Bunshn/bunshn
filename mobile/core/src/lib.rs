@@ -2077,7 +2077,7 @@ mod tests {
             title: "Review",
             id: "01890a5d-ac96-774b-bcce-b302099a8057",
             ok: true,
-            reply: Some("**done**"),
+            reply: Some("## Done\n| A | B |\n|---|---|\n| x | y |"),
         };
         phone.hear(NetMsg::Event(Event::MessageAppended {
             thread_id: tid("a"),
@@ -2088,7 +2088,7 @@ mod tests {
         let shown = Item::Report {
             heading: "Review finished".into(),
             ok: true,
-            text: "**done**".into(),
+            text: "## Done\n\n- **x**: B: y".into(),
             images: vec![],
             files: vec![],
             thread_id: None,

@@ -409,7 +409,8 @@ impl State {
         Some(match row {
             Row::User(text) => match ChildReport::parse(text) {
                 Some(report) => {
-                    let r = model::refs(report.reply.unwrap_or_default());
+                    let reply = model::blocks(report.reply.unwrap_or_default());
+                    let r = model::refs(&reply.join("\n\n"));
                     let id = ThreadId(report.id.to_owned());
                     Item::Report {
                         heading: report.heading(),
