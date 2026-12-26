@@ -204,10 +204,9 @@ sub-threads in any project. It cannot be archived or deleted.
 - **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the
   message box, or pick them with **+**. They show above the text, × removes one, and they go with the message; the agent
   gets the files, on the server's computer also when you work from another one. A clipboard that
-  holds text pastes as text. At most 10 files of 10 MB each; no folders. At most 50 files or 100 MB
-  wait to be sent; beyond that the oldest are dropped, and a message that had one says so and
-  keeps your text. Attached files that
-  you have not sent are gone when you close the app. They are deleted with their thread. A
+  holds text pastes as text. At most 10 files of 10 MB each; no folders. Files you
+  have not sent stay with the text, like unsent text below. A file attached without a connection
+  waits for it; until then it is only in the app. Files are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
 - **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
@@ -215,7 +214,7 @@ sub-threads in any project. It cannot be archived or deleted.
   order. After a failed turn, queued prompts wait until you write again. While only agents that
   Claude started still work, a prompt does not wait: it goes at once.
 - **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
-- **Unsent text** stays with its thread, also after you close the app, and shows on your phone
+- **Unsent text** and its files stay with their thread, also after you close the app, and show on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
   its model, mode and worktree. Text over 256 KB goes when you close the app.
 - **Completions:** `/` at the start for commands, `@` for agents and the files of the

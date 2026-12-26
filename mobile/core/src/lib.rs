@@ -28,6 +28,7 @@ use std::{
 };
 
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
+use bunshn_client::unsent::{message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, ErrorCode, Event,
@@ -415,7 +416,7 @@ impl Inner {
         let mut u = self.state.typed(to);
         u.text = u.text.trim().to_owned();
         // While a new thread starts, its next message waits in the box.
-        if u.text.is_empty() || self.state.conn != Link::Online || self.starting(to).is_some() {
+        if u.is_empty() || self.state.conn != Link::Online || self.starting(to).is_some() {
             return;
         }
         self.error.clear();
@@ -423,17 +424,7 @@ impl Inner {
         self.save();
         self.state.put(Unsent::nothing(to.clone()));
         self.state.saved.sending(to);
-        let req = match (to, &u.setup) {
-            (MessageTo::Thread(id), None) => {
-                let (thread_id, text) = (id.clone(), u.text.clone());
-                if self.busy(to) {
-                    Request::QueuePrompt { thread_id, text }
-                } else {
-                    Request::SendPrompt { thread_id, text }
-                }
-            }
-            _ => Request::StartThread(u.clone()),
-        };
+        let req = message_request(&u, self.busy(to));
         self.request(req, Pending::Sent(u));
     }
 
@@ -472,16 +463,18 @@ impl Inner {
         if words.is_empty() {
             return;
         }
-        let typed = self.state.typed(to).text;
-        let alone = typed.trim().is_empty();
+        let now = self.state.typed(to);
+        let typed = now.text;
+        let alone = typed.trim().is_empty() && now.files.is_empty();
         self.state.put(Unsent {
             to: to.clone(),
-            text: if alone {
+            text: if typed.trim().is_empty() {
                 words.to_owned()
             } else {
                 format!("{} {words}", typed.trim_end())
             },
             setup: self.state.setup(to),
+            files: now.files,
         });
         if send && alone {
             self.send(to);
@@ -1251,7 +1244,13 @@ impl Core {
             ListRow::Archived => ListItem::Archived,
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
-                text: u.text.trim().lines().next().unwrap_or("").to_owned(),
+                text: match u.text.trim().lines().next() {
+                    Some(line) => line.to_owned(),
+                    None => {
+                        let names: Vec<_> = u.files.iter().map(|f| f.name.as_str()).collect();
+                        names.join(", ")
+                    }
+                },
             },
             ListRow::Thread {
                 thread: t,
@@ -1419,6 +1418,17 @@ impl Core {
         to.map_or(String::new(), |to| me.state.typed(to).text)
     }
 
+    /// Take a file (`Chat::files`) out of the open chat's message box.
+    pub fn detach(&self, id: String) {
+        let mut me = lock(&self.inner);
+        if let (Some(to), Ok(at)) = (me.state.open.clone(), serde_json::from_str(&id)) {
+            me.state.detach(&to, &at);
+            me.save();
+        }
+        drop(me);
+        self.listener.changed();
+    }
+
     /// Give the server what is typed now, not in a second: the app may be about to stop.
     pub fn save(&self) {
         lock(&self.inner).save();
@@ -1531,8 +1541,10 @@ impl Core {
         }
         let thread_id = p.thread_id.clone();
         let back = if edit {
+            let (text, files) = unattached(&p.text);
             Pending::Unqueued(Unsent {
-                text: p.text,
+                text,
+                files,
                 ..Unsent::nothing(MessageTo::Thread(p.thread_id))
             })
         } else {
@@ -1904,6 +1916,7 @@ mod tests {
                 worktree: true,
                 base: Some("dev".into()),
             }),
+            files: vec![],
         };
         let phone = Phone::new(vec![begun("fix the")]);
         let core = &phone.core;
@@ -2126,12 +2139,15 @@ mod tests {
             phone.chat().queued[0].text,
             "\u{1f4ce} shot.png, b.txt look"
         );
-        // Taken back to be changed, it is whole again.
+        // Taken back to be changed, its files go with it.
         phone.asked();
         phone.core.unqueue(1, true);
         let (_, id) = phone.asked();
         phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
-        assert_eq!(phone.core.text(), full);
+        assert_eq!(phone.core.text(), "look");
+        let files = phone.chat().files;
+        let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["shot.png", "b.txt"]);
     }
 
     #[test]
@@ -2219,6 +2235,79 @@ mod tests {
         phone.core.leave();
         let saved = Request::SetUnsent(text(to("a"), "half a week"));
         assert_eq!(phone.asked().0, [saved]);
+    }
+
+    #[test]
+    fn files_attached_on_the_computer_stay_with_the_text() {
+        use bunshn_protocol::{FileAt, UnsentFile, with_attachments};
+        let file = |id: &str| UnsentFile {
+            at: FileAt::Upload(id.into()),
+            name: format!("{id}.png"),
+            size: 3,
+        };
+        let with = |t: &str, ids: &[&str]| Unsent {
+            files: ids.iter().map(|id| file(id)).collect(),
+            ..text(to("a"), t)
+        };
+        let phone = Phone::new(vec![with("look", &["one", "two"])]);
+        let core = &phone.core;
+        core.open("a".into());
+        phone.asked();
+        let names = || -> Vec<String> {
+            let files = phone.chat().files;
+            files.into_iter().map(|f| f.name).collect()
+        };
+        assert_eq!(names(), ["one.png", "two.png"]);
+        core.typed("look here".into());
+        core.save();
+        let edited = with("look here", &["one", "two"]);
+        assert_eq!(phone.asked().0, [Request::SetUnsent(edited)]);
+        core.detach(phone.chat().files[0].id.clone());
+        let left = with("look here", &["two"]);
+        assert_eq!(phone.asked().0, [Request::SetUnsent(left)]);
+
+        // They go with the message, and come back if it is refused.
+        core.send();
+        assert!(names().is_empty());
+        let (asked, id) = phone.asked();
+        let send = Request::SendWithFiles {
+            files: vec!["two".into()],
+            thread_id: tid("a"),
+            text: "look here".into(),
+            queue: false,
+        };
+        assert_eq!(asked, [send]);
+        let (code, message) = (ErrorCode::BadRequest, "no".to_owned());
+        phone.hear(NetMsg::Response(id, Err(ProtoError { code, message })));
+        assert_eq!(
+            (names(), core.text()),
+            (vec!["two.png".to_owned()], "look here".to_owned())
+        );
+
+        // Files alone can be sent too, also those of a message taken out of the queue.
+        core.typed(String::new());
+        core.send();
+        assert!(matches!(
+            &phone.asked().0[..],
+            [.., Request::SendWithFiles { .. }]
+        ));
+        let queued = QueuedPrompt {
+            thread_id: tid("a"),
+            id: 4,
+            text: with_attachments(&["/d/1/b.txt".into()], "then this"),
+            user: true,
+        };
+        phone.hear(NetMsg::Event(Event::QueueChanged {
+            thread_id: tid("a"),
+            prompts: vec![queued],
+        }));
+        core.unqueue(4, true);
+        let (_, id) = phone.asked();
+        phone.hear(NetMsg::Response(id, Ok(Response::Ok)));
+        assert_eq!(
+            (names(), core.text()),
+            (vec!["b.txt".to_owned()], "then this".to_owned())
+        );
     }
 
     #[test]

@@ -205,6 +205,15 @@ pub struct Chat {
     pub tasks: Vec<Task>,
     /// Messages that wait for the end of the turn, oldest first.
     pub queued: Vec<Queued>,
+    /// What is attached to the message in the box, on any device.
+    pub files: Vec<Attached>,
+}
+
+/// A file that goes with the next message. `Core::detach` takes it out.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Attached {
+    pub id: String,
+    pub name: String,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -212,6 +221,14 @@ pub struct Chat {
 pub struct Queued {
     pub id: i64,
     pub text: String,
+}
+
+fn attached(files: Vec<bunshn_protocol::UnsentFile>) -> Vec<Attached> {
+    let file = |f: bunshn_protocol::UnsentFile| Attached {
+        id: serde_json::to_string(&f.at).unwrap_or_default(),
+        name: f.name,
+    };
+    files.into_iter().map(file).collect()
 }
 
 /// One task of the agent's plan.
@@ -305,7 +322,9 @@ impl Inner {
         }
         let mut last = |item| add(Some(item), false, false);
         if let Some(u) = starting {
-            let text = shown(&u.text, "\n");
+            let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
+            let text = bunshn_protocol::with_attachments(&names, &u.text);
+            let text = shown(&text, "\n");
             last(Item::User { text });
         }
         for text in log.live_rows() {
@@ -369,6 +388,7 @@ impl Inner {
             },
             tasks: log.open_plan().iter().map(task).collect(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
+            files: attached(self.state.typed(to).files),
         })
     }
 

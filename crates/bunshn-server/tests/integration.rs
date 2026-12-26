@@ -7273,6 +7273,7 @@ async fn unsent_text_is_kept_and_shared() {
         to: to.clone(),
         text: text.into(),
         setup: None,
+        files: Vec::new(),
     };
     let project_id = rig.project.id.clone();
     let (thread, new) = (
@@ -7375,6 +7376,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             base: Some("no-such-branch".into()),
             ..setup()
         }),
+        files: Vec::new(),
     };
     rig.call(Request::SetUnsent(new.clone())).await;
     assert_eq!(next_unsent(&mut rx).await, new);
@@ -7423,6 +7425,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             effort: None,
             ..setup()
         }),
+        files: Vec::new(),
     };
     let (c, cw) = started(rig.call(Request::StartThread(sub)).await);
     assert_eq!(c.parent_id.as_ref(), Some(&t.id));
@@ -7440,6 +7443,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
             worktree: false,
             ..setup()
         }),
+        files: Vec::new(),
     };
     let (f, fw) = started(rig.call(Request::StartThread(fork)).await);
     assert_eq!(f.origin, Some(bunshn_protocol::ThreadOrigin::Fork));
@@ -7450,6 +7454,7 @@ async fn a_new_thread_starts_whole_or_not_at_all() {
         to: MessageTo::Thread(rig.thread.clone()),
         text: "[text]".into(),
         setup: Some(setup()),
+        files: Vec::new(),
     };
     let (d, _) = started(rig.call(Request::StartThread(first.clone())).await);
     assert_eq!((d.model, d.effort), (None, None));
@@ -7471,6 +7476,7 @@ async fn a_sent_text_is_no_longer_unsent() {
         to: to.clone(),
         text: text.into(),
         setup: None,
+        files: Vec::new(),
     };
     let text = "[text]".to_owned();
     let send = Request::SendPrompt {
@@ -7742,6 +7748,7 @@ async fn a_thread_with_no_project_has_a_folder_of_its_own() {
             worktree: true,
             base: None,
         }),
+        files: Vec::new(),
     });
     let refused = rig.try_call(start).await.unwrap_err();
     assert!(refused.message.contains("not a git repository"));
@@ -10124,6 +10131,7 @@ async fn more_uploads_than_a_message_takes_are_refused_first() {
         to: MessageTo::Thread(thread_id.clone()),
         text: text.clone(),
         setup: Some(setup()),
+        files: Vec::new(),
     });
     let send = Request::SendPrompt {
         thread_id: thread_id.clone(),
@@ -10219,8 +10227,8 @@ async fn a_sub_thread_may_read_its_parents_files_only() {
     server.shutdown().await;
 }
 
-/// A client sends a first message again when the reply to it was lost. The refusal leaves the files
-/// that the message which was taken names.
+/// A client sends a first message again, when its uploads are gone. The refusal leaves the files that
+/// the message which was taken names.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_sent_twice_keeps_the_files() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
@@ -10235,10 +10243,12 @@ async fn a_start_sent_twice_keeps_the_files() {
             worktree: false,
             ..setup()
         }),
+        files: Vec::new(),
     });
     rig.events.clear();
     rig.call(with_files(files.clone(), start.clone())).await;
     rig.wait_idle_after_turn().await;
+    std::fs::remove_dir_all(data.join("attachments/.staged")).unwrap();
     assert!(rig.try_call(with_files(files, start)).await.is_err());
     let messages = rig.timeline().await.messages;
     let user = messages.iter().rfind(|m| m.role == Role::User).unwrap();
@@ -10322,6 +10332,112 @@ async fn workspace_files_are_found_for_a_mention() {
         };
         assert_eq!(paths.first().map(String::as_str), Some(first), "{query}");
     }
+    server.shutdown().await;
+}
+
+/// What is attached to an unsent message stays like its text: for other clients, over a restart
+/// however old it is, until it is sent or removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_stay_with_unsent_text() {
+    use bunshn_protocol::{FileAt, UnsentFile};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let mut ids = Vec::new();
+    for name in ["kept.png", "removed.txt", "never.txt"] {
+        ids.push(upload(&mut rig, &thread, name, PNG).await);
+    }
+    let file = |n: usize, name: &str| UnsentFile {
+        at: FileAt::Upload(ids[n].clone()),
+        name: name.into(),
+        size: PNG.len() as u64,
+    };
+    let to = MessageTo::New(rig.project.id.clone());
+    let draft = |text: &str, files: Vec<UnsentFile>| Unsent {
+        to: to.clone(),
+        text: text.into(),
+        setup: Some(ThreadSetup {
+            worktree: false,
+            model: None,
+            ..setup()
+        }),
+        files,
+    };
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let both = draft("", vec![file(0, "kept.png"), file(1, "removed.txt")]);
+    rig.call(Request::SetUnsent(both.clone())).await;
+    assert_eq!(next_unsent(&mut rx).await, both);
+    // The other client types on, and takes one out.
+    let one = draft("[text] look", vec![file(0, "kept.png")]);
+    let req = Request::SetUnsent(one.clone());
+    tx.send(&ClientMsg::Request { id: 1, req }).await.unwrap();
+    assert_eq!(next_unsent(&mut rx).await, one);
+    server.shutdown().await;
+
+    let staged = data.join("attachments/.staged");
+    for (id, name) in ids.iter().zip(["kept.png", "removed.txt", "never.txt"]) {
+        age(&staged.join(id).join(name), 3);
+    }
+    let server = start_fake(&data).await;
+    let (tx, rx, w) = welcome(server.pairing(), None).await;
+    (rig.tx, rig.rx) = (tx, rx);
+    assert_eq!(w.unsent, std::slice::from_ref(&one));
+    let there = |n: usize| staged.join(&ids[n]).exists();
+    assert_eq!([there(0), there(1), there(2)], [true, false, false]);
+    let read = |n: usize| Request::ReadAttached {
+        to: to.clone(),
+        at: FileAt::Upload(ids[n].clone()),
+    };
+    assert_eq!(rig.call(read(0)).await, Response::Image(PNG.to_vec()));
+    assert!(rig.try_call(read(1)).await.is_err());
+
+    let too_many = draft(
+        "x",
+        vec![file(0, "a"); bunshn_protocol::MAX_UNSENT_FILES + 1],
+    );
+    assert!(rig.try_call(Request::SetUnsent(too_many)).await.is_err());
+
+    // Sending it empties the box.
+    let send = bunshn_client::unsent::message_request(&one, false);
+    let Response::Thread(made) = rig.call(send).await else {
+        panic!("expected thread")
+    };
+    rig.thread = made.id.clone();
+    rig.wait_idle_after_turn().await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.unsent, []);
+
+    // A waiting message has its files; taken back to edit, they are the draft's again.
+    let text = &rig.timeline().await.messages[0].text;
+    let (words, files) = bunshn_client::unsent::unattached(text);
+    assert_eq!((words.as_str(), files.len()), ("[text] look", 1));
+    let again = Unsent {
+        text: words,
+        files: files.clone(),
+        ..Unsent::nothing(MessageTo::Thread(made.id.clone()))
+    };
+    rig.call(Request::SetUnsent(again.clone())).await;
+    let read = Request::ReadAttached {
+        to: again.to.clone(),
+        at: files[0].at.clone(),
+    };
+    assert_eq!(rig.call(read).await, Response::Image(PNG.to_vec()));
+    // Text alone is another message.
+    let words = Request::SendPrompt {
+        thread_id: made.id.clone(),
+        text: again.text.clone(),
+    };
+    rig.events.clear();
+    rig.call(words).await;
+    rig.wait_idle_after_turn().await;
+    let kept = async || welcome(server.pairing(), None).await.2.unsent;
+    assert_eq!(kept().await, std::slice::from_ref(&again));
+    rig.events.clear();
+    rig.call(bunshn_client::unsent::message_request(&again, false))
+        .await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(kept().await, []);
     server.shutdown().await;
 }
 
@@ -10477,6 +10593,7 @@ async fn attachments_with_new_threads_queues_and_refusals() {
         to: MessageTo::New(rig.project.id.clone()),
         text: String::new(),
         setup: Some(setup),
+        files: Vec::new(),
     };
     let start = with_files(vec![file], Request::StartThread(new.clone()));
     let Response::Thread(made) = rig.call(start).await else {
@@ -10490,7 +10607,8 @@ async fn attachments_with_new_threads_queues_and_refusals() {
         rest.is_empty() && paths[0].contains(&made.id.0),
         "{paths:?}"
     );
-    assert_eq!(staged(), 0);
+    // The upload stays a day, for a device that still has it in its message box.
+    assert_eq!(staged(), 1);
 
     // Sent again with one more: one list. A fork gets copies of its own.
     let file = upload(&mut rig, &made.id, "more.txt", b"m").await;

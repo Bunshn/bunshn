@@ -1,11 +1,11 @@
-//! What is typed but not sent, for every message box. The server keeps it, so it survives a
+//! What is typed or attached but not sent, for every message box. The server keeps it, so it survives a
 //! restart and can be finished on another device (`bunshn_client::unsent`); what changed is sent
 //! every second.
 
 use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
-use bunshn_client::unsent::{Saved, both};
+use bunshn_client::unsent::{Saved, all, both, unattached};
 use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, Unsent};
 use gpui_kit::component::{WindowExt as _, input::TextareaState, notification::Notification};
 use gpui_kit::{App, Context, Entity, Window};
@@ -23,10 +23,12 @@ pub(crate) struct UnsentState {
     replies: Vec<Receiver<Reply>>,
 }
 
-/// A text for a thread that exists.
+/// A message for a thread that exists: `text` as one that was sent, which may name files.
 pub(crate) fn message(id: ThreadId, text: String) -> Unsent {
+    let (text, files) = unattached(&text);
     Unsent {
         text,
+        files,
         ..Unsent::nothing(MessageTo::Thread(id))
     }
 }
@@ -41,18 +43,31 @@ impl BunshnApp {
         }
     }
 
-    /// What is typed for a thread, on screen or not.
+    /// What is typed and attached for a thread, on screen or not.
     pub(crate) fn typed(&self, to: &MessageTo, cx: &App) -> Unsent {
+        let u = self.in_box(to, cx);
+        match u.is_empty() {
+            true => Unsent::nothing(to.clone()),
+            false => u,
+        }
+    }
+
+    /// [`Self::typed`], with the setup also while there is only a file that no server has yet.
+    fn in_box(&self, to: &MessageTo, cx: &App) -> Unsent {
+        let files = self.files(to);
         let Some(b) = self.box_for(to) else {
             let left = self.unsent.texts.get(to).cloned();
-            return left.unwrap_or_else(|| Unsent::nothing(to.clone()));
+            let left = left.unwrap_or_else(|| Unsent::nothing(to.clone()));
+            return Unsent { files, ..left };
         };
         let text = b.read(cx).value().to_string();
-        let main = self.unsent.to.as_ref() == Some(to) && !text.is_empty();
+        let some = !text.is_empty() || self.has_attached(to);
+        let main = self.unsent.to.as_ref() == Some(to) && some;
         Unsent {
             to: to.clone(),
             text,
             setup: main.then(|| self.setup()).flatten(),
+            files,
         }
     }
 
@@ -72,7 +87,7 @@ impl BunshnApp {
 
     /// Show the choices saved with the text of the open message box.
     pub(crate) fn put_setup(&mut self, u: &Unsent, window: &mut Window, cx: &mut Context<Self>) {
-        if !u.text.is_empty() {
+        if !u.is_empty() || self.has_attached(&u.to) {
             let s = u.setup.as_ref();
             if let (Some(d), Some(s)) = (&mut self.draft, s) {
                 (d.provider, d.mode, d.effort) = (s.provider, s.permission_mode, s.effort);
@@ -89,8 +104,9 @@ impl BunshnApp {
         self.sync_selects(window, cx);
     }
 
-    /// Put a text in its message box, or aside until that opens.
+    /// Put a text and its files in their message box, or aside until that opens.
     pub(crate) fn put_typed(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_files(&u.to, u.files.clone());
         let Some(b) = self.box_for(&u.to).cloned() else {
             self.unsent.texts.insert(u.to.clone(), u);
             return;
@@ -124,7 +140,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Unsent> {
-        let next = self.typed(&to, cx);
+        let next = self.in_box(&to, cx);
         if self.unsent.to.as_ref() == Some(&to) {
             return Some(next);
         }
@@ -133,7 +149,7 @@ impl BunshnApp {
             window.push_notification(note.id::<Dictation>(), cx);
             return None;
         }
-        let left = self.unsent.to.as_ref().map(|old| self.typed(old, cx));
+        let left = self.unsent.to.as_ref().map(|old| self.in_box(old, cx));
         self.unsent.to = Some(to);
         for u in left.into_iter().chain([next.clone()]) {
             self.put_typed(u, window, cx);
@@ -145,12 +161,12 @@ impl BunshnApp {
     pub(crate) fn readdress(&mut self, to: MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let there = self.typed(&to, cx);
         if let Some(old) = self.unsent.to.clone().filter(|old| *old != to) {
-            self.move_attached(&old, &to);
+            self.move_attached(&old, &to, window, cx);
         }
         let old = self.unsent.to.replace(to);
         if let Some(old) = old.filter(|old| *old != there.to) {
             self.unsent.texts.insert(old.clone(), Unsent::nothing(old));
-            if !there.text.is_empty() {
+            if !there.is_empty() {
                 self.restore(there, window, cx);
             }
         }
@@ -158,21 +174,20 @@ impl BunshnApp {
 
     /// Put a text that was not sent back into its box, before anything typed since. If that box is
     /// not on screen, a notification says so.
-    pub(crate) fn restore(
-        &mut self,
-        mut lost: Unsent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        lost.text = self.unattach(&lost.to, lost.text);
+    pub(crate) fn restore(&mut self, lost: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         if self.box_for(&lost.to).is_none() {
-            let note = Notification::error(format!("Prompt not sent: {}", lost.text));
+            let what = match lost.text.as_str() {
+                "" => crate::attach::names(&lost.files),
+                text => text.to_owned(),
+            };
+            let note = Notification::error(format!("Prompt not sent: {what}"));
             window.push_notification(note, cx);
         }
         let now = self.typed(&lost.to, cx);
         let u = Unsent {
             text: both(&lost.text, &now.text),
             setup: now.setup.or(lost.setup),
+            files: all(&lost.files, &now.files),
             to: lost.to,
         };
         self.put(u, window, cx);
@@ -183,7 +198,12 @@ impl BunshnApp {
         let u = &self.unsent;
         let panel = self.kids.inputs.keys().cloned().map(MessageTo::Thread);
         let texts = u.texts.keys().cloned();
-        panel.chain(texts).chain(u.to.clone()).collect()
+        let files = self.boxes_with_files().cloned();
+        panel
+            .chain(texts)
+            .chain(files)
+            .chain(u.to.clone())
+            .collect()
     }
 
     /// The project of the thread a box writes to; `None` when that is gone.
@@ -257,5 +277,6 @@ impl BunshnApp {
         for theirs in self.unsent.saved.listed(list, its) {
             self.unsent_changed(theirs, true, window, cx);
         }
+        self.upload_waiting(env_id, window, cx);
     }
 }

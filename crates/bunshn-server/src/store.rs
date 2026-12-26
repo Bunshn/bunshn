@@ -5,6 +5,7 @@
 //! in seq order with no gaps.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,15 +13,16 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, CONTEXT_CLEARED, ChildOf, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
-    MAX_STEERING, MAX_UNSENT, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo,
-    PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role,
-    ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, Usage, Wait, Workspace,
+    EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
+    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo, ORCHESTRATOR_PROJECT,
+    PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError, Provider, QueuedPrompt,
+    Request, Response, Role, ScratchPage, Snapshot, Thread, ThreadActivity, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::attachments;
 use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::limits::ChildSetup;
@@ -815,7 +817,18 @@ impl Store {
         }
     }
 
-    /// The unsent text of every message box that has any.
+    /// The unsent messages, for what they keep of the uploads.
+    pub fn drafts(&self) -> Result<attachments::Drafts, ProtoError> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT json FROM unsent")
+            .map_err(internal)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(internal)?;
+        let rows = rows.collect::<Result<_, _>>().map_err(internal)?;
+        Ok(attachments::Drafts(rows))
+    }
+
+    /// What every message box has that is not sent.
     fn unsent(&self) -> Result<Vec<Unsent>> {
         let mut stmt = self.db.prepare("SELECT json FROM unsent")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -827,12 +840,20 @@ impl Store {
         Ok(out)
     }
 
-    /// Keep a message box's unsent text (nothing when it is empty) and tell every connection.
+    /// Keep a message box's unsent text and files (nothing when it is empty) and tell every
+    /// connection.
     /// Not an event: the log would hold every version of it, with text the user has since
     /// deleted.
     fn set_unsent(&self, u: Unsent) -> Result<Response, ProtoError> {
         if u.text.len() > MAX_UNSENT {
             return Err(bad(format!("unsent text is over {MAX_UNSENT} bytes")));
+        }
+        let long = |f: &UnsentFile| {
+            let (FileAt::Upload(at) | FileAt::Message(at)) = &f.at;
+            f.name.len().max(at.len()) > 4096
+        };
+        if u.files.len() > MAX_UNSENT_FILES || u.files.iter().any(long) {
+            return Err(bad("too many attached files, or too long a name"));
         }
         let thread = u.to.thread();
         match &u.to {
@@ -855,7 +876,9 @@ impl Store {
         if others as usize + json.len() > MAX_FRAME / 2 {
             return Err(bad("too much unsent text is kept already"));
         }
-        if u.text.is_empty() {
+        let before = self.unsent().map_err(internal)?;
+        let before = before.into_iter().find(|b| b.to == u.to);
+        if u.is_empty() {
             self.db.execute("DELETE FROM unsent WHERE box = ?1", [key])
         } else {
             self.db.execute(
@@ -865,17 +888,33 @@ impl Store {
             )
         }
         .map_err(internal)?;
+        let files = before.iter().flat_map(|b| &b.files);
+        let dropped: Vec<_> = files
+            .filter(|f| !u.files.contains(f))
+            .map(|f| &f.at)
+            .collect();
+        attachments::release(&self.data_dir, &dropped);
         // No receivers is fine.
         let _ = self.kept_bus.send(EphemeralEvent::UnsentChanged(u));
         Ok(Response::Ok)
     }
 
-    /// `text` went to `to`: its message box is empty now, unless it has other text already.
+    /// `text`, with the files it names, went to `to`: its message box is empty now, unless it has
+    /// something else already.
     pub fn sent(&self, to: MessageTo, text: &str) {
         let emptied = self.unsent().map_err(internal).and_then(|kept| {
-            // The box holds the message without the list of files attached to it.
-            let text = bunshn_protocol::split_attachments(text).1;
-            let same = |u: &Unsent| u.to == to && u.text.trim() == text.trim();
+            // The box holds the message without the list of files attached to it. Each file has
+            // its id in either place.
+            let (paths, text) = bunshn_protocol::split_attachments(text);
+            let ids = |files: Vec<FileAt>| -> BTreeSet<String> {
+                let id = |at| attachments::id_of(at).to_owned();
+                files.iter().map(id).collect()
+            };
+            let sent = ids(paths.iter().map(|p| FileAt::Message((*p).into())).collect());
+            let same = |u: &Unsent| {
+                let there = ids(u.files.iter().map(|f| f.at.clone()).collect());
+                u.to == to && u.text.trim() == text.trim() && there == sent
+            };
             if kept.iter().any(same) {
                 self.set_unsent(Unsent::nothing(to))?;
             }
@@ -1254,6 +1293,7 @@ impl Store {
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
             | Request::Upload { .. }
+            | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
             | Request::SendWithFiles { .. }
             | Request::RemoveProject { .. }
@@ -2059,7 +2099,7 @@ impl Store {
                     };
                     let parent_attachments =
                         thread.parent_id.as_ref().filter(beside).map(|parent| {
-                            crate::attachments::thread_dir(&self.data_dir, parent)
+                            attachments::thread_dir(&self.data_dir, parent)
                                 .to_string_lossy()
                                 .into_owned()
                         });
@@ -2071,7 +2111,7 @@ impl Store {
                             }
                             Workspace::Main => project_path.clone(),
                         },
-                        attachments: crate::attachments::thread_dir(&self.data_dir, thread_id)
+                        attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
                             .into_owned(),
                         thread,
@@ -4273,7 +4313,12 @@ mod tests {
         let mut set = |n: usize, text: String| {
             let to = MessageTo::Child(ChildOf::Fork(t.clone(), Some(n as u32)));
             let setup = None;
-            s.handle(Request::SetUnsent(Unsent { to, text, setup }))
+            s.handle(Request::SetUnsent(Unsent {
+                to,
+                text,
+                setup,
+                files: Vec::new(),
+            }))
         };
         let long = || "x".repeat(MAX_UNSENT);
         let full = (0..).find(|n| set(*n, long()).is_err()).unwrap();

@@ -469,3 +469,120 @@ fn a_threads_menu_works_on_its_own_row(cx: &mut TestAppContext) {
         assert_eq!(child, Some(bunshn_protocol::ChildOf::Spawn(first)));
     });
 }
+
+/// Files dropped on the composer and a pasted picture are uploaded, are saved with the unsent text,
+/// go with the message, and come back into the box when it is not sent.
+#[gpui_kit::test]
+fn dropped_and_pasted_files_go_with_the_message(cx: &mut TestAppContext) {
+    use bunshn_protocol::{FileAt, Request, Response, Unsent, UnsentFile};
+    use gpui_kit::{ClipboardItem, ExternalPaths, FileDropEvent, Image, ImageFormat};
+
+    let file = std::env::temp_dir().join(format!("bunshn-drop-{}.txt", std::process::id()));
+    std::fs::write(&file, "hello").unwrap();
+    let (app, cx) = app(cx);
+    cx.executor().allow_parking();
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        app.envs[0].status = crate::net::Status::Connected;
+        app.envs[0].cmds = cmds;
+        app.put_project(env, project("p", "t1"));
+        app.threads = vec![Thread {
+            status: ThreadStatus::Idle,
+            ..working(1)
+        }];
+        app.select(ThreadId("t1".into()), window, cx);
+        app.input.update(cx, |i, cx| i.focus(window, cx));
+        app.loading = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The server's side: the next request of this kind, past the others.
+    let next = |cx: &mut VisualTestContext, want: fn(&Request) -> bool| {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                if want(&cmd.req) {
+                    return cmd;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("not asked for");
+    };
+    let upload = |r: &Request| matches!(r, Request::Upload { .. });
+    let store = |cx: &mut VisualTestContext, cmd: crate::net::Cmd, id: &str| {
+        let Request::Upload { name, bytes, .. } = cmd.req else {
+            unreachable!()
+        };
+        let a = UnsentFile {
+            at: FileAt::Upload(id.into()),
+            name,
+            size: bytes.len() as u64,
+        };
+        let answer = Ok(Response::Uploaded(id.into()));
+        cmd.reply.try_send(answer).unwrap();
+        cx.run_until_parked();
+        a
+    };
+
+    let position = point(px(700.), px(740.));
+    let paths = ExternalPaths([file.clone()].into_iter().collect());
+    cx.simulate_event(FileDropEvent::Entered { position, paths });
+    cx.simulate_event(FileDropEvent::Pending { position });
+    cx.simulate_event(FileDropEvent::Submit { position });
+    let cmd = next(cx, upload);
+    let one = store(cx, cmd, "one");
+    assert!(one.name.ends_with(".txt") && one.size == 5);
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    let picture = image::DynamicImage::new_rgb8(40, 30);
+    picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let picture = Image::from_bytes(ImageFormat::Png, png.into_inner());
+    cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+    cx.dispatch_action(gpui_kit::component::input::Paste);
+    let cmd = next(cx, upload);
+    let two = store(cx, cmd, "two");
+    assert_eq!(two.name, "pasted-image.png");
+
+    let to = bunshn_protocol::MessageTo::Thread(ThreadId("t1".into()));
+    let typed = |cx: &mut VisualTestContext| app.read_with(cx, |app, cx| app.typed(&to, cx).files);
+    assert_eq!(typed(cx), [one.clone(), two.clone()]);
+    let saved = next(
+        cx,
+        |r| matches!(r, Request::SetUnsent(u) if u.files.len() == 2),
+    );
+    let Request::SetUnsent(kept) = saved.req else {
+        unreachable!()
+    };
+    // Another device takes one out while a third file is on its way here.
+    app.update_in(cx, |app, window, cx| {
+        // The server says what it has after each save.
+        let first = Unsent {
+            files: vec![one.clone()],
+            ..kept.clone()
+        };
+        app.unsent_changed(first, false, window, cx);
+        app.unsent_changed(kept.clone(), false, window, cx);
+        app.attach_paths(&kept.to, std::slice::from_ref(&file), window, cx);
+        let files = vec![two.clone()];
+        app.unsent_changed(Unsent { files, ..kept }, false, window, cx);
+    });
+    assert_eq!(typed(cx), std::slice::from_ref(&two));
+    let cmd = next(cx, upload);
+    let three = store(cx, cmd, "three");
+    assert_eq!(typed(cx), [two.clone(), three.clone()]);
+
+    app.update_in(cx, |app, window, cx| app.send(window, cx));
+    assert!(typed(cx).is_empty());
+    let sent = next(cx, |r| matches!(r, Request::SendWithFiles { .. }));
+    let Request::SendWithFiles { text, files, .. } = &sent.req else {
+        unreachable!()
+    };
+    assert_eq!((text.as_str(), files.join(" ")), ("", "two three".into()));
+    sent.reply.try_send(Err("no".into())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(typed(cx), [two, three]);
+    let _ = std::fs::remove_file(file);
+}

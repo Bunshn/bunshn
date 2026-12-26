@@ -116,7 +116,10 @@ impl State {
         let (kept, done): (Vec<_>, Vec<_>) = all.0.iter().copied().partition(open);
         let forest = Forest(kept);
         let roots = forest.roots();
-        let new = |u: &&Unsent| !matches!(u.to, MessageTo::Thread(_)) && !u.text.trim().is_empty();
+        let new = |u: &&Unsent| {
+            !matches!(u.to, MessageTo::Thread(_))
+                && !(u.text.trim().is_empty() && u.files.is_empty())
+        };
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
         // Always in the same order.
         unsent.sort_by_cached_key(|u| format!("{:?}", u.to));

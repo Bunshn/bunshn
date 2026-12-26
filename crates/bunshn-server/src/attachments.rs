@@ -1,6 +1,6 @@
-//! Files the user attaches to a prompt. An upload waits in `<data>/attachments/.staged/<id>/` until
-//! a message names it, and then lives in `<data>/attachments/<thread>/<id>/` until the thread is
-//! deleted.
+//! Files the user attaches to a prompt. An upload is in `<data>/attachments/.staged/<id>/` for as
+//! long as an unsent message names it, and a day longer. A message that is sent gets its own copy in
+//! `<data>/attachments/<thread>/<id>/`, until the thread is deleted.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_protocol::{MAX_ATTACHMENT, MAX_ATTACHMENTS, ThreadId, split_attachments};
+use bunshn_protocol::{FileAt, MAX_ATTACHMENT, MAX_ATTACHMENTS, ThreadId, split_attachments};
 
 const STAGED: &str = ".staged";
 /// Where it is noted since when a folder's thread is unknown: an empty file of the thread's name.
@@ -17,11 +17,14 @@ const UNKNOWN: &str = ".unknown";
 /// A folder of an unknown thread is deleted this long after it was first missed, so that a database
 /// which was lost or put back from an older copy can still be restored.
 const UNKNOWN_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// An upload that no message named is gone after this.
+/// An upload is gone this long after it came, or an unsent message last named it. Not at once:
+/// another device may still have it in its message box, or put it back.
 const STAGED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
-/// The most uploads, and the most bytes of them, that may wait for their message.
+/// The most uploads, and the most bytes of them, that are kept without an unsent message.
 const STAGED_FILES: usize = 50;
 const STAGED_BYTES: u64 = 100 * 1024 * 1024;
+/// The most bytes that all unsent messages together may hold.
+const DRAFT_BYTES: u64 = 1024 * 1024 * 1024;
 /// How many names of deleted uploads are kept, to say which file a message misses.
 const GONE_NAMES: usize = 1000;
 /// The largest image sent to a model with the prompt: Claude takes 5 MB of base64. A larger one
@@ -137,8 +140,28 @@ impl Drop for Held {
     }
 }
 
-/// Keep an upload until a message names it. Returns its id.
-pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+/// The unsent messages as the database has them. Their uploads stay.
+#[derive(Default)]
+pub struct Drafts(pub Vec<String>);
+
+impl Drafts {
+    /// Whether one names the upload in `dir`. By its text, so that one only a newer server can
+    /// read counts too.
+    fn name(&self, dir: &Path) -> bool {
+        let id = dir.file_name().and_then(|n| n.to_str());
+        id.is_some_and(|id| self.0.iter().any(|json| json.contains(id)))
+    }
+}
+
+/// An upload's file: its path, size and time.
+fn upload_in(dir: &Path) -> Option<(PathBuf, u64, std::time::SystemTime)> {
+    let file = std::fs::read_dir(dir).ok()?.next()?.ok()?;
+    let meta = file.metadata().ok()?;
+    Some((file.path(), meta.len(), meta.modified().ok()?))
+}
+
+/// Keep an upload for an unsent message. Returns its id.
+pub fn stage(data_dir: &Path, name: &str, bytes: &[u8], drafts: &Drafts) -> Result<String, String> {
     if bytes.len() > MAX_ATTACHMENT {
         return Err(format!(
             "{} is larger than {} MiB",
@@ -148,8 +171,8 @@ pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String
     }
     // Connections upload beside each other: counted and written one at a time.
     let mut uploads = crate::store::lock(&UPLOADS);
-    prune_in(data_dir, STAGED_FOR, &mut uploads);
-    make_room(data_dir, bytes.len() as u64, &mut uploads)?;
+    prune_in(data_dir, STAGED_FOR, drafts, &mut uploads);
+    make_room(data_dir, bytes.len() as u64, drafts, &mut uploads)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
     let dir = root(data_dir).join(STAGED).join(&id);
     std::fs::create_dir_all(&dir)
@@ -158,25 +181,28 @@ pub fn stage(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String
     Ok(id)
 }
 
-/// Delete the oldest waiting uploads until one of `more` bytes fits. A removed chip and a closed
-/// app leave theirs behind, so refusing would lock everyone out until they are old.
-fn make_room(data_dir: &Path, more: u64, uploads: &mut Uploads) -> Result<(), String> {
-    let mut waiting: Vec<_> = std::fs::read_dir(root(data_dir).join(STAGED))
+/// Delete the oldest uploads that no unsent message names until one of `more` bytes fits. A removed
+/// chip and a sent message leave theirs behind, so refusing would lock everyone out until they are
+/// old. What unsent messages hold is never deleted, so there a full space refuses.
+fn make_room(
+    data_dir: &Path,
+    more: u64,
+    drafts: &Drafts,
+    uploads: &mut Uploads,
+) -> Result<(), String> {
+    let (drafted, mut waiting): (Vec<_>, Vec<_>) = std::fs::read_dir(root(data_dir).join(STAGED))
         .into_iter()
         .flatten()
         .flatten()
         .map(|dir| {
-            let size: u64 = std::fs::read_dir(dir.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|f| f.metadata().ok())
-                .map(|m| m.len())
-                .sum();
-            let since = dir.metadata().and_then(|m| m.modified()).ok();
+            let file = upload_in(&dir.path());
+            let (size, since) = file.map_or((0, None), |(_, size, at)| (size, Some(at)));
             (since, dir.path(), size)
         })
-        .collect();
+        .partition(|(_, dir, _)| drafts.name(dir));
+    if drafted.iter().map(|d| d.2).sum::<u64>() + more > DRAFT_BYTES {
+        return Err("unsent messages hold 1 GB of files: send or remove some first".into());
+    }
     waiting.sort();
     let mut files = waiting.len();
     let mut size: u64 = waiting.iter().map(|w| w.2).sum();
@@ -210,22 +236,22 @@ fn forget(dir: &Path, uploads: &mut Uploads) -> bool {
     gone
 }
 
-/// Drop the uploads older than `age` that no message named.
-pub fn prune(data_dir: &Path, age: Duration) {
-    prune_in(data_dir, age, &mut crate::store::lock(&UPLOADS));
+/// Drop the uploads older than `age` that no unsent message names.
+pub fn prune(data_dir: &Path, age: Duration, drafts: &Drafts) {
+    prune_in(data_dir, age, drafts, &mut crate::store::lock(&UPLOADS));
 }
 
-fn prune_in(data_dir: &Path, age: Duration, uploads: &mut Uploads) {
+fn prune_in(data_dir: &Path, age: Duration, drafts: &Drafts, uploads: &mut Uploads) {
     let Ok(staged) = std::fs::read_dir(root(data_dir).join(STAGED)) else {
         return;
     };
     for entry in staged.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
-        if old && !uploads.holds(&entry.path()) {
-            forget(&entry.path(), uploads);
+        let dir = entry.path();
+        let made = || entry.metadata().and_then(|m| m.modified()).ok();
+        let since = upload_in(&dir).map(|(_, _, at)| at).or_else(made);
+        let old = since.is_some_and(|t| t.elapsed().is_ok_and(|e| e >= age));
+        if old && !uploads.holds(&dir) && !drafts.name(&dir) {
+            forget(&dir, uploads);
         }
     }
 }
@@ -233,8 +259,8 @@ fn prune_in(data_dir: &Path, age: Duration, uploads: &mut Uploads) {
 /// At the server's start: drop old uploads, and the folders of threads that are gone and whose
 /// delete failed. Only a folder that is certainly such a one: named like a thread that `known`
 /// does not have, holding nothing but what [`adopt`] makes, and missed for [`UNKNOWN_FOR`].
-pub fn sweep(data_dir: &Path, known: &HashSet<String>) {
-    prune(data_dir, STAGED_FOR);
+pub fn sweep(data_dir: &Path, known: &HashSet<String>, drafts: &Drafts) {
+    prune(data_dir, STAGED_FOR, drafts);
     let Ok(dirs) = std::fs::read_dir(root(data_dir)) else {
         return;
     };
@@ -282,8 +308,7 @@ pub struct Adopted {
     pub made: Vec<String>,
 }
 
-/// Put the uploads `ids` with `thread`'s files. All of them or none; they stay staged (see
-/// [`discard`]) until the message is taken.
+/// Put copies of the uploads `ids` with `thread`'s files. All of them or none.
 pub fn adopt(data_dir: &Path, thread: &ThreadId, ids: &[String]) -> Result<Adopted, String> {
     if ids.len() > MAX_ATTACHMENTS {
         return Err(format!("a prompt takes at most {MAX_ATTACHMENTS} files"));
@@ -353,10 +378,56 @@ pub fn bring(data_dir: &Path, thread: &ThreadId, paths: &[&str]) -> Result<Vec<S
         .collect()
 }
 
-/// The message was taken: its uploads are no longer needed.
-pub fn discard(data_dir: &Path, ids: &[String]) {
-    for id in ids.iter().filter(|id| is_id(id)) {
-        let _ = std::fs::remove_dir_all(root(data_dir).join(STAGED).join(id));
+/// An unsent message no longer names these uploads: their last day begins.
+pub fn release(data_dir: &Path, files: &[&FileAt]) {
+    for file in files {
+        if let FileAt::Upload(id) = file
+            && is_id(id)
+            && let Some((path, ..)) = upload_in(&root(data_dir).join(STAGED).join(id))
+        {
+            let now = std::time::SystemTime::now();
+            let file = std::fs::File::options().write(true).open(path);
+            let _ = file.and_then(|f| f.set_modified(now));
+        }
+    }
+}
+
+/// The bytes of a file attached to an unsent message. Only what this module keeps.
+pub fn read(data_dir: &Path, at: &FileAt) -> Result<Vec<u8>, String> {
+    let gone = || "the file is gone from the server".to_owned();
+    let path = match at {
+        FileAt::Upload(id) if is_id(id) => {
+            let dir = root(data_dir).join(STAGED).join(id);
+            upload_in(&dir).ok_or_else(gone)?.0
+        }
+        FileAt::Upload(_) => return Err(gone()),
+        FileAt::Message(path) => {
+            let path = PathBuf::from(path);
+            let own = path.strip_prefix(root(data_dir)).is_ok_and(|rest| {
+                let parts: Vec<_> = rest.components().collect();
+                let plain = parts.iter().all(|c| matches!(c, Component::Normal(_)));
+                let id = parts.get(1).and_then(|c| c.as_os_str().to_str());
+                plain && parts.len() == 3 && id.is_some_and(is_id)
+            });
+            if !own {
+                return Err("not an attached file".into());
+            }
+            path
+        }
+    };
+    let meta = std::fs::metadata(&path).map_err(|_| gone())?;
+    if !meta.is_file() || meta.len() > MAX_ATTACHMENT as u64 {
+        return Err(gone());
+    }
+    std::fs::read(path).map_err(|e| format!("reading the file: {e}"))
+}
+
+/// The folder an attached file is in, which has its id: the same for an upload and for each copy
+/// of it that a message names.
+pub fn id_of(at: &FileAt) -> &str {
+    match at {
+        FileAt::Upload(id) => id,
+        FileAt::Message(path) => path.rsplit(['/', '\\']).nth(1).unwrap_or(path),
     }
 }
 
@@ -430,6 +501,58 @@ mod tests {
     use super::*;
     use bunshn_protocol::with_attachments;
 
+    fn none() -> Drafts {
+        Drafts::default()
+    }
+
+    #[test]
+    fn what_an_unsent_message_names_stays() {
+        let d = crate::temp::temp_dir("attach");
+        let [kept, other] = ["a", "b"].map(|n| stage(&d, n, b"x", &none()).unwrap());
+        let drafts = Drafts(vec![format!(
+            r#"{{"files":[{{"at":{{"Upload":"{kept}"}}}}]}}"#
+        )]);
+        let at = |id: &str| FileAt::Upload(id.into());
+        prune(&d, Duration::ZERO, &drafts);
+        assert!(read(&d, &at(&kept)).is_ok() && read(&d, &at(&other)).is_err());
+        // Nor does it make room for others.
+        for _ in 0..STAGED_FILES + 5 {
+            stage(&d, "c", b"x", &drafts).unwrap();
+        }
+        assert!(read(&d, &at(&kept)).is_ok());
+        // Once it is dropped, it has a day.
+        let file = upload_in(&root(&d).join(STAGED).join(&kept)).unwrap().0;
+        let old = std::time::SystemTime::now() - 2 * STAGED_FOR;
+        let set = |to| {
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(to).unwrap();
+        };
+        set(old);
+        release(&d, &[&at(&kept)]);
+        prune(&d, STAGED_FOR, &none());
+        assert!(read(&d, &at(&kept)).is_ok());
+        set(old);
+        prune(&d, STAGED_FOR, &none());
+        assert!(read(&d, &at(&kept)).is_err());
+    }
+
+    #[test]
+    fn only_attached_files_are_read() {
+        let d = crate::temp::temp_dir("attach");
+        let t = ThreadId("t".into());
+        let id = stage(&d, "a.txt", b"x", &none()).unwrap();
+        let path = adopt(&d, &t, std::slice::from_ref(&id)).unwrap().paths;
+        let message = |p: &Path| FileAt::Message(p.to_string_lossy().into_owned());
+        assert_eq!(read(&d, &message(Path::new(&path[0]))).unwrap(), b"x");
+        assert_eq!(id_of(&FileAt::Message(path[0].clone())), id);
+        let secret = d.join("token");
+        std::fs::write(&secret, "s").unwrap();
+        let up = thread_dir(&d, &t).join(&id).join("../../../token");
+        for bad in [message(&secret), message(&up), FileAt::Upload("..".into())] {
+            assert!(read(&d, &bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_client_name_cannot_leave_its_folder_or_be_a_device() {
         for (from, to) in [
@@ -464,8 +587,8 @@ mod tests {
     fn limits_and_foreign_ids_are_refused() {
         let d = crate::temp::temp_dir("attach");
         let t = ThreadId("t".into());
-        assert!(stage(&d, "big", &vec![0; MAX_ATTACHMENT + 1]).is_err());
-        let id = stage(&d, "a.txt", &vec![0; MAX_ATTACHMENT]).unwrap();
+        assert!(stage(&d, "big", &vec![0; MAX_ATTACHMENT + 1], &none()).is_err());
+        let id = stage(&d, "a.txt", &vec![0; MAX_ATTACHMENT], &none()).unwrap();
         assert!(adopt(&d, &t, &vec![id.clone(); MAX_ATTACHMENTS + 1]).is_err());
         for bad in ["..", "../../x", "", "zz"] {
             assert!(adopt(&d, &t, &[bad.into()]).is_err(), "{bad}");
@@ -478,9 +601,9 @@ mod tests {
             1
         );
         // What no message named goes once it is old.
-        prune(&d, STAGED_FOR);
+        prune(&d, STAGED_FOR, &none());
         assert!(adopt(&d, &t, std::slice::from_ref(&id)).is_ok());
-        prune(&d, Duration::ZERO);
+        prune(&d, Duration::ZERO, &none());
         assert!(adopt(&d, &t, &[id]).is_err());
     }
 
@@ -488,7 +611,7 @@ mod tests {
     fn a_refused_adoption_leaves_no_copies() {
         let d = crate::temp::temp_dir("attach");
         let t = ThreadId("t".into());
-        let [first, second] = [(); 2].map(|()| stage(&d, "a", b"x").unwrap());
+        let [first, second] = [(); 2].map(|()| stage(&d, "a", b"x", &none()).unwrap());
         let (kept, gone) = (thread_dir(&d, &t).join(&first), "0".repeat(32));
         assert!(adopt(&d, &t, &[first.clone(), gone.clone()]).is_err());
         assert!(!kept.exists());
@@ -514,18 +637,22 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let notes = root(&d).join(UNKNOWN);
         let known_ids = HashSet::from([ids[0].clone()]);
-        sweep(&d, &known_ids);
+        sweep(&d, &known_ids, &none());
         assert!(gone.exists() && notes.join(&ids[1]).is_file());
         // Known again, as with a database that was put back: the count starts over.
-        sweep(&d, &HashSet::from([ids[0].clone(), ids[1].clone()]));
+        sweep(
+            &d,
+            &HashSet::from([ids[0].clone(), ids[1].clone()]),
+            &none(),
+        );
         assert!(!notes.join(&ids[1]).exists());
-        sweep(&d, &known_ids);
+        sweep(&d, &known_ids, &none());
         let then = std::time::SystemTime::now() - UNKNOWN_FOR;
         let note = std::fs::File::options()
             .write(true)
             .open(notes.join(&ids[1]));
         note.unwrap().set_modified(then).unwrap();
-        sweep(&d, &known_ids);
+        sweep(&d, &known_ids, &none());
         assert!(!gone.exists() && !notes.join(&ids[1]).exists());
         assert!([known, odd, file, other].iter().all(|p| p.exists()));
     }
@@ -536,8 +663,8 @@ mod tests {
         let t = ThreadId("t".into());
         let png = [0x89, b'P', b'N', b'G', 1];
         let ids = [
-            stage(&d, "a.png", &png).unwrap(),
-            stage(&d, "fake.png", b"text").unwrap(),
+            stage(&d, "a.png", &png, &none()).unwrap(),
+            stage(&d, "fake.png", b"text", &none()).unwrap(),
         ];
         let mut paths = adopt(&d, &t, &ids).unwrap().paths;
         let outside = d.join("outside.png");
@@ -567,29 +694,29 @@ mod tests {
         let d = crate::temp::temp_dir("attach");
         let t = ThreadId("t".into());
         let one = |name: &str| {
-            let id = stage(&d, name, b"x").unwrap();
+            let id = stage(&d, name, b"x", &none()).unwrap();
             std::thread::sleep(Duration::from_millis(30));
             id
         };
         let (used, oldest) = (one("used.txt"), one("oldest.txt"));
         for _ in 2..STAGED_FILES {
-            stage(&d, "a", b"x").unwrap();
+            stage(&d, "a", b"x", &none()).unwrap();
         }
         // The oldest of all is being sent: the next one goes in its place.
         let held = hold(std::slice::from_ref(&used)).unwrap();
-        stage(&d, "a", b"x").unwrap();
+        stage(&d, "a", b"x", &none()).unwrap();
         assert!(adopt(&d, &t, std::slice::from_ref(&used)).is_ok());
         let err = adopt(&d, &t, &[oldest]).err().unwrap();
         assert!(err.contains("oldest.txt is gone"), "{err}");
         drop(held);
-        stage(&d, "a", b"x").unwrap();
+        stage(&d, "a", b"x", &none()).unwrap();
         assert!(adopt(&d, &t, &[used]).is_err());
 
         // By size too.
         let d = crate::temp::temp_dir("attach");
         let big = vec![0; MAX_ATTACHMENT];
         for _ in 0..=STAGED_BYTES / MAX_ATTACHMENT as u64 {
-            stage(&d, "big", &big).unwrap();
+            stage(&d, "big", &big, &none()).unwrap();
         }
         let waiting = std::fs::read_dir(root(&d).join(STAGED)).unwrap().count();
         assert_eq!(waiting as u64, STAGED_BYTES / MAX_ATTACHMENT as u64);
@@ -601,7 +728,7 @@ mod tests {
         let t = ThreadId("t".into());
         let png = [0x89, b'P', b'N', b'G', 1];
         let ids: Vec<_> = (0..MAX_ATTACHMENTS)
-            .map(|n| stage(&d, &format!("{n}.png"), &png).unwrap())
+            .map(|n| stage(&d, &format!("{n}.png"), &png, &none()).unwrap())
             .collect();
         let paths = adopt(&d, &t, &ids).unwrap().paths;
         let dir = thread_dir(&d, &t).to_string_lossy().into_owned();

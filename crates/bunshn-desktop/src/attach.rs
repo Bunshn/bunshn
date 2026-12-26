@@ -1,6 +1,6 @@
-//! Files pasted or dropped on a message box. They are uploaded at once and shown as chips above
-//! the text; the message then names them (`Request::SendWithFiles`). Chips live as long as the app:
-//! the server keeps only their bytes, not which box they were in.
+//! Files attached to a message box: pasted, dropped or picked. They are uploaded at once and shown as
+//! chips above the text. Once uploaded they are part of the box's unsent message (`unsent.rs`), which
+//! the server keeps and every device shows; the message that is sent then names them.
 
 use std::{
     collections::HashMap,
@@ -10,8 +10,8 @@ use std::{
 };
 
 use bunshn_protocol::{
-    MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, Role, ThreadId,
-    split_attachments,
+    FileAt, MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, Role, ThreadId,
+    UnsentFile, split_attachments,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -27,31 +27,90 @@ use crate::{BunshnApp, sidebar::icon, theme::palette, timeline::Item};
 /// A thumbnail's longest edge, in pixels.
 const THUMB: u32 = 192;
 
-pub(crate) struct Chip {
+struct Chip {
     key: u64,
-    pub name: String,
+    name: String,
     /// Bytes; 0 when not known.
     size: u64,
     thumb: Option<Arc<Image>>,
+    /// Until the server has them.
+    bytes: Option<Arc<Vec<u8>>>,
     state: State,
 }
 
 enum State {
+    /// Being read here, or on its way.
     Uploading,
-    /// Uploaded under this id.
-    Ready(String),
-    /// With the server already, at this path: part of an earlier message that is edited.
-    Kept(String),
+    /// For the connection.
+    Waiting,
+    /// The server has it.
+    At(FileAt),
     Failed(String),
+}
+
+impl Chip {
+    fn of(key: u64, f: UnsentFile) -> Self {
+        Chip {
+            key,
+            name: f.name,
+            size: f.size,
+            thumb: None,
+            bytes: None,
+            state: State::At(f.at),
+        }
+    }
+
+    fn file(&self) -> Option<UnsentFile> {
+        let State::At(at) = &self.state else {
+            return None;
+        };
+        Some(UnsentFile {
+            at: at.clone(),
+            name: self.name.clone(),
+            size: self.size,
+        })
+    }
+}
+
+/// The chips of a box that has `files` now: the ones there were, then those the server does not
+/// have yet.
+fn chips_for(old: Vec<Chip>, files: Vec<UnsentFile>, next: &mut u64) -> Vec<Chip> {
+    let (mut there, coming): (Vec<_>, Vec<_>) = old
+        .into_iter()
+        .partition(|c| matches!(c.state, State::At(_)));
+    let mut chips: Vec<Chip> = Vec::new();
+    for f in files {
+        let same = |c: &Chip| matches!(&c.state, State::At(at) if *at == f.at);
+        if let Some(at) = there.iter().position(same) {
+            chips.push(there.swap_remove(at));
+        } else if !chips.iter().any(same) {
+            *next += 1;
+            chips.push(Chip::of(*next, f));
+        }
+    }
+    chips.extend(coming);
+    chips
+}
+
+/// The names of attached files, where a message has no words to show.
+pub(crate) fn names(files: &[UnsentFile]) -> String {
+    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+    names.join(", ")
 }
 
 #[derive(Default)]
 pub(crate) struct Attachments {
     boxes: HashMap<MessageTo, Vec<Chip>>,
-    /// Thumbnails of the images that messages name, by server path; `None` while on the way, or
-    /// if there is none.
+    /// Thumbnails of images the server has, by path or upload id; `None` while on the way, or if
+    /// there is none.
     thumbs: HashMap<String, Option<Arc<Image>>>,
     next: u64,
+}
+
+/// Its key in `Attachments::thumbs`.
+fn thumb_key(at: &FileAt) -> &str {
+    let (FileAt::Upload(at) | FileAt::Message(at)) = at;
+    at
 }
 
 /// The last part of a path, with either system's separator.
@@ -166,41 +225,6 @@ fn notice(text: String, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(text), cx);
 }
 
-/// The files of one box, as a message takes them.
-#[derive(Default)]
-pub(crate) struct Taken(Vec<Chip>);
-
-impl Taken {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The ids of the uploads.
-    pub fn ids(&self) -> Vec<String> {
-        let id = |c: &Chip| match &c.state {
-            State::Ready(id) => Some(id.clone()),
-            _ => None,
-        };
-        self.0.iter().filter_map(id).collect()
-    }
-
-    /// `text` with the files the server has from an earlier message.
-    pub fn text(&self, text: &str) -> String {
-        let kept = |c: &Chip| match &c.state {
-            State::Kept(path) => Some(path.clone()),
-            _ => None,
-        };
-        let kept: Vec<_> = self.0.iter().filter_map(kept).collect();
-        bunshn_protocol::with_attachments(&kept, text)
-    }
-
-    /// What the chat shows until the server's copy of the message arrives.
-    pub fn shown(&self, text: &str) -> String {
-        let names: Vec<_> = self.0.iter().map(|c| c.name.clone()).collect();
-        bunshn_protocol::with_attachments(&names, text)
-    }
-}
-
 impl BunshnApp {
     /// Ctrl+V in the message box of `to`: true when it attached what is on the clipboard, false
     /// to paste it as text.
@@ -295,6 +319,7 @@ impl BunshnApp {
             name,
             size: 0,
             thumb: None,
+            bytes: None,
             state: State::Uploading,
         });
         cx.notify();
@@ -309,38 +334,69 @@ impl BunshnApp {
         cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             this.update_in(cx, |app, window, cx| {
-                // Removed, or moved to another box, meanwhile.
-                let Some(to) = app.box_of_chip(key) else {
-                    return;
-                };
                 let (name, thumb, bytes) = match read {
                     Ok(read) => read,
                     Err(why) => return app.chip_state(key, State::Failed(why), cx),
                 };
-                let size = bytes.len() as u64;
                 if let Some(chip) = app.chip(key) {
-                    (chip.name, chip.size, chip.thumb) = (name.clone(), size, thumb);
+                    (chip.name, chip.size, chip.thumb) = (name, bytes.len() as u64, thumb);
+                    chip.bytes = Some(Arc::new(bytes));
+                    app.upload(key, window, cx);
                 }
-                let Some(env) = app.unsent_env(&to).map(|e| e.cfg.id.clone()) else {
-                    return;
-                };
-                if !app.env(&env).is_some_and(|e| e.connected()) {
-                    return app.chip_state(key, State::Failed("Not connected".into()), cx);
-                }
-                let upload = Request::Upload { to, name, bytes };
-                app.request_to(&env, upload, window, cx, move |app, reply, _, cx| {
-                    let state = match reply {
-                        Some(Ok(Response::Uploaded(id))) => State::Ready(id),
-                        Some(Err(why)) => State::Failed(why),
-                        _ => State::Failed("The upload was lost".into()),
-                    };
-                    app.chip_state(key, state, cx);
-                });
-                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Give a chip's bytes to the server of its box, at the next connect if there is none now.
+    fn upload(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // Removed, or moved to another box, meanwhile.
+        let Some(to) = self.box_of_chip(key) else {
+            return;
+        };
+        let env = self.unsent_env(&to).filter(|e| e.connected());
+        let env = env.map(|e| e.cfg.id.clone());
+        let Some(chip) = self.chip(key) else {
+            return;
+        };
+        let (Some(env), Some(bytes)) = (env, chip.bytes.clone()) else {
+            return self.chip_state(key, State::Waiting, cx);
+        };
+        chip.state = State::Uploading;
+        let upload = Request::Upload {
+            to,
+            name: chip.name.clone(),
+            bytes: bytes.to_vec(),
+        };
+        self.request_to(&env, upload, window, cx, move |app, reply, _, cx| {
+            let state = match reply {
+                Some(Ok(Response::Uploaded(id))) => State::At(FileAt::Upload(id)),
+                Some(Err(why)) => State::Failed(why),
+                // The connection went.
+                _ => State::Waiting,
+            };
+            app.chip_state(key, state, cx);
+        });
+        cx.notify();
+    }
+
+    /// A server is connected: give it what waits for it.
+    pub(crate) fn upload_waiting(
+        &mut self,
+        env: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let its = |to: &MessageTo| self.unsent_env(to).is_some_and(|e| e.cfg.id == env);
+        let boxes = self.attached.boxes.iter().filter(|(to, _)| its(to));
+        let waiting = |c: &&Chip| matches!(c.state, State::Waiting);
+        let keys: Vec<u64> = boxes
+            .flat_map(|(_, chips)| chips.iter().filter(waiting).map(|c| c.key))
+            .collect();
+        for key in keys {
+            self.upload(key, window, cx);
+        }
     }
 
     fn box_of_chip(&self, key: u64) -> Option<MessageTo> {
@@ -355,10 +411,45 @@ impl BunshnApp {
     }
 
     fn chip_state(&mut self, key: u64, state: State, cx: &mut Context<Self>) {
-        if let Some(chip) = self.chip(key) {
-            chip.state = state;
-            cx.notify();
+        let Some(chip) = self.chip(key) else {
+            return;
+        };
+        chip.state = state;
+        if let State::At(at) = &chip.state {
+            let (at, thumb) = (thumb_key(at).to_owned(), chip.thumb.clone());
+            chip.bytes = None;
+            if thumb.is_some() {
+                self.attached.thumbs.insert(at, thumb);
+            }
+            self.save_unsent(cx);
         }
+        cx.notify();
+    }
+
+    /// What the server has of the files in a box.
+    pub(crate) fn files(&self, to: &MessageTo) -> Vec<UnsentFile> {
+        self.chips(to).iter().filter_map(Chip::file).collect()
+    }
+
+    /// The box of `to` has these files now. Those still on their way stay too.
+    pub(crate) fn put_files(&mut self, to: &MessageTo, files: Vec<UnsentFile>) {
+        let old = self.attached.boxes.remove(to).unwrap_or_default();
+        let chips = chips_for(old, files, &mut self.attached.next);
+        if !chips.is_empty() {
+            self.attached.boxes.insert(to.clone(), chips);
+        }
+    }
+
+    /// The boxes with files.
+    pub(crate) fn boxes_with_files(&self) -> impl Iterator<Item = &MessageTo> {
+        self.attached.boxes.keys()
+    }
+
+    /// How many files no server has yet.
+    pub(crate) fn files_only_here(&self) -> usize {
+        let only_here = |c: &&Chip| matches!(c.state, State::Uploading | State::Waiting);
+        let chips = self.attached.boxes.values().flatten();
+        chips.filter(only_here).count()
     }
 
     fn chips(&self, to: &MessageTo) -> &[Chip] {
@@ -370,7 +461,7 @@ impl BunshnApp {
     }
 
     pub(crate) fn uploading(&self, to: &MessageTo) -> bool {
-        let busy = |c: &Chip| matches!(c.state, State::Uploading);
+        let busy = |c: &Chip| matches!(c.state, State::Uploading | State::Waiting);
         self.chips(to).iter().any(busy)
     }
 
@@ -381,58 +472,67 @@ impl BunshnApp {
             notice("Remove the file that failed first".into(), window, cx);
             return true;
         }
+        if self.chips(to).len() > MAX_ATTACHMENTS {
+            let text = format!("A message takes at most {MAX_ATTACHMENTS} files: remove some");
+            notice(text, window, cx);
+            return true;
+        }
         self.uploading(to)
     }
 
-    pub(crate) fn take_attached(&mut self, to: &MessageTo) -> Taken {
-        Taken(self.attached.boxes.remove(to).unwrap_or_default())
-    }
-
-    /// Put files back before those attached since, or move them to another box.
-    pub(crate) fn give_attached(&mut self, to: &MessageTo, taken: Taken) {
-        if !taken.is_empty() {
-            let chips = self.attached.boxes.entry(to.clone()).or_default();
-            chips.splice(0..0, taken.0);
-        }
-    }
-
-    /// The box's text goes to another one: its files too. Uploads are with one server.
-    pub(crate) fn move_attached(&mut self, from: &MessageTo, to: &MessageTo) {
+    /// The box's text goes to another one: its files too. If that is on another server, they are
+    /// fetched from the one that has them.
+    pub(crate) fn move_attached(
+        &mut self,
+        from: &MessageTo,
+        to: &MessageTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let env = |to| self.unsent_env(to).map(|e| e.cfg.id.clone());
-        let other = env(from) != env(to);
-        let mut taken = self.take_attached(from);
-        if other {
-            for c in &mut taken.0 {
-                c.state = State::Failed("Attach it again: another environment".into());
+        let (old, new) = (env(from), env(to));
+        let mut moved = self.attached.boxes.remove(from).unwrap_or_default();
+        let (mut fetch, mut again) = (Vec::new(), Vec::new());
+        if old != new {
+            for c in &mut moved {
+                if let State::At(at) = &c.state {
+                    fetch.push((c.key, at.clone()));
+                    c.state = State::Uploading;
+                } else if c.bytes.is_some() {
+                    // The other server's answer is not for it any more.
+                    self.attached.next += 1;
+                    c.key = self.attached.next;
+                    again.push(c.key);
+                }
             }
         }
-        self.give_attached(to, taken);
-    }
-
-    /// A message's text goes back into a box: the files it names become chips there, and the rest
-    /// is the text.
-    pub(crate) fn unattach(&mut self, to: &MessageTo, text: String) -> String {
-        let (paths, rest) = split_attachments(&text);
-        if paths.is_empty() {
-            return text;
-        }
-        let rest = rest.into_owned();
-        for path in paths {
-            self.attached.next += 1;
-            let chip = Chip {
-                key: self.attached.next,
-                name: file_name(path).to_owned(),
-                size: 0,
-                thumb: self.attached.thumbs.get(path).cloned().flatten(),
-                state: State::Kept(path.to_owned()),
-            };
+        if !moved.is_empty() {
             let chips = self.attached.boxes.entry(to.clone()).or_default();
-            let there = |c: &Chip| matches!(&c.state, State::Kept(p) if p == path);
-            if !chips.iter().any(there) {
-                chips.push(chip);
-            }
+            chips.extend(moved);
         }
-        rest
+        for key in again {
+            self.upload(key, window, cx);
+        }
+        for (key, at) in fetch {
+            let stays = || State::Failed("Attach it again: another environment".into());
+            let connected = |id: &&String| self.env(id).is_some_and(|e| e.connected());
+            let Some(old) = old.as_ref().filter(connected) else {
+                self.chip_state(key, stays(), cx);
+                continue;
+            };
+            let to = from.clone();
+            let read = Request::ReadAttached { to, at };
+            self.request_to(old, read, window, cx, move |app, reply, window, cx| {
+                let Some(Ok(Response::Image(bytes))) = reply else {
+                    return app.chip_state(key, stays(), cx);
+                };
+                if let Some(chip) = app.chip(key) {
+                    chip.size = bytes.len() as u64;
+                    chip.bytes = Some(Arc::new(bytes));
+                    app.upload(key, window, cx);
+                }
+            });
+        }
     }
 
     /// The chips above the text of the box of `to`.
@@ -445,10 +545,16 @@ impl BunshnApp {
         let chip = |c: &Chip| {
             let (note, failed) = match &c.state {
                 State::Uploading => ("uploading…".to_owned(), false),
+                State::Waiting => ("waiting for the connection…".to_owned(), false),
                 State::Failed(why) => (why.clone(), true),
                 _ if c.size > 0 => (crate::files::size_label(c.size), false),
                 _ => (String::new(), false),
             };
+            let kept = match &c.state {
+                State::At(at) => self.attached.thumbs.get(thumb_key(at)).cloned().flatten(),
+                _ => None,
+            };
+            let thumb = c.thumb.clone().or(kept);
             let (to, key) = (to.clone(), c.key);
             div()
                 .flex()
@@ -461,9 +567,9 @@ impl BunshnApp {
                 .border_1()
                 .border_color(if failed { pal.error_fg } else { pal.border })
                 .text_size(px(crate::theme::text::SM))
-                .map(|d| match &c.thumb {
+                .map(|d| match thumb {
                     Some(t) => d.child(
-                        img(t.clone())
+                        img(t)
                             .size(px(32.))
                             .flex_none()
                             .rounded(px(4.))
@@ -489,6 +595,7 @@ impl BunshnApp {
                         .on_click(cx.listener(move |app, _, _, cx| {
                             if let Some(chips) = app.attached.boxes.get_mut(&to) {
                                 chips.retain(|c| c.key != key);
+                                app.save_unsent(cx);
                                 cx.notify();
                             }
                         })),
@@ -571,38 +678,53 @@ impl BunshnApp {
             .children(paths.iter().map(file))
     }
 
-    /// Ask for the thumbnails of the images that the chats on screen name and that are not here.
+    /// Ask for the thumbnails of the images on screen that are not here: of the messages, and of
+    /// what is attached to the next one.
     pub(crate) fn sync_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = self.kids.panel.as_ref();
-        let panel = panel.and_then(|id| Some((id, self.kids.tl.get(id)?)));
+        let kid = panel.and_then(|id| Some((id, self.kids.tl.get(id)?)));
         let open = self.selected.as_ref().map(|id| (id, &self.tl));
-        let mut wanted: Vec<(ThreadId, String)> = Vec::new();
-        for (id, tl) in open.into_iter().chain(panel) {
+        let mut wanted: HashMap<String, Request> = HashMap::new();
+        for (id, tl) in open.into_iter().chain(kid) {
             for item in &tl.items {
                 let Item::Msg { role, text, .. } = item else {
                     continue;
                 };
                 for path in thumb_paths(*role, text) {
-                    let known = self.attached.thumbs.contains_key(path)
-                        || wanted.iter().any(|(_, p)| p == path);
-                    if !known {
-                        wanted.push((id.clone(), path.to_owned()));
-                    }
+                    let path = path.to_owned();
+                    let thread_id: ThreadId = id.clone();
+                    wanted.insert(path.clone(), Request::ReadImage { thread_id, path });
                 }
             }
         }
+        let panel = panel.cloned().map(MessageTo::Thread);
+        for to in self.unsent.to.clone().into_iter().chain(panel) {
+            for c in self.chips(&to) {
+                if let State::At(at) = &c.state
+                    && c.thumb.is_none()
+                    && is_image_name(&c.name)
+                {
+                    let (key, at) = (thumb_key(at).to_owned(), at.clone());
+                    let to = to.clone();
+                    wanted.insert(key, Request::ReadAttached { to, at });
+                }
+            }
+        }
+        wanted.retain(|key, _| !self.attached.thumbs.contains_key(key));
         if wanted.is_empty() || !self.connected() {
             return;
         }
-        for (thread_id, path) in wanted {
-            self.attached.thumbs.insert(path.clone(), None);
-            let req = Request::ReadImage {
-                thread_id,
-                path: path.clone(),
-            };
-            self.request_in(req, window, cx, move |_, reply, window, cx| {
-                let Some(Ok(Response::Image(bytes))) = reply else {
-                    return;
+        for (key, req) in wanted {
+            self.attached.thumbs.insert(key.clone(), None);
+            self.request_in(req, window, cx, move |app, reply, window, cx| {
+                let bytes = match reply {
+                    Some(Ok(Response::Image(bytes))) => bytes,
+                    Some(_) => return,
+                    None => {
+                        // The connection went: again at the next one.
+                        app.attached.thumbs.remove(&key);
+                        return;
+                    }
                 };
                 let small = cx
                     .background_executor()
@@ -610,7 +732,7 @@ impl BunshnApp {
                 cx.spawn_in(window, async move |this, cx| {
                     let thumb = small.await;
                     this.update(cx, |app, cx| {
-                        app.attached.thumbs.insert(path, thumb);
+                        app.attached.thumbs.insert(key, thumb);
                         // The row is taller with the picture.
                         app.tl_list.remeasure();
                         app.kids.list.remeasure();
@@ -636,6 +758,27 @@ mod tests {
         assert!(thumb_paths(Role::Assistant, &text).is_empty());
         let twice = bunshn_protocol::with_attachments(&paths[..2], "");
         assert_eq!(thumb_paths(Role::User, &twice), ["/a/0.png"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_change_from_elsewhere_keeps_what_is_still_uploading() {
+        let file = |id: &str| UnsentFile {
+            at: FileAt::Upload(id.into()),
+            name: format!("{id}.txt"),
+            size: 1,
+        };
+        let mut next = 0;
+        let mut chips = chips_for(Vec::new(), vec![file("a"), file("b")], &mut next);
+        let mut coming = Chip::of(9, file("c"));
+        coming.state = State::Uploading;
+        chips.push(coming);
+        let b = chips[1].key;
+        let chips = chips_for(chips, vec![file("b"), file("d"), file("d")], &mut next);
+        let names: Vec<_> = chips.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["b.txt", "d.txt", "c.txt"]);
+        assert_eq!(chips[0].key, b);
+        let files: Vec<_> = chips.iter().filter_map(Chip::file).collect();
+        assert_eq!(files, [file("b"), file("d")]);
     }
 
     fn clipboard(entries: Vec<ClipboardEntry>) -> ClipboardItem {

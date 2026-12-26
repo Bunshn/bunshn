@@ -1,16 +1,16 @@
 //! What is typed but not sent, for every chat. The server keeps it, so a message begun on the
 //! computer can be finished here and the other way round (`bunshn_client::unsent` has the rules).
 
-use bunshn_client::unsent::both;
-use bunshn_protocol::{MessageTo, Request, Thread, Unsent};
+use bunshn_client::unsent::{all, both};
+use bunshn_protocol::{FileAt, MessageTo, Request, Thread, Unsent};
 
 use crate::log::Log;
 use crate::model::State;
 
 impl State {
-    /// What is typed for a thread, on screen or not.
+    /// What is typed and attached for a thread, on screen or not.
     pub fn typed(&self, to: &MessageTo) -> Unsent {
-        let typed = self.unsent.get(to).filter(|u| !u.text.is_empty());
+        let typed = self.unsent.get(to).filter(|u| !u.is_empty());
         typed
             .cloned()
             .unwrap_or_else(|| Unsent::nothing(to.clone()))
@@ -19,7 +19,21 @@ impl State {
     /// The message box of `to` has this text now.
     pub fn type_text(&mut self, to: MessageTo, text: String) {
         let setup = self.setup(&to);
-        self.unsent.insert(to.clone(), Unsent { to, text, setup });
+        let files = self.typed(&to).files;
+        let u = Unsent {
+            to: to.clone(),
+            text,
+            setup,
+            files,
+        };
+        self.unsent.insert(to, u);
+    }
+
+    /// Take a file out of a message box.
+    pub fn detach(&mut self, to: &MessageTo, at: &FileAt) {
+        if let Some(u) = self.unsent.get_mut(to) {
+            u.files.retain(|f| f.at != *at);
+        }
     }
 
     /// Put a text that was not typed here into its message box.
@@ -36,6 +50,7 @@ impl State {
         self.put(Unsent {
             text: both(&lost.text, &now.text),
             setup: lost.setup.or(now.setup),
+            files: all(&lost.files, &now.files),
             to: lost.to,
         });
     }
@@ -81,13 +96,16 @@ impl State {
         if u.to == to || self.open.as_ref() != Some(&u.to) {
             return false;
         }
-        let since = self.typed(&u.to).text;
+        let since = self.typed(&u.to);
         self.put(Unsent::nothing(u.to));
         self.show(to.clone());
         // Until the thread's own chat is there.
-        self.logs.insert(id, Log::starting(u.text));
+        let names: Vec<_> = u.files.into_iter().map(|f| f.name).collect();
+        let text = bunshn_protocol::with_attachments(&names, &u.text);
+        self.logs.insert(id, Log::starting(text));
         self.put(Unsent {
-            text: since,
+            text: since.text,
+            files: since.files,
             ..Unsent::nothing(to)
         });
         true

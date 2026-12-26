@@ -22,7 +22,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
 - Projects: add one from the project list of a new thread, by choosing a folder on the computer. The folder button beside a project shows the folders its agents work in, to add to or take from.
 - A thread's text box shows the model and effort it runs on. Tap them to change either, or the thread's permissions, or to hand the thread to another agent, which will not know what was said so far. A shield marks a thread with other permissions than the default, and the sheet names the only tools it may use, if it is limited. A long list of models has a search.
-- Unsent text: the server keeps what you typed and did not send, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
+- Unsent text: the server keeps what you typed and did not send, with the files attached on the computer (the phone shows, removes and sends them, but cannot attach any), so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connection).
 - Mic: the phone records up to 10 minutes and shows that it hears you; the cross throws a recording away. The server transcribes (`Request::Transcribe`). The words go to the chat you spoke them in. If the computer cannot write them down yet (no connection, or it is still downloading the speech model), the phone keeps the recording and tries again.
 - When something is wrong, one note says what to do: update the phone, update the computer or pair again. The technical reason is in the settings, under the computer's address.
@@ -32,7 +32,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 10: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 12: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
 
 ## Build for Android
 

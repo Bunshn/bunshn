@@ -375,7 +375,7 @@ impl BunshnApp {
             .into_iter()
             .filter(|to| !matches!(to, MessageTo::Thread(_)))
             .map(|to| self.typed(&to, cx))
-            .filter(|u| !u.text.trim().is_empty())
+            .filter(|u| !u.text.trim().is_empty() || !u.files.is_empty())
             .filter_map(|u| Some((self.project_of(&u.to)?.clone(), u)))
             .collect();
         // Always in the same order.
@@ -1361,7 +1361,8 @@ impl BunshnApp {
         let selected = self.unsent.to.as_ref() == Some(&u.to);
         let hover = pal.accent.opacity(0.5);
         let line = u.text.lines().map(str::trim).find(|l| !l.is_empty());
-        let title: String = line.unwrap_or_default().chars().take(200).collect();
+        let title = line.map_or_else(|| crate::attach::names(&u.files), str::to_owned);
+        let title: String = title.chars().take(200).collect();
         let what = match &u.to {
             MessageTo::Child(ChildOf::Spawn(_)) => "sub-thread",
             MessageTo::Child(ChildOf::Fork(..)) => "fork",

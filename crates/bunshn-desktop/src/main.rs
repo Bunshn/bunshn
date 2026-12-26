@@ -717,6 +717,10 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             }
+            | Request::ReadAttached {
+                to: MessageTo::New(project_id),
+                ..
+            }
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
@@ -1105,74 +1109,38 @@ impl BunshnApp {
     fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        let files = self.has_attached(to);
-        if (u.text.is_empty() && !files) || !self.connected() {
+        if (u.is_empty() && !self.has_attached(to)) || !self.connected() {
             return;
         }
         if self.attach_blocks(to, window, cx) {
             return;
         }
-        // A box with files alone has nothing typed, so no setup yet.
-        if u.text.is_empty() && self.unsent.to.as_ref() == Some(to) {
-            u.setup = self.setup();
-        }
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
-        if let (MessageTo::Thread(id), "/mcp", false) = (to, u.text.as_str(), files) {
+        if let (MessageTo::Thread(id), "/mcp", true) = (to, u.text.as_str(), u.files.is_empty()) {
             return self.refresh_tools(id.clone(), cx);
         }
-        self.send_with(u, true, window, cx);
+        self.send_message(u, window, cx);
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_with(u, false, window, cx);
-    }
-
-    /// [`Self::send_message`], with the files of its box if `attached`.
-    fn send_with(
-        &mut self,
-        u: Unsent,
-        attached: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let files = match attached {
-            true => self.take_attached(&u.to),
-            false => Default::default(),
-        };
-        let mut sent = u.clone();
-        sent.text = files.text(&u.text);
         let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
-        let req = match (&u.to, &u.setup) {
-            (MessageTo::Thread(id), None) => {
-                let mut busy = self
-                    .threads
-                    .iter()
-                    .filter(|t| t.status != ThreadStatus::Idle);
-                let queue = busy.any(|t| &t.id == id);
-                match files.is_empty() {
-                    true => prompt_request(queue, id, &sent.text),
-                    false => Request::SendWithFiles {
-                        files: files.ids(),
-                        thread_id: id.clone(),
-                        text: sent.text,
-                        queue,
-                    },
-                }
+        let queue = match &u.to {
+            MessageTo::Thread(id) => {
+                let busy = |t: &Thread| &t.id == id && t.status != ThreadStatus::Idle;
+                self.threads.iter().any(busy)
             }
-            _ if files.is_empty() => Request::StartThread(sent),
-            _ => Request::StartWithFiles {
-                files: files.ids(),
-                start: sent,
-            },
+            _ => false,
         };
+        let req = bunshn_client::unsent::message_request(&u, queue);
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
-            let shown = files.shown(&u.text);
+            let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
+            let shown = bunshn_protocol::with_attachments(&names, &u.text);
             let shown = timeline::Item::message(Role::User, shown, timeline::now_ms());
             self.tl.items.push(shown);
         }
@@ -1197,7 +1165,6 @@ impl BunshnApp {
                 if app.starts_here(&u) {
                     app.tl = TimelineState::default();
                 }
-                app.give_attached(&u.to, files);
                 app.restore(u, window, cx);
             })
             .ok();
@@ -1380,7 +1347,11 @@ impl BunshnApp {
             // A remote ask: only the app that started the server that says so restarts.
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
-                    updater::restart(window, cx);
+                    match self.files_only_here() {
+                        0 => updater::restart(window, cx),
+                        // It would lose them: ask.
+                        _ => self.restart_to_update(window, cx),
+                    }
                 }
             }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
@@ -1593,16 +1564,6 @@ fn click_focus(
             window.focus(h, cx);
         }
     })
-}
-
-/// Send the prompt now, or queue it while a turn runs.
-fn prompt_request(busy: bool, thread_id: &ThreadId, text: &str) -> Request {
-    let (thread_id, text) = (thread_id.clone(), text.to_owned());
-    if busy {
-        Request::QueuePrompt { thread_id, text }
-    } else {
-        Request::SendPrompt { thread_id, text }
-    }
 }
 
 /// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
@@ -2270,14 +2231,6 @@ mod tests {
         ] {
             assert!(!super::valid_instance(bad), "{bad}");
         }
-    }
-
-    #[core::prelude::v1::test]
-    fn prompt_queues_while_busy() {
-        use bunshn_protocol::{Request, ThreadId};
-        let request = |busy| super::prompt_request(busy, &ThreadId("t".into()), "go");
-        assert!(matches!(request(false), Request::SendPrompt { .. }));
-        assert!(matches!(request(true), Request::QueuePrompt { .. }));
     }
 
     #[core::prelude::v1::test]

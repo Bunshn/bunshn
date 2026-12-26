@@ -4,7 +4,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use bunshn_protocol::{MAX_UNSENT, MessageTo, Request, Unsent};
+use bunshn_protocol::{
+    FileAt, MAX_UNSENT, MAX_UNSENT_FILES, MessageTo, Request, Unsent, UnsentFile,
+    split_attachments, with_attachments,
+};
 
 /// What the servers have of each message box, as far as this client knows.
 #[derive(Default)]
@@ -24,12 +27,13 @@ impl Saved {
         let last = self.on_way.get(&now.to).and_then(|w| w.back());
         let saved = match last.or(self.kept.get(&now.to)) {
             Some(last) => *last == now,
-            None => now.text.is_empty(),
+            None => now.is_empty(),
         };
         // The server empties the box once it has the message; if it never does, the text is
         // still there to come back.
-        let sending = now.text.is_empty() && self.sending.contains_key(&now.to);
-        if saved || sending || now.text.len() > MAX_UNSENT {
+        let sending = now.is_empty() && self.sending.contains_key(&now.to);
+        let big = now.text.len() > MAX_UNSENT || now.files.len() > MAX_UNSENT_FILES;
+        if saved || sending || big {
             return None;
         }
         let on_way = self.on_way.entry(now.to.clone()).or_default();
@@ -40,7 +44,7 @@ impl Saved {
     /// Whether `now`, typed in its box, would be lost with this process: its server has not said
     /// that it has it.
     pub fn only_here(&self, now: &Unsent) -> bool {
-        !now.text.is_empty() && self.kept.get(&now.to) != Some(now)
+        !now.is_empty() && self.kept.get(&now.to) != Some(now)
     }
 
     /// The text of a box is on its way to a thread. Call `sent` when the answer is there, or
@@ -94,17 +98,92 @@ impl Saved {
             None
         } else if *now == kept {
             Some(theirs)
-        } else if !apart || now.text.starts_with(&theirs.text) {
+        } else if !apart || extends(now, &theirs) {
             // Being typed in here too: the next save wins.
             None
-        } else if theirs.text.starts_with(&now.text) {
+        } else if extends(&theirs, now) {
             Some(theirs)
         } else {
             // Changed in both places: keep both.
+            let text = match (&theirs.text, &now.text) {
+                (theirs, now) if now.starts_with(theirs) => now.clone(),
+                (theirs, now) if theirs.starts_with(now) => theirs.clone(),
+                (theirs, now) => both(theirs, now),
+            };
             Some(Unsent {
-                text: both(&theirs.text, &now.text),
+                text,
+                files: all(&theirs.files, &now.files),
                 ..now.clone()
             })
+        }
+    }
+}
+
+/// `new` has all of `old`, and maybe more.
+fn extends(new: &Unsent, old: &Unsent) -> bool {
+    new.text.starts_with(&old.text) && old.files.iter().all(|f| new.files.contains(f))
+}
+
+/// The files of both, each once.
+pub fn all(first: &[UnsentFile], since: &[UnsentFile]) -> Vec<UnsentFile> {
+    let mut list = first.to_vec();
+    list.extend(since.iter().filter(|f| !first.contains(f)).cloned());
+    list.truncate(MAX_UNSENT_FILES);
+    list
+}
+
+/// A sent message as one to edit: its words, and the files it names.
+pub fn unattached(text: &str) -> (String, Vec<UnsentFile>) {
+    let (paths, words) = split_attachments(text);
+    let file = |path: &&str| UnsentFile {
+        at: FileAt::Message((*path).to_owned()),
+        name: path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+        size: 0,
+    };
+    let mut files: Vec<UnsentFile> = Vec::new();
+    for f in paths.iter().map(file) {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
+    (words.into_owned(), files)
+}
+
+/// The request that sends `u`: to its thread, after the running turn if `queue`, or as the first
+/// message of a new one.
+pub fn message_request(u: &Unsent, queue: bool) -> Request {
+    let (mut files, mut named) = (Vec::new(), Vec::new());
+    for f in &u.files {
+        match &f.at {
+            FileAt::Upload(id) => files.push(id.clone()),
+            FileAt::Message(path) => named.push(path.clone()),
+        }
+    }
+    let text = with_attachments(&named, &u.text);
+    match (&u.to, &u.setup) {
+        (MessageTo::Thread(id), None) => {
+            let thread_id = id.clone();
+            match (files.is_empty(), queue) {
+                (true, true) => Request::QueuePrompt { thread_id, text },
+                (true, false) => Request::SendPrompt { thread_id, text },
+                (false, _) => Request::SendWithFiles {
+                    files,
+                    thread_id,
+                    text,
+                    queue,
+                },
+            }
+        }
+        _ => {
+            let start = Unsent {
+                text,
+                files: Vec::new(),
+                ..u.clone()
+            };
+            match files.is_empty() {
+                true => Request::StartThread(start),
+                false => Request::StartWithFiles { files, start },
+            }
         }
     }
 }
@@ -154,6 +233,68 @@ mod tests {
         assert_eq!(meet("", "half", "half b").as_deref(), Some("half b"));
         assert_eq!(meet("half", "half a", ""), None);
         assert_eq!(meet("", "here", "there").as_deref(), Some("there\nhere"));
+    }
+
+    fn file(id: &str) -> UnsentFile {
+        UnsentFile {
+            at: FileAt::Upload(id.into()),
+            name: "a.png".into(),
+            size: 1,
+        }
+    }
+
+    fn with(t: &str, ids: &[&str]) -> Unsent {
+        Unsent {
+            files: ids.iter().map(|id| file(id)).collect(),
+            ..text(t)
+        }
+    }
+
+    #[test]
+    fn files_attached_in_two_places_while_apart() {
+        // One without text is saved too, and one that is taken out is not brought back.
+        let mut s = Saved::default();
+        assert!(s.only_here(&with("", &["1"])));
+        assert!(s.save(with("", &["1"])).is_some());
+        assert!(s.save(text("")).is_some());
+        let meet = |kept: Unsent, now: Unsent, theirs: Unsent| {
+            let mut s = Saved::default();
+            s.arrived(&text(""), kept, true);
+            s.arrived(&now, theirs, true)
+        };
+        let one = with("a", &["1"]);
+        assert_eq!(meet(one.clone(), one.clone(), text("a")), Some(text("a")));
+        // Added here, or there, or in both with one text.
+        assert_eq!(meet(text("a"), one.clone(), text("a")), None);
+        let there = with("a b", &["2"]);
+        assert_eq!(
+            meet(text("a"), text("a"), there.clone()),
+            Some(there.clone())
+        );
+        assert_eq!(meet(text(""), one, there), Some(with("a b", &["2", "1"])));
+    }
+
+    #[test]
+    fn files_go_with_the_message_and_come_back_to_edit() {
+        let (words, files) = unattached(&with_attachments(&["/d/1/b.txt".into()], "look"));
+        assert_eq!((words.as_str(), files[0].name.as_str()), ("look", "b.txt"));
+        let mut u = with("look", &["1"]);
+        u.files.extend(files);
+        let named = with_attachments(&["/d/1/b.txt".into()], "look");
+        let Request::StartWithFiles { files, start } = message_request(&u, false) else {
+            panic!("a new thread starts with them")
+        };
+        assert_eq!((files, start.text), (vec!["1".to_owned()], named.clone()));
+        u.to = MessageTo::Thread(bunshn_protocol::ThreadId("t".into()));
+        assert!(matches!(
+            message_request(&u, true),
+            Request::SendWithFiles { queue: true, text, .. } if text == named
+        ));
+        u.files.remove(0);
+        assert!(matches!(
+            message_request(&u, false),
+            Request::SendPrompt { text, .. } if text == named
+        ));
     }
 
     #[test]

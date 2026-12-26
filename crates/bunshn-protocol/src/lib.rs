@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -440,7 +440,7 @@ pub struct QueuedPrompt {
     pub user: bool,
 }
 
-/// Text typed into a message box but not sent yet.
+/// What is typed into a message box, or attached there, but not sent yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsent {
     pub to: MessageTo,
@@ -449,6 +449,28 @@ pub struct Unsent {
     /// What the thread will start with; `None` once it exists, unless it still gets a worktree
     /// with its first message, and when nothing is typed.
     pub setup: Option<ThreadSetup>,
+    /// What is attached. Not read in `StartThread` and `StartWithFiles` (v12).
+    #[serde(default)]
+    pub files: Vec<UnsentFile>,
+}
+
+/// A file attached to a message that is not sent yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentFile {
+    pub at: FileAt,
+    pub name: String,
+    /// Bytes; 0 when not known.
+    pub size: u64,
+}
+
+/// Where the server has an attached file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileAt {
+    /// An upload, by its id (`Response::Uploaded`).
+    Upload(String),
+    /// A file of an earlier message that is edited or sent again: its path as that message names
+    /// it.
+    Message(String),
 }
 
 impl Unsent {
@@ -458,7 +480,13 @@ impl Unsent {
             to,
             text: String::new(),
             setup: None,
+            files: Vec::new(),
         }
+    }
+
+    /// Neither text nor files.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.files.is_empty()
     }
 }
 
@@ -469,6 +497,9 @@ pub const MAX_UNSENT: usize = 256 * 1024;
 /// (`Request::StartWithFiles`, `SendWithFiles`).
 pub const MAX_ATTACHMENT: usize = 10 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 10;
+/// The most files of one `Unsent`: more than a message takes, so that those attached on two
+/// devices that were apart are all kept.
+pub const MAX_UNSENT_FILES: usize = 2 * MAX_ATTACHMENTS;
 
 const ATTACHED: &str = "[Bunshn: Attached files, read them from these paths:\n";
 
@@ -1332,6 +1363,12 @@ pub enum Request {
         query: String,
         limit: u32,
     },
+    /// The bytes of a file attached to the message box `to`. Only an upload, or a file of a
+    /// message. Responds `Image`, whatever the file is (v12).
+    ReadAttached {
+        to: MessageTo,
+        at: FileAt,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1520,7 +1557,9 @@ impl Request {
             | Request::ListToolServers { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
-            Request::Upload { to, .. } | Request::FindFiles { to, .. } => to.thread(),
+            Request::Upload { to, .. }
+            | Request::FindFiles { to, .. }
+            | Request::ReadAttached { to, .. } => to.thread(),
             Request::StartWithFiles { start, .. } => start.to.thread(),
             Request::ListProjects
             | Request::AddProject { .. }
