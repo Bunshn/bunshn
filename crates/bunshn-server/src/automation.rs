@@ -492,7 +492,7 @@ impl Core {
         }
         let (reply, files) = {
             let st = lock(&self.store);
-            (st.last_reply_message(&child.id), st.files_changed(turn))
+            (st.last_reply_message(&child.id), st.files_said(turn))
         };
         let clipped = reply.map(|m| crate::mcp::clip_message(&m, REPORT_MAX) + &files_line(files));
         let text = ChildReport {

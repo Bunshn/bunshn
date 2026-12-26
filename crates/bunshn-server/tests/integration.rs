@@ -9748,13 +9748,24 @@ async fn a_report_says_how_many_files_the_turn_changed() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let main = one_main_thread(&mut rig).await;
     let child = child_of(&mut rig, &main).await;
-    for (prompt, files) in [("[fs write a.txt=hi] [text]", 1), ("[text]", 0)] {
+    // A 0 after a command is not said: it may have changed files the count does not see.
+    let turns = [
+        ("[fs write a.txt=hi] [text]", Some(1)),
+        ("[text]", Some(0)),
+        ("[tool]", None),
+    ];
+    for (prompt, files) in turns {
         rig.events.clear();
         send(&mut rig, &child, prompt).await;
         turn_of(&mut rig, &main).await;
         let report = prompts_of(&mut rig, &main).await.pop().unwrap();
-        let line = format!("\n\nFiles changed in this turn: {files}");
-        assert!(report.ends_with(&line), "{report}");
+        match files {
+            Some(n) => {
+                let line = format!("\n\nFiles changed in this turn: {n}");
+                assert!(report.ends_with(&line), "{report}");
+            }
+            None => assert!(!report.contains("Files changed"), "{report}"),
+        }
     }
     server.shutdown().await;
 }

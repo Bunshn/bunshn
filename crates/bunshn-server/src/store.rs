@@ -352,6 +352,31 @@ const REPORT_MAX: usize = 1_500;
 /// Days a settled thread waits before it is archived, until a client sets it.
 const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 
+/// Whether the tool `name`, as any harness calls it, changes no file and runs no command.
+fn only_reads(name: &str) -> bool {
+    if let Some(own) = bunshn_client::words::own_tool(name) {
+        return !matches!(own, "run_command" | "merge_thread");
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read"
+            | "view"
+            | "grep"
+            | "glob"
+            | "search"
+            | "find"
+            | "list"
+            | "ls"
+            | "fetch"
+            | "think"
+            | "webfetch"
+            | "websearch"
+            | "toolsearch"
+            | "todowrite"
+            | "askuserquestion"
+    )
+}
+
 /// Added to a sub-thread's reply in its report: a claim of a change can be checked against it.
 pub(crate) fn files_line(files: Option<u32>) -> String {
     files.map_or_else(String::new, |n| {
@@ -989,6 +1014,28 @@ impl Store {
             .ok()
     }
 
+    /// The count a report says for `turn`. No 0 when a tool may have written: the snapshots
+    /// see only the thread's own folder, not a worktree the agent made elsewhere.
+    pub fn files_said(&self, turn: &TurnId) -> Option<u32> {
+        let n = self.files_changed(turn)?;
+        (n > 0 || !self.may_have_written(turn)).then_some(n)
+    }
+
+    /// Whether `turn` called a tool that is not known to only read.
+    fn may_have_written(&self, turn: &TurnId) -> bool {
+        let names = || -> rusqlite::Result<Vec<String>> {
+            self.db
+                .prepare_cached(
+                    "SELECT c.name FROM turns t JOIN tool_calls c ON c.thread_id = t.thread_id
+                     AND c.started_at BETWEEN t.started_at AND t.finished_at
+                     WHERE t.turn_id = ?1",
+                )?
+                .query_map([&turn.0], |r| r.get(0))?
+                .collect()
+        };
+        names().map_or(true, |all| all.iter().any(|n| !only_reads(n)))
+    }
+
     /// The turn `thread_id` is in.
     pub fn open_turn(&self, thread_id: &ThreadId) -> Option<TurnId> {
         self.db
@@ -1539,7 +1586,7 @@ impl Store {
             .flatten();
         let files = self
             .last_finished_turn(thread_id)
-            .and_then(|turn| self.files_changed(&turn));
+            .and_then(|turn| self.files_said(&turn));
         let text = match (ok, last) {
             (true, Some(reply)) => format!(
                 "\u{201c}{}\u{201d} finished:\n\n{}{}",
