@@ -1308,7 +1308,13 @@ impl BunshnApp {
             .h(px(row_h + 1.))
             .cursor_pointer()
             .when(held, |d| d.cursor_not_allowed().opacity(0.4))
-            .on_click(cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)));
+            .on_click(cx.listener(move |app, _, window, cx| {
+                // The other lenses show the thread that is selected.
+                if app.limit_lens_open() {
+                    app.view = crate::View::Chat;
+                }
+                app.select(id.clone(), window, cx)
+            }));
         // One straight rail per indent level, under the parent's leading glyph; consecutive
         // children join into a continuous line.
         for level in 0..indent_levels(t.depth) {
