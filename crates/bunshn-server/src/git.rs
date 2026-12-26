@@ -1057,44 +1057,16 @@ fn curl(cwd: &Path, req: &PrRequest, token: &str) -> Option<String> {
     .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A pull request's state from the REST `pulls/<n>` object (`state` open/closed plus
-/// `merged_at`).
+/// A pull request's state as its host names it. GitHub's `closed` may have been merged.
 pub fn parse_pr_state(json: &serde_json::Value) -> Option<PrState> {
     let merged = json["merged_at"].as_str().is_some_and(|s| !s.is_empty());
     match json["state"].as_str()?.to_ascii_lowercase().as_str() {
         "merged" => Some(PrState::Merged),
         "closed" if merged => Some(PrState::Merged),
-        "closed" => Some(PrState::Closed),
-        "open" => Some(PrState::Open),
+        "closed" | "declined" | "superseded" => Some(PrState::Closed),
+        "open" | "opened" | "locked" => Some(PrState::Open),
         _ => None,
     }
-}
-
-/// Pull request `number`'s state and title through the REST API; `None` on any failure.
-pub fn api_pr_state(
-    cwd: &Path,
-    api_base: &str,
-    repo: &GithubRepo,
-    number: u64,
-    token: &str,
-) -> Option<(PrState, String)> {
-    let req = PrRequest {
-        url: format!(
-            "{}/repos/{}/{}/pulls/{number}",
-            api_base.trim_end_matches('/'),
-            repo.owner,
-            repo.repo
-        ),
-        body: serde_json::Value::Null,
-    };
-    let out = curl(cwd, &req, token)?;
-    let (body, code) = out.trim_end().rsplit_once('\n')?;
-    if code.trim() != "200" {
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let title = json["title"].as_str().unwrap_or_default().to_owned();
-    Some((parse_pr_state(&json)?, title))
 }
 
 #[cfg(test)]

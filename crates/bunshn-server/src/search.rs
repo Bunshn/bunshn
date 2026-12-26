@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(found.threads[0].thread_id, a);
         // A polled title replaces the old one.
         r.store
-            .set_pr_state(&a, bunshn_protocol::PrState::Open, "Tokens")
+            .set_pr_state(&a, bunshn_protocol::PrState::Open, "Tokens", None)
             .unwrap();
         assert_eq!(r.find("lexer"), []);
         assert_eq!(r.find("tokens"), [hit(&a, &["Tokens"])]);
