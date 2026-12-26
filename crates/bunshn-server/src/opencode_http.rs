@@ -7,7 +7,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     process::Stdio,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -108,7 +111,10 @@ struct Session {
     effort: Option<Effort>,
     picked: Option<String>,
     folders: Vec<String>,
-    ep: Endpoint,
+    /// 0 until the server says where it listens.
+    port: AtomicU16,
+    /// See `Endpoint::auth`.
+    auth: String,
     dir: String,
     tree: crate::job::Tree,
     kill: Mutex<Option<oneshot::Sender<()>>>,
@@ -127,13 +133,20 @@ impl Session {
         }
     }
 
+    fn ep(&self) -> Endpoint {
+        Endpoint {
+            port: self.port.load(Ordering::Relaxed),
+            auth: self.auth.clone(),
+        }
+    }
+
     fn sid(&self) -> String {
         self.state().session_id.clone().unwrap_or_default()
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<Value> {
         let dir = crate::http::encode(&self.dir);
-        self.ep
+        self.ep()
             .request(method, path, body, &[("x-opencode-directory", &dir)])
             .await
     }
@@ -420,7 +433,7 @@ impl OpenCodeHttp {
     pub fn running(&self) -> Option<Endpoint> {
         let threads = lock(&self.0.threads);
         let s = threads.values().find_map(|t| t.session.as_ref())?;
-        Some(s.ep.clone())
+        Some(s.ep())
     }
 
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
@@ -451,14 +464,10 @@ impl OpenCodeHttp {
         &self,
         ctx: &ThreadCtx,
     ) -> anyhow::Result<(Arc<Session>, oneshot::Receiver<()>)> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
         let password = uuid::Uuid::new_v4().simple().to_string();
         let mcp = lock(&self.0.store).mcp_server(&ctx.thread);
         let mut cmd = Command::new(&self.0.bin);
-        cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
-            .arg(port.to_string())
+        cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
             .current_dir(&ctx.cwd)
             .env("OPENCODE_SERVER_PASSWORD", &password)
             .env(
@@ -478,23 +487,18 @@ impl OpenCodeHttp {
 
         let (kill_tx, kill_rx) = oneshot::channel();
         let session = Arc::new(Session {
-            generation: self
-                .0
-                .next_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation: self.0.next_generation.fetch_add(1, Ordering::Relaxed),
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
             limited: ctx.thread.tools.is_some(),
             effort: ctx.thread.effort,
             picked: ctx.thread.agent.clone(),
             folders: ctx.extra_folders(),
-            ep: Endpoint {
-                port,
-                auth: format!(
-                    "Basic {}",
-                    base64(format!("opencode:{password}").as_bytes())
-                ),
-            },
+            port: AtomicU16::new(0),
+            auth: format!(
+                "Basic {}",
+                base64(format!("opencode:{password}").as_bytes())
+            ),
             dir: ctx.cwd.replace('\\', "/"),
             tree: crate::job::contain(&child),
             kill: Mutex::new(Some(kill_tx)),
@@ -508,13 +512,16 @@ impl OpenCodeHttp {
 
         // Ready once stdout says it listens; the rest of stdout is drained.
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let s = session.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             let mut ready = Some(ready_tx);
             while let Ok(Some(l)) = lines.next_line().await {
-                if l.contains("listening")
+                if ready.is_some()
+                    && let Some(port) = crate::http::listening_port(&l)
                     && let Some(tx) = ready.take()
                 {
+                    s.port.store(port, Ordering::Relaxed);
                     let _ = tx.send(());
                 }
             }
@@ -538,7 +545,7 @@ impl OpenCodeHttp {
         let (sub_tx, sub_rx) = oneshot::channel();
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
-            let ep = s.ep.clone();
+            let ep = s.ep();
             let s2 = s.clone();
             let res = ep
                 .events("/api/event", sub_tx, |ev| this.handle_event(&s2, ev))
@@ -1335,7 +1342,7 @@ impl OpenCodeHttp {
             && input["command"].as_str().is_some_and(only_reads);
         if reads || own_tool(&action).is_some_and(crate::mcp::is_free_tool) {
             let (ep, dir, path) = (
-                s.ep.clone(),
+                s.ep(),
                 crate::http::encode(&s.dir),
                 format!("/api/session/{sid}/permission/{req}/reply"),
             );

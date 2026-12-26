@@ -182,28 +182,21 @@ pub(crate) async fn with_opencode<T>(
     dir: &Path,
     f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
     let password = uuid::Uuid::new_v4().simple().to_string();
     let mut cmd = command(bin, dir);
-    cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
-        .arg(port.to_string())
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env("OPENCODE_SERVER_PASSWORD", &password);
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
-    let ep = crate::http::Endpoint {
-        port,
-        auth: format!(
-            "Basic {}",
-            crate::http::base64(format!("opencode:{password}").as_bytes())
-        ),
-    };
+    let auth = format!(
+        "Basic {}",
+        crate::http::base64(format!("opencode:{password}").as_bytes())
+    );
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         while let Some(l) = lines.next_line().await? {
-            if l.contains("listening") {
-                return f(&ep).await;
+            if let Some(port) = crate::http::listening_port(&l) {
+                return f(&crate::http::Endpoint { port, auth }).await;
             }
         }
         anyhow::bail!("opencode serve exited before listening")
