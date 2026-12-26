@@ -388,9 +388,13 @@ impl BunshnApp {
 
     // The next thread that needs the user.
 
-    /// The chat on screen is read: the server keeps that, for the next start and the user's other
-    /// devices.
-    pub(crate) fn mark_read(&mut self) {
+    /// The chat on screen is read, while the user has this window in front: the server keeps that,
+    /// for the next start and the user's other devices. Coming to the front draws the window, which
+    /// asks again.
+    pub(crate) fn mark_read(&mut self, window: &Window) {
+        if !window.is_window_active() {
+            return;
+        }
         let open = self.selected.clone().filter(|_| self.view == View::Chat);
         let unread = |t: &&mut Thread| Some(&t.id) == open.as_ref() && t.unread_at.is_some();
         let Some(t) = self.threads.iter_mut().find(unread) else {
@@ -734,6 +738,8 @@ mod tests {
     fn a_thread_that_finished_before_this_start_is_next_and_then_read(cx: &mut TestAppContext) {
         let (app, cx) = app(cx);
         let (cmds, asked) = async_channel::unbounded();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.envs[0].cmds = cmds;
@@ -750,8 +756,8 @@ mod tests {
             app.select(ThreadId("t1".into()), window, cx);
             for next in ["t3", "t2"] {
                 app.next_needing(window, cx);
-                app.mark_read();
-                app.mark_read();
+                app.mark_read(window);
+                app.mark_read(window);
                 assert_eq!(app.selected.as_ref().unwrap().0, next);
             }
         });
@@ -761,6 +767,43 @@ mod tests {
             _ => None,
         });
         assert_eq!(read.collect::<Vec<_>>(), ["t3", "t2"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_thread_is_not_read_while_another_window_is_in_front(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        let read = || {
+            let all = std::iter::from_fn(|| asked.try_recv().ok());
+            // Never answered, but not lost.
+            let read = |c: crate::net::Cmd| {
+                std::mem::forget(c.reply);
+                matches!(c.req, Request::MarkRead { .. })
+            };
+            all.filter_map(|c| read(c).then_some(())).count()
+        };
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.put_project(env, project("p", "t1"));
+            app.threads = vec![working(1)];
+            app.select(ThreadId("t1".into()), window, cx);
+        });
+        cx.deactivate_window();
+        // It finishes behind the browser, and the window is drawn with that.
+        app.update(cx, |app, cx| {
+            app.threads[0].status = ThreadStatus::Idle;
+            app.threads[0].unread_at = Some(5);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(read(), 0);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(read(), 1);
     }
 
     #[gpui_kit::test]

@@ -1667,7 +1667,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.mark_read();
+        self.mark_read(window);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {

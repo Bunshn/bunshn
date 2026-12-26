@@ -316,6 +316,8 @@ struct Inner {
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
+    /// The open chat is on the screen.
+    looking: bool,
     /// `save` will run within a second.
     saving: bool,
     /// What no computer has yet, on the phone's own disk; `None` in tests.
@@ -374,13 +376,16 @@ impl Inner {
     }
 
     /// The user looks at the open chat: its thread is not unread any more, on their other devices
-    /// too. Not when an agent finishes while the chat is open: the phone may be in a pocket.
+    /// too. Not while the app shows something else, or the phone is in a pocket (`Core::reading`).
     fn read(&mut self) {
-        if let Some(t) = self.state.open_thread()
-            && t.unread_at.is_some()
+        if let Some(MessageTo::Thread(id)) = &self.state.open
+            && self.looking
             && self.state.conn == Link::Online
+            && let Some(t) = self.state.threads.iter_mut().find(|t| t.id == *id)
+            // Asked once; the computer's word follows.
+            && t.unread_at.take().is_some()
         {
-            let thread_id = t.id.clone();
+            let thread_id = id.clone();
             self.request(Request::MarkRead { thread_id }, Pending::Other);
         }
     }
@@ -1040,6 +1045,7 @@ fn on_net(
     };
     listener.changed();
     tell.tell(listener, computer);
+        me.read();
 }
 
 /// Ask the computer about its update, and again while it is at it.
@@ -1287,8 +1293,7 @@ impl Core {
 
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
-        let mut me = lock(&self.inner);
-        me.read();
+        let me = lock(&self.inner);
         if let Some(net) = &me.net {
             net.wake();
         }
@@ -1302,6 +1307,14 @@ impl Core {
         // Also when it is lost: the link is checked at once, not when its idle time is over. One that
         // does not know this phone will not on another network either.
         if let Some(net) = &me.net
+    /// Whether the open chat is on the screen: not while the app shows its settings, say, or is
+    /// behind another one.
+    pub fn reading(&self, on: bool) {
+        let mut me = lock(&self.inner);
+        me.looking = on;
+        me.read();
+    }
+
             && me.state.conn != Link::Unknown
         {
             net.wake();
@@ -3285,7 +3298,6 @@ mod tests {
             let text = |(env, now, had)| Text { env, now, had };
             texts.into_iter().map(text).collect()
         };
-        let list = |phone: &Phone| Store::open(&phone.core.dir).1.texts;
         let phone = Phone::new(vec![text(to("a"), "half")]);
         away(&phone);
         phone.core.open("a".into());
@@ -3514,19 +3526,26 @@ mod tests {
         assert_eq!(read(&phone), 0);
         phone.core.open("a".into());
         assert_eq!(read(&phone), 1);
-        phone.hear(NetMsg::Event(Event::ThreadUpdated(thread("a", "p", 2))));
-        // It finishes again while nobody may be looking.
+        // It finishes again, with the phone in a pocket: the connection stays, and so does "unread",
+        // also when the app comes back to its settings.
+        phone.core.reading(false);
         finished(&phone);
-        assert_eq!(read(&phone), 0);
         phone.core.wake();
         assert_eq!(read(&phone), 1);
     }
+        assert_eq!(read(&phone), 0, "it is not on the screen yet");
+        phone.core.reading(true);
 
     #[test]
     fn back_from_a_sub_thread_is_its_parents_chat() {
         let phone = waiting(vec![wants("Bash", "{}")]);
         let core = &phone.core;
         core.open("kid".into());
+        assert_eq!(read(&phone), 0);
+        phone.core.reading(true);
+        assert_eq!(read(&phone), 1);
+        // And in front of the user.
+        finished(&phone);
         assert!(matches!(&phone.items()[..], [Item::Asks { .. }]));
         // Meanwhile the parent's chat goes on, and both are there without asking again.
         let thread_id = tid("a");

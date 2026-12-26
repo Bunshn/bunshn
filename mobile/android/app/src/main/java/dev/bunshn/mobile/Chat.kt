@@ -107,6 +107,11 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     Peek.thread = chat.threadId
     Peeks(app)
     val core = app.core
+    // While this screen is up, its thread is read.
+    DisposableEffect(Unit) {
+        app.chatUp = true
+        onDispose { app.chatUp = false }
+    }
     val online = link == Link.Online
     // The core keeps what is typed, as it may change elsewhere too.
     var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
