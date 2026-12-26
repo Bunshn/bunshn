@@ -1,6 +1,7 @@
 name: macOS
 # Whether Bunshn builds, passes its tests and starts on Apple Silicon. A check of its own: nothing
-# waits for it, a release does not use it, and what it builds is not kept. It may be red.
+# waits for it, and a release does not use it. It may be red. The app it builds is kept as an artifact
+# to try by hand: ad hoc signed, not attested, and not a release.
 on:
   push:
     branches: [dev, 'parity/p2-macos-*']
@@ -38,47 +39,46 @@ jobs:
       - if: ${{ !cancelled() }}
         timeout-minutes: 25
         run: cargo test --workspace --locked --no-fail-fast
-      # Apart from the tests, which build GPUI with its test support.
-      - id: build
-        if: ${{ !cancelled() }}
-        run: cargo build --locked -p bunshn-server -p bunshn-desktop --bin bunshn-server --bin bunshn-desktop
-      # With an empty data folder and the few variables that an app opened from the Dock gets.
-      - name: Start the app
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 5
+
+  # Bunshn.app, as a user would get it, opened on this Mac.
+  app:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      # packaging/macos/package.sh checks it.
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      VERSION: 0.0.0-dev
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo "DIR=bunshn-$VERSION-macos-aarch64" >> "$GITHUB_ENV"
+      # What can be wrong with the licences comes before the long build. No build cache.
+      - run: pwsh -File scripts/release-notices.ps1 -Out "$DIR"
+      - run: pwsh -File scripts/release-build.ps1
+      - name: Package
         run: |
-          data="$RUNNER_TEMP/data"
-          mkdir "$data"
-          env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL=/bin/zsh TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            target/debug/bunshn-desktop --data-dir "$data" > "$RUNNER_TEMP/app.log" 2>&1 &
-          app=$!
-          fail() {
-            echo "::error::$1"
-            tail -n 100 "$RUNNER_TEMP/app.log" "$data"/*.log || true
-            kill -9 "$app" 2> /dev/null || true
-            exit 1
-          }
-          connected() { grep -qs '^client connected' "$data/server.log"; }
-          for _ in {1..60}; do
-            if connected || ! kill -0 "$app" 2> /dev/null; then break; fi
-            sleep 1
-          done
-          connected || fail 'the app did not reach its server'
-          sleep 10
-          kill -0 "$app" 2> /dev/null || fail 'the app ended by itself'
-          # Only a warning: whether these Macs always let a job see the screen is not known yet.
-          perl -e 'alarm 30; exec @ARGV' screencapture -x "$RUNNER_TEMP/screen.png" || echo '::warning::no screenshot'
-          # It ends when told to, and its server with it.
-          kill "$app"
-          for _ in {1..30}; do
-            if ! kill -0 "$app" 2> /dev/null && ! pgrep -x bunshn-server > /dev/null; then exit 0; fi
-            sleep 1
-          done
-          fail 'the app or its server did not end'
-      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+          cp target/release/bunshn-server target/release/bunshn-desktop "$DIR"
+          sh packaging/macos/package.sh "$DIR" "$VERSION"
+      - name: Start the app
+        timeout-minutes: 10
+        run: |
+          ditto -x -k "$DIR.zip" "$RUNNER_TEMP/app"
+          bash packaging/macos/start-test.sh "$RUNNER_TEMP/app/Bunshn.app" "$RUNNER_TEMP/start"
+      - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-screen
-          path: ${{ runner.temp }}/screen.png
+          name: macos-screens
+          path: ${{ runner.temp }}/start/*.png
           if-no-files-found: ignore
           retention-days: 7
+      # Only an app that started. As it is: a zip in a zip would only be in the way.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.DIR }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
