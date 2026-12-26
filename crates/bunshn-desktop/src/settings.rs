@@ -477,6 +477,10 @@ pub struct Settings {
     pub delete_branch: bool,
     /// Look for new versions and download them (`updater.rs`).
     pub auto_update: bool,
+    /// The user's own program for "Open in": its path, then words with `{file}` and `{line}`.
+    pub own_editor: String,
+    /// The name of the editor used last.
+    pub last_editor: String,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -548,6 +552,8 @@ impl Default for Settings {
             activity_alone: false,
             delete_branch: false,
             auto_update: true,
+            own_editor: String::new(),
+            last_editor: String::new(),
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,

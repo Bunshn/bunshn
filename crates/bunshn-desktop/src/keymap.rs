@@ -26,6 +26,7 @@ pub enum Cmd {
     Find,
     NextNeeding,
     SideChat,
+    OpenEditor,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -55,6 +56,7 @@ const PC: Table = &[
     (Cmd::Find, "ctrl-f", "Ctrl+F"),
     (Cmd::NextNeeding, "ctrl-shift-n", "Ctrl+Shift+N"),
     (Cmd::SideChat, "ctrl-shift-b", "Ctrl+Shift+B"),
+    (Cmd::OpenEditor, "ctrl-shift-e", "Ctrl+Shift+E"),
     // Super, where the OS usually keeps these.
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
@@ -86,6 +88,7 @@ const MAC: Table = &[
     (Cmd::Find, "cmd-f", "Cmd+F"),
     (Cmd::NextNeeding, "cmd-shift-n", "Cmd+Shift+N"),
     (Cmd::SideChat, "cmd-shift-b", "Cmd+Shift+B"),
+    (Cmd::OpenEditor, "cmd-shift-e", "Cmd+Shift+E"),
 ];
 
 /// The key that sends the other way (`flow.rs`); gpui-kit binds it.
@@ -115,7 +118,8 @@ actions!(
         PickModel,
         Find,
         NextNeeding,
-        SideChat
+        SideChat,
+        OpenEditor
     ]
 );
 
@@ -155,6 +159,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::Find => KeyBinding::new(keys, Find, ctx),
         Cmd::NextNeeding => KeyBinding::new(keys, NextNeeding, ctx),
         Cmd::SideChat => KeyBinding::new(keys, SideChat, ctx),
+        Cmd::OpenEditor => KeyBinding::new(keys, OpenEditor, ctx),
     }
 }
 
@@ -185,7 +190,8 @@ pub fn handlers(root: Div, cx: &mut Context<BunshnApp>) -> Div {
     let root = on::<PickModel>(root, Cmd::PickModel, cx);
     let root = on::<Find>(root, Cmd::Find, cx);
     let root = on::<NextNeeding>(root, Cmd::NextNeeding, cx);
-    on::<SideChat>(root, Cmd::SideChat, cx)
+    let root = on::<SideChat>(root, Cmd::SideChat, cx);
+    on::<OpenEditor>(root, Cmd::OpenEditor, cx)
 }
 
 #[cfg(test)]

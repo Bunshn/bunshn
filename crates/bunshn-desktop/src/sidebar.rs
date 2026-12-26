@@ -1583,7 +1583,7 @@ pub fn icon(name: &str) -> Icon {
 }
 
 /// A rounded tile with a letter, tinted with `tone`.
-fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
+pub(crate) fn monogram(letter: &str, size: f32, tone: Hsla) -> Div {
     div()
         .flex_none()
         .size(px(size))
