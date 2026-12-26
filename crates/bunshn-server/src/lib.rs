@@ -28,9 +28,11 @@ pub mod mcp;
 mod oauth;
 mod opencode;
 mod opencode_http;
+mod plan;
 mod polish;
 pub mod port;
 mod provider;
+mod resume;
 mod review;
 mod runs;
 mod search;
@@ -120,6 +122,10 @@ pub struct Timeouts {
     pub stop_grace: Duration,
     /// How long a connection has to say hello.
     pub hello: Duration,
+    /// How soon a harness is asked again for the limits of its plan when the user wants that.
+    pub limits_again: Duration,
+    /// How often what is due is looked for.
+    pub tick: Duration,
 }
 
 impl Default for Timeouts {
@@ -128,6 +134,8 @@ impl Default for Timeouts {
             report_hold: Duration::from_secs(10 * 60),
             stop_grace: acp_adapter::CANCEL_GRACE,
             hello: HELLO_TIMEOUT,
+            limits_again: Duration::from_secs(10),
+            tick: Duration::from_secs(20),
         }
     }
 }
@@ -138,6 +146,9 @@ enum IfRestarting {
     Queue { user: bool },
     /// It came from the queue: back to its place.
     PutBack(bunshn_protocol::QueuedPrompt),
+    /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
+    /// stands.
+    Resume,
 }
 
 pub struct Server {
@@ -169,6 +180,7 @@ struct Core {
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
+    plans: plan::Plans,
     commands: Arc<commands::Commands>,
     updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
@@ -288,10 +300,17 @@ impl Core {
         let (mut ctx, turn_id) = {
             let mut store = lock(&self.store);
             // Kept for the server that starts after the update.
+            if matches!(keep, IfRestarting::Resume) {
+                if store.restarting {
+                    return Err(bad("Bunshn is restarting to update"));
+                }
+                store.may_resume(&thread_id)?;
+            }
             if store.restarting {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                    IfRestarting::Resume => Ok(()),
                 };
             }
             let begun = if compact {
@@ -384,6 +403,7 @@ impl Core {
 
     /// Stop the thread's running turn, also one whose agent does not have its prompt yet.
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.cancel_resume(thread_id);
         let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
         if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
             *stopped = true;
@@ -689,6 +709,28 @@ impl Core {
                 self.run_automation(a, None).await;
                 Ok(Response::Ok)
             }
+            Request::CancelResume { thread_id } => {
+                self.cancel_resume(&thread_id);
+                Ok(Response::Ok)
+            }
+            Request::GoOn {
+                thread_id,
+                provider,
+            } => {
+                if let Some(provider) = provider {
+                    let switch = Request::SetThreadProvider {
+                        thread_id: thread_id.clone(),
+                        provider,
+                        model: None,
+                    };
+                    Box::pin(self.handle(switch)).await?;
+                }
+                lock(&self.store).user_wrote(&thread_id)?;
+                let keep = IfRestarting::Queue { user: false };
+                self.start_prompt(thread_id, resume::GO_ON.to_owned(), keep)
+                    .await?;
+                Ok(Response::Ok)
+            }
             Request::Interrupt { thread_id } => {
                 self.stop_turn(&thread_id).await?;
                 Ok(Response::Ok)
@@ -817,6 +859,13 @@ impl Core {
                 self.defaults.store(provider, m.clone());
                 Ok(reply(m))
             }
+            Request::PlanLimits {
+                provider,
+                again,
+                start,
+            } => Ok(Response::PlanLimits(
+                self.plan_limits(provider, again, start).await,
+            )),
             Request::ListCommands {
                 project_id,
                 provider,
@@ -1526,6 +1575,7 @@ impl Server {
             starting: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
+            plans: Default::default(),
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
@@ -1973,7 +2023,8 @@ impl Follows {
             | EphemeralEvent::ScratchChanged { .. }
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
-            | EphemeralEvent::RestartToUpdate => true,
+            | EphemeralEvent::RestartToUpdate
+            | EphemeralEvent::PlanLimitsChanged(_) => true,
         }
     }
 }
@@ -2026,6 +2077,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        | Request::PlanLimits { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
         | Request::PreviewHandoff { .. }
@@ -2054,6 +2106,7 @@ fn lane(req: &Request) -> Lane {
         | Request::EditQueuedPrompt { .. }
         | Request::MoveQueuedPrompt { .. }
         | Request::Interrupt { .. }
+        | Request::GoOn { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
         | Request::RevertFile { .. }

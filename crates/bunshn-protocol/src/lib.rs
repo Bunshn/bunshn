@@ -532,6 +532,26 @@ pub struct Snapshot {
     pub automations: Vec<Automation>,
     /// Every thread's queued prompts, oldest first.
     pub queued: Vec<QueuedPrompt>,
+    /// The threads a usage limit stops (appended, v20).
+    pub limited: Vec<LimitStop>,
+    /// `Request::SetAutoResume` (appended, v20).
+    pub auto_resume: bool,
+}
+
+/// A usage limit of the harness's account stops a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitStop {
+    pub thread_id: ThreadId,
+    /// "5-hour", "7-day Fable"; empty when the harness did not say.
+    pub name: String,
+    /// Unix ms.
+    pub resets_at: Option<i64>,
+    /// When the server goes on with the thread (Unix ms); `None`: once the user says so.
+    pub resume_at: Option<i64>,
+    /// The harness itself waits for the reset, with the turn still open.
+    pub held: bool,
+    /// How often in a row the server went on without getting anywhere.
+    pub tries: u32,
 }
 
 /// A prompt waiting for its thread's running turn to end.
@@ -1602,6 +1622,35 @@ pub enum Request {
     MarkRead {
         thread_id: ThreadId,
     },
+    /// How much of its plan the account of this harness has used. The server asks the harness when
+    /// its last reading is older than five minutes, or with `again` (at most every ten seconds).
+    /// Without `start` it asks only a harness that runs already, and else answers with what it
+    /// has. Responds `PlanLimits`, also when the harness could not say (appended, v19).
+    PlanLimits {
+        provider: Provider,
+        again: bool,
+        start: bool,
+    },
+    /// Go on with a thread that a usage limit stopped a minute after the limit resets (`LimitStop`).
+    /// The server does it, also with no client connected. Responds `Ok` (appended, v20).
+    ResumeAtReset {
+        thread_id: ThreadId,
+    },
+    /// Take that back. Responds `Ok` (appended, v20).
+    CancelResume {
+        thread_id: ThreadId,
+    },
+    /// Tell the idle thread's agent now to go on where it left off; with `provider`, that
+    /// harness's, which gets the conversation (`SetThreadProvider`). Responds `Ok` (appended, v20).
+    GoOn {
+        thread_id: ThreadId,
+        provider: Option<Provider>,
+    },
+    /// Go on after every reset that is less than a day away, without asking. Off at first.
+    /// Responds `Ok` (appended, v20).
+    SetAutoResume {
+        on: bool,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1767,6 +1816,9 @@ impl Request {
             | Request::PreviewHandoff { thread_id }
             | Request::SetHandoff { thread_id, .. }
             | Request::GetHandoff { thread_id, .. }
+            | Request::ResumeAtReset { thread_id }
+            | Request::CancelResume { thread_id }
+            | Request::GoOn { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1828,6 +1880,8 @@ impl Request {
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
+            | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -1978,6 +2032,8 @@ pub enum Response {
     Paths(Vec<String>),
     /// (appended, v16)
     Handoff(Handoff),
+    /// (appended, v19)
+    PlanLimits(AccountLimits),
 }
 
 /// What `Request::Search` found.
@@ -2290,6 +2346,16 @@ pub enum Event {
         thread_id: ThreadId,
         handoff: HandedOver,
     },
+    /// A usage limit stops the thread, or what is planned for it changed; `None`: it no longer
+    /// does. Comes after the `TurnCompleted` it ended (appended, v20).
+    LimitStopChanged {
+        thread_id: ThreadId,
+        stop: Option<LimitStop>,
+    },
+    /// `Request::SetAutoResume` (appended, v20).
+    AutoResumeChanged {
+        on: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2374,6 +2440,51 @@ pub enum EphemeralEvent {
     /// A remote ask updates this computer: the desktop app that started the server restarts.
     /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
     RestartToUpdate,
+    /// A harness was asked how much of its plan is used (appended, v19).
+    PlanLimitsChanged(AccountLimits),
+}
+
+/// How much of its plan the account that a harness is signed in to has used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    pub provider: Provider,
+    /// The harness's name for the plan ("max").
+    pub plan: Option<String>,
+    pub state: LimitState,
+    /// When the harness was asked, in Unix ms of the server's clock; 0 when it never was.
+    pub read_at: i64,
+    /// The server's clock when it sent this, for a client whose clock differs.
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitState {
+    /// The harness did not say, and why; empty when it was not asked yet.
+    Unknown(String),
+    /// There is no plan to use up: an API key, or a provider of the user's own.
+    None,
+    Known(Vec<LimitWindow>),
+}
+
+/// One limit of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// "5h", "7d Fable".
+    pub short: String,
+    /// "5-hour", "7 days, Fable".
+    pub long: String,
+    /// Used, in tenths of a percent. Can be over 1000.
+    pub used: u32,
+    /// The harness says that it is used up.
+    pub full: bool,
+    pub resets_at: Option<i64>,
+    /// How long the window is, when that is known.
+    pub minutes: Option<u32>,
+    /// The models it counts for, as the harness names them; one that ends with `/` stands for
+    /// all models of that provider. Empty: every model.
+    pub models: Vec<String>,
+    /// When it will be full at the pace so far, if that is before the reset.
+    pub full_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,8 +13,8 @@ use std::{
 use anyhow::Result;
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
-    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH,
-    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
+    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow, MAX_FRAME,
+    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
     ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
     Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread,
     ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
@@ -239,6 +239,9 @@ CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS limit_readings(
+    provider TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, used INTEGER NOT NULL,
+    resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -634,6 +637,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         crate::search::set_up(&db)?;
+        crate::resume::set_up(&db)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -771,6 +775,8 @@ impl Store {
             threads,
             automations,
             queued,
+            limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
+            auto_resume: self.auto_resume(),
         })
     }
 
@@ -1152,6 +1158,49 @@ impl Store {
         })
     }
 
+    /// Keep a reading of an account's limits, for eight days, and say when each will be full at
+    /// the pace so far: only once a tenth of its window has passed and it was read three times.
+    pub fn pace(
+        &self,
+        provider: Provider,
+        windows: &mut [LimitWindow],
+        now: i64,
+    ) -> anyhow::Result<()> {
+        /// Harnesses give the time of the same reset with some seconds of difference.
+        const SAME: i64 = 5 * 60_000;
+        let key = crate::defaults::key(provider);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM limit_readings WHERE at < ?1",
+            [now - 8 * 86_400_000],
+        )?;
+        for w in windows {
+            tx.execute(
+                "INSERT INTO limit_readings(provider, name, at, used, resets_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![key, w.short, now, w.used, w.resets_at],
+            )?;
+            let (Some(resets), Some(minutes)) = (w.resets_at, w.minutes) else {
+                continue;
+            };
+            let read: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
+                params![key, w.short, resets, SAME],
+                |r| r.get(0),
+            )?;
+            let length = i64::from(minutes) * 60_000;
+            let start = resets - length;
+            let passed = now - start;
+            if read >= 3 && w.used > 0 && !w.full && passed * 10 >= length {
+                let full = start + passed.saturating_mul(1000) / i64::from(w.used);
+                w.full_at = (full > now && full < resets).then_some(full);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
         let _ = self.eph.send(event);
@@ -1272,6 +1321,14 @@ impl Store {
                 self.set_steering(&project_id, &text)
             }
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
+            Request::ResumeAtReset { thread_id } => {
+                self.plan_resume(&thread_id)?;
+                Ok(Response::Ok)
+            }
+            Request::SetAutoResume { on } => {
+                self.set_auto_resume(on)?;
+                Ok(Response::Ok)
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1331,6 +1388,9 @@ impl Store {
             | Request::Follow { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
+            | Request::CancelResume { .. }
+            | Request::GoOn { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
@@ -1650,6 +1710,11 @@ impl Store {
         if let Err(e) = paid {
             eprintln!("auto-continue: {e}");
         }
+    }
+
+    /// Have the automation runner see `ended`, the end of a turn, once more.
+    pub fn end_again(&self, ended: Event) {
+        let _ = self.ends.send(ended);
     }
 
     /// The automation runner's receiver of turn ends and approval requests; taken once.
@@ -2094,6 +2159,8 @@ impl Store {
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
+            // That limit is the other harness's.
+            crate::resume::clear(tx, events, &thread_id)?;
             if switch.apply(tx, &thread_id).map_err(internal)? {
                 // The chat says it once the agent gets the conversation, or need not.
                 touch(tx, events, &thread_id)?;
@@ -2117,6 +2184,7 @@ impl Store {
             return Err(bad("a turn is already in progress"));
         }
         self.mutate(|tx, events| {
+            crate::resume::clear(tx, events, thread_id)?;
             tx.execute(
                 "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
                                     handoff = NULL
@@ -2240,6 +2308,7 @@ impl Store {
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
+            crate::resume::began(tx, events, thread_id, text)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -2408,6 +2477,10 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
+            let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
+            if !tail.iter().any(limited) {
+                crate::resume::clear(tx, events, thread_id)?;
+            }
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
                                   additions = ?6, deletions = ?7, usage = ?8
@@ -2743,6 +2816,7 @@ impl Store {
                 )],
             )
             .map_err(internal)?;
+            crate::resume::clear(tx, events, thread_id)?;
             record(
                 tx,
                 events,
@@ -3194,6 +3268,9 @@ impl Store {
                 )
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                if archived {
+                    crate::resume::clear(tx, events, &id)?;
+                }
             }
             Ok(Response::Ok)
         })
@@ -3346,6 +3423,7 @@ impl Store {
                     "prompt_queue",
                     "auto_turns",
                     "queue_hold",
+                    "limit_stops",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -3681,6 +3759,9 @@ impl Store {
                     .map_err(internal)?;
                 if changed > 0 {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                }
+                if settled {
+                    crate::resume::clear(tx, events, &id)?;
                 }
             }
             Ok(Response::Ok)
@@ -4106,6 +4187,10 @@ impl Store {
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
     pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+        // After a usage limit the thread goes on first.
+        if self.resume_planned(thread) {
+            return Ok(None);
+        }
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
             let Some(p) = queue_of(tx, Some(thread))
@@ -4201,12 +4286,20 @@ impl Store {
     }
 
     /// The user wrote to `thread`: its automatic-turn budget starts again, and prompts held
-    /// after a failed turn run once a turn ends well.
-    pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// after a failed turn run once a turn ends well. What was planned after a usage limit is off.
+    pub fn user_wrote(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        // A harness that waits for the reset itself still does.
+        if self.limit_stop(thread).is_some_and(|s| !s.held) {
+            self.mutate(|tx, events| crate::resume::clear(tx, events, thread))?;
+        }
         self.db
             .execute("DELETE FROM auto_turns WHERE thread_id = ?1", [&thread.0])
             .map_err(internal)?;
         self.hold_queue(thread, false)
+    }
+
+    pub fn auto_spent(&self, thread: &ThreadId) -> bool {
+        (self.auto_turns(thread)).is_ok_and(|n| n.unwrap_or(0) >= MAX_AUTO_TURNS)
     }
 
     /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
@@ -4417,6 +4510,9 @@ pub(crate) fn record(
     events: &mut Vec<SeqEvent>,
     event: Event,
 ) -> Result<(), ProtoError> {
+    if let Event::LimitStopChanged { thread_id, stop } = event {
+        return crate::resume::reported(tx, events, &thread_id, stop);
+    }
     match &event {
         Event::MessageAppended {
             thread_id,
@@ -4459,6 +4555,7 @@ pub(crate) fn record(
                 params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
             )
             .map_err(internal)?;
+            crate::resume::progress(tx, thread_id)?;
         }
         Event::ApprovalRequested {
             thread_id,
@@ -4553,7 +4650,7 @@ pub(crate) fn record(
     append(tx, events, event)
 }
 
-fn append(
+pub(crate) fn append(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     event: Event,

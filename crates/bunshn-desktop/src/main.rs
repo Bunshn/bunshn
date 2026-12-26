@@ -30,6 +30,8 @@ mod html;
 mod image_gallery;
 mod keymap;
 mod layout;
+mod limits;
+mod limitstop;
 mod linked_image;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
@@ -154,6 +156,8 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The threads that a usage limit stops.
+    stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
@@ -162,6 +166,7 @@ struct BunshnApp {
     active: active::Strip,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
+    limits: limits::Limits,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
     error: Option<String>,
@@ -353,6 +358,7 @@ impl BunshnApp {
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
                 this.complete_typed(cx);
+                this.limits_look(cx);
             }
             match ev {
                 InputEvent::PressEnter {
@@ -475,6 +481,10 @@ impl BunshnApp {
         })
         .detach();
         let find = find::Find::new(window, cx);
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.limits_front(window.is_window_active(), cx)
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -620,6 +630,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
@@ -630,6 +641,7 @@ impl BunshnApp {
             active: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
+            limits: limits::Limits::new(window.is_window_active()),
             loading: false,
             error: None,
             input,
@@ -1434,9 +1446,15 @@ impl BunshnApp {
                 threads,
                 automations,
                 queued,
+                limited,
+                auto_resume,
             }) => {
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
+                self.put_stops(&ids, limited);
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = auto_resume;
+                }
                 for p in queued {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
                 }
@@ -1478,6 +1496,9 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
                 return self.run_changed(thread_id, run, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::PlanLimitsChanged(l)) => {
+                return self.limits_got(&env_id, l, cx);
+            }
             NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
                 return self.run_removed(thread_id, id, window, cx);
             }
@@ -1508,6 +1529,14 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
+            }
+            NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
+                self.stop_changed(thread_id, stop);
+            }
+            NetEvent::Event(Event::AutoResumeChanged { on }) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = on;
+                }
             }
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
                 self.queue_changed(thread_id, prompts, window, cx);
@@ -1595,6 +1624,10 @@ impl BunshnApp {
                     self.overview_queue(cx);
                 }
                 if matches!(ev, Event::TurnCompleted { .. }) {
+                    let ran = self.threads.iter().find(|t| t.id == thread_id);
+                    if let Some(p) = ran.map(|t| t.provider) {
+                        self.limits_ask(&env_id, p, false, false, cx);
+                    }
                     if self.selected.as_ref() == Some(&thread_id) {
                         self.fetch_tools(thread_id.clone(), false, cx);
                     }
@@ -1660,6 +1693,8 @@ fn start_env(
         cmds: cmd_tx,
         harnesses: None,
         defaults: Vec::new(),
+        limits: Vec::new(),
+        auto_resume: false,
     }
 }
 

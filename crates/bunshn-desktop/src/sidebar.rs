@@ -1232,6 +1232,9 @@ impl BunshnApp {
                     app.confirm_delete_thread(did.clone(), window, cx);
                 }))
         });
+        let stopped = (t.status != ThreadStatus::NeedsYou)
+            .then(|| self.stop_mark(&t.id, pal))
+            .flatten();
         let has_trailing = t.status != ThreadStatus::Idle || self.settings.show_timestamps;
         let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
@@ -1251,7 +1254,11 @@ impl BunshnApp {
                 div()
                     .absolute()
                     // Left of the status or age, which stays visible.
-                    .right(px(if has_trailing { 38. } else { 10. }))
+                    .right(px(match (&stopped, has_trailing) {
+                        (Some(_), _) => 84.,
+                        (None, true) => 38.,
+                        (None, false) => 10.,
+                    }))
                     .top(px(pad - 1.))
                     .flex()
                     .gap(px(2.))
@@ -1292,7 +1299,7 @@ impl BunshnApp {
             pal.foreground
         };
         // Status sits where the age would be: a spinner, the "needs you" dot, else the age.
-        let trailing: Option<AnyElement> = match t.status {
+        let trailing: Option<AnyElement> = stopped.or_else(|| match t.status {
             ThreadStatus::Working => Some(spinner(pal, crate::theme::glyph::SM)),
             ThreadStatus::NeedsYou => Some(
                 div()
@@ -1308,7 +1315,7 @@ impl BunshnApp {
                     .child(rel_time(t.updated_at))
                     .into_any_element()
             }),
-        };
+        });
         let line1 = div()
             .flex()
             .items_center()

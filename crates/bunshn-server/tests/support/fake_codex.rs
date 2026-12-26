@@ -187,6 +187,7 @@ fn main() {
                         continue;
                     }
                     t if t.contains("[fail]") => "model_error",
+                    t if t.contains("[limit]") => "usage_limit",
                     _ => "text_turn",
                 };
                 fake.play(name, &thread, &turn, &cwd);
@@ -228,6 +229,13 @@ fn main() {
                 let known = json!({"good": {"command": "x"}});
                 fake.reply(&id, json!({"config": {"mcp_servers": known}}))
             }
+            "account/rateLimits/read" => match common::usage("codex", "rate_limits.json") {
+                Some(u) => fake.reply(&id, u),
+                None => send(&json!({"id": id, "error": {"code": -32600,
+                    "message": "codex account authentication required to read rate limits"}})),
+            },
+            // Without a plan: signed out.
+            "account/read" => fake.reply(&id, json!({"account": null, "requiresOpenaiAuth": true})),
             "config/mcpServer/reload" => fake.reply(&id, json!({})),
             // As Codex 0.179 answers.
             "mcpServerStatus/list" => fake.reply(&id, json!({"data": [

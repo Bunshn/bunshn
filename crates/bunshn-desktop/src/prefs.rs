@@ -1416,6 +1416,12 @@ impl BunshnApp {
             crate::open_in::own_problem(&self.settings.own_editor),
             own,
         ));
+        rows.push(row(
+            pal,
+            "Always go on after a reset",
+            Some("Threads that a usage limit stopped, when it resets within a day"),
+            self.always_switch("always-go-on-pref", None, cx),
+        ));
         div()
             .mt(px(22.))
             .child(card(pal, rows))

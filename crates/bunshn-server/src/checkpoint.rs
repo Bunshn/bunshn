@@ -1315,7 +1315,10 @@ fn finish_turn(
     ) {
         eprintln!("checkpoint: recording turn: {}", e.message);
     }
-    s.report_to_parent(thread_id, ok);
+    // After a usage limit it may go on by itself (`Core::turn_ended`).
+    if s.limit_stop(thread_id).is_none() {
+        s.report_to_parent(thread_id, ok);
+    }
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {

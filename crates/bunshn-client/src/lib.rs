@@ -6,6 +6,7 @@ pub mod choices;
 pub mod complete;
 pub mod find;
 pub mod here;
+pub mod limits;
 pub mod review;
 pub mod scratch;
 pub mod server_update;
