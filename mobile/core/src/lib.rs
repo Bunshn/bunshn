@@ -4376,6 +4376,86 @@ mod tests {
         assert!(!lock(&core.inner).state.unsent.contains_key(&to));
     }
 
+    /// Its buttons do something else now, or are where the field was: no press is for them yet.
+    #[test]
+    fn what_another_device_fills_in_is_not_answered_unread() {
+        let half = |id: &str, thread: &str, typed: &str| {
+            let to = MessageTo::Answer(tid(thread), ApprovalId(id.into()));
+            let half = HalfAnswer {
+                picks: vec![],
+                typed: typed.into(),
+            };
+            NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(unsent_answer(to, &[half])))
+        };
+        let answers = |phone: &Phone| {
+            let asked = phone.asked().0.into_iter();
+            let answer = |r: &Request| {
+                matches!(
+                    r,
+                    Request::AnswerApproval { .. } | Request::AnswerQuestion { .. }
+                )
+            };
+            asked.filter(answer).count()
+        };
+        // The words under a permission are cleared: "Allow once" is where the field was.
+        let phone = waiting(vec![wants("Bash", r#"{"command":"ls"}"#)]);
+        phone.hear(half("ap", "kid", "use git"));
+        phone.rest();
+        phone.hear(half("other", "kid", "x"));
+        assert_eq!(phone.core.rest(), 0, "that card is not here");
+        phone.hear(half("ap", "kid", ""));
+        assert_eq!(phone.ask().instead, "");
+        assert!(phone.core.rest() > 0);
+        phone.core.answer("ap".into(), Answer::Once);
+        assert_eq!(answers(&phone), 0);
+        phone.rest();
+        phone.core.answer("ap".into(), Answer::Once);
+        assert_eq!(answers(&phone), 1);
+
+        // A pick comes to a question.
+        let question = bunshn_protocol::Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: vec![],
+            multi_select: false,
+            allow_other: true,
+        };
+        let phone = waiting(vec![
+            wants("AskUserQuestion", "{}"),
+            Event::QuestionAsked {
+                thread_id: tid("kid"),
+                approval_id: ApprovalId("ap".into()),
+                questions: vec![question],
+            },
+        ]);
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let large = HalfAnswer {
+            picks: vec!["large".into()],
+            typed: String::new(),
+        };
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(
+            unsent_answer(to, &[large]),
+        )));
+        let submit = || {
+            let picked = phone.ask().questions[0].picked.clone();
+            phone.core.reply("ap".into(), vec![picked], vec!["".into()]);
+            answers(&phone)
+        };
+        assert_eq!(submit(), 0);
+        phone.rest();
+        assert_eq!(submit(), 1);
+
+        // The same in the sheet, whose buttons look it.
+        let phone = deep();
+        phone.core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.hear(half("1", "emu", "use the other"));
+        phone.rest();
+        assert!(phone.sheet().live);
+        phone.hear(half("1", "emu", ""));
+        phone.rests("1");
+    }
+
     #[test]
     fn a_thread_is_read_when_the_user_looks_at_it() {
         let phone = Phone::new(vec![]);
@@ -4438,6 +4518,7 @@ mod tests {
         ))));
         assert_eq!(phone.ask().instead, "use git ls-files");
         assert!(phone.ask().filled > before);
+        phone.rest();
         // A no that does not arrive gives the words to the message box, once.
         core.deny("ap".into(), "use git ls-files".into());
         phone.hear(gone());

@@ -38,7 +38,8 @@ pub struct Sheet {
     pub loaded: bool,
     /// It can be answered now.
     pub live: bool,
-    /// Milliseconds until `live` may change by itself: the answer before it has just been given.
+    /// Milliseconds until `live` may change by itself: the answer before it has just been
+    /// given, or another device has changed what is filled in.
     pub quiet: u32,
     /// How it ended without this phone, "" while it waits.
     pub over: String,
@@ -193,13 +194,15 @@ impl State {
             None => line.first(),
         };
         let from = self.open_thread().map(|t| &t.id);
+        let rest = self.rest(now);
+        let quiet = r.quiet(now).max(rest);
         Some(Sheet {
             id: r.id.as_ref().map_or(String::new(), |id| id.0.clone()),
             thread_id: r.thread.0.clone(),
             path: self.way(&r.thread, None),
             loaded: r.ask.is_some(),
-            live: self.conn == Link::Online && r.open(now).is_some(),
-            quiet: r.quiet(now).map_or(0, |left| left.as_millis() as u32 + 1),
+            live: self.conn == Link::Online && r.open(now).is_some() && rest.is_none(),
+            quiet: quiet.map_or(0, |left| left.as_millis() as u32 + 1),
             over: r.over.map_or("", |o| o.words()).to_owned(),
             why: r.why.clone(),
             failed: open.failed.clone(),
@@ -284,6 +287,13 @@ impl State {
             ask.fill(answers_in(&open.said));
         }
         Some(ask)
+    }
+
+    /// The card of a request is in a chat that is here, or in the sheet.
+    pub fn has_card(&self, id: &ApprovalId) -> bool {
+        let read = self.reading.as_ref().and_then(|open| open.read.id.as_ref());
+        let mut asks = self.logs.values().flat_map(|log| &log.asks);
+        read == Some(id) || asks.any(|a| a.approval_id == *id)
     }
 
     /// How long no request can be answered yet: what is under the finger now was not there before.

@@ -33,7 +33,8 @@ pub(crate) struct Below {
     /// Of the last request for that.
     token: u64,
     pub open: Option<Open>,
-    /// When the last answer was given on a card or in the strip, or the strip's request went away:
+    /// When the last answer was given on a card or in the strip, the strip's request went away, or
+    /// another device changed what is filled in on a card:
     /// what is under the pointer now was not there before.
     moved: Option<Instant>,
 }
@@ -415,7 +416,7 @@ impl BunshnApp {
     }
 
     /// No request can be answered for a moment.
-    fn moved(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn moved(&mut self, cx: &mut Context<Self>) {
         self.below.moved = Some(Instant::now());
         Self::after_quiet(cx);
     }
@@ -1345,6 +1346,20 @@ mod tests {
             })
         };
         assert_eq!(pick(&rig, "large", cx), Some(vec![half("large")]));
+        // Changed on another device: not to be submitted unread.
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        assert_eq!(rig.read(cx), Some((ask(1), true)));
+        rig.app.update(cx, |app, cx| app.save_unsent(cx));
+        for to_be in ["large", "medium"] {
+            let theirs = unsent::answer(to.clone(), &[half(to_be)]);
+            rig.net(
+                NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(theirs)),
+                cx,
+            );
+            // The first is only what this one has saved.
+            assert_eq!(rig.read(cx), Some((ask(1), to_be == "large")));
+        }
+        assert_eq!(card(&rig, cx), [half("medium")]);
         // Over, nothing more of it is kept.
         rig.event(resolved(3, 1), cx);
         assert_eq!(pick(&rig, "small", cx), None);
