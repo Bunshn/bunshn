@@ -3,8 +3,8 @@
 //! prompt; always for a parent that is told to hand work on and end its turn).
 //!
 //! Every automatic prompt counts against its thread; after `MAX_AUTO_TURNS` without the user
-//! writing to that thread, further automatic prompts are refused, so agents prompting each
-//! other cannot loop for ever.
+//! writing to that thread or one above it, further automatic prompts are refused, so agents
+//! prompting each other cannot loop for ever.
 
 use std::{
     collections::HashMap,
@@ -24,8 +24,10 @@ use crate::{
     store::{bad, files_line, lock, now_ms, provider_name},
 };
 
-/// Automatic prompts a thread takes before the user must write to it again.
+/// Automatic prompts a thread takes before the user must write to it, or above it, again.
 pub const MAX_AUTO_TURNS: u32 = 25;
+/// From this count on, `send_message` tells the sender how close the thread is to the limit.
+pub const WARN_AUTO_TURNS: u32 = 20;
 /// How often a held report looks at its thread, and how often in a row it must find it done:
 /// Claude is briefly idle between the end of a command and its reply to it.
 const HELD_POLL: Duration = Duration::from_millis(500);
@@ -101,6 +103,10 @@ impl Auto {
         }
     }
 
+    pub fn is_waited_on(&self, thread: &ThreadId) -> bool {
+        self.waits.lock().expect("waits").contains_key(thread)
+    }
+
     /// `wait_thread` returned the reply of `turn`. Call while still [`Self::waiting`].
     pub fn collect(&self, by: Waiter, thread: &ThreadId, turn: TurnId) {
         let mut c = self.collected.lock().expect("collected");
@@ -152,25 +158,26 @@ impl Core {
     }
 
     /// Send `text` to `thread` now if it is idle, else queue it for when its turn ends.
-    /// `Ok(true)` when sent now.
+    /// Whether it was sent now, and the thread's automatic prompts so far with this one.
     pub(crate) async fn deliver(
         &self,
         thread: &ThreadId,
         text: String,
-    ) -> Result<bool, ProtoError> {
-        let idle = {
+    ) -> Result<(bool, u32), ProtoError> {
+        let (idle, count) = {
             let st = lock(&self.store);
-            st.charge_auto(thread)?;
+            let count = st.charge_auto(thread)?;
             // Restarting: queued here, or `send_prompt` would keep it as the user's own.
-            !st.restarting
+            let idle = !st.restarting
                 && !st.resume_planned(thread)
                 && st.ctx(thread)?.thread.status == ThreadStatus::Idle
-                && !st.has_queued(thread)
+                && !st.has_queued(thread);
+            (idle, count)
         };
         if idle {
             let keep = IfRestarting::Queue { user: false };
             match self.start_prompt(thread.clone(), text.clone(), keep).await {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok((true, count)),
                 // Raced with another turn starting: queue it.
                 Err(e) if e.code == ErrorCode::BadRequest => {}
                 Err(e) => return Err(e),
@@ -186,7 +193,7 @@ impl Core {
             self.send_queued(thread).await;
         }
         self.claude.make_way(thread);
-        Ok(false)
+        Ok((false, count))
     }
 
     /// Validate, schedule and store `a`.
@@ -302,6 +309,30 @@ impl Core {
         Ok(())
     }
 
+    /// The user's answer to a question that has just closed: sent now. Another prompt may have begun a
+    /// turn since: then it goes next.
+    pub(crate) async fn send_or_queue(
+        &self,
+        thread: &ThreadId,
+        text: String,
+    ) -> Result<(), ProtoError> {
+        lock(&self.store).user_wrote(thread)?;
+        match self.send_prompt(thread.clone(), text.clone()).await {
+            Err(e) if e.code == ErrorCode::BadRequest => {}
+            sent => return sent,
+        }
+        let idle = {
+            let mut st = lock(&self.store);
+            st.queue_answer(thread, &text)?;
+            // A turn that ended before the insert left the queue to us.
+            st.ctx(thread)?.thread.status == ThreadStatus::Idle
+        };
+        if idle {
+            self.send_queued(thread).await;
+        }
+        Ok(())
+    }
+
     /// The user's `SteerPrompt` and `SendQueuedNow`: `text` goes into the running turn. Where the
     /// harness cannot take it, the turn is stopped (Grok) or ends first, and `text` goes next.
     /// `user`: they wrote it themselves.
@@ -313,7 +344,11 @@ impl Core {
     ) -> Result<(), ProtoError> {
         let (mut ctx, restarting) = {
             let mut st = lock(&self.store);
-            st.user_wrote(thread)?;
+            if user {
+                st.user_wrote(thread)?;
+            } else {
+                st.user_sent_on(thread)?;
+            }
             (st.ctx(thread)?, st.restarting)
         };
         let working = ctx.thread.status != ThreadStatus::Idle && !restarting;
@@ -351,12 +386,14 @@ impl Core {
             if lock(&self.store).restarting {
                 return;
             }
-            let next = match lock(&self.store).pop_prompt(thread_id) {
+            // While the agent asks the user something, only the user's own prompts go.
+            let asks = self.codex.asks(thread_id);
+            let (next, answer) = match lock(&self.store).pop_prompt(thread_id, asks) {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            let keep = IfRestarting::PutBack(next.clone());
+            let keep = IfRestarting::PutBack(next.clone(), answer);
             match self
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)
                 .await
@@ -367,7 +404,7 @@ impl Core {
                 // Still busy (a user prompt won the race): keep it at the front.
                 Err(e) => {
                     eprintln!("automation: queued prompt not sent yet: {}", e.message);
-                    if let Err(e) = lock(&self.store).requeue(&next) {
+                    if let Err(e) = lock(&self.store).requeue(&next, answer) {
                         eprintln!("automation: queued prompt lost: {}", e.message);
                     }
                     self.claude.make_way(thread_id);

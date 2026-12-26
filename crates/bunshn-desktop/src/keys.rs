@@ -20,7 +20,10 @@ const SLOW: Duration = Duration::from_secs(5);
 /// Keys that cannot change: they belong to the text box or the open card.
 const FIXED: [(&str, &str); 8] = [
     ("Send the message", "Enter"),
-    ("Steer instead of queue, or the other way", "Ctrl+Enter"),
+    (
+        "Steer instead of queue, or the other way",
+        keymap::OTHER_ENTER,
+    ),
     ("New line", "Shift+Enter"),
     ("Earlier prompts (empty composer)", "Up"),
     ("Allow the pending approval (empty composer)", "Enter"),
@@ -64,15 +67,23 @@ fn refused(ks: &Keystroke) -> Option<&'static str> {
     ) {
         return Some("Enter, Esc, Tab and the arrows keep their meaning.");
     }
+    let mac = cfg!(target_os = "macos");
+    if mac && m.platform && matches!(key, "q" | "w" | "h" | "m") {
+        return Some("macOS uses these keys for the app and its window.");
+    }
     let f_key = key
         .strip_prefix('f')
         .is_some_and(|n| n.parse::<u8>().is_ok());
     if !(m.control || m.alt || m.platform || f_key) {
-        return Some("Add Ctrl or Alt, or use an F-key.");
+        return Some(if mac {
+            "Add Cmd, Ctrl or Alt, or use an F-key."
+        } else {
+            "Add Ctrl or Alt, or use an F-key."
+        });
     }
-    // AltGr is Ctrl+Alt on Windows.
+    // AltGr is Ctrl+Alt on Windows; on macOS Option alone types.
     let types = ks.key_char.as_deref().is_some_and(|c| c != key);
-    if m.control && m.alt && types {
+    if (m.control || mac) && m.alt && types {
         return Some("These keys type a character.");
     }
     let main = m.control || m.platform;
@@ -212,6 +223,8 @@ impl BunshnApp {
 
     fn keys_changed(&mut self, cx: &mut Context<Self>) {
         keymap::bind(&self.settings.keys, cx);
+        #[cfg(target_os = "macos")]
+        crate::mac::menus(cx);
         self.keys.shell = None;
         self.save_settings();
         cx.notify();
@@ -477,7 +490,7 @@ mod tests {
     use gpui_kit::{Focusable as _, Keystroke, TestAppContext};
 
     use super::{For, Step, refused};
-    use crate::keymap::{self, Cmd, keys_of};
+    use crate::keymap::{self, Cmd, here, keys_of};
     use crate::prefs::Page;
     use crate::{View, drawn};
 
@@ -546,7 +559,7 @@ mod tests {
         });
         cx.simulate_keystrokes("f8");
         assert_eq!(sidebar(cx), (vec!["f8".to_owned()], true));
-        cx.simulate_keystrokes("ctrl-b");
+        cx.simulate_keystrokes(&here("ctrl-b"));
         assert!(sidebar(cx).1, "the old key does nothing");
         cx.simulate_keystrokes("f8");
         assert!(!sidebar(cx).1, "the new one does");
@@ -566,7 +579,10 @@ mod tests {
         app.read_with(cx, |app, _| assert!(app.view == View::Settings));
         app.update(cx, |app, cx| {
             app.use_keys(Cmd::SideChat, None, "f8".into(), cx);
-            assert_eq!(keys_of(Cmd::SideChat, cx), ["ctrl-shift-b", "f8"]);
+            assert_eq!(
+                keys_of(Cmd::SideChat, cx),
+                [here("ctrl-shift-b"), "f8".into()]
+            );
         });
         assert!(sidebar(cx).0.is_empty());
 
@@ -578,9 +594,12 @@ mod tests {
             assert_eq!(keys_of(Cmd::SideChat, cx), ["f8"]);
             app.ask_keys(For::Search, cx);
         });
-        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_keystrokes(&here("ctrl-n"));
         app.read_with(cx, |app, cx| {
-            assert_eq!(app.keys.search.read(cx).value(), "Ctrl+N");
+            assert_eq!(
+                app.keys.search.read(cx).value(),
+                keymap::label(&here("ctrl-n"))
+            );
             assert!(app.draft.is_none() && app.keys.edit.is_none());
         });
     }

@@ -436,7 +436,9 @@ impl BunshnApp {
         let tl = self.kids.tl.get(&t.id);
         let needs = t.status == ThreadStatus::NeedsYou;
         let root = self.thread_dir(t);
-        let ask = tl.and_then(|tl| tl.pending_approval()).filter(|_| needs);
+        let ask = tl.and_then(|tl| tl.first_approval()).filter(|_| needs);
+        // Who asks further down, and how many do.
+        let (below, below_n) = self.below_kid(&t.id);
         // Asked here, unless its chat beside this one asks it already.
         let (ask, beside) = match ask {
             Some(a) if self.kid_beside(&t.id) => (None, Some(a)),
@@ -480,6 +482,9 @@ impl BunshnApp {
         }
         let failed = t.status == ThreadStatus::Idle && tl.is_some_and(|tl| tl.turn_error.is_some());
         let lead = match t.status {
+            ThreadStatus::Working | ThreadStatus::Idle if below_n > 0 => {
+                crate::below::ring(&pal).into_any_element()
+            }
             ThreadStatus::Working => spinner(&pal, 13.),
             ThreadStatus::NeedsYou => div()
                 .flex_none()
@@ -602,6 +607,57 @@ impl BunshnApp {
                         // Answering is not a request to open the chat.
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(self.render_approval(a, Some(t), cx)),
+                )
+            })
+            .when_some(below, |d, who| {
+                let under = t.id.clone();
+                d.child(
+                    div()
+                        .id(("kid-below", key as usize))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(36.))
+                        .px_3()
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .cursor_default()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(pal.warning_fg),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(who),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(pal.muted_fg)
+                                .child(match below_n {
+                                    0 | 1 => "needs you".to_owned(),
+                                    n => format!("and {} more need you", n - 1),
+                                }),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new(("kid-answer", key as usize))
+                                .label("Answer")
+                                .ghost()
+                                .xsmall()
+                                .text_color(pal.primary)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    cx.stop_propagation();
+                                    app.show_first(&under, cx);
+                                })),
+                        ),
                 )
             })
             .into_any_element()

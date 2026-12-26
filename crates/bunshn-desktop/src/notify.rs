@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bunshn_client::words::{permit, visible};
-use bunshn_protocol::{Event, LimitStop, ThreadId};
+use bunshn_protocol::{ApprovalId, Event, LimitStop, ThreadId};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -94,11 +94,12 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub struct Note {
     pub thread_id: ThreadId,
-    /// The thread's title.
+    /// The thread's title, of a request with the threads above it.
     pub title: String,
     pub kind: Kind,
     /// One line about it; may be empty.
     pub what: String,
+    pub ask: Option<ApprovalId>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,6 +108,8 @@ pub struct Balloon {
     pub text: String,
     /// Opened when the balloon is clicked: the latest note's thread.
     pub thread_id: ThreadId,
+    /// What that thread asks.
+    pub ask: Option<ApprovalId>,
 }
 
 #[derive(Default)]
@@ -170,6 +173,7 @@ impl Coalescer {
             title,
             text,
             thread_id: last.thread_id.clone(),
+            ask: last.ask.clone(),
         })
     }
 }
@@ -214,6 +218,7 @@ impl BunshnApp {
         match ev {
             Event::ApprovalRequested {
                 thread_id,
+                approval_id,
                 tool_name,
                 input_summary,
                 input_json,
@@ -222,7 +227,8 @@ impl BunshnApp {
                 let what = wants(tool_name, input_summary, input_json, &|id| {
                     self.thread_label(id)
                 });
-                self.note(thread_id, Kind::NeedsYou, what, window, cx);
+                let ask = Some(approval_id.clone());
+                self.note(thread_id, Kind::NeedsYou, what, ask, window, cx);
             }
             // It follows its request, whose note is still held.
             Event::QuestionAsked {
@@ -244,7 +250,7 @@ impl BunshnApp {
             } => {
                 let kind = if *ok { Kind::Finished } else { Kind::Failed };
                 let what = line(error.as_deref().unwrap_or_default());
-                self.note(thread_id, kind, what, window, cx);
+                self.note(thread_id, kind, what, None, window, cx);
             }
             _ => {}
         }
@@ -264,13 +270,13 @@ impl BunshnApp {
                 let what = crate::limitstop::in_a_line(stop);
                 // The turn it failed is not news of its own.
                 self.notes.forget(id, Kind::Failed);
-                self.note(id, Kind::Limit, what, window, cx);
+                self.note(id, Kind::Limit, what, None, window, cx);
             }
             // By itself: not because the user wrote to it or stopped it.
             (Some(was), None)
                 if crate::limitstop::goes_on(&was).is_some_and(|t| t <= now + 60_000) =>
             {
-                self.note(id, Kind::GoesOn, String::new(), window, cx);
+                self.note(id, Kind::GoesOn, String::new(), None, window, cx);
             }
             _ => {}
         }
@@ -281,6 +287,7 @@ impl BunshnApp {
         id: &ThreadId,
         kind: Kind,
         what: String,
+        ask: Option<ApprovalId>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -298,9 +305,13 @@ impl BunshnApp {
         }
         let note = Note {
             thread_id: id.clone(),
-            title: line(&t.title),
+            title: match kind {
+                Kind::NeedsYou => way(&self.way_to(id, None)),
+                _ => line(&t.title),
+            },
             kind,
             what,
+            ask,
         };
         let Some(wait) = self.notes.push(Instant::now(), note) else {
             return;
@@ -413,12 +424,26 @@ impl BunshnApp {
     }
 }
 
+/// Which thread asks, with those above it. Balloons cut a long text at its end, where the thread
+/// is.
+fn way(path: &[String]) -> String {
+    let short = |name: &String| -> String {
+        let cut: String = name.chars().take(40).collect();
+        let more = cut.len() < name.len();
+        if more { cut + "\u{2026}" } else { cut }
+    };
+    let names: Vec<_> = path.iter().map(short).collect();
+    // The last ones say the most.
+    visible(&names[names.len().saturating_sub(4)..].join(" \u{203a} "))
+}
+
 /// Windows shows it from the tray icon; elsewhere, and in tests, GPUI hands it to the system.
 fn show(b: &Balloon, on: &Notify, window: &Window, cx: &App) {
     #[cfg(all(windows, not(test)))]
     {
         let _ = (window, cx);
-        crate::tray::balloon(&b.title, &b.text, b.thread_id.clone(), on.sound, on.mark);
+        let (id, ask) = (b.thread_id.clone(), b.ask.clone());
+        crate::tray::balloon(&b.title, &b.text, id, ask, on.sound, on.mark);
     }
     #[cfg(any(test, not(windows)))]
     {
@@ -458,7 +483,15 @@ pub fn listen(app: WeakEntity<BunshnApp>, window: &Window, cx: &App) {
         window
             .update(cx, |_, window, cx| {
                 window.activate_window();
-                app.update(cx, |app, cx| app.open_thread(id, window, cx))
+                app.update(cx, |app, cx| {
+                    // The tag has no room for the request: the first one it still waits with.
+                    let its = app.threads.iter().find(|t| t.id == id);
+                    if its.is_some_and(bunshn_client::asks::waits) {
+                        app.go_to_ask((id, None), window, cx)
+                    } else {
+                        app.open_thread(id, window, cx)
+                    }
+                })
             })
             .ok();
     });
@@ -468,7 +501,7 @@ pub fn listen(app: WeakEntity<BunshnApp>, window: &Window, cx: &App) {
 mod tests {
     use std::time::Duration;
 
-    use bunshn_protocol::{ApprovalId, Question, ThreadOrigin, TurnId};
+    use bunshn_protocol::{ApprovalId, Question, ThreadOrigin, ThreadStatus, TurnId};
     use gpui_kit::{Entity, SystemNotificationResponse, TestAppContext, VisualTestContext};
 
     use super::{
@@ -483,6 +516,7 @@ mod tests {
             title: format!("T{id}"),
             kind,
             what: String::new(),
+            ask: (kind == Kind::NeedsYou).then(|| ApprovalId(format!("a{id}"))),
         }
     }
 
@@ -509,6 +543,7 @@ mod tests {
         assert_eq!(b.title, "3 agents need you");
         assert_eq!(b.text, "T2, T3");
         assert_eq!(b.thread_id, ThreadId("3".into()));
+        assert_eq!(b.ask, Some(ApprovalId("a3".into())));
         assert_eq!(c.flush(t0 + GAP), None);
 
         // After a quiet gap the next one goes at once again.
@@ -648,10 +683,10 @@ mod tests {
     #[gpui_kit::test]
     fn an_agent_needs_you(cx: &mut TestAppContext) {
         let (app, cx) = app(cx);
-        let said = one("Needs you", "Thread 2\nWants to run ls");
+        let said = one("Needs you", "p › Thread 2\nWants to run ls");
         assert_eq!(hear(&app, cx, vec![asks("t2")]), said);
         // A sub-thread too, for only the user can answer it.
-        let said = one("Needs you", "Thread 3\nWants to run ls");
+        let said = one("Needs you", "p › Thread 2 › Thread 3\nWants to run ls");
         assert_eq!(hear(&app, cx, vec![asks("t3")]), said);
         let question = Event::QuestionAsked {
             thread_id: ThreadId("t2".into()),
@@ -664,7 +699,7 @@ mod tests {
                 allow_other: true,
             }],
         };
-        let said = one("Needs you", "Thread 2\nWhich library?");
+        let said = one("Needs you", "p › Thread 2\nWhich library?");
         assert_eq!(hear(&app, cx, vec![asks("t2"), question]), said);
         set(&app, cx, |n| n.needs_you = false);
         assert_eq!(hear(&app, cx, vec![asks("t2")]), []);
@@ -725,6 +760,22 @@ mod tests {
         let (app, cx) = app(cx);
         hear(&app, cx, vec![asks("t2")]);
         let tag = cx.shown_system_notifications()[0].tag.clone();
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag,
+            action_id: None,
+        });
+        cx.run_until_parked();
+        let open = app.read_with(cx, |app, _| app.selected.clone());
+        assert_eq!(open, Some(ThreadId("t2".into())));
+
+        // A request of a sub-thread shows in the thread above it.
+        app.update(cx, |app, _| {
+            app.selected = Some(ThreadId("t1".into()));
+            app.threads[2].status = ThreadStatus::NeedsYou;
+        });
+        hear(&app, cx, vec![asks("t3")]);
+        let tag = cx.shown_system_notifications().pop().unwrap().tag;
+        assert_eq!(tag.as_ref(), "t3");
         cx.simulate_system_notification_response(SystemNotificationResponse {
             tag,
             action_id: None,

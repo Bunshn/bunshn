@@ -633,8 +633,7 @@ pub async fn curl(request: Vec<String>, limit: Duration) -> Result<Answer, Fail>
     cfg.extend(request);
     let cfg = cfg.join("\n") + "\n";
     let ran = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-K", "-"]);
+        let cmd = crate::checkpoint::system_curl()?;
         let limit = limit + Duration::from_secs(5);
         crate::checkpoint::run_with(cmd, Some(cfg.as_bytes()), limit)
     });

@@ -205,6 +205,15 @@ pub fn progress(tx: &Transaction<'_>, thread: &ThreadId) -> Result<(), ProtoErro
 /// The turns that ran when the server ended are over, and what held them up with them.
 pub fn set_up(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
+    // Not there in databases from before a plan could be taken back for good.
+    let has = db
+        .prepare("SELECT 1 FROM pragma_table_info('limit_stops') WHERE name = 'cancelled'")?
+        .exists([])?;
+    if !has {
+        db.execute_batch(
+            "ALTER TABLE limit_stops ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     db.execute("DELETE FROM limit_stops WHERE held = 1 OR open = 0", [])?;
     Ok(())
 }
@@ -357,7 +366,7 @@ impl Store {
         if !due || t.archived || t.settled_at.is_some() || t.status != ThreadStatus::Idle {
             return Err(bad("nothing is planned for this thread now"));
         }
-        self.charge_auto(thread)
+        self.charge_auto(thread).map(drop)
     }
 }
 
@@ -472,5 +481,30 @@ impl Core {
             Ok(false) => {}
             Err(e) => eprintln!("limits: {}", e.message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_from_before_keeps_its_stops() {
+        let db = Connection::open_in_memory().unwrap();
+        let old = SCHEMA.replace(", cancelled INTEGER NOT NULL DEFAULT 0", "");
+        assert_ne!(old, SCHEMA);
+        db.execute_batch(&old).unwrap();
+        db.execute(
+            "INSERT INTO limit_stops(thread_id, name, resume_at, held, tries, open, at)
+             VALUES ('t', '5-hour', 5, 0, 0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            set_up(&db).unwrap();
+        }
+        let left = "SELECT resume_at FROM limit_stops WHERE cancelled = 0";
+        let at: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(at, 5);
     }
 }

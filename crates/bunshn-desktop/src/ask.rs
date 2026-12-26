@@ -233,6 +233,115 @@ mod tests {
         }
     }
 
+    /// Picks and words on a question's card, not submitted, are kept as unsent text is.
+    #[gpui_kit::test]
+    fn an_answer_that_is_begun_is_kept(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{drawn, timeline::Item, timeline::TimelineState};
+        use bunshn_client::unsent::{answer, answers_in};
+        use bunshn_protocol::{Event, HalfAnswer, MessageTo, Question, ThreadId};
+        let (app, cx) = drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        let (thread_id, approval_id) = (ThreadId("t1".into()), ApprovalId("a".into()));
+        let to = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+        let question = |multi_select| Question {
+            header: String::new(),
+            question: "Which?".into(),
+            options: Vec::new(),
+            multi_select,
+            allow_other: true,
+        };
+        let load = |app: &mut crate::BunshnApp| {
+            app.tl = TimelineState::default();
+            app.tl.items.push(Item::Approval(ApprovalItem::new(
+                approval_id.clone(),
+                None,
+                "AskUserQuestion".into(),
+                String::new(),
+                "{}".into(),
+            )));
+            app.tl.apply(Event::QuestionAsked {
+                thread_id: thread_id.clone(),
+                approval_id: approval_id.clone(),
+                questions: vec![question(false), question(true)],
+            });
+        };
+        let half = |app: &crate::BunshnApp, cx: &gpui_kit::App| match app.tl.items.last() {
+            Some(Item::Approval(a)) => a.half(cx),
+            _ => Vec::new(),
+        };
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.select(thread_id.clone(), window, cx);
+            load(app);
+            app.ensure_question_inputs(window, cx);
+            app.toggle_pick(&approval_id, 1, "B", true, cx);
+            let Some(Item::Approval(a)) = app.tl.items.last() else {
+                panic!("a card")
+            };
+            let typed = a.other[0].clone().unwrap();
+            typed.update(cx, |i, cx| {
+                i.set_value("half a", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+        });
+        cx.run_until_parked();
+        let here = vec![
+            HalfAnswer {
+                picks: Vec::new(),
+                typed: "half a".into(),
+            },
+            HalfAnswer {
+                picks: vec!["B".into()],
+                typed: String::new(),
+            },
+        ];
+        app.update_in(cx, |app, window, cx| {
+            app.save_unsent(cx);
+            let all: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+            let saved = all.iter().find_map(|c| match &c.req {
+                Request::SetUnsent(u) if u.to == to => Some(answers_in(u)),
+                _ => None,
+            });
+            assert_eq!(saved.as_ref(), Some(&here));
+            // The chat is read again, as after a change of thread.
+            load(app);
+            app.ensure_question_inputs(window, cx);
+            assert_eq!(half(app, cx), here);
+            // As the server has it at the next start, and as another device changes it.
+            app.unsent = Default::default();
+            load(app);
+            app.unsent_changed(answer(to.clone(), &here), true, window, cx);
+            app.ensure_question_inputs(window, cx);
+            assert_eq!(half(app, cx), here);
+            let mut there = here.clone();
+            (there[0].typed, there[1].picks) = ("half an".into(), Vec::new());
+            app.unsent_changed(answer(to.clone(), &there), false, window, cx);
+            assert_eq!(half(app, cx), there);
+            // Nothing is sent before the user can have seen it.
+            let sent = || {
+                let all = std::iter::from_fn(|| asked.try_recv().ok());
+                let all: Vec<_> = all.collect();
+                let submits =
+                    |c: &&crate::net::Cmd| matches!(c.req, Request::AnswerQuestion { .. });
+                (all.iter().filter(submits).count(), all)
+            };
+            app.submit_question(approval_id.clone(), cx);
+            let early = sent();
+            assert_eq!(early.0, 0);
+            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            app.submit_question(approval_id.clone(), cx);
+            let later = sent();
+            assert_eq!(later.0, 1);
+            for c in all.into_iter().chain(early.1).chain(later.1) {
+                let _ = c.reply.try_send(Err("test over".into()));
+            }
+        });
+    }
+
     #[core::prelude::v1::test]
     fn a_key_answers_only_a_card_that_was_seen() {
         let start = Instant::now();

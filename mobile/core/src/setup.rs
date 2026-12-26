@@ -181,7 +181,7 @@ impl State {
             return Some(chosen);
         }
         match to {
-            MessageTo::Thread(_) => None,
+            MessageTo::Thread(_) | MessageTo::Answer(..) => None,
             MessageTo::Child(_) => self.thread(to.thread()?).map(like),
             MessageTo::New(id) => {
                 self.project_of(to)?;

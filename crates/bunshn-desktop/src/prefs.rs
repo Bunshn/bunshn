@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::env::EnvId;
-use crate::keymap::Cmd;
+use crate::keymap::{Cmd, OTHER_ENTER};
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
@@ -126,6 +126,7 @@ pub struct PrefSelects {
     pub(crate) steering: crate::projects::Steering,
     git_dir: Entity<InputState>,
     git_prefix: Entity<InputState>,
+    own_editor: Entity<InputState>,
     /// The server's git settings, once it has answered.
     git: Option<bunshn_protocol::GitSettings>,
     /// The git hosts and who is signed in to each.
@@ -353,6 +354,27 @@ impl PrefSelects {
             })
             .detach();
         }
+        let own_editor = cx.new(|cx| {
+            let example = if cfg!(windows) {
+                r"C:\Tools\editor.exe {file}:{line}"
+            } else {
+                "/usr/bin/editor {file}:{line}"
+            };
+            InputState::new(window, cx)
+                .default_value(app.own_editor.clone())
+                .placeholder(example)
+        });
+        cx.subscribe(&own_editor, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let typed = input.read(cx).value().trim().to_owned();
+                if typed != this.settings.own_editor {
+                    this.settings.own_editor = typed;
+                    this.save_settings();
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         Self {
             inbox,
             group,
@@ -366,6 +388,7 @@ impl PrefSelects {
             steering,
             git_dir,
             git_prefix,
+            own_editor,
             git: None,
             forges: Vec::new(),
             git_asked: false,
@@ -1306,6 +1329,16 @@ impl BunshnApp {
                 cx.notify();
             }));
         rows.push(row(pal, "Archive settled threads", None, auto));
+        let own = div()
+            .w(px(340.))
+            .font_family(theme::mono())
+            .child(Input::new(&self.prefs.own_editor).small());
+        rows.push(row(
+            pal,
+            "Another editor",
+            crate::open_in::own_problem(&self.settings.own_editor),
+            own,
+        ));
         for (i, (title, switch)) in self.always_switches(cx).into_iter().enumerate() {
             let what = "Threads that a usage limit stopped, when it resets within a day";
             rows.push(row(pal, &title, (i == 0).then_some(what), switch));
@@ -1749,10 +1782,10 @@ impl BunshnApp {
                     row(
                         pal,
                         "Steer the running turn",
-                        Some(
+                        Some(&format!(
                             "Enter gives a working agent your message at once instead of queuing \
-                             it. Ctrl+Enter does the other. Grok is stopped first",
-                        ),
+                             it. {OTHER_ENTER} does the other. Grok is stopped first"
+                        )),
                         steer,
                     ),
                     row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
