@@ -1330,6 +1330,8 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 pub(crate) struct Scope {
     pub(crate) me: Thread,
     access: AgentAccess,
+    /// It has no project.
+    loose: bool,
     pub(crate) threads: Vec<Thread>,
 }
 
@@ -1341,10 +1343,12 @@ impl Scope {
     pub(crate) fn of(st: &Store, caller: &ThreadId) -> Result<Self, String> {
         let me = st.ctx(caller).map_err(|e| e.message)?.thread;
         let access = st.access(&me);
+        let loose = st.no_project(&me).map_err(|e| e.message)?;
         let threads = st.threads().map_err(|e| e.message)?;
         Ok(Self {
             me,
             access,
+            loose,
             threads,
         })
     }
@@ -1368,10 +1372,10 @@ impl Scope {
         sides.any(|s| !self.below(&self.me, &s.id))
     }
 
-    /// The caller's project, or its own tree when it has none: all threads without a project share
-    /// a hidden one, and have nothing to do with each other.
+    /// The caller's project, or its own tree when it has none: all threads without a project are in
+    /// one together, and have nothing to do with each other.
     fn beside(&self, t: &Thread) -> bool {
-        if self.me.projectless() {
+        if self.loose {
             self.below(t, &self.me.id)
         } else {
             t.project_id == self.me.project_id
@@ -1379,7 +1383,7 @@ impl Scope {
     }
 
     /// The caller may act on `t`, and read it (itself included).
-    fn sees(&self, t: &Thread) -> bool {
+    pub(crate) fn sees(&self, t: &Thread) -> bool {
         !self.aside(t)
             && match self.access {
                 AgentAccess::Off => false,
@@ -1409,14 +1413,14 @@ impl Scope {
     pub(crate) fn reading(&self) -> &'static str {
         match self.access {
             AgentAccess::All => "all projects",
-            _ if self.me.projectless() => "this thread and its sub-threads",
+            _ if self.loose => "this thread and its sub-threads",
             _ => "this project",
         }
     }
 
     /// The caller may see and delete `a`: with Tree access, or without a project, only automations
     /// its own tree made, and none that names a thread it does not see.
-    fn manages(&self, a: &Automation) -> bool {
+    pub(crate) fn manages(&self, a: &Automation) -> bool {
         let source = match &a.trigger {
             Trigger::TurnEnded { source, .. } | Trigger::NeedsApproval { source, .. } => {
                 Some(source)
@@ -1443,8 +1447,8 @@ impl Scope {
         match self.access {
             AgentAccess::Off => false,
             AgentAccess::Tree => mine(),
-            // Threads without a project share a hidden one.
-            AgentAccess::Project if self.me.projectless() => mine(),
+            // Threads without a project are in one together.
+            AgentAccess::Project if self.loose => mine(),
             AgentAccess::Project => a.project_id == self.me.project_id,
             AgentAccess::All => true,
         }
@@ -2276,6 +2280,7 @@ mod side_tests {
             [AgentAccess::Project, AgentAccess::All].map(|access| {
                 let (me, threads) = (me.clone(), threads.clone());
                 let scope = Scope {
+                    loose: me.projectless(),
                     me,
                     access,
                     threads,
@@ -2323,6 +2328,7 @@ mod side_tests {
         let manages = |access: AgentAccess, by: Option<&str>| {
             let scope = Scope {
                 me: threads[0].clone(),
+                loose: true,
                 access,
                 threads: threads.clone(),
             };
@@ -2375,6 +2381,7 @@ mod side_tests {
             let find = |id: &str| threads.iter().find(|t| t.id.0 == id).unwrap().clone();
             let (me, threads) = (find(me), threads.clone());
             let scope = Scope {
+                loose: me.projectless(),
                 me,
                 access,
                 threads,
@@ -2423,6 +2430,7 @@ mod side_tests {
             let (me, t) = (find(me), find(id));
             let access = AgentAccess::All;
             Scope {
+                loose: false,
                 me,
                 access,
                 threads,

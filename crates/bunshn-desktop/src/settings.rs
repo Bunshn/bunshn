@@ -162,6 +162,8 @@ pub enum PanelTab {
     Scratch,
     /// What an agent that took over got; shown only while one is picked.
     Handoff,
+    /// The end of a check's log; the same.
+    Log,
 }
 
 /// How the Scratchpad tab shows a page.
@@ -636,8 +638,10 @@ impl Settings {
             s.notify = crate::notify::Notify::from_old(old);
         }
         // These show something of this session; the selected tab is always in the strip.
-        let gone =
-            |t: PanelTab| matches!(t, PanelTab::Preview | PanelTab::Thread | PanelTab::Handoff);
+        let gone = |t: PanelTab| {
+            use PanelTab::{Handoff, Log, Preview, Thread};
+            matches!(t, Preview | Thread | Handoff | Log)
+        };
         s.panel_tabs.retain(|&t| !gone(t));
         s.panel_tabs.dedup();
         if gone(s.panel_tab) {

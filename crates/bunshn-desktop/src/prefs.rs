@@ -1125,6 +1125,7 @@ impl BunshnApp {
             self.prefs.forges = all;
             cx.notify();
         }
+        self.pull_signed_in(cx);
     }
 
     /// One row per git host: who is signed in, or one button to sign in.
