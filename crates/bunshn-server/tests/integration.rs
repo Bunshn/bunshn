@@ -5855,6 +5855,24 @@ async fn stdio_starts_a_server_when_none_runs() {
         .unwrap();
 }
 
+/// A server that holds the data dir but cannot be reached yet (it is starting, or the computer is
+/// busy) is waited for: a second one could not run beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn stdio_waits_for_a_server_that_is_slow_to_answer() {
+    let data = temp_dir("stdio-slow");
+    let server = start(&data).await;
+    let (pairing, away) = (data.join("pairing.json"), data.join("away"));
+    std::fs::rename(&pairing, &away).unwrap();
+    let d = data.clone();
+    let session = tokio::task::spawn_blocking(move || stdio_round_trip(d));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::rename(&away, &pairing).unwrap();
+    session.await.unwrap();
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects.len(), 2);
+    server.shutdown().await;
+}
+
 /// The other end of an SSH connection learns that the server here is gone, although it says
 /// nothing itself.
 #[tokio::test(flavor = "multi_thread")]

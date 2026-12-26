@@ -194,8 +194,10 @@ impl Drop for Link {
 async fn link(data_dir: &Path) -> Result<Link> {
     let pairing = bunshn_client::load_pairing(data_dir)
         .context("no pairing.json; is bunshn-server running?")?;
+    // Without a server QUIC gives up by itself, after 8 seconds. A busy computer is only slow, and
+    // an agent whose shim gave up at its start has no Bunshn tools for the whole session.
     let (tx, mut rx, _) = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         bunshn_client::connect(&pairing, None),
     )
     .await
