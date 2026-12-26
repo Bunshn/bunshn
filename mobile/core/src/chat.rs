@@ -578,6 +578,15 @@ pub fn one_line(a: &Approval) -> bool {
     p.texts.iter().map(|t| t.lines.len()).sum::<usize>() <= 1
 }
 
+/// Whether a permission may put a new text in the place of a whole file, or of a cell: what goes is
+/// not shown. So it is for an input that cannot be read.
+pub fn replaces(a: &Approval) -> bool {
+    let input = serde_json::from_str::<serde_json::Value>(&a.input_json);
+    input.map_or(true, |v| {
+        ["content", "new_source"].iter().any(|k| v.get(k).is_some())
+    })
+}
+
 /// Whether a permission is to change a file without a word of how.
 pub fn unsaid(a: &Approval) -> bool {
     let p = permit(&a.tool_name, "", &a.input_json, &str::to_owned);

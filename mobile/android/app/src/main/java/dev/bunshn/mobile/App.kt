@@ -239,7 +239,9 @@ class App : Application(), Listener {
     }
 
     private fun cancel(id: Int, tag: String) {
-        if (up().any { it.id == id && it.tag == tag }) moved = SystemClock.elapsedRealtime()
+        val shown = getSystemService(NotificationManager::class.java).activeNotifications
+        val more = id == MORE && shown.any { it.id == id && it.tag == tag }
+        if (up().any { it.id == id && it.tag == tag } || more) moved = SystemClock.elapsedRealtime()
         if (id != MORE) fresh[id to tag] = false to System.currentTimeMillis()
         getSystemService(NotificationManager::class.java).cancel(tag, id)
     }

@@ -3819,6 +3819,25 @@ mod tests {
     }
 
     #[test]
+    fn what_the_app_found_no_place_for_is_told_later() {
+        let phone = Phone::new(vec![]);
+        phone.restart();
+        phone.list_asks(&[("a", "one"), ("b", "two")]);
+        // Both are handed out, but there was no place for one after all.
+        assert_eq!(phone.review(&[]).1.len(), 2);
+        let place = |key: &str, asking| {
+            let computer = "aa".repeat(32);
+            phone.core.place(computer, key.into(), asking, 0, true)
+        };
+        assert_eq!(place("a/one", 7), watch::Place::Beside);
+        assert_eq!(place("b/two", 8), watch::Place::More);
+        assert_eq!(
+            phone.review(&["a/one"]),
+            (vec![], vec!["b/two".into()], false)
+        );
+    }
+
+    #[test]
     fn of_very_many_threads_the_last_is_told_too() {
         let phone = Phone::new(vec![]);
         phone.restart();
@@ -3868,18 +3887,29 @@ mod tests {
         assert!(!ask.allow);
         assert!(ask.text.contains(". ⏎\n$ true ⏎\n$ rm x"), "{}", ask.text);
         assert!(ask.folded.contains(". ⏎ $ true ⏎ $ rm x"), "{}", ask.folded);
-        let write = |path: &str, text: &str| {
+        let edit = |path: &str| {
             told(
-                "Write",
-                serde_json::json!({"file_path": path, "content": text}),
+                "Edit",
+                serde_json::json!({"file_path": path, "new_string": "x"}),
             )
         };
-        assert!(write("a.txt", "x").allow);
-        assert!(!write("a.txt\n+ y", "x").allow);
+        assert!(edit("a.txt").allow);
+        assert!(!edit("a.txt\n+ y").allow);
         assert!(!told("Zoom\nin", serde_json::json!({"level": "2"})).allow);
+        // Nor what puts a text in the place of all that a file has: that is not shown.
+        for text in ["x", "", "\n", " "] {
+            let input = serde_json::json!({"file_path": "a.txt", "content": text});
+            let ask = told("Write", input);
+            assert!(!ask.allow && ask.deny, "{text:?}");
+            let title = match text {
+                "" => "Make this file empty?",
+                _ => "Replace the whole file?",
+            };
+            assert!(ask.text.starts_with(title), "{}", ask.text);
+        }
+        let other = serde_json::json!({"path": "a.txt", "content": "x"});
+        assert!(!told("mcp__files__write_file", other).allow);
         // Nor what is to change a file without a line that says how.
-        let none = write("a.txt", "");
-        assert!(!none.allow && none.text.contains("Make this file empty?"));
         assert!(!told("patch", serde_json::json!({"path": "a", "diff": ""})).allow);
     }
 

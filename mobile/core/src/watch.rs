@@ -17,7 +17,7 @@ use bunshn_protocol::{
 };
 use smol::channel::{Sender, bounded};
 
-use crate::chat::{Ask, one_line, unsaid};
+use crate::chat::{Ask, one_line, replaces, unsaid};
 use crate::computers::id as id_of;
 use crate::log;
 use crate::model::State;
@@ -514,7 +514,8 @@ impl State {
             // which may read as something else.
             // A folder or a file may have a line break in its name too.
             let one = one_line(a) && !all.iter().any(|l| l.contains('\n'));
-            let allow = deny && shown.keys.is_empty() && one && !unsaid(a) && room.fits(&all);
+            let clear = one && !unsaid(a) && !replaces(a);
+            let allow = deny && shown.keys.is_empty() && clear && room.fits(&all);
             let all = all.join("\n");
             let row = start(&all.replace('\n', " ⏎ "), TEXT);
             // The screen breaks lines too, without a mark.
