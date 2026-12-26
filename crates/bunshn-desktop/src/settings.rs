@@ -459,6 +459,8 @@ pub struct Settings {
     pub code_block_size: f32,
     /// Window zoom factor (Ctrl +/-), 1.0 is 100%.
     pub zoom: f32,
+    /// The user's own shortcuts (`keymap.rs`).
+    pub keys: crate::keymap::Keys,
     /// Settled threads are archived after this many days; 0 is never.
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
@@ -538,6 +540,7 @@ impl Default for Settings {
             reply_font: String::new(),
             code_block_size: 13.,
             zoom: 1.,
+            keys: Default::default(),
             auto_archive_days: 7,
             files_tree_right: true,
             notifications: Notifications::default(),

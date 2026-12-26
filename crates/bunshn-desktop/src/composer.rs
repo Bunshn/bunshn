@@ -19,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::keymap::{Cmd, with_hint};
 use crate::{BunshnApp, Draft, settings::NewOpens, sidebar::icon, timeline::Item};
 
 /// A thread's agents as the server listed them, and the harness they belong to.
@@ -321,10 +322,7 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("square"))
                 .rounded(px(10.))
-                .tooltip(format!(
-                    "Stop ({})",
-                    crate::keymap::hint(crate::keymap::Cmd::Stop).unwrap_or_default()
-                ))
+                .tooltip(with_hint("Stop", Cmd::Stop, cx))
                 .disabled(view.draft)
                 .on_click(cx.listener(|app, _, _, cx| app.interrupt(cx)))
         } else {

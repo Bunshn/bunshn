@@ -251,6 +251,8 @@ impl BunshnApp {
             app.fire(Request::SetProjectSingleThread { project_id, on }, cx);
         });
         let id = p.id.clone();
+        let new_key = crate::keymap::hint(crate::keymap::Cmd::NewThread, cx)
+            .map(|k| format!("{k} in this project"));
         let opens = RadioGroup::horizontal("new-opens")
             .child(Radio::new("opens-default").label("Default thread"))
             .child(Radio::new("opens-fresh").label("Fresh thread"))
@@ -311,7 +313,7 @@ impl BunshnApp {
                 d.child(row(
                     pal,
                     "New thread opens",
-                    Some("Ctrl+N in this project"),
+                    new_key.as_deref(),
                     opens,
                 ))
             })

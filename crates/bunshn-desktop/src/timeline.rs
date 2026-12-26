@@ -20,6 +20,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
+use crate::keymap::{Cmd, hint};
 use crate::settings::ChatDetail;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
@@ -1681,7 +1682,7 @@ impl BunshnApp {
             .cview()
             .and_then(|v| self.project(&v.project_id))
             .map(|p| p.name.as_str());
-        let key = |k: &'static str, what: &'static str| {
+        let key = |k: String, what: &'static str| {
             div()
                 .flex()
                 .items_center()
@@ -1736,9 +1737,9 @@ impl BunshnApp {
                     .flex_col()
                     .gap(px(8.))
                     .text_size(px(crate::theme::text::SM))
-                    .child(key("Ctrl+N", "New thread"))
-                    .child(key("Enter", "Send, Shift+Enter for a new line"))
-                    .child(key("Ctrl+K", "Command palette")),
+                    .children(hint(Cmd::NewThread, cx).map(|k| key(k, "New thread")))
+                    .child(key("Enter".into(), "Send, Shift+Enter for a new line"))
+                    .children(hint(Cmd::Palette, cx).map(|k| key(k, "Command palette"))),
             )
             .into_any_element()
     }

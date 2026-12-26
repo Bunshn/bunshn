@@ -1,5 +1,5 @@
 //! Settings screen: replaces the sidebar and main area. General, Appearance and Providers are
-//! implemented, Git & worktrees edits the server's git settings; Models, Keybindings and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
+//! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
 
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::WindowExt as _;
@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::env::EnvId;
-use crate::keymap::KEYMAP;
+use crate::keymap::Cmd;
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
@@ -89,7 +89,7 @@ impl Page {
 }
 
 /// A key label in a small outlined box.
-fn kbd(pal: &Palette, label: &str) -> Div {
+pub(crate) fn kbd(pal: &Palette, label: &str) -> Div {
     div()
         .h(px(20.))
         .px(px(6.))
@@ -571,18 +571,26 @@ impl BunshnApp {
             Page::Providers => self.page_providers(&pal, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
             Page::Dictation => self.page_dictation(&pal, cx),
-            Page::Keybindings => self.page_keys(&pal),
+            Page::Keybindings => self.page_keys(&pal, cx),
             Page::Environments => self.page_environments(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
             Page::Advanced => self.page_advanced(&pal, cx),
         };
-        let head = div().flex().flex_col().child(
-            div()
-                .text_size(px(crate::theme::text::XL))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.foreground)
-                .child(self.page.label()),
-        );
+        let reset = (self.page == Page::Keybindings)
+            .then(|| self.render_reset_keys(cx))
+            .flatten();
+        let head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(crate::theme::text::XL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.foreground)
+                    .child(self.page.label()),
+            )
+            .children(reset);
         div()
             .flex()
             .size_full()
@@ -645,65 +653,10 @@ impl BunshnApp {
             }))
     }
 
-    /// The keymap as rows: name and key label.
-    fn shortcut_rows(&self, pal: &Palette) -> Vec<AnyElement> {
-        KEYMAP
-            .iter()
-            .map(|(c, _, label)| {
-                let name = match c {
-                    crate::keymap::Cmd::NewThread => "New thread",
-                    crate::keymap::Cmd::Palette => "Command palette",
-                    crate::keymap::Cmd::Settings => "Open settings",
-                    crate::keymap::Cmd::ToggleTheme => "Toggle theme",
-                    crate::keymap::Cmd::ToggleSidebar => "Toggle sidebar",
-                    crate::keymap::Cmd::ToggleDetails => "Toggle details panel",
-                    crate::keymap::Cmd::ToggleDiff => "Toggle diff panel",
-                    crate::keymap::Cmd::ToggleTerminal => "Toggle terminal",
-                    crate::keymap::Cmd::Dictate => "Dictate into the composer",
-                    crate::keymap::Cmd::ZoomIn => "Zoom in",
-                    crate::keymap::Cmd::ZoomOut => "Zoom out",
-                    crate::keymap::Cmd::ZoomReset => "Reset zoom",
-                    crate::keymap::Cmd::Overview => "Overview",
-                    crate::keymap::Cmd::Stop => "Stop the running turn",
-                    crate::keymap::Cmd::PickModel => "Pick harness and model",
-                    crate::keymap::Cmd::Find => "Find in thread",
-                    crate::keymap::Cmd::NextNeeding => "Next thread that needs you",
-                    crate::keymap::Cmd::SideChat => "Side chat about this thread",
-                };
-                row(pal, name, None, kbd(pal, label))
-            })
-            .collect()
-    }
-
-    fn page_keys(&self, pal: &Palette) -> AnyElement {
-        let fixed = [
-            ("Send the message", "Enter"),
-            ("Steer instead of queue, or the other way", "Ctrl+Enter"),
-            ("New line", "Shift+Enter"),
-            ("Earlier prompts (empty composer)", "Up"),
-            ("Allow the pending approval (empty composer)", "Enter"),
-            ("Deny the pending approval", "Esc"),
-            ("Close the palette, settings or search", "Esc"),
-            ("Rename the thread", "Double-click title"),
-        ];
-        div()
-            .child(heading("App", pal))
-            .child(card(pal, self.shortcut_rows(pal)))
-            .child(heading("Thread", pal))
-            .child(card(
-                pal,
-                fixed
-                    .iter()
-                    .map(|(n, k)| row(pal, n, None, kbd(pal, k)))
-                    .collect(),
-            ))
-            .into_any_element()
-    }
-
     fn page_dictation(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let d = &self.settings.dictation;
         let rewrites = d.mode.instruction(&d.custom).is_some();
-        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
+        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
         let mut mode_rows = vec![row(
             pal,
             "Mode",
@@ -743,7 +696,7 @@ impl BunshnApp {
             .text_color(pal.muted_fg)
             .child("Parakeet TDT 0.6B v3");
         let mut rows = vec![
-            row(pal, "Dictate", None, kbd(pal, key)),
+            row(pal, "Dictate", None, kbd(pal, &key)),
             row(pal, "Speech model", download.as_deref(), mono),
         ];
         rows.extend(mode_rows);
@@ -1319,9 +1272,15 @@ impl BunshnApp {
             cx,
             |a, v, _, _| a.settings.sidebar_open = v,
         );
+        let key = |c| crate::keymap::hint(c, cx);
         let mut rows = vec![
-            row(pal, "Sidebar", Some("Ctrl+B"), sidebar),
-            row(pal, "Details panel", Some("Ctrl+Shift+D"), details),
+            row(pal, "Sidebar", key(Cmd::ToggleSidebar).as_deref(), sidebar),
+            row(
+                pal,
+                "Details panel",
+                key(Cmd::ToggleDetails).as_deref(),
+                details,
+            ),
         ];
         if cfg!(windows) {
             let close = RadioGroup::horizontal("close-action")

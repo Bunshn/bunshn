@@ -516,7 +516,7 @@ Ctrl+, opens settings. Esc closes them.
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |
 | Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
-| Keybindings | the shortcuts below (read-only) |
+| Keybindings | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
 | Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
 | Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine, encrypted where it has a keychain |
 | Advanced | versions, data folder, reset desktop settings |
@@ -538,7 +538,7 @@ A check asks GitHub for the list of releases, and says nothing about you or your
 
 ## Keyboard shortcuts
 
-App shortcuts, from `crates/bunshn-desktop/src/keymap.rs`. On macOS the zoom keys also work
+These are the defaults; change them in Settings > Keybindings. On macOS the zoom keys also work
 with Cmd.
 
 | Shortcut | Action |

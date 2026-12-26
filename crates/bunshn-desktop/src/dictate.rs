@@ -376,7 +376,7 @@ impl BunshnApp {
 
     /// The composer's microphone button.
     pub(crate) fn render_dictate(&self, cx: &mut Context<Self>) -> AnyElement {
-        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
+        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
         let click = cx.listener(|app, _, window, cx| app.toggle_dictation(window, cx));
         let base = Button::new("dictate").small().rounded(px(999.));
         match &self.dictation.phase {

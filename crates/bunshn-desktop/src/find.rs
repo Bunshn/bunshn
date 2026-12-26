@@ -790,7 +790,7 @@ mod tests {
             cx,
         );
         cx.update(|window, cx| {
-            crate::keymap::bind(cx);
+            crate::keymap::bind(&Default::default(), cx);
             let chat = app.read(cx).chat_focus.clone();
             window.focus(&chat, cx);
         });
