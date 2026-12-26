@@ -1111,7 +1111,12 @@ impl BunshnApp {
                         }),
                     )
                     .when(managed && !self.no_path_tip, |d| {
-                        d.tooltip(crate::panel::tip(project.path.clone()))
+                        d.tooltip(crate::panel::tip(
+                            project
+                                .folder()
+                                .unwrap_or(crate::picker::NO_FOLDER)
+                                .to_owned(),
+                        ))
                     })
                     .child(project.name.clone()),
             )

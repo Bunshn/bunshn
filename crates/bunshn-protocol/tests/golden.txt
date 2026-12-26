@@ -172,6 +172,7 @@ Request::SendQueuedNow 71097468726561645f6964ffea61
 Request::PreviewHandoff 72097468726561645f6964
 Request::SetHandoff 73097468726561645f696400
 Request::GetHandoff 74097468726561645f6964ffea61
+Request::NewProject 75046e616d65
 Request::AnswerApproval>ApprovalDecision::AllowAlways 060b617070726f76616c5f69640101076d657373616765
 Request::AnswerApproval>ApprovalDecision::Deny 060b617070726f76616c5f69640201076d657373616765
 Request::GetDiff>DiffScope::Thread 0c097468726561645f696401

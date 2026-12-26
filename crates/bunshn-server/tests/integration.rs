@@ -8499,6 +8499,80 @@ async fn the_orchestrator_is_told_to_delegate() {
     server.shutdown().await;
 }
 
+/// A project can be just a name. Each of its threads works in a folder of its own until the
+/// project gets one, and an agent with All access can make one too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_without_a_folder() {
+    use bunshn_protocol::AgentAccess;
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let name = "Trip".to_owned();
+    let Response::Project(p) = rig.call(Request::NewProject { name }).await else {
+        panic!("expected project")
+    };
+    assert_eq!(p.folder(), None);
+    let steer = Request::SetProjectSteering {
+        project_id: p.id.clone(),
+        text: "Trains only.".into(),
+    };
+    rig.call(steer).await;
+    let (main, old) = (p.default_thread_id.clone(), rig.thread.clone());
+    rig.project = p.clone();
+    let other = rig.new_thread("Hotels").await;
+    let mut folder = async |t: &ThreadId| {
+        let Workspace::Folder { path } = rig.snapshot_thread(t).await.workspace else {
+            panic!("no folder")
+        };
+        PathBuf::from(path)
+    };
+    let (in_main, in_other) = (folder(&main).await, folder(&other).await);
+    assert_ne!(in_main, in_other);
+    let turn = turn_in(&mut rig, &main, &in_main, "[fs write plan.txt=1] [text]").await;
+    assert!(in_main.join("plan.txt").exists() && turn.files_changed > 0);
+    let list = Request::ListCommands {
+        project_id: p.id.clone(),
+        provider: Provider::ClaudeCode,
+    };
+    rig.call(list).await;
+
+    // They are the threads of one project: they may look each other up, and only that.
+    turn_in(&mut rig, &other, &in_other, "[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &other));
+    let hello = mcp.rpc("initialize", json!({})).await;
+    let told = hello["result"]["instructions"].as_str().unwrap();
+    assert!(told.contains("a folder of this thread's own") && !told.contains("no project"));
+    let read = |t: &ThreadId| json!({"thread_id": t.0});
+    assert!(mcp.tool("read_thread", read(&main)).await.is_ok());
+    assert!(mcp.tool("read_thread", read(&old)).await.is_err());
+    let send = json!({"thread_id": main.0, "prompt": "[text]"});
+    assert!(mcp.tool("send_message", send).await.is_err());
+
+    rig.call(Request::SetAgentAccess {
+        thread_id: other.clone(),
+        access: Some(AgentAccess::All),
+    })
+    .await;
+    let made = mcp.tool("add_project", json!({"name": "Garden"})).await;
+    let made = made.unwrap();
+    assert!(made["path"].is_null() && made["name"] == "Garden", "{made}");
+    for bad in [
+        json!({}),
+        json!({"name": " "}),
+        json!({"name": "a", "path": "b"}),
+    ] {
+        assert!(mcp.tool("add_project", bad).await.is_err());
+    }
+
+    // All its folders go with it, and nothing else does.
+    rig.call(Request::RemoveProject { project_id: p.id }).await;
+    assert!(!in_main.exists() && !in_other.exists() && dir.exists());
+    let left = std::fs::read_dir(data.join("threads")).unwrap();
+    let left = left.filter(|f| f.as_ref().unwrap().path().is_dir());
+    assert_eq!(left.count(), 1, "that of Garden");
+}
+
 /// Every server lists "No project", last. A thread there works in a folder of its own, which its
 /// sub-threads share and which goes with it.
 #[tokio::test(flavor = "multi_thread")]

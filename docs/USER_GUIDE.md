@@ -107,11 +107,15 @@ add it again with a new link: it keeps its name and place.
 
 ## Projects and threads
 
-A **project** is a folder on one environment. A **thread** is one conversation with one agent
+A **project** is a name for work that belongs together, on one environment, mostly with a folder. A **thread** is one conversation with one agent
 in that project, or in none.
 
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
   are marked). Works for remote environments too.
+- **A project without a folder:** **Without a folder…** in the same dialog, for work that is not
+  about files, such as a trip or a course. It has threads and steering as any other. Each thread
+  works in an empty folder of its own, which is deleted with it. Give the project a folder later
+  with **Project folders…**: new threads start there, and the older ones may work in it too.
 - **Several repositories in one project:** choose what suits you.
   - *One root folder:* check the repositories out side by side in one folder and add that folder.
     Agents start in the root and reach every repository in it.

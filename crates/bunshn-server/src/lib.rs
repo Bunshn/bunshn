@@ -820,12 +820,19 @@ impl Core {
                 project_id,
                 provider,
             } => {
-                let dir = lock(&self.store)
-                    .projects()?
-                    .into_iter()
-                    .find(|p| p.id == project_id)
-                    .map(|p| p.path)
-                    .ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+                let dir = {
+                    let store = lock(&self.store);
+                    let p = store.projects()?.into_iter().find(|p| p.id == project_id);
+                    let p = p.ok_or_else(|| internal_err(anyhow::anyhow!("no such project")))?;
+                    match p.path.is_empty() {
+                        true => store
+                            .data_dir()
+                            .join("threads")
+                            .to_string_lossy()
+                            .into_owned(),
+                        false => p.path,
+                    }
+                };
                 let listed = self.listing(provider, dir).await.unwrap_or_else(|e| {
                     eprintln!("commands: {}", e.message);
                     Default::default()

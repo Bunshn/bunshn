@@ -584,7 +584,9 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools, handoff";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
+/// A project without a folder has its id for a path in the table, where each must be another.
+const PROJECT_COLS: &str = "id, CASE WHEN path = id THEN '' ELSE path END, name, \
+     default_thread_id, single_thread, folders, steering";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -1167,6 +1169,7 @@ impl Store {
         match req {
             Request::ListProjects => Ok(Response::Projects(self.projects()?)),
             Request::AddProject { path } => self.add_project(path),
+            Request::NewProject { name } => self.new_project(&name),
             Request::CreateThread {
                 project_id,
                 title,
@@ -1397,11 +1400,28 @@ impl Store {
         let name = p
             .file_name()
             .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        self.insert_project(name, Some(path))
+    }
+
+    /// A project without a folder.
+    fn new_project(&mut self, name: &str) -> Result<Response, ProtoError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(bad("name is empty"));
+        }
+        self.insert_project(name.to_owned(), None)
+    }
+
+    fn insert_project(
+        &mut self,
+        name: String,
+        path: Option<String>,
+    ) -> Result<Response, ProtoError> {
         let id = ProjectId(new_id());
         self.mutate(|tx, events| {
             let res = tx.execute(
                 "INSERT INTO projects(id, path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id.0, path, name, now_ms()],
+                params![id.0, path.as_ref().unwrap_or(&id.0), name, now_ms()],
             );
             match res {
                 Err(rusqlite::Error::SqliteFailure(e, _))
@@ -1411,7 +1431,7 @@ impl Store {
                 }
                 other => other.map_err(internal)?,
             };
-            let default_thread = insert_thread_row(
+            let mut default_thread = insert_thread_row(
                 tx,
                 id.clone(),
                 name.clone(),
@@ -1424,9 +1444,10 @@ impl Store {
                 params![id.0, default_thread.id.0],
             )
             .map_err(internal)?;
+            own_folder(tx, &mut default_thread)?;
             let project = Project {
                 id,
-                path,
+                path: path.unwrap_or_default(),
                 name,
                 default_thread_id: default_thread.id.clone(),
                 single_thread: false,
@@ -2135,9 +2156,10 @@ impl Store {
                         t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
                         t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
                         t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.handoff, p.path,
+                        t.pinned_at, t.tools, t.handoff,
+                        CASE WHEN p.path = p.id THEN '' ELSE p.path END,
                         t.session_id, t.rewind_note, p.folders,
-                        t.session_dir
+                        t.session_dir, p.default_thread_id
                  FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
                 [&thread_id.0],
                 |r| {
@@ -2160,6 +2182,17 @@ impl Store {
                         Workspace::Worktree { path, .. } | Workspace::Folder { path } => path,
                         Workspace::Main => &project_path,
                     };
+                    let mut folders = folder_list(&r.get::<_, String>(29)?);
+                    let in_project = r.get::<_, Option<String>>(31)? != Some(String::new());
+                    let own = matches!(thread.workspace, Workspace::Folder { .. });
+                    if own && in_project && !project_path.is_empty() {
+                        // The project got its folder after the thread started.
+                        folders.insert(0, project_path.clone());
+                    }
+                    let project_path = match project_path.is_empty() {
+                        true => cwd.clone(),
+                        false => project_path.clone(),
+                    };
                     Ok(ThreadCtx {
                         parent_attachments,
                         session_dir: r.get::<_, Option<_>>(30)?.unwrap_or_else(|| cwd.clone()),
@@ -2169,7 +2202,7 @@ impl Store {
                             .into_owned(),
                         thread,
                         project_path,
-                        folders: folder_list(&r.get::<_, String>(29)?),
+                        folders,
                         session_id: r.get(27)?,
                         asked: String::new(),
                         rewind_note: r.get(28)?,
@@ -2182,7 +2215,7 @@ impl Store {
     }
 
     /// The folder that a message box writes for: its thread's, its parent's or its project's.
-    /// "No project" has none until there is a thread.
+    /// "No project", or a project without a folder, has none until there is a thread.
     pub fn workspace_of(&self, to: &MessageTo) -> Result<Option<PathBuf>, ProtoError> {
         if let Some(id) = to.thread() {
             return self.ctx(id).map(|c| Some(PathBuf::from(c.cwd)));
@@ -2192,7 +2225,7 @@ impl Store {
         };
         let p = self.projects()?.into_iter().find(|p| p.id == *id);
         let p = p.ok_or_else(|| not_found("project"))?;
-        Ok(p.main_thread().map(|_| PathBuf::from(&p.path)))
+        Ok(p.folder().map(PathBuf::from))
     }
 
     /// Record the user's prompt and start a turn: the thread becomes Working.
@@ -3551,8 +3584,9 @@ impl Store {
             .is_ok()
     }
 
-    /// Set the folders a project has beside its own. Those it has already are kept unchecked: one
-    /// that is gone must not stand in the way of the others.
+    /// Set the folders a project has beside its own, or, when it has none yet, all of them. Those
+    /// it has already are kept unchecked: one that is gone must not stand in the way of the
+    /// others.
     fn set_folders(
         &mut self,
         project_id: &ProjectId,
@@ -3565,7 +3599,7 @@ impl Store {
             .ok_or_else(|| not_found("project"))?;
         let real =
             |p: &str| crate::folders::canonical(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
-        let mut taken = vec![real(&project.path)];
+        let mut taken: Vec<PathBuf> = project.folder().map(real).into_iter().collect();
         let mut kept = Vec::new();
         for f in folders {
             let path = real(&f);
@@ -3585,14 +3619,31 @@ impl Store {
             kept.push(path.to_string_lossy().into_owned());
             taken.push(path);
         }
+        let mut path = project.path.clone();
+        if path.is_empty() && !kept.is_empty() {
+            path = kept.remove(0);
+        }
         let json = serde_json::to_string(&kept).map_err(internal)?;
         self.mutate(|tx, events| {
-            tx.execute(
-                "UPDATE projects SET folders = ?2 WHERE id = ?1",
-                params![project_id.0, json],
-            )
-            .map_err(internal)?;
+            let row = if path.is_empty() {
+                &project_id.0
+            } else {
+                &path
+            };
+            let set = tx.execute(
+                "UPDATE projects SET folders = ?2, path = ?3 WHERE id = ?1",
+                params![project_id.0, json, row],
+            );
+            match set {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    return Err(bad(format!("already a project: {path}")));
+                }
+                other => other.map_err(internal)?,
+            };
             let updated = Project {
+                path,
                 folders: kept,
                 ..project
             };
@@ -4246,11 +4297,12 @@ fn insert_thread(
     Ok(thread)
 }
 
-/// Make the folder a new thread works in when it has no project.
+/// Make the folder a new thread works in when it has no project, or its project has no folder.
 fn own_folder(tx: &Transaction<'_>, thread: &mut Thread) -> Result<(), ProtoError> {
     let folders: Option<String> = tx
         .query_row(
-            "SELECT path FROM projects WHERE id = ?1 AND default_thread_id = ''",
+            "SELECT (SELECT path FROM projects WHERE default_thread_id = '') FROM projects
+             WHERE id = ?1 AND (default_thread_id = '' OR path = id)",
             [&thread.project_id.0],
             |r| r.get(0),
         )
@@ -5332,6 +5384,69 @@ mod tests {
         assert!(none.main_thread().is_none());
         let t = s.new_top_thread(&none.id, "Daily".into()).unwrap();
         assert!(matches!(t.workspace, Workspace::Folder { .. }));
+    }
+
+    #[test]
+    fn a_project_needs_no_folder() {
+        let dir = crate::temp::temp_dir("store");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let mut make = |name: &str| {
+            let name = name.to_owned();
+            match s.handle(Request::NewProject { name }) {
+                Ok(Response::Project(p)) => Some(p),
+                _ => None,
+            }
+        };
+        assert_eq!(make("  "), None);
+        // Two of them, of one name.
+        let (p, q) = (make(" Trip ").unwrap(), make("Trip").unwrap());
+        assert_eq!((p.name.as_str(), p.folder()), ("Trip", None));
+        assert!(p.path.is_empty() && s.projects().unwrap()[..2] == [p.clone(), q.clone()]);
+        let own = |s: &Store, id: &ThreadId| {
+            let ctx = s.ctx(id).unwrap();
+            let Workspace::Folder { path } = &ctx.thread.workspace else {
+                panic!("{:?}", ctx.thread)
+            };
+            assert!(Path::new(path).is_dir() && path == &ctx.cwd);
+            assert!(!ctx.thread.projectless());
+            path.clone()
+        };
+        let main = p.default_thread_id.clone();
+        let t = s.new_top_thread(&p.id, "Hotels".into()).unwrap().id;
+        assert_ne!(own(&s, &main), own(&s, &t));
+        assert_eq!(s.ctx(&t).unwrap().folders, [""; 0]);
+        let to = MessageTo::New(p.id.clone());
+        assert_eq!(s.workspace_of(&to).unwrap(), None);
+
+        // The first folder it gets is the one where new threads start.
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let text = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let p = crate::folders::canonical(p).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (a, b) = (text(&a), text(&b));
+        let set = |id: &ProjectId, folders: &[&String]| Request::SetProjectFolders {
+            project_id: id.clone(),
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        };
+        s.handle(set(&p.id, &[])).unwrap();
+        assert_eq!(s.projects().unwrap()[0].folder(), None);
+        s.handle(set(&p.id, &[&a, &b])).unwrap();
+        let now = s.projects().unwrap().remove(0);
+        assert_eq!(
+            (now.folder(), &now.folders),
+            (Some(a.as_str()), &vec![b.clone()])
+        );
+        let new = s.new_top_thread(&p.id, "Code".into()).unwrap();
+        assert_eq!(new.workspace, Workspace::Main);
+        assert_eq!(s.ctx(&new.id).unwrap().cwd, a);
+        // Those that are there keep their own, and may work in the project's too.
+        own(&s, &t);
+        assert_eq!(s.ctx(&t).unwrap().folders, [a.clone(), b]);
+        // No other project can have the same.
+        assert!(s.handle(set(&q.id, &[&a])).is_err());
+        assert_eq!(s.projects().unwrap()[1].folder(), None);
     }
 
     #[test]

@@ -276,7 +276,9 @@ impl BunshnApp {
                 let main = self
                     .selected_thread()
                     .is_none_or(|t| t.workspace == Workspace::Main);
-                main && self.project(&v.project_id).is_some()
+                main && self
+                    .project(&v.project_id)
+                    .is_some_and(|p| p.folder().is_some())
                     && !v.started
                     && v.status == bunshn_protocol::ThreadStatus::Idle
             }
