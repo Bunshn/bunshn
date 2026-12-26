@@ -19,7 +19,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - What the agent did: "Changed N files" under a turn opens its files, each with its line counts and, folded open, its diff; the button at the top of the chat has those of the whole thread. Long lines wrap. Tap a step to see what went in and what came back. Reasoning is a line that opens, in Show all and Summarised, for what was thought while the app was connected: the server does not store it.
 - Code blocks have colours for the common languages and a button that copies them.
 - Hold a message of yours to edit from there (files changed since then are put back, and its text returns to the box) or to fork from there. A failed turn has Retry, and Edit and resend.
-- The header shows how full the agent's context is. Tap the title for the context, cost and tokens, a new sub-thread or a fork of the thread; the last two are also in the menu of the thread list.
+- The header shows how full the agent's context is. Tap the title for the context, cost and tokens, the thread's changes, a new sub-thread or a fork of the thread; the last two are also in the menu of the thread list.
 - Type `/`, `$` or `@` for the commands, skills and agents that the harness reports.
 - Sub-threads are cards in the chat of their parent, each where its latest turn began. A card shows that turn: its number and time, what was asked, what was done, then the running step, the reply (with the question it ends with) or why it failed, and what it asks. Tap a card to open its thread; Back returns to the same place.
 - Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.
@@ -40,7 +40,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 15: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 17: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
 
 ## Build for Android
 

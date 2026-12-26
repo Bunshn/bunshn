@@ -315,6 +315,8 @@ struct Inner {
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
+    /// The chats whose text this connection was told to send; `None` before it was.
+    followed: Option<Vec<ThreadId>>,
     /// `save` will run within a second.
     saving: bool,
     pair_error: String,
@@ -341,6 +343,7 @@ impl Inner {
         self.address.clear();
         self.state = State::default();
         self.pending.clear();
+        self.followed = None;
         self.error.clear();
         self.hold = None;
         self.until_online.clear();
@@ -372,17 +375,20 @@ impl Inner {
     fn load(&mut self, again: bool) {
         self.learn_model();
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
+            self.follow();
             return;
         };
         let kids = self.state.place(&open).kids().into_iter();
-        let kids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
+        ids.insert(0, open);
+        ids.retain(|id| again || !self.state.logs.contains_key(id));
+        // From now on they hear what happens.
+        for id in &ids {
+            self.state.logs.entry(id.clone()).or_default();
+        }
+        self.follow();
         // A card shows its whole latest turn, so a sub-thread's page is as long.
-        for thread_id in std::iter::once(open).chain(kids) {
-            if !again && self.state.logs.contains_key(&thread_id) {
-                continue;
-            }
-            // From now on it hears what happens.
-            self.state.logs.entry(thread_id.clone()).or_default();
+        for thread_id in ids {
             let page = Request::GetTimelinePage {
                 thread_id: thread_id.clone(),
                 before: None,
@@ -390,6 +396,21 @@ impl Inner {
             };
             self.request(page, Pending::Timeline(thread_id.clone()));
             self.ask_turns(thread_id);
+        }
+    }
+
+    /// Have the computer send the text of the chats that are loaded, and nothing of the others. The
+    /// phone shows no terminal yet, so it wants none.
+    fn follow(&mut self) {
+        if self.state.conn != Link::Online {
+            return;
+        }
+        let mut threads: Vec<_> = self.state.logs.keys().cloned().collect();
+        threads.sort_by(|a, b| a.0.cmp(&b.0));
+        if self.followed.as_ref() != Some(&threads) {
+            self.followed = Some(threads.clone());
+            let terminals = Vec::new();
+            self.request(Request::Follow { threads, terminals }, Pending::Other);
         }
     }
 
@@ -811,6 +832,7 @@ fn on_net(
         match msg {
             NetMsg::Online(snapshot, unsent) => {
                 me.state.conn = Link::Online;
+                me.followed = None;
                 me.until_online.clear();
                 me.state.ask_again();
                 look(inner, listener, me);
@@ -2087,9 +2109,10 @@ mod tests {
         }
 
         /// What it asked since the last look, and the id of the last one. How the turns of its
-        /// chats ended is not worth a mention: well.
+        /// chats ended is not worth a mention: well. Nor is what it follows.
         fn asked(&self) -> (Vec<Request>, u64) {
             let all = std::iter::from_fn(|| self.requests.try_recv().ok());
+            let all = all.filter(|(_, r)| !matches!(r, Request::Follow { .. }));
             let turns = |(_, r): &(u64, Request)| matches!(r, Request::GetTurns { .. });
             let (turns, all): (Vec<_>, Vec<_>) = all.partition(turns);
             for (id, _) in turns {
@@ -2472,6 +2495,44 @@ mod tests {
         phone.core.leave();
         let saved = Request::SetUnsent(text(to("a"), "half a week"));
         assert_eq!(phone.asked().0, [saved]);
+    }
+
+    #[test]
+    fn only_what_is_on_screen_is_followed() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        // What it told the computer to send since the last look.
+        let follows = || -> Vec<Vec<String>> {
+            let all = std::iter::from_fn(|| phone.requests.try_recv().ok());
+            let follow = |(_, r)| match r {
+                Request::Follow { threads, terminals } => {
+                    assert!(terminals.is_empty());
+                    Some(threads.into_iter().map(|t| t.0).collect())
+                }
+                _ => None,
+            };
+            all.filter_map(follow).collect()
+        };
+        let none: Vec<String> = vec![];
+        // In the thread list no text shows.
+        assert_eq!(follows(), std::slice::from_ref(&none));
+        core.open("a".into());
+        assert_eq!(follows(), [["a"]]);
+        // A sub-thread has a card there.
+        let kid = Thread {
+            parent_id: Some(tid("a")),
+            ..thread("k", "p", 3)
+        };
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        assert_eq!(follows(), [["a", "k"]]);
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(thread("b", "p", 4))));
+        assert_eq!(follows(), Vec::<Vec<String>>::new());
+        // A new connection knows nothing of it.
+        phone.hear(gone());
+        phone.hear(NetMsg::Online(None, vec![]));
+        assert_eq!(follows(), [["a", "k"]]);
+        core.leave();
+        assert_eq!(follows(), [none]);
     }
 
     #[test]
@@ -3015,11 +3076,12 @@ mod tests {
         phone.hear(NetMsg::Event(Event::ThreadUpdated(a)));
         core.open("a".into());
         let thread_id = tid("a");
-        let (asked, id) = phone.asked();
         let list = Request::ListModels {
             thread_id: thread_id.clone(),
         };
-        assert_eq!(asked[1], list);
+        let mut asked = std::iter::from_fn(|| phone.requests.try_recv().ok());
+        let (id, _) = asked.find(|(_, r)| *r == list).unwrap();
+        phone.asked();
         let opus = bunshn_protocol::ModelInfo {
             id: "opus".into(),
             name: "Opus 5.5".into(),
@@ -3028,7 +3090,7 @@ mod tests {
             models: vec![opus],
             current: None,
         };
-        phone.hear(NetMsg::Response(id - 1, Ok(models)));
+        phone.hear(NetMsg::Response(id, Ok(models)));
         let runs = phone.chat().runs.unwrap();
         assert_eq!((&*runs.harness, &*runs.model), ("claude", "Opus 5.5"));
 
@@ -4398,11 +4460,17 @@ mod tests {
             let all = std::iter::from_fn(|| requests.try_recv().ok());
             all.map(|(_, r)| r).collect::<Vec<_>>()
         };
-        assert_eq!(asked(), [watch::open_asks(tid("far"))]);
+        // It wants no text of a computer that is not on screen.
+        let nothing = Request::Follow {
+            threads: vec![],
+            terminals: vec![],
+        };
+        let far = watch::open_asks(tid("far"));
+        assert_eq!(asked(), [nothing.clone(), nothing.clone(), far.clone()]);
         hear(gone());
         hear(NetMsg::Online(None, vec![]));
-        assert_eq!(asked(), [watch::open_asks(tid("far"))]);
-        let id = 2;
+        assert_eq!(asked(), [nothing.clone(), far]);
+        let id = 5;
         hear(NetMsg::Response(id, Ok(page(vec![]))));
         // Its threads are not in the list.
         assert_eq!(core.threads(false, false, false).len(), 2);
@@ -4415,6 +4483,7 @@ mod tests {
             smol::Timer::after(Duration::from_millis(50)).await;
             assert!(requests.is_empty());
             hear(NetMsg::Online(None, vec![]));
+            assert_eq!(requests.recv().await.unwrap().1, nothing);
             let (id, req) = requests.recv().await.unwrap();
             let yes = Request::AnswerApproval {
                 approval_id: ApprovalId("ap".into()),

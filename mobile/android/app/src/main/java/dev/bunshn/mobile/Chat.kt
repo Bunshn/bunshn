@@ -148,7 +148,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
-    if (sheet) ThreadSheet(app, chat, online) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, { diff = "" to "Changes" }) { sheet = false }
     Scaffold(
         topBar = {
             TopAppBar(

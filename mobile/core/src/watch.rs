@@ -640,6 +640,11 @@ impl Watch {
         let news = match msg {
             NetMsg::Online(snapshot, _) => {
                 self.state.conn = Link::Online;
+                // None of its chats is on screen.
+                self.net.send(Request::Follow {
+                    threads: Vec::new(),
+                    terminals: Vec::new(),
+                });
                 self.until_online.clear();
                 self.state.ask_again();
                 snapshot.map_or_else(Vec::new, |s| self.state.take(s))
