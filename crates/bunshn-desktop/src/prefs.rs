@@ -660,6 +660,7 @@ impl BunshnApp {
                     crate::keymap::Cmd::Overview => "Overview",
                     crate::keymap::Cmd::Stop => "Stop the running turn",
                     crate::keymap::Cmd::PickModel => "Pick harness and model",
+                    crate::keymap::Cmd::Find => "Find in thread",
                 };
                 row(pal, name, None, kbd(pal, label))
             })

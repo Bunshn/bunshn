@@ -761,6 +761,37 @@ impl BunshnApp {
         }
     }
 
+    /// The key of a text of the open chat in `TimelineState::md`.
+    fn md_key(&self, id: &str) -> SharedString {
+        let scope = hash(&(self.selected.as_ref(), self.image_workspace()));
+        format!("chat-{scope}-{id}").into()
+    }
+
+    /// The text views that draw an agent's message (`rich_text`), each with its Markdown.
+    pub(crate) fn message_views<'a>(
+        &self,
+        key: u64,
+        body: &'a str,
+    ) -> Vec<(Entity<TextViewState>, &'a str)> {
+        use crate::diagram::{Segment, split};
+        let segments = split(body);
+        let whole = !segments
+            .iter()
+            .any(|s| matches!(s, Segment::Diagram { .. }));
+        let texts: Vec<_> = if whole {
+            vec![(format!("msg{key}"), body)]
+        } else {
+            let part = |(i, s)| match s {
+                Segment::Text(t) => Some((format!("msg{key}-{i}"), t)),
+                Segment::Diagram { .. } => None,
+            };
+            segments.into_iter().enumerate().filter_map(part).collect()
+        };
+        let md = self.tl.md.borrow();
+        let view = |(id, text): (String, &'a str)| Some((md.get(&self.md_key(&id))?.clone(), text));
+        texts.into_iter().filter_map(view).collect()
+    }
+
     pub(crate) fn chat_markdown(
         &self,
         id: &str,
@@ -770,13 +801,13 @@ impl BunshnApp {
     ) -> TextView {
         // GPUI caches tooltips by URL. A relative path can point to a different file
         // in another workspace.
-        let scope = hash(&(self.selected.as_ref(), self.image_workspace()));
+        let key = self.md_key(id);
         // The parsed text outlives its row, so scrolling back does not parse it again.
         let state = self
             .tl
             .md
             .borrow_mut()
-            .entry(format!("chat-{scope}-{id}").into())
+            .entry(key)
             .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)))
             .clone();
         state.update(cx, |s, cx| s.set_text(text, cx));

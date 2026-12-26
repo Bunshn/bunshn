@@ -103,7 +103,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] Ctrl+J (or the header button) opens the drawer in the thread's workspace (worktree if it has one).
 - [ ] Run `git log`, a long `ls`, arrow-up history, Ctrl+C on a running command, Ctrl+L.
-- [ ] Ctrl+N / Ctrl+P / Ctrl+B / Ctrl+K reach the shell while the terminal has focus.
+- [ ] Ctrl+N / Ctrl+P / Ctrl+B / Ctrl+K / Ctrl+F reach the shell while the terminal has focus.
 - [ ] Drag to select, Ctrl+Shift+C copies (paste elsewhere); Ctrl+C with a selection copies, without one interrupts.
 - [ ] `less` a long file: the wheel scrolls it; `vim` with `:set mouse=a`: clicks move the cursor.
 - [ ] Drag the drawer's top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
@@ -158,6 +158,8 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - [ ] Hover tick settles a finished thread (chip **Settled**); a new prompt reopens it.
 - [ ] Archive a thread (hover button or palette); the header toggle shows archived threads muted; restore works.
+- [ ] Type words from an old message in the palette, then in the sidebar's search: its thread is listed with the line, archived ones marked; choosing it opens the thread at that message. A "quoted phrase" matches exactly.
+- [ ] Ctrl+F in a thread of more than 200 messages: the count includes the ones not loaded; Enter and Shift+Enter go through all of them; Esc closes.
 - [ ] Palette **New sub-thread** and **Fork from here** on a user message: the sub-thread appears nested and reports back when done.
 - [ ] New sub-thread with **New worktree** chosen in the composer: the sub-thread runs in its own worktree, based on the parent's HEAD (or the base you pick).
 - [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its sub-threads leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.

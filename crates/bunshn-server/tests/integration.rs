@@ -880,6 +880,54 @@ async fn streamed_text_turn() {
     server.shutdown().await;
 }
 
+/// The search over every thread and the one in a thread, from the app's side of the wire.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_are_found() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("the quick brown fox [text]").await;
+    rig.wait_idle_after_turn().await;
+
+    for (query, role) in [
+        ("\"quick brown\"", Role::User),
+        ("fox qui", Role::User),
+        ("pong", Role::Assistant),
+    ] {
+        let query = query.to_owned();
+        let Response::Search(found) = rig.call(Request::Search { query }).await else {
+            panic!("expected results")
+        };
+        assert!(!found.indexing && !found.more);
+        let [hits] = &found.threads[..] else {
+            panic!("expected one thread, got {found:?}")
+        };
+        assert_eq!(hits.thread_id, rig.thread);
+        assert_eq!(hits.messages.len(), 1);
+        assert_eq!(hits.messages[0].role, role);
+    }
+    let query = "\"brown quick\"".to_owned();
+    let Response::Search(none) = rig.call(Request::Search { query }).await else {
+        panic!("expected results")
+    };
+    assert!(none.threads.is_empty());
+
+    let user = rig.timeline().await.messages[0].id;
+    for (before, want) in [(None, vec![(user, 1)]), (Some(user), Vec::new())] {
+        let ask = Request::FindInThread {
+            thread_id: rig.thread.clone(),
+            text: "Quick Brown".into(),
+            before,
+        };
+        let Response::Found(found) = rig.call(ask).await else {
+            panic!("expected messages")
+        };
+        let found: Vec<_> = found.iter().map(|f| (f.id, f.count)).collect();
+        assert_eq!(found, want);
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_call_turn() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

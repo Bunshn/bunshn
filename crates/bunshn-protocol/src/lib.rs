@@ -14,7 +14,7 @@ pub use frame::{
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -1245,6 +1245,20 @@ pub enum Request {
         project_id: ProjectId,
         text: String,
     },
+    /// Search the messages of every thread, and what the threads are called: title, project,
+    /// branch, pull request. All words must be in one message; text in "quotes" must be there
+    /// exactly (`bunshn_client::find`). Responds `Search`.
+    Search {
+        query: String,
+    },
+    /// The user and agent messages of a thread that have `text` in them, whatever its case.
+    /// `before`: only those older than this message (a client looks through what it has loaded
+    /// itself). Responds `Found`.
+    FindInThread {
+        thread_id: ThreadId,
+        text: String,
+        before: Option<i64>,
+    },
 }
 
 /// A value that must not be printed: `Debug` hides it.
@@ -1417,6 +1431,7 @@ impl Request {
             | Request::CodeMap { thread_id }
             | Request::SetThreadEffort { thread_id, .. }
             | Request::GetTimelinePage { thread_id, .. }
+            | Request::FindInThread { thread_id, .. }
             | Request::DeleteThread { thread_id }
             | Request::QueuePrompt { thread_id, .. }
             | Request::CancelQueuedPrompt { thread_id, .. }
@@ -1452,6 +1467,7 @@ impl Request {
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
             | Request::SetProjectSteering { .. }
+            | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::Transcribe { .. }
@@ -1582,6 +1598,70 @@ pub enum Response {
     ToolSignIn {
         url: String,
     },
+    Search(SearchResults),
+    /// Oldest first.
+    Found(Vec<FoundMessage>),
+}
+
+/// What `Request::Search` found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResults {
+    /// Threads found by what they are called, then the others, newest message first.
+    pub threads: Vec<ThreadHits>,
+    /// There are more than these.
+    pub more: bool,
+    /// The server is still indexing messages from before it could search; the oldest are missing.
+    pub indexing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadHits {
+    pub thread_id: ThreadId,
+    /// Set when the thread itself matches, not only its messages.
+    pub about: Option<AboutHit>,
+    /// The newest few, newest first.
+    pub messages: Vec<MessageHit>,
+}
+
+/// The part of a thread that matches, with its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AboutHit {
+    pub part: ThreadPart,
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ThreadPart {
+    Title,
+    /// `#12 Its title`; without the title when the server does not know it.
+    PullRequest,
+    Branch,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageHit {
+    /// As in `Message::id`.
+    pub id: i64,
+    pub role: Role,
+    pub created_at: i64,
+    pub snippet: Snippet,
+}
+
+/// One line of text around a match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub text: String,
+    /// Byte ranges of `text` that match, in order.
+    pub marks: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundMessage {
+    /// As in `Message::id`.
+    pub id: i64,
+    /// How often the text is in it.
+    pub count: u32,
 }
 
 /// An MCP server that Bunshn runs for every agent. Its keys never leave the server.

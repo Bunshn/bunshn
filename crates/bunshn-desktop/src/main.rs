@@ -20,6 +20,7 @@ mod diff;
 mod drawn;
 mod env;
 mod files;
+mod find;
 mod forge;
 mod git;
 mod html;
@@ -43,6 +44,7 @@ mod providers;
 mod remote;
 mod runs;
 mod scratchpad;
+mod search;
 mod session;
 mod settings;
 mod shell;
@@ -189,6 +191,9 @@ struct BunshnApp {
     group_sel: Entity<Choice>,
     search: Entity<InputState>,
     searching: bool,
+    /// What the palette and the sidebar search for, by [`search::Place`].
+    lookups: [search::Lookup; 2],
+    find: find::Find,
     /// The sidebar also lists archived threads.
     show_archived: bool,
     /// The chat list and the rows it was last given (`timeline.rs`).
@@ -415,8 +420,15 @@ impl BunshnApp {
             },
         )
         .detach();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and messages"));
+        cx.observe(&search, |app, _, cx| {
+            let typed = app.search_text(cx);
+            app.look_up(search::Place::Sidebar, &typed, cx);
+            cx.notify();
+        })
+        .detach();
+        let find = find::Find::new(window, cx);
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -543,6 +555,8 @@ impl BunshnApp {
             group_sel,
             search,
             searching: false,
+            lookups: Default::default(),
+            find,
             show_archived: false,
             envs,
             project_env: HashMap::new(),
@@ -874,6 +888,7 @@ impl BunshnApp {
             return;
         };
         self.leave_thread(Some(&id), cx);
+        self.leave_find(cx);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -997,6 +1012,7 @@ impl BunshnApp {
                 }
                 app.loading = false;
                 app.stick_bottom();
+                app.seek(cx);
                 cx.notify();
             },
         );
@@ -1055,6 +1071,9 @@ impl BunshnApp {
                     }
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => app.error = Some(e),
+                }
+                if app.tl.first_id != Some(before) {
+                    app.seek(cx);
                 }
                 cx.notify();
             },
@@ -1623,6 +1642,7 @@ impl Render for BunshnApp {
         };
         let view = self.cview();
         if let Some(v) = &view {
+            self.sync_find(cx);
             self.sync_timeline(v.status == ThreadStatus::Working);
         }
         let main: AnyElement = match (title, view) {
@@ -1764,12 +1784,15 @@ impl Render for BunshnApp {
                 }
                 if app.viewer.is_some() {
                     app.close_viewer(cx);
+                } else if app.find.open && app.view == View::Chat && app.palette.is_none() {
+                    app.close_find(window, cx);
                 } else if app.renaming {
                     app.renaming = false;
                     cx.notify();
                 } else if app.searching {
                     app.searching = false;
                     app.search.update(cx, |i, cx| i.set_value("", window, cx));
+                    app.look_up(search::Place::Sidebar, "", cx);
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
@@ -1911,6 +1934,7 @@ impl BunshnApp {
                 }
             }
             Key::PickModel => self.open_model_pick(window, cx),
+            Key::Find => self.open_find(window, cx),
         }
     }
 

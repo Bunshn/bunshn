@@ -1045,7 +1045,7 @@ impl BunshnApp {
     /// for a reverted turn, a tag.
     pub(crate) fn render_user_msg(
         &self,
-        ix: usize,
+        crate::timeline::At { ix, key }: crate::timeline::At,
         n: u32,
         text: &str,
         at: i64,
@@ -1105,7 +1105,7 @@ impl BunshnApp {
                     .py(px(10.))
                     .rounded(px(16.))
                     .bg(pal.message_surface)
-                    .child(text.to_owned()),
+                    .child(self.marked_text(key, text, cx)),
             )
             .into_any_element()
     }

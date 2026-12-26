@@ -67,6 +67,11 @@ flowchart LR
   project and settings.
 - **Tool panel** (Ctrl+Shift+D): one tabbed panel on the right. Drag its edge to resize.
 - **Command palette** (Ctrl+K or Ctrl+P): threads, commands and projects, with fuzzy search.
+- **Search in messages**: the palette and the sidebar's search also find what was said in any
+  thread, its branch, PR and project, on every connected computer, archived threads too. Choose
+  a line to open the thread at that message. Put a phrase in "quotes" to match it exactly.
+- **Find in thread** (Ctrl+F): Enter and Shift+Enter go to the next and the previous match, also
+  in messages that are not loaded yet.
 
 ## Environments
 
@@ -404,7 +409,7 @@ sidebar badge follows their state.
 Ctrl+J or Ctrl+` opens a shell drawer under the chat, one shell per thread, started in the
 thread's workspace. With the drawer open, another thread's shell starts on a click or Enter.
 
-- Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+- Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 - Drag to select (Shift+drag when a program uses the mouse). Ctrl+Shift+C, or Ctrl+C with a
   selection, copies. Ctrl+Shift+V pastes.
 - Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
@@ -491,6 +496,7 @@ with Cmd.
 |---|---|
 | Ctrl+N | New thread |
 | Ctrl+K, Ctrl+P | Command palette |
+| Ctrl+F | Find in thread |
 | Ctrl+, | Settings |
 | Ctrl+Shift+L | Toggle light/dark theme |
 | Ctrl+B | Toggle sidebar |
@@ -505,7 +511,7 @@ with Cmd.
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
 
-Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 
 In context:
 
@@ -516,7 +522,7 @@ In context:
 | Composer, approval pending | type, then Enter | deny with feedback |
 | Chat or composer, approval pending | Esc | deny |
 | Completions, picker | Up, Down, Enter (Tab in completions), Esc | move, pick, close |
-| Anywhere | Esc | close diagram viewer, rename, search, settings or overview |
+| Anywhere | Esc | close diagram viewer, find, rename, search, settings or overview |
 | Header | double-click title | rename |
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
 | Overview, diagram viewer | Ctrl+wheel | zoom |
