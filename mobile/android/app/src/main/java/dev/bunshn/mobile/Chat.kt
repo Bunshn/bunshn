@@ -121,6 +121,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     // The turn whose changes are open ("" for all of them) with their title, and the open step.
     var diff by rememberSaveable(chat.key) { mutableStateOf<Pair<String, String>?>(null) }
     var step by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
+    var commands by rememberSaveable(chat.key) { mutableStateOf(false) }
     val prefs = app.prefs
     val speakOn = prefs.readAloud
     // The mic is live: speech would be heard as dictation.
@@ -154,7 +155,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
-    if (sheet) ThreadSheet(app, chat, online, { diff = "" to "Changes" }) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, version, { diff = "" to "Changes" }, { commands = true }) { sheet = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
@@ -213,6 +214,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         }
     }
     diff?.let { (turn, title) -> Changes(app, chat, turn, title, online, version) { diff = null } }
+    if (commands) Commands(app, chat, online, version) { commands = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }

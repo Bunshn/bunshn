@@ -16,6 +16,7 @@ use crate::Link;
 use crate::attach::{Staged, Wait};
 use crate::git::Git;
 use crate::log::{self, Log, Place, Row};
+use crate::runs::Commands;
 use crate::setup::Offers;
 use crate::strip::{Open, Reach};
 use crate::watch::{Asks, Unasked};
@@ -68,6 +69,7 @@ pub struct State {
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
     pub git: Git,
+    pub commands: Commands,
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,

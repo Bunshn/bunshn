@@ -1,5 +1,6 @@
 package dev.bunshn.mobile
 
+import android.content.Context
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
@@ -147,12 +148,15 @@ fun ComputerInfo.hint(offline: String? = "Offline"): String {
 @Composable
 private fun Away(app: App, what: String) {
     val context = LocalContext.current
-    val saved = app.core.savedAt()?.let {
-        val time = DateFormat.getTimeFormat(context).format(it)
-        val day = if (DateUtils.isToday(it)) "" else "on ${DateUtils.formatDateTime(context, it, DateUtils.FORMAT_ABBREV_MONTH)} "
-        "Saved on this phone ${day}at $time"
-    }
+    val saved = app.core.savedAt()?.let { "Saved on this phone ${clock(context, it)}" }
     Note(R.drawable.cloud_off, what, under = saved ?: "")
+}
+
+/** "at 12:58", or "on Dec 3 at 12:58". */
+fun clock(context: Context, at: Long): String {
+    val time = DateFormat.getTimeFormat(context).format(at)
+    val day = if (DateUtils.isToday(at)) "" else "on ${DateUtils.formatDateTime(context, at, DateUtils.FORMAT_ABBREV_MONTH)} "
+    return "${day}at $time"
 }
 
 /** What is wrong with the connection, if anything. */

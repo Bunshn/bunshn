@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -80,12 +81,19 @@ fun SeenChips(seen: Seen, onPick: (Seen) -> Unit) = Row(
     Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 6.dp),
     Arrangement.spacedBy(8.dp),
 ) {
+    for (its in Seen.entries) PickChip(its == seen, { onPick(its) }) { Text(its.title, fontSize = 14.5.sp, maxLines = 1) }
+}
+
+/** One of a row to pick from. */
+@Composable
+fun PickChip(on: Boolean, onPick: () -> Unit, content: @Composable RowScope.() -> Unit) {
     val colours = MaterialTheme.colorScheme
-    for (its in Seen.entries) Surface(
-        Modifier.clip(CircleShape).selectable(its == seen, role = Role.RadioButton) { onPick(its) }, CircleShape,
-        if (its == seen) colours.surfaceContainerHigh else colours.background,
-        border = BorderStroke(1.dp, colours.outlineVariant),
-    ) { Text(its.title, Modifier.padding(horizontal = 12.dp, vertical = 7.dp), fontSize = 14.5.sp, maxLines = 1) }
+    Surface(
+        Modifier.clip(CircleShape).selectable(on, role = Role.RadioButton, onClick = onPick), CircleShape,
+        if (on) colours.surfaceContainerHigh else colours.background, border = BorderStroke(1.dp, colours.outlineVariant),
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+    }
 }
 
 /** One thing at a time that git does on the computer, and what went wrong with it. */

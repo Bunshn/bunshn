@@ -17,6 +17,7 @@ mod log;
 mod model;
 mod net;
 mod review;
+mod runs;
 mod scan;
 mod setup;
 mod strip;
@@ -44,7 +45,7 @@ use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread, ThreadId,
     ThreadStatus, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
@@ -315,6 +316,9 @@ enum Pending {
     Unqueued(Unsent),
     /// What there is to choose from. If it fails, there is less.
     Offer(Learn),
+    /// The commands of a thread, and what one of them (0: the desktop's terminal) has written.
+    Runs(ThreadId),
+    Output(ThreadId, u64),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -348,8 +352,9 @@ struct Inner {
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
-    /// The chats whose text this connection was told to send; `None` before it was.
-    followed: Option<Vec<ThreadId>>,
+    /// The chats whose text this connection was told to send, and the terminals whose output; `None`
+    /// before it was.
+    followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
     /// The open chat is on the screen.
     looking: bool,
     /// `save` will run within a second.
@@ -462,17 +467,19 @@ impl Inner {
         }
     }
 
-    /// Have the computer send the text of the chats that are loaded, and nothing of the others. The
-    /// phone shows no terminal yet, so it wants none.
+    /// Have the computer send the text of the chats that are loaded and the output of the terminal
+    /// that is looked at, and nothing of the others.
     fn follow(&mut self) {
         if self.state.conn != Link::Online {
             return;
         }
         let mut threads: Vec<_> = self.state.logs.keys().cloned().collect();
         threads.sort_by(|a, b| a.0.cmp(&b.0));
-        if self.followed.as_ref() != Some(&threads) {
-            self.followed = Some(threads.clone());
-            let terminals = Vec::new();
+        let terminals = self.state.commands.follows();
+        let wanted = (threads, terminals);
+        if self.followed.as_ref() != Some(&wanted) {
+            self.followed = Some(wanted.clone());
+            let (threads, terminals) = wanted;
             self.request(Request::Follow { threads, terminals }, Pending::Other);
         }
     }
@@ -1148,8 +1155,10 @@ fn on_net(
                 // It may have been changed.
                 me.state.offers = Offers::default();
                 me.load(true);
+                me.commands_back();
             }
             NetMsg::Offline(link) => {
+                me.state.commands.pause();
                 me.kept_offline(&link);
                 me.state.conn = link;
                 // Too old to talk to is when an update matters most.
@@ -1224,7 +1233,8 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(e) => {
-                if !me.state.apply_ephemeral(e) {
+                let news = me.command_event(&e);
+                if !news.unwrap_or_else(|| me.state.apply_ephemeral(e)) {
                     return;
                 }
             }
@@ -1295,6 +1305,11 @@ fn on_net(
                     }
                     (Pending::Offer(take), Ok(offer)) => take(&mut me.state.offers, offer),
                     (Pending::Offer(_), Err(_)) => {}
+                    (Pending::Runs(thread), reply) => me.state.commands.listed(&thread, reply),
+                    (Pending::Output(thread, run), reply) => {
+                        me.state.commands.opened(&thread, run, reply);
+                        me.follow();
+                    }
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.on_log(&thread, |log, _| log.turns(&turns));
                     }
@@ -2498,6 +2513,7 @@ mod tests {
 
     mod git;
     mod kept;
+    mod runs;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {

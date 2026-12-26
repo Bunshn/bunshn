@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -113,7 +114,9 @@ fun Fullness(context: Context, style: TextStyle) = Row(
 /** About the open thread: what it used, the places that belong to it, and the threads that can come
  * from it. */
 @Composable
-fun ThreadSheet(app: App, chat: Chat, online: Boolean, onChanges: () -> Unit, onClose: () -> Unit) = Sheet(onClose) { close ->
+fun ThreadSheet(
+    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onClose: () -> Unit,
+) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
     Text(
@@ -148,8 +151,14 @@ fun ThreadSheet(app: App, chat: Chat, online: Boolean, onChanges: () -> Unit, on
             onChanges()
             close()
         }
-        HorizontalDivider(color = colours.outlineVariant)
     }
+    LaunchedEffect(online) { app.core.readCommands(chat.threadId) }
+    val running = remember(version) { app.core.commands(chat.threadId).running }
+    SheetLine(R.drawable.terminal, "Commands", opens = true, note = if (running > 0u) "$running running" else "") {
+        onCommands()
+        close()
+    }
+    HorizontalDivider(color = colours.outlineVariant)
     val act = @Composable { icon: Int, text: String, go: () -> Unit ->
         SheetLine(icon, text, online) {
             if (!app.held()) go()
@@ -160,14 +169,17 @@ fun ThreadSheet(app: App, chat: Chat, online: Boolean, onChanges: () -> Unit, on
     act(R.drawable.git_fork, "Fork thread") { app.core.fork(chat.threadId) }
 }
 
-/** Something to do from a sheet; `opens` a place of its own. */
+/** Something to do from a sheet; `opens` a place of its own, about which `note` says something. */
 @Composable
-fun SheetLine(icon: Int, text: String, enabled: Boolean = true, opens: Boolean = false, onClick: () -> Unit) = Row(
+fun SheetLine(
+    icon: Int, text: String, enabled: Boolean = true, opens: Boolean = false, note: String = "", onClick: () -> Unit,
+) = Row(
     Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp),
     Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
 ) {
     Icon(painterResource(icon), null, Modifier.size(20.dp))
     Text(text, Modifier.weight(1f))
+    if (note.isNotEmpty()) Text(note, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
     if (opens) Icon(
         painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
     )
