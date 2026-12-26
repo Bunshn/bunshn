@@ -16,9 +16,9 @@ use bunshn_protocol::{
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
     MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
     MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectAction, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED,
-    ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
-    Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    ProjectAction, ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt, Request, Response,
+    Role, STEERED, ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin,
+    ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -63,6 +63,8 @@ pub struct Store {
     held: std::collections::HashSet<ThreadId>,
     /// An update is about to restart this server: prompts are queued, not sent.
     pub(crate) restarting: bool,
+    /// A worktree is to be made ready (`setup.rs`).
+    pub(crate) setup_news: Arc<tokio::sync::Notify>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
@@ -354,6 +356,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // `Project.actions` as a JSON list.
     ("projects", "actions", "TEXT NOT NULL DEFAULT '[]'"),
+    // `Project.setup` as JSON.
+    ("projects", "setup", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
@@ -574,6 +578,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         folders: folder_list(&r.get::<_, String>(5)?),
         steering: r.get(6)?,
         actions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+        setup: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
     })
 }
 
@@ -636,7 +641,7 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pinned_at, tools, handoff, unread_at, pr_checks";
 
 const PROJECT_COLS: &str =
-    "id, path, name, default_thread_id, single_thread, folders, steering, actions";
+    "id, path, name, default_thread_id, single_thread, folders, steering, actions, setup";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -687,6 +692,7 @@ impl Store {
         )?;
         crate::search::set_up(&db)?;
         crate::resume::set_up(&db)?;
+        crate::setup::set_up(&db)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -719,6 +725,7 @@ impl Store {
             mcp: None,
             held: Default::default(),
             restarting: false,
+            setup_news: Default::default(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
@@ -827,6 +834,7 @@ impl Store {
             limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
+            setups: self.setups().map_err(|e| anyhow::anyhow!(e.message))?,
         })
     }
 
@@ -1374,6 +1382,7 @@ impl Store {
                 project_id,
                 actions,
             } => self.set_actions(&project_id, actions),
+            Request::SetProjectSetup { project_id, setup } => self.set_setup(&project_id, setup),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
@@ -1492,6 +1501,8 @@ impl Store {
             | Request::SuggestActions { .. }
             | Request::RunAction { .. }
             | Request::PrepareRunFix { .. }
+            | Request::SkipSetup { .. }
+            | Request::RetrySetup { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -1581,6 +1592,7 @@ impl Store {
                 folders: Vec::new(),
                 steering: String::new(),
                 actions: Vec::new(),
+                setup: Default::default(),
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -2381,8 +2393,10 @@ impl Store {
             ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
         }
         let turn_id = TurnId(new_id());
+        let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
             crate::resume::began(tx, events, thread_id, text)?;
+            crate::setup::began(tx, events, thread_id, first)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -3309,6 +3323,7 @@ impl Store {
                 .map_err(internal)?;
             }
             if worktree.is_none() {
+                crate::setup::clear(tx, events, thread_id)?;
                 let mut text = "Worktree removed; continuing in the main checkout".to_owned();
                 if whole && followed {
                     text += &format!(". {} keeps its whole session", ctx.thread.provider.agent());
@@ -3850,6 +3865,7 @@ impl Store {
                     "auto_turns",
                     "queue_hold",
                     "limit_stops",
+                    "setups",
                     "unsent",
                     "scratch",
                     "handoffs",
@@ -4077,6 +4093,30 @@ impl Store {
             )
             .map_err(internal)?;
             let updated = Project { actions, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    fn set_setup(
+        &mut self,
+        project_id: &ProjectId,
+        setup: ProjectSetup,
+    ) -> Result<Response, ProtoError> {
+        let setup = crate::setup::checked(setup).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&setup).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET setup = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { setup, ..project };
             append(tx, events, Event::ProjectUpdated(updated))?;
             Ok(Response::Ok)
         })
@@ -4701,8 +4741,8 @@ impl Store {
         thread: &ThreadId,
         users: bool,
     ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
-        // After a usage limit the thread goes on first.
-        if self.resume_planned(thread) {
+        // After a usage limit the thread goes on first, and a new worktree is made ready.
+        if self.resume_planned(thread) || self.setup_waits(thread) {
             return Ok(None);
         }
         let held = self.queue_held(thread);

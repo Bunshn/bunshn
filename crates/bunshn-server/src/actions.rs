@@ -53,7 +53,7 @@ pub fn checked(actions: Vec<ProjectAction>) -> Result<Vec<ProjectAction>, String
         if out.iter().any(|o| same_name(&o.name, &name)) {
             return Err(format!("two actions are called {name}"));
         }
-        out.push(ProjectAction { name, run });
+        out.push(ProjectAction { name, run, ..a });
     }
     Ok(out)
 }
@@ -97,7 +97,7 @@ pub fn suggest(store: &Arc<Mutex<Store>>, project_id: &ProjectId) -> Result<Resp
 }
 
 /// A file right in the project's folder; not one that a link leads to.
-fn read(root: &Path, name: &str) -> Option<String> {
+pub fn read(root: &Path, name: &str) -> Option<String> {
     let path = root.join(name);
     if !std::fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
@@ -122,6 +122,7 @@ fn offer(command: &str, name: &str) -> Option<ProjectAction> {
     Some(ProjectAction {
         name: format!("{}{}", first.to_ascii_uppercase(), &name[1..]),
         run: format!("{command} {name}"),
+        new_worktree: false,
     })
 }
 
@@ -159,6 +160,7 @@ fn crates(root: &Path) -> Vec<ProjectAction> {
         .map(|(name, sub)| ProjectAction {
             name: name.into(),
             run: format!("cargo {sub}{all}"),
+            new_worktree: false,
         })
         .to_vec()
 }
@@ -254,6 +256,7 @@ mod tests {
         ProjectAction {
             name: name.into(),
             run: run.into(),
+            new_worktree: false,
         }
     }
 

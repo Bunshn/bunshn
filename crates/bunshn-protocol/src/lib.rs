@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -105,7 +105,21 @@ pub struct Project {
     pub steering: String,
     /// The commands the user saved, in their order (appended, v25).
     pub actions: Vec<ProjectAction>,
+    /// What each new worktree gets before its thread starts (appended, v26).
+    pub setup: ProjectSetup,
 }
+
+/// How a new worktree of a project gets ready, beside the actions that run in each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSetup {
+    /// The files that git ignores to copy from the project's folder, as lines of a `.gitignore`:
+    /// ".env*". A `.worktreeinclude` in the repository counts instead.
+    pub copy: Vec<String>,
+}
+
+/// The most entries of `ProjectSetup.copy`, and the most characters of one.
+pub const MAX_COPY_PATTERNS: usize = 50;
+pub const MAX_COPY_PATTERN: usize = 200;
 
 /// A command of a project that the user saved under a name, and runs with a press. No agent can
 /// add, change or run one.
@@ -115,6 +129,10 @@ pub struct ProjectAction {
     pub name: String,
     /// One line for the shell that `Request::Run` commands have too.
     pub run: String,
+    /// It also runs by itself in every new worktree, before the thread's first message goes to
+    /// the agent (appended, v26).
+    #[serde(default)]
+    pub new_worktree: bool,
 }
 
 /// The most actions of a project, and the most characters of a name and of a command.
@@ -665,6 +683,56 @@ pub struct Snapshot {
     pub auto_resume: bool,
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
+    /// The worktrees that are being made ready, or were for their thread's last turn (appended,
+    /// v26).
+    pub setups: Vec<SetupState>,
+}
+
+/// How the worktree of a thread is made ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupState {
+    pub thread_id: ThreadId,
+    /// In the order they run, one after the other.
+    pub steps: Vec<SetupStep>,
+    /// Unix ms.
+    pub started_at: i64,
+    /// When the last step was done, or one failed.
+    pub ended_at: Option<i64>,
+    /// What is sent to the thread waits in its queue until all is done, or the user says so
+    /// (`Request::SkipSetup`).
+    pub waits: bool,
+}
+
+impl SetupState {
+    /// Every step is done.
+    pub fn ok(&self) -> bool {
+        self.steps.iter().all(|s| s.state == StepState::Done)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStep {
+    pub work: SetupWork,
+    pub state: StepState,
+    /// The `Run` of an action, while the server knows it.
+    pub run: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SetupWork {
+    /// Copy the files that git ignores. Once done: the names of the first few, and how many.
+    Copy { files: Vec<String>, count: u32 },
+    /// Run an action of the project, as it was when the setup began.
+    Action { name: String, run: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepState {
+    Waits,
+    Runs,
+    Done,
+    /// Why, such as "exit code 1". The steps after it do not run.
+    Failed(String),
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -849,6 +917,9 @@ pub struct Run {
     /// The name of the project's action that the user started with it; `None`: a command of the
     /// agent (appended, v25).
     pub action: Option<String>,
+    /// It gets a new worktree ready (`SetupState`), which nobody pressed a button for (appended,
+    /// v26).
+    pub setup: bool,
 }
 
 /// What a user does with a `Run`.
@@ -1897,6 +1968,20 @@ pub enum Request {
         thread_id: ThreadId,
         id: u64,
     },
+    /// Replace what each new worktree of a project gets. Responds `Ok` (appended, v26, as the
+    /// next two).
+    SetProjectSetup {
+        project_id: ProjectId,
+        setup: ProjectSetup,
+    },
+    /// Send the agent what waits for the thread's worktree now. The setup goes on. Responds `Ok`.
+    SkipSetup {
+        thread_id: ThreadId,
+    },
+    /// Go on with a setup that failed, from the step that did. Responds `Ok`.
+    RetrySetup {
+        thread_id: ThreadId,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2224,6 +2309,8 @@ impl Request {
             | Request::MarkPullRequestReady { thread_id }
             | Request::RunAction { thread_id, .. }
             | Request::PrepareRunFix { thread_id, .. }
+            | Request::SkipSetup { thread_id }
+            | Request::RetrySetup { thread_id }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2257,6 +2344,7 @@ impl Request {
             | Request::SetProjectSteering { .. }
             | Request::SetProjectActions { .. }
             | Request::SuggestActions { .. }
+            | Request::SetProjectSetup { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
@@ -2749,6 +2837,12 @@ pub enum Event {
     StashesChanged {
         project_id: ProjectId,
         stashes: Vec<Stash>,
+    },
+    /// How the thread's worktree is being made ready now; `None`: nothing to say about it any
+    /// more (appended, v26).
+    SetupChanged {
+        thread_id: ThreadId,
+        setup: Option<SetupState>,
     },
 }
 

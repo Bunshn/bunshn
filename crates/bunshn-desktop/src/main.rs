@@ -61,6 +61,7 @@ mod search;
 mod serverupdate;
 mod session;
 mod settings;
+mod setup;
 mod shell;
 mod sidebar;
 mod subthread;
@@ -160,6 +161,8 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The worktrees that are being made ready (`setup.rs`).
+    setups: HashMap<ThreadId, bunshn_protocol::SetupState>,
     /// The threads that a usage limit stops.
     stops: limitstop::Stops,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
@@ -524,6 +527,7 @@ impl BunshnApp {
                                 .iter()
                                 .any(|t| t.status == ThreadStatus::Working)
                     })
+                        || app.setup_here().is_some_and(|s| s.ended_at.is_none())
                         // The Overview's "now" and running bars move slowly: every 10 s. So do
                         // the minutes of a command.
                         || (tick.is_multiple_of(10)
@@ -645,6 +649,7 @@ impl BunshnApp {
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            setups: HashMap::new(),
             stops: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
@@ -816,6 +821,7 @@ impl BunshnApp {
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
             | Request::SetProjectActions { project_id, .. }
+            | Request::SetProjectSetup { project_id, .. }
             | Request::SuggestActions { project_id }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
@@ -1475,11 +1481,13 @@ impl BunshnApp {
                 limited,
                 auto_resume,
                 stashes,
+                setups,
             }) => {
                 self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
+                self.put_setups(&ids, setups);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.auto_resume = auto_resume;
                 }
@@ -1564,6 +1572,9 @@ impl BunshnApp {
             }
             NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
                 self.stop_changed(thread_id, stop);
+            }
+            NetEvent::Event(Event::SetupChanged { thread_id, setup }) => {
+                self.setup_changed(thread_id, setup);
             }
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {

@@ -858,6 +858,7 @@ mod tests {
                 code: None,
                 last_line: String::new(),
                 action: None,
+                setup: false,
             };
             app.runs.insert(app.threads[0].id.clone(), vec![run]);
             app.tl.items = vec![

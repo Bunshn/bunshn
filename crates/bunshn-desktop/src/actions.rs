@@ -184,6 +184,7 @@ impl BunshnApp {
         });
         let failed = self.runs_here().iter().filter(|r| {
             r.action.is_some()
+                && !r.setup
                 && r.code.is_some_and(|c| c != 0)
                 && r.ended_at >= wrote.or(Some(i64::MIN))
         });
@@ -378,6 +379,7 @@ impl BunshnApp {
         let was = old
             .as_ref()
             .and_then(|o| p.actions.iter().find(|a| a.name == *o));
+        let new_worktree = was.is_some_and(|a| a.new_worktree);
         let (name, run) = was.map_or_else(Default::default, |a| (a.name.clone(), a.run.clone()));
         let mut field = |value: String, hint: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| {
@@ -411,6 +413,7 @@ impl BunshnApp {
                     let action = ProjectAction {
                         name: name.read(cx).value().trim().to_owned(),
                         run: run.read(cx).value().trim().to_owned(),
+                        new_worktree,
                     };
                     let kept = app.update(cx, |app, cx| {
                         app.keep_action(&id, old.as_deref(), action, cx)
@@ -465,6 +468,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = p.actions.len();
+        let git = self.has_git(&p.id);
         let line = || {
             div()
                 .flex()
@@ -503,7 +507,24 @@ impl BunshnApp {
                             .truncate()
                             .text_color(pal.muted_fg),
                     )
-                    .child(self.action_menu(&p.id, ix, count, &a.name, cx))
+                    .when(a.new_worktree, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(pal.primary.opacity(0.15))
+                                .text_size(px(theme::text::SM))
+                                .text_color(pal.primary)
+                                .child(glyph("git-branch-plus", theme::glyph::SM, pal.primary))
+                                .child("every new worktree"),
+                        )
+                    })
+                    .child(self.action_menu(&p.id, ix, a, count, git, cx))
                     .into_any_element()
             })
             .collect();
@@ -590,12 +611,13 @@ impl BunshnApp {
         &self,
         id: &ProjectId,
         ix: usize,
+        a: &ProjectAction,
         count: usize,
-        name: &str,
+        git: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app = cx.entity();
-        let (id, name) = (id.clone(), name.to_owned());
+        let (id, name, marked) = (id.clone(), a.name.clone(), a.new_worktree);
         Button::new(("action-menu", ix))
             .icon(icon("ellipsis"))
             .ghost()
@@ -638,6 +660,19 @@ impl BunshnApp {
                         app.change_actions(id, name, down, cx)
                     }))
                 })
+                .when(git || marked, |m| {
+                    let mark = item(
+                        "Run in every new worktree",
+                        "git-branch-plus",
+                        |app, id, name, _, cx| {
+                            let mark = |a: &mut Vec<ProjectAction>, ix: usize| {
+                                a[ix].new_worktree = !a[ix].new_worktree
+                            };
+                            app.change_actions(id, name, mark, cx)
+                        },
+                    );
+                    m.separator().item(mark.checked(marked))
+                })
                 .separator()
                 .item(item("Remove", "trash", |app, id, name, _, cx| {
                     let remove = |a: &mut Vec<ProjectAction>, ix: usize| _ = a.remove(ix);
@@ -665,6 +700,7 @@ mod tests {
             code: ended.map(|(_, code)| code),
             last_line: String::new(),
             action: Some(name.into()),
+            setup: false,
         }
     }
 
@@ -698,6 +734,7 @@ mod tests {
             p.actions = vec![ProjectAction {
                 name: "Test".into(),
                 run: "cargo test".into(),
+                new_worktree: false,
             }];
             app.projects = vec![p];
             app.threads = vec![drawn::working(1)];

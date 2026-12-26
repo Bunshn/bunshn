@@ -23,8 +23,8 @@ use alacritty_terminal::{
 };
 use anyhow::Result;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProtoError, Response, Run,
-    RunOp, ThreadId, ThreadStatus,
+    ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProjectAction, ProtoError,
+    Response, Run, RunOp, ThreadId, ThreadStatus,
 };
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
@@ -150,6 +150,7 @@ impl Entry {
         id: u64,
         command: &str,
         action: Option<String>,
+        setup: bool,
         phase: Phase,
     ) -> Arc<Self> {
         let env = match action {
@@ -174,6 +175,7 @@ impl Entry {
                     code: None,
                     last_line: String::new(),
                     action,
+                    setup,
                 },
                 pty: None,
                 tree: None,
@@ -425,7 +427,7 @@ impl Runs {
             ));
         }
         let phase = if allowed { Phase::Runs } else { Phase::Asks };
-        let entry = Entry::new(ctx, id, command, None, phase);
+        let entry = Entry::new(ctx, id, command, None, false, phase);
         self.list_new(mine, &entry);
         drop(all);
         if allowed {
@@ -445,12 +447,45 @@ impl Runs {
     /// Run the project's action `name`: what the store has under it now. One that goes on already
     /// is not started again.
     pub fn begin_action(&self, thread: &ThreadId, name: &str) -> Result<Run, ProtoError> {
+        self.begin_saved(thread, name, |_, _| Ok(()), false)
+            .map(|e| e.run())
+    }
+
+    /// Run the action `name` for the setup that began `at`, only as `command` and while the user
+    /// still wants it in every new worktree.
+    pub fn begin_setup(
+        &self,
+        thread: &ThreadId,
+        at: i64,
+        name: &str,
+        command: &str,
+    ) -> Result<Arc<Entry>, ProtoError> {
+        let still = |st: &Store, a: &ProjectAction| {
+            if !st.setup(thread).is_some_and(|s| s.started_at == at) {
+                return Err(bad("the worktree is gone"));
+            }
+            match a.new_worktree && a.run == command {
+                true => Ok(()),
+                false => Err(bad("the action was changed")),
+            }
+        };
+        self.begin_saved(thread, name, still, true)
+    }
+
+    fn begin_saved(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        check: impl Fn(&Store, &ProjectAction) -> Result<(), ProtoError>,
+        setup: bool,
+    ) -> Result<Arc<Entry>, ProtoError> {
         let mut all = lock(&self.all);
         // A held checkout is about to be removed or changed, and would be held open. Whoever holds
         // it ends the thread's commands afterwards, which waits for `all`.
         let (ctx, action, head) = {
             let st = lock(&self.store);
             let (ctx, action) = st.action(thread, name)?;
+            check(&st, &action)?;
             (ctx, action, st.head().map_err(internal)?)
         };
         let mine = all.threads.entry(thread.clone()).or_default();
@@ -461,7 +496,7 @@ impl Runs {
             its.is_some_and(|n| actions::same_name(n, name))
         };
         if let Some(e) = going().find(same) {
-            return Ok(e.run());
+            return Ok(e.clone());
         }
         if going().count() >= RUNNING_MAX {
             return Err(bad(format!(
@@ -472,7 +507,7 @@ impl Runs {
         if let Some(old) = mine.iter().position(|e| same(&e)) {
             self.drop_from_lists(&mine.remove(old));
         }
-        let entry = Entry::new(ctx, 0, &action.run, Some(action.name), Phase::Runs);
+        let entry = Entry::new(ctx, 0, &action.run, Some(action.name), setup, Phase::Runs);
         self.list_new(mine, &entry);
         all.last_id = head.max(all.last_id + 1);
         lock(&entry.live).run.id = all.last_id;
@@ -482,7 +517,7 @@ impl Runs {
             entry.refuse(why.clone());
             return Err(bad(why));
         }
-        Ok(entry.run())
+        Ok(entry)
     }
 
     /// Put a new command on its thread's list, and the oldest that have ended off it.

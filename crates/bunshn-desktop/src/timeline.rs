@@ -248,6 +248,9 @@ pub enum Row {
     Kid(u64),
     /// The card of an action that failed, by its run.
     Failed(u64),
+    /// The first message, which waits for the worktree, and the card of what is done to it.
+    Waiting,
+    Setup,
 }
 
 /// How a run of steps is listed.
@@ -1321,7 +1324,7 @@ impl BunshnApp {
                     && !self.places(&range, &root).is_empty()
             },
         );
-        let mut rows = rows;
+        let mut rows = self.setup_rows(rows);
         rows.extend(self.failed_actions().into_iter().map(|id| TlRow {
             row: Row::Failed(id),
             muted: false,
@@ -1542,6 +1545,8 @@ impl BunshnApp {
             Row::Error => self.render_turn_error(cx),
             Row::Kid(key) => self.render_kid(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
+            Row::Waiting => self.render_waiting(cx),
+            Row::Setup => self.render_setup(cx),
         };
         self.chat_row()
             .when(ix > 0, |d| d.pt(px(14.)))
@@ -2095,6 +2100,8 @@ mod tests {
                     Row::Working(Some((a, b))) => format!("working{}-{}", a.ix, b.ix),
                     Row::Error => "error".to_owned(),
                     Row::Failed(_) => "failed".into(),
+                    Row::Waiting => "waiting".into(),
+                    Row::Setup => "setup".into(),
                     Row::Kid(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))

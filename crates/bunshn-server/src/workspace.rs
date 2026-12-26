@@ -734,6 +734,7 @@ pub(crate) fn child_worktree(
     base: Option<&str>,
 ) -> Result<Response, ProtoError> {
     let res = create_worktree(store, child, base);
+    let res = res.and_then(|made| crate::setup::begin(store, child).map(|()| made));
     if res.is_err() {
         let _ = lock(store).handle(Request::ArchiveThread {
             thread_id: child.clone(),

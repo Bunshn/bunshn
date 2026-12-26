@@ -39,6 +39,7 @@ mod resume;
 mod review;
 mod runs;
 mod search;
+mod setup;
 mod shared;
 mod speak;
 mod stash;
@@ -321,7 +322,8 @@ impl Core {
                 }
                 store.may_resume(&thread_id)?;
             }
-            if store.restarting {
+            // The same for one that waits for its worktree (`setup.rs`).
+            if store.restarting || store.setup_waits(&thread_id) {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
@@ -1077,6 +1079,15 @@ impl Core {
                 self.blocking_ok(move |store| actions::prepare_fix(store, &runs, &thread_id, id))
                     .await
             }
+            Request::SkipSetup { thread_id } => {
+                self.skip_setup(&thread_id).await.map(|()| Response::Ok)
+            }
+            Request::RetrySetup { thread_id } => {
+                self.blocking_ok(move |store| {
+                    setup::retry(store, &thread_id).map(|()| Response::Ok)
+                })
+                .await
+            }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
@@ -1201,10 +1212,18 @@ impl Core {
                     | Request::RemoveWorktree { thread_id, .. } => Some(thread_id.clone()),
                     _ => None,
                 };
+                let made = matches!(req, Request::CreateWorktree { .. });
                 let res = self.git_request(req).await;
                 if let (Some(id), Ok(_)) = (moved, &res) {
                     self.terminals.close(&id);
                     self.shared.close(&id);
+                    // Only now: its commands are not among those just ended.
+                    if made {
+                        self.blocking_ok(move |store| {
+                            setup::begin(store, &id).map(|()| Response::Ok)
+                        })
+                        .await?;
+                    }
                 }
                 res
             }
@@ -1710,6 +1729,7 @@ impl Server {
         }
         search::tend(Arc::downgrade(&core.store));
         tokio::spawn(automation::run(core.clone()));
+        tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
         let ep = endpoint.clone();
@@ -2213,6 +2233,8 @@ fn lane(req: &Request) -> Lane {
         | Request::SuggestActions { .. }
         | Request::RunAction { .. }
         | Request::PrepareRunFix { .. }
+        | Request::SkipSetup { .. }
+        | Request::RetrySetup { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }

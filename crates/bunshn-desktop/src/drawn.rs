@@ -71,6 +71,7 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
         single_thread: false,
         steering: String::new(),
         actions: Vec::new(),
+        setup: Default::default(),
         folders: Vec::new(),
     }
 }

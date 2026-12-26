@@ -291,6 +291,7 @@ mod tests {
             code,
             last_line: "ready".into(),
             action: None,
+            setup: false,
         }
     }
 

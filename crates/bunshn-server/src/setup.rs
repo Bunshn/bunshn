@@ -1,0 +1,582 @@
+//! Getting a new worktree ready. First the files that git ignores and the project wants in every
+//! worktree are copied, then the actions that the user marked for it run, one after the other.
+//! The thread's first message waits in its queue (`Store::pop_prompt`) until all is done, or
+//! until the user says "Start anyway". What fails keeps it waiting: the user decides.
+//!
+//! Kept in the store: after a restart the setup goes on with the step that was cut off, and the
+//! message goes once.
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Write as _},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use bunshn_client::words::hides;
+use bunshn_protocol::{
+    Event, MAX_COPY_PATTERN, MAX_COPY_PATTERNS, Project, ProjectSetup, ProtoError, SetupState,
+    SetupStep, SetupWork, StepState, ThreadId, Workspace,
+};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
+
+use crate::{
+    Core, actions, git,
+    store::{SeqEvent, Store, append, bad, internal, lock, now_ms},
+};
+
+pub const SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS setups(thread_id TEXT PRIMARY KEY, json TEXT NOT NULL);";
+
+/// The repository's own list of what to copy, as other tools read it too: lines like those of a
+/// `.gitignore`.
+const INCLUDE: &str = ".worktreeinclude";
+/// The most files that are copied, and the names of how many are kept.
+const FILES_MAX: usize = 10_000;
+const NAMES_MAX: usize = 3;
+/// To look through a large folder of build output takes a while.
+const LOOK: Duration = Duration::from_secs(120);
+
+/// The list as it is kept, or why it cannot be.
+pub fn checked(setup: ProjectSetup) -> Result<ProjectSetup, String> {
+    let mut copy: Vec<String> = Vec::new();
+    for p in setup.copy {
+        let p = p.trim().to_owned();
+        if p.is_empty() || p.starts_with('#') || p.chars().any(|c| hides(c) || c.is_control()) {
+            return Err("give a file, a folder or a pattern such as .env*".into());
+        }
+        if p.chars().count() > MAX_COPY_PATTERN {
+            return Err(format!("at most {MAX_COPY_PATTERN} characters: {p}"));
+        }
+        if !copy.contains(&p) {
+            copy.push(p);
+        }
+    }
+    if copy.len() > MAX_COPY_PATTERNS {
+        return Err(format!("at most {MAX_COPY_PATTERNS} entries"));
+    }
+    Ok(ProjectSetup { copy })
+}
+
+/// What a new worktree of the project needs now.
+fn steps(p: &Project) -> Vec<SetupStep> {
+    let own = !p.setup.copy.is_empty();
+    let copy = own || actions::read(Path::new(&p.path), INCLUDE).is_some();
+    let copy = copy.then(|| SetupWork::Copy {
+        files: Vec::new(),
+        count: 0,
+    });
+    let marked = p.actions.iter().filter(|a| a.new_worktree);
+    let marked = marked.map(|a| SetupWork::Action {
+        name: a.name.clone(),
+        run: a.run.clone(),
+    });
+    let step = |work| SetupStep {
+        work,
+        state: StepState::Waits,
+        run: None,
+    };
+    copy.into_iter().chain(marked).map(step).collect()
+}
+
+fn project_of(store: &Store, id: &ThreadId) -> Result<Project, ProtoError> {
+    let project = store.ctx(id)?.thread.project_id;
+    let mut projects = store.projects()?.into_iter();
+    projects
+        .find(|p| p.id == project)
+        .ok_or_else(|| bad("no such project"))
+}
+
+/// The thread has just got its worktree: get it ready, if there is anything to do.
+pub fn begin(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
+    let project = project_of(&lock(store), id)?;
+    let steps = steps(&project);
+    if steps.is_empty() {
+        return Ok(());
+    }
+    lock(store).put_setup(SetupState {
+        thread_id: id.clone(),
+        steps,
+        started_at: now_ms(),
+        ended_at: None,
+        waits: true,
+    })
+}
+
+/// `Request::RetrySetup`: what is done stays done; the rest is as the project has it now.
+pub fn retry(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
+    let project = project_of(&lock(store), id)?;
+    let mut steps = steps(&project);
+    let mut st = lock(store);
+    let old = st.setup(id).filter(|s| s.ended_at.is_some() && !s.ok());
+    let old = old.ok_or_else(|| bad("there is nothing to run again"))?;
+    let same = |a: &SetupWork, b: &SetupWork| match (a, b) {
+        (SetupWork::Copy { .. }, SetupWork::Copy { .. }) => true,
+        _ => a == b,
+    };
+    for step in &mut steps {
+        let done = old.steps.iter().filter(|o| o.state == StepState::Done);
+        if let Some(done) = done.into_iter().find(|o| same(&o.work, &step.work)) {
+            *step = done.clone();
+        }
+    }
+    st.put_setup(SetupState {
+        steps,
+        started_at: now_ms().max(old.started_at + 1),
+        ended_at: None,
+        ..old
+    })
+}
+
+// ---- the store ----
+
+fn find(db: &Connection, id: &ThreadId) -> Result<Option<SetupState>, ProtoError> {
+    let json: Option<String> = db
+        .prepare_cached("SELECT json FROM setups WHERE thread_id = ?1")
+        .and_then(|mut q| q.query_row([&id.0], |r| r.get(0)).optional())
+        .map_err(internal)?;
+    Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+}
+
+fn put(tx: &Transaction<'_>, events: &mut Vec<SeqEvent>, s: SetupState) -> Result<(), ProtoError> {
+    let json = serde_json::to_string(&s).map_err(internal)?;
+    tx.execute(
+        "INSERT INTO setups(thread_id, json) VALUES (?1, ?2)
+         ON CONFLICT(thread_id) DO UPDATE SET json = ?2",
+        params![s.thread_id.0, json],
+    )
+    .map_err(internal)?;
+    let thread_id = s.thread_id.clone();
+    let setup = Some(s);
+    append(tx, events, Event::SetupChanged { thread_id, setup })
+}
+
+/// Forget the thread's setup, whatever it is at.
+pub fn clear(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+) -> Result<(), ProtoError> {
+    let n = tx
+        .execute("DELETE FROM setups WHERE thread_id = ?1", [&id.0])
+        .map_err(internal)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let (thread_id, setup) = (id.clone(), None);
+    append(tx, events, Event::SetupChanged { thread_id, setup })
+}
+
+/// A turn begins. The one after the first no longer needs to know how the worktree was made.
+pub fn began(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    id: &ThreadId,
+    first: bool,
+) -> Result<(), ProtoError> {
+    if first || find(tx, id)?.is_none_or(|s| s.ended_at.is_none()) {
+        return Ok(());
+    }
+    clear(tx, events, id)
+}
+
+/// The commands of the server before this one are gone. What they were at begins again.
+pub fn set_up(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let mut q = db.prepare("SELECT json FROM setups")?;
+    let all: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for mut s in all
+        .iter()
+        .filter_map(|j| serde_json::from_str::<SetupState>(j).ok())
+    {
+        for step in &mut s.steps {
+            step.run = None;
+            if step.state == StepState::Runs {
+                step.state = StepState::Waits;
+            }
+        }
+        let json = serde_json::to_string(&s).unwrap_or_default();
+        db.execute(
+            "UPDATE setups SET json = ?2 WHERE thread_id = ?1",
+            params![s.thread_id.0, json],
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn setup(&self, id: &ThreadId) -> Option<SetupState> {
+        find(self.db(), id).ok().flatten()
+    }
+
+    pub fn setups(&self) -> Result<Vec<SetupState>, ProtoError> {
+        let all: Vec<String> = self
+            .db()
+            .prepare("SELECT json FROM setups ORDER BY rowid")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(internal)?;
+        let all = all.iter().filter_map(|j| serde_json::from_str(j).ok());
+        Ok(all.collect())
+    }
+
+    /// Whether what is sent to the thread waits for its worktree.
+    pub fn setup_waits(&self, id: &ThreadId) -> bool {
+        self.setup(id).is_some_and(|s| s.waits)
+    }
+
+    fn put_setup(&mut self, s: SetupState) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| put(tx, events, s))?;
+        self.setup_news.notify_one();
+        Ok(())
+    }
+
+    /// Change the setup that began `at`, unless another one took its place. Whether the thread's
+    /// messages waited for it until this change.
+    fn change_setup(
+        &mut self,
+        id: &ThreadId,
+        at: i64,
+        change: impl FnOnce(&mut SetupState),
+    ) -> Result<bool, ProtoError> {
+        self.mutate(|tx, events| {
+            let Some(mut s) = find(tx, id)?.filter(|s| s.started_at == at) else {
+                return Ok(false);
+            };
+            let waited = s.waits;
+            change(&mut s);
+            let freed = waited && !s.waits;
+            put(tx, events, s)?;
+            Ok(freed)
+        })
+    }
+}
+
+// ---- going through the steps ----
+
+/// Runs until the server stops: takes up every setup that has not ended.
+pub async fn tend(core: Arc<Core>) {
+    let news = lock(&core.store).setup_news.clone();
+    let going: Arc<Mutex<HashSet<(ThreadId, i64)>>> = Default::default();
+    while !core.auto.stopped() {
+        let open = lock(&core.store).setups().unwrap_or_default();
+        for s in open.into_iter().filter(|s| s.ended_at.is_none()) {
+            let key = (s.thread_id, s.started_at);
+            if !lock(&going).insert(key.clone()) {
+                continue;
+            }
+            let (core, going) = (core.clone(), going.clone());
+            tokio::spawn(async move {
+                if let Err(e) = core.set_up(&key.0, key.1).await {
+                    eprintln!("setup of a worktree: {}", e.message);
+                }
+                lock(&going).remove(&key);
+            });
+        }
+        tokio::select! {
+            () = news.notified() => {}
+            () = core.auto.until_stopped() => return,
+        }
+    }
+}
+
+impl Core {
+    async fn set_up(&self, id: &ThreadId, at: i64) -> Result<(), ProtoError> {
+        loop {
+            let s = lock(&self.store).setup(id);
+            let Some(s) = s.filter(|s| s.started_at == at && s.ended_at.is_none()) else {
+                return Ok(());
+            };
+            let next = s.steps.iter().position(|s| s.state != StepState::Done);
+            let Some(ix) = next else {
+                let end = |s: &mut SetupState| {
+                    s.ended_at = Some(now_ms());
+                    s.waits = false;
+                };
+                if lock(&self.store).change_setup(id, at, end)? {
+                    self.send_queued(id).await;
+                }
+                return Ok(());
+            };
+            let done = match s.steps[ix].work.clone() {
+                SetupWork::Copy { .. } => self.copy_into(id, at, ix).await,
+                SetupWork::Action { name, run } => self.run_for(id, at, ix, name, run).await,
+            };
+            // It was the server that ended it: the next one begins it again.
+            if self.auto.stopped() {
+                return Ok(());
+            }
+            lock(&self.store).change_setup(id, at, |s| match done {
+                Ok(work) => {
+                    s.steps[ix].work = work;
+                    s.steps[ix].state = StepState::Done;
+                }
+                Err(why) => {
+                    s.steps[ix].state = StepState::Failed(why);
+                    s.ended_at = Some(now_ms());
+                }
+            })?;
+        }
+    }
+
+    async fn copy_into(&self, id: &ThreadId, at: i64, ix: usize) -> Result<SetupWork, String> {
+        let (store, id) = (self.store.clone(), id.clone());
+        let copied = tokio::task::spawn_blocking(move || {
+            let (project, ctx) = {
+                let mut st = lock(&store);
+                st.change_setup(&id, at, |s| s.steps[ix].state = StepState::Runs)
+                    .map_err(|e| e.message)?;
+                let project = project_of(&st, &id).map_err(|e| e.message)?;
+                (project, st.ctx(&id).map_err(|e| e.message)?)
+            };
+            let Workspace::Worktree { path, .. } = &ctx.thread.workspace else {
+                return Err("the thread has no worktree any more".to_owned());
+            };
+            let (from, to) = (Path::new(&project.path), Path::new(path));
+            copy(from, to, &project.setup.copy).map_err(|e| format!("{e:#}"))
+        });
+        let mut files = copied.await.map_err(|e| e.to_string())??;
+        let count = files.len() as u32;
+        files.truncate(NAMES_MAX);
+        Ok(SetupWork::Copy { files, count })
+    }
+
+    async fn run_for(
+        &self,
+        id: &ThreadId,
+        at: i64,
+        ix: usize,
+        name: String,
+        command: String,
+    ) -> Result<SetupWork, String> {
+        let work = SetupWork::Action {
+            name: name.clone(),
+            run: command.clone(),
+        };
+        let (runs, store) = (self.terminals.runs.clone(), self.store.clone());
+        let thread = id.clone();
+        let entry = tokio::task::spawn_blocking(move || {
+            let entry = runs.begin_setup(&thread, at, &name, &command)?;
+            let run = entry.run().id;
+            lock(&store).change_setup(&thread, at, |s| {
+                s.steps[ix].state = StepState::Runs;
+                s.steps[ix].run = Some(run);
+            })?;
+            Ok::<_, ProtoError>(entry)
+        });
+        let entry = entry.await.map_err(|e| e.to_string())?;
+        let entry = entry.map_err(|e| e.message)?;
+        entry.wait(Duration::ZERO, Duration::MAX).await;
+        match entry.run().code {
+            Some(0) => Ok(work),
+            Some(code) => Err(format!("exit code {code}")),
+            None => Err("stopped".to_owned()),
+        }
+    }
+
+    /// `Request::SkipSetup`: what waits goes to the agent now. The setup goes on.
+    pub(crate) async fn skip_setup(&self, id: &ThreadId) -> Result<(), ProtoError> {
+        let freed = {
+            let mut st = lock(&self.store);
+            let s = st.setup(id);
+            let at = s.map(|s| s.started_at);
+            let at = at.ok_or_else(|| bad("this thread's worktree is ready"))?;
+            st.change_setup(id, at, |s| s.waits = false)?
+        };
+        if freed {
+            self.send_queued(id).await;
+        }
+        Ok(())
+    }
+}
+
+// ---- copying ----
+
+/// Copy what git ignores in `project` and its `.worktreeinclude`, else `own`, names, to the
+/// worktree at `to`. Never over a file that is there, and never through a link: the worktree's
+/// files are the repository's, and a link in it could lead anywhere. Gives the files copied.
+fn copy(project: &Path, to: &Path, own: &[String]) -> anyhow::Result<Vec<String>> {
+    let ignored = |by: Vec<String>| {
+        let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
+        args.extend(by.iter().map(String::as_str));
+        let out = git::run_git(project, &args, LOOK)?;
+        if !out.ok {
+            anyhow::bail!("git ls-files: {}", out.stderr.trim());
+        }
+        Ok(git::paths(&out.stdout))
+    };
+    let mut files = ignored(match actions::read(project, INCLUDE) {
+        Some(_) => vec![format!("--exclude-from={INCLUDE}")],
+        None if own.is_empty() => return Ok(Vec::new()),
+        None => own.iter().map(|p| format!("--exclude={p}")).collect(),
+    })?;
+    if files.is_empty() {
+        return Ok(files);
+    }
+    // Untracked files that git does not ignore are work of somebody, not settings.
+    let all: HashSet<String> = ignored(vec!["--exclude-standard".into()])?
+        .into_iter()
+        .collect();
+    files.retain(|f| all.contains(f));
+    if files.len() > FILES_MAX {
+        anyhow::bail!("more than {FILES_MAX} files are to be copied; name fewer");
+    }
+    let mut copied = Vec::new();
+    for name in files {
+        // A folder is another repository.
+        let plain = |c| matches!(c, Component::Normal(_));
+        if name.ends_with('/') || !Path::new(&name).components().all(plain) {
+            continue;
+        }
+        let done = copy_one(project, to, Path::new(&name));
+        if done.map_err(|e| anyhow::anyhow!("cannot copy {name}: {e}"))? {
+            copied.push(name);
+        }
+    }
+    Ok(copied)
+}
+
+/// `root/rel`, if every folder on the way is a real one; with `make`, those missing are made.
+fn way(root: &Path, rel: &Path, make: bool) -> io::Result<Option<PathBuf>> {
+    let mut at = root.to_path_buf();
+    for part in rel.parent().into_iter().flat_map(Path::components) {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if make && e.kind() == io::ErrorKind::NotFound => fs::create_dir(&at)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(root.join(rel)))
+}
+
+fn copy_one(project: &Path, to: &Path, rel: &Path) -> io::Result<bool> {
+    let Some(from) = way(project, rel, false)? else {
+        return Ok(false);
+    };
+    if !fs::symlink_metadata(&from)?.is_file() {
+        return Ok(false);
+    }
+    let Some(target) = way(to, rel, true)? else {
+        return Ok(false);
+    };
+    let mut source = fs::File::open(&from)?;
+    // Fails on anything that is there, also on a link that leads nowhere.
+    let new = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target);
+    let mut file = match new {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        new => new?,
+    };
+    let wrote = (|| {
+        // Before there is anything to read in it.
+        #[cfg(unix)]
+        file.set_permissions(source.metadata()?.permissions())?;
+        io::copy(&mut source, &mut file)?;
+        file.flush()
+    })();
+    if let Err(e) = wrote {
+        drop(file);
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> (PathBuf, PathBuf) {
+        let dir = crate::temp::temp_dir("setup");
+        let (project, tree) = (dir.join("project"), dir.join("tree"));
+        for d in [&project, &tree] {
+            fs::create_dir_all(d).unwrap();
+        }
+        git::ok(&project, &["init", "-q"]).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = project.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(".gitignore", ".env*\nlocal/\n*.key\n");
+        write(".env", "A=1");
+        write(".env.local", "B=2");
+        write("notes.txt", "not ignored");
+        write("local/deep/a.json", "{}");
+        write("app/b.key", "secret");
+        (project, tree)
+    }
+
+    fn list(patterns: &[&str]) -> Vec<String> {
+        patterns.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn only_ignored_files_that_are_named_are_copied() {
+        let (project, tree) = repo();
+        fs::write(tree.join(".env"), "mine").unwrap();
+        let own = list(&[".env*", "notes.txt", "local/"]);
+        let copied = copy(&project, &tree, &own).unwrap();
+        assert_eq!(copied, [".env.local", "local/deep/a.json"]);
+        let read = |name: &str| fs::read_to_string(tree.join(name)).unwrap();
+        assert_eq!(read(".env"), "mine", "never over a file");
+        assert_eq!(read(".env.local"), "B=2");
+        assert!(!tree.join("notes.txt").exists() && !tree.join("app").exists());
+        // Again: nothing is left to do.
+        assert!(copy(&project, &tree, &own).unwrap().is_empty());
+        // The repository's own list counts instead.
+        fs::write(project.join(INCLUDE), "# keys\n*.key\n").unwrap();
+        assert_eq!(copy(&project, &tree, &own).unwrap(), ["app/b.key"]);
+    }
+
+    fn link(to: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        // A junction needs no rights of an administrator.
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("cmd");
+            let made = cmd.args(["/c", "mklink", "/J"]).arg(at).arg(to).output();
+            assert!(made.unwrap().status.success());
+        }
+    }
+
+    #[test]
+    fn nothing_is_copied_through_a_link() {
+        let (project, tree) = repo();
+        let outside = tree.with_file_name("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        link(&outside, &tree.join("local"));
+        assert!(
+            copy(&project, &tree, &list(&["local/"]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fs::read_dir(outside.join("deep")).unwrap().next().is_none());
+
+        // Nor is one followed in the project.
+        fs::write(outside.join("c.key"), "x").unwrap();
+        link(&outside, &project.join("linked"));
+        let copied = copy(&project, &tree, &list(&["*.key"])).unwrap();
+        assert_eq!(copied, ["app/b.key"]);
+    }
+
+    #[test]
+    fn the_list_takes_only_what_can_be_seen() {
+        let set = |copy: &[&str]| checked(ProjectSetup { copy: list(copy) });
+        assert_eq!(
+            set(&[" .env ", ".env", "config/*.local"]).unwrap().copy,
+            [".env", "config/*.local"]
+        );
+        for bad in ["", "# x", "a\nb", "a\u{202e}b", &"x".repeat(500)] {
+            assert!(set(&[bad]).is_err(), "{bad:?}");
+        }
+        let many: Vec<String> = (0..=MAX_COPY_PATTERNS).map(|n| n.to_string()).collect();
+        assert!(checked(ProjectSetup { copy: many }).is_err());
+    }
+}

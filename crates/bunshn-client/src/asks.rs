@@ -341,6 +341,7 @@ mod tests {
             folders: Vec::new(),
             steering: String::new(),
             actions: Vec::new(),
+            setup: Default::default(),
         }
     }
 

@@ -20,8 +20,8 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
     MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
-    Response, ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadStatus,
-    Trigger, Workspace, page_title,
+    Response, ScratchPage, ServerMsg, SetupState, ShownPlace, Thread, ThreadId, ThreadOrigin,
+    ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -2014,6 +2014,14 @@ async fn wait(core: &Core, caller: &ThreadId, thread: &ThreadId, limit: Duration
             // One that waits for a usage limit goes on by itself.
             ThreadStatus::Idle => {
                 let st = lock(&core.store);
+                let failed = |s: SetupState| s.waits && s.ended_at.is_some();
+                if st.setup(thread).is_some_and(failed) {
+                    return Err(
+                        "the setup of its new worktree failed, so your message waits \
+                                there; the user decides whether it runs again or starts anyway"
+                            .into(),
+                    );
+                }
                 !st.has_queued(thread) && !st.resume_planned(thread)
             }
             ThreadStatus::NeedsYou => true,

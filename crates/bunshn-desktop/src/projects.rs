@@ -321,6 +321,7 @@ impl BunshnApp {
                     }),
             )
             .child(self.action_settings(pal, p, cx))
+            .children(self.copy_settings(pal, p, cx))
             // One main thread decides it.
             .when(!p.single_thread, |d| {
                 let new = hint(Cmd::NewThread).unwrap_or_default();
