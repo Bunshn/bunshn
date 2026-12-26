@@ -496,6 +496,12 @@ impl Runs {
             its.is_some_and(|n| actions::same_name(n, name))
         };
         if let Some(e) = going().find(same) {
+            // The user sees what runs under the name; a setup asked for this very command.
+            if setup && e.run().command != action.run {
+                return Err(bad(format!(
+                    "{name} runs already, with an older command; stop it first"
+                )));
+            }
             return Ok(e.clone());
         }
         if going().count() >= RUNNING_MAX {

@@ -176,7 +176,7 @@ impl BunshnApp {
         if ok {
             return frame.into_any_element();
         }
-        let steps = self.setup_steps(s).map(|step| {
+        let steps = self.setup_steps(s).enumerate().map(|(ix, step)| {
             let lead = match &step.state {
                 StepState::Waits => mark("circle", pal.muted_fg).into_any_element(),
                 StepState::Runs => spinner(&pal, theme::glyph::MD),
@@ -191,6 +191,10 @@ impl BunshnApp {
                 (SetupWork::Action { run, .. }, _) => {
                     div().child(mono(shorten_cmd(run, &self.thread_root()), theme::text::SM))
                 }
+            };
+            let command = match &step.work {
+                SetupWork::Action { run, .. } => Some(run.clone()),
+                SetupWork::Copy { .. } => None,
             };
             let run = step.run.and_then(|id| self.run_here(id));
             let says = match &step.state {
@@ -207,7 +211,13 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(10.))
                 .child(lead)
-                .child(what.min_w_0().max_w(relative(0.6)).truncate())
+                .child(
+                    what.min_w_0()
+                        .max_w(relative(0.6))
+                        .truncate()
+                        .id(("setup-step", ix))
+                        .when_some(command, |d, run| d.tooltip(crate::panel::tip(run))),
+                )
                 .children(says.map(|d| d.flex_1().min_w_0().truncate()))
         });
         let live = self.connected();
@@ -235,7 +245,7 @@ impl BunshnApp {
             Button::new("setup-skip")
                 .small()
                 .label("Start anyway")
-                .tooltip("Sends your message now")
+                .tooltip("Sends your message now, and stops copying files")
                 .disabled(!live)
                 .on_click(send(false))
         });

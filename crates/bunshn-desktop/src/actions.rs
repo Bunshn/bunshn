@@ -31,6 +31,12 @@ pub(crate) struct Offered {
     files: Vec<SuggestedActions>,
 }
 
+/// What "Run in every new worktree" also means: a branch can change what a command starts.
+const BY_AGENTS: [&str; 2] = [
+    "Also in worktrees that agents start, ",
+    "with whatever the files of that branch hold",
+];
+
 /// The icon that fits what an action is called.
 fn picture(name: &str) -> &'static str {
     const KNOWN: &[(&[&str], &str)] = &[
@@ -502,6 +508,8 @@ impl BunshnApp {
                     )
                     .child(
                         mono(a.run.clone(), theme::text::SM)
+                            .id(("action-run", ix))
+                            .tooltip(crate::panel::tip(a.run.clone()))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -510,6 +518,8 @@ impl BunshnApp {
                     .when(a.new_worktree, |d| {
                         d.child(
                             div()
+                                .id(("action-everywhere", ix))
+                                .tooltip(crate::panel::tip(BY_AGENTS.concat()))
                                 .flex()
                                 .flex_none()
                                 .items_center()
@@ -671,7 +681,8 @@ impl BunshnApp {
                             app.change_actions(id, name, mark, cx)
                         },
                     );
-                    m.separator().item(mark.checked(marked))
+                    let m = m.separator().item(mark.checked(marked));
+                    BY_AGENTS.iter().fold(m, |m, line| m.label(line.trim()))
                 })
                 .separator()
                 .item(item("Remove", "trash", |app, id, name, _, cx| {

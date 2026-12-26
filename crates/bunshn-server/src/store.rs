@@ -5,12 +5,13 @@
 //! in seq order with no gaps.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Result;
+use bunshn_client::unsent::{both, unattached};
 use bunshn_protocol::{
     AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
@@ -65,6 +66,8 @@ pub struct Store {
     pub(crate) restarting: bool,
     /// A worktree is to be made ready (`setup.rs`).
     pub(crate) setup_news: Arc<tokio::sync::Notify>,
+    /// The threads into whose new worktree files are being copied (`setup.rs`).
+    pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
     /// Projects being removed: no thread is created in them meanwhile.
@@ -726,6 +729,7 @@ impl Store {
             held: Default::default(),
             restarting: false,
             setup_news: Default::default(),
+            copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
             held_projects: Default::default(),
         };
@@ -3286,6 +3290,9 @@ impl Store {
                 ));
             }
         }
+        if worktree.is_none() {
+            self.take_back_waiting(thread_id)?;
+        }
         let keep = worktree.is_none() && ctx.session_id.is_some();
         let pending = match worktree {
             None if !keep => self.moved(&ctx)?,
@@ -4764,6 +4771,42 @@ impl Store {
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
             Ok(Some((p, answer)))
+        })
+    }
+
+    /// What waits for the thread's new worktree goes back into its message box, before anything
+    /// typed there: without that worktree it would be sent into the main checkout.
+    pub fn take_back_waiting(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        if !self.setup_waits(thread) {
+            return Ok(());
+        }
+        let queue = queue_of(&self.db, Some(thread)).map_err(internal)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let to = MessageTo::Thread(thread.clone());
+        let typed = self.unsent().map_err(internal)?;
+        let typed = typed.into_iter().find(|u| u.to == to);
+        let typed = typed.unwrap_or_else(|| Unsent::nothing(to));
+        let (mut text, mut files) = (String::new(), Vec::new());
+        for p in &queue {
+            let (words, its) = unattached(&p.text);
+            text = both(&text, &words);
+            files.extend(its);
+        }
+        files.extend(typed.files.iter().cloned());
+        let mut seen = HashSet::new();
+        files.retain(|f: &UnsentFile| seen.insert(f.at.clone()));
+        // Refused if it is too much for the box: then the worktree stays too.
+        self.set_unsent(Unsent {
+            text: both(&text, &typed.text),
+            files,
+            ..typed
+        })?;
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM prompt_queue WHERE thread_id = ?1", [&thread.0])
+                .map_err(internal)?;
+            queue_changed(tx, events, thread)
         })
     }
 

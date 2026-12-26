@@ -1974,7 +1974,8 @@ pub enum Request {
         project_id: ProjectId,
         setup: ProjectSetup,
     },
-    /// Send the agent what waits for the thread's worktree now. The setup goes on. Responds `Ok`.
+    /// Send the agent what waits for the thread's worktree now. The setup goes on, unless files are
+    /// being copied: that stops, and the setup ends. Responds `Ok`.
     SkipSetup {
         thread_id: ThreadId,
     },

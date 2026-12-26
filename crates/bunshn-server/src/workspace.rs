@@ -869,6 +869,10 @@ fn remove_worktree(
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
         return Err(bad("thread has no worktree"));
     };
+    // Before anything goes: what waits for the worktree must not be lost with it. It waits until
+    // then, as a setup that was halted cannot come to its end.
+    crate::setup::halt(store, thread_id)?;
+    lock(store).take_back_waiting(thread_id)?;
     let switched = lock(store).switched(thread_id)?;
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),

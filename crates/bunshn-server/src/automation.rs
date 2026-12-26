@@ -126,6 +126,11 @@ impl Auto {
         self.stop.send_replace(true);
     }
 
+    /// Says so for as long as someone needs to know, away from here.
+    pub fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
     pub fn stopped(&self) -> bool {
         *self.stop.borrow()
     }

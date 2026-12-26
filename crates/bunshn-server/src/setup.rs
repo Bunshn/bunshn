@@ -9,7 +9,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -36,6 +36,12 @@ const INCLUDE: &str = ".worktreeinclude";
 /// The most files that are copied, and the names of how many are kept.
 const FILES_MAX: usize = 10_000;
 const NAMES_MAX: usize = 3;
+/// The most bytes that are copied in all. Settings, keys and a small database fit; a folder of
+/// build output or packages does not, and is made again faster than copied.
+const BYTES_MAX: u64 = 500_000_000;
+/// How much is copied before it is asked again whether to go on.
+const PIECE: u64 = 1 << 20;
+const STOPPED: &str = "stopped";
 /// To look through a large folder of build output takes a while.
 const LOOK: Duration = Duration::from_secs(120);
 
@@ -128,6 +134,29 @@ pub fn retry(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError>
         ended_at: None,
         ..old
     })
+}
+
+/// The thread's worktree is about to go: end its setup, and wait until nothing is copied into it.
+pub fn halt(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<(), ProtoError> {
+    for _ in 0..1000 {
+        {
+            let mut st = lock(store);
+            if let Some(s) = st.setup(id).filter(|s| s.ended_at.is_none()) {
+                st.change_setup(id, s.started_at, |s| {
+                    let open = s.steps.iter_mut().find(|s| s.state != StepState::Done);
+                    if let Some(step) = open {
+                        step.state = StepState::Failed(STOPPED.into());
+                    }
+                    s.ended_at = Some(now_ms());
+                })?;
+            }
+            if !st.copying.contains(id) {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(bad("files are still being copied into the worktree"))
 }
 
 // ---- the store ----
@@ -308,6 +337,8 @@ impl Core {
                 return Ok(());
             }
             lock(&self.store).change_setup(id, at, |s| match done {
+                // Ended meanwhile (`halt`).
+                _ if s.ended_at.is_some() => {}
                 Ok(work) => {
                     s.steps[ix].work = work;
                     s.steps[ix].state = StepState::Done;
@@ -322,19 +353,34 @@ impl Core {
 
     async fn copy_into(&self, id: &ThreadId, at: i64, ix: usize) -> Result<SetupWork, String> {
         let (store, id) = (self.store.clone(), id.clone());
+        let stop = self.auto.stop_signal();
         let copied = tokio::task::spawn_blocking(move || {
-            let (project, ctx) = {
+            let (project, ctx, waited) = {
                 let mut st = lock(&store);
                 st.change_setup(&id, at, |s| s.steps[ix].state = StepState::Runs)
                     .map_err(|e| e.message)?;
                 let project = project_of(&st, &id).map_err(|e| e.message)?;
-                (project, st.ctx(&id).map_err(|e| e.message)?)
+                let ctx = st.ctx(&id).map_err(|e| e.message)?;
+                let waited = st.setup_waits(&id);
+                st.copying.insert(id.clone());
+                (project, ctx, waited)
             };
+            let _copying = Copying(&store, &id);
             let Workspace::Worktree { path, .. } = &ctx.thread.workspace else {
                 return Err("the thread has no worktree any more".to_owned());
             };
             let (from, to) = (Path::new(&project.path), Path::new(path));
-            copy(from, to, &project.setup.copy).map_err(|e| format!("{e:#}"))
+            // "Start anyway", the end of the setup and that of the server stop it.
+            let go = || {
+                let s = lock(&store).setup(&id).filter(|s| s.started_at == at);
+                let on = s.is_some_and(|s| s.ended_at.is_none() && (s.waits || !waited));
+                on && !*stop.borrow()
+            };
+            let copied = copy(from, to, &project.setup.copy, BYTES_MAX, &go);
+            copied.map_err(|e| match go() {
+                true => format!("{e:#}"),
+                false => STOPPED.to_owned(),
+            })
         });
         let mut files = copied.await.map_err(|e| e.to_string())??;
         let count = files.len() as u32;
@@ -371,11 +417,12 @@ impl Core {
         match entry.run().code {
             Some(0) => Ok(work),
             Some(code) => Err(format!("exit code {code}")),
-            None => Err("stopped".to_owned()),
+            None => Err(STOPPED.to_owned()),
         }
     }
 
-    /// `Request::SkipSetup`: what waits goes to the agent now. The setup goes on.
+    /// `Request::SkipSetup`: what waits goes to the agent now. A copy that is under way stops,
+    /// which ends the setup; else it goes on.
     pub(crate) async fn skip_setup(&self, id: &ThreadId) -> Result<(), ProtoError> {
         let freed = {
             let mut st = lock(&self.store);
@@ -391,12 +438,28 @@ impl Core {
     }
 }
 
+/// Takes the thread off `Store::copying` in the end, however that comes.
+struct Copying<'a>(&'a Arc<Mutex<Store>>, &'a ThreadId);
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        lock(self.0).copying.remove(self.1);
+    }
+}
+
 // ---- copying ----
 
 /// Copy what git ignores in `project` and its `.worktreeinclude`, else `own`, names, to the
 /// worktree at `to`. Never over a file that is there, and never through a link: the worktree's
-/// files are the repository's, and a link in it could lead anywhere. Gives the files copied.
-fn copy(project: &Path, to: &Path, own: &[String]) -> anyhow::Result<Vec<String>> {
+/// files are the repository's, and a link in it could lead anywhere. At most `max` bytes, and only
+/// while `go` says so. Gives the files copied.
+fn copy(
+    project: &Path,
+    to: &Path,
+    own: &[String],
+    max: u64,
+    go: &dyn Fn() -> bool,
+) -> anyhow::Result<Vec<String>> {
     let ignored = |by: Vec<String>| {
         let mut args = vec!["ls-files", "-z", "--others", "--ignored"];
         args.extend(by.iter().map(String::as_str));
@@ -422,14 +485,24 @@ fn copy(project: &Path, to: &Path, own: &[String]) -> anyhow::Result<Vec<String>
     if files.len() > FILES_MAX {
         anyhow::bail!("more than {FILES_MAX} files are to be copied; name fewer");
     }
-    let mut copied = Vec::new();
+    // A folder is another repository.
+    files.retain(|f| {
+        let mut parts = Path::new(f).components();
+        !f.ends_with('/') && parts.all(|c| matches!(c, Component::Normal(_)))
+    });
+    let size = |f: &String| fs::symlink_metadata(project.join(f)).map_or(0, |m| m.len());
+    let all: u64 = files.iter().map(size).sum();
+    let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+    if all > max {
+        anyhow::bail!(
+            "{} MB are to be copied, more than the {} MB that go into a worktree; name fewer files",
+            mb(all),
+            mb(max)
+        );
+    }
+    let (mut copied, mut left) = (Vec::new(), max);
     for name in files {
-        // A folder is another repository.
-        let plain = |c| matches!(c, Component::Normal(_));
-        if name.ends_with('/') || !Path::new(&name).components().all(plain) {
-            continue;
-        }
-        let done = copy_one(project, to, Path::new(&name));
+        let done = copy_one(project, to, Path::new(&name), &mut left, go);
         if done.map_err(|e| anyhow::anyhow!("cannot copy {name}: {e}"))? {
             copied.push(name);
         }
@@ -452,7 +525,16 @@ fn way(root: &Path, rel: &Path, make: bool) -> io::Result<Option<PathBuf>> {
     Ok(Some(root.join(rel)))
 }
 
-fn copy_one(project: &Path, to: &Path, rel: &Path) -> io::Result<bool> {
+fn copy_one(
+    project: &Path,
+    to: &Path,
+    rel: &Path,
+    left: &mut u64,
+    go: &dyn Fn() -> bool,
+) -> io::Result<bool> {
+    if !go() {
+        return Err(io::Error::other(STOPPED));
+    }
     let Some(from) = way(project, rel, false)? else {
         return Ok(false);
     };
@@ -476,8 +558,19 @@ fn copy_one(project: &Path, to: &Path, rel: &Path) -> io::Result<bool> {
         // Before there is anything to read in it.
         #[cfg(unix)]
         file.set_permissions(source.metadata()?.permissions())?;
-        io::copy(&mut source, &mut file)?;
-        file.flush()
+        loop {
+            let n = io::copy(&mut (&mut source).take(PIECE), &mut file)?;
+            if n == 0 {
+                return file.flush();
+            }
+            // One that grows meanwhile.
+            *left = left
+                .checked_sub(n)
+                .ok_or_else(|| io::Error::other("it is too much for a worktree"))?;
+            if !go() {
+                return Err(io::Error::other(STOPPED));
+            }
+        }
     })();
     if let Err(e) = wrote {
         drop(file);
@@ -510,6 +603,50 @@ mod tests {
         write("local/deep/a.json", "{}");
         write("app/b.key", "secret");
         (project, tree)
+    }
+
+    /// As the server copies.
+    fn copy(project: &Path, to: &Path, own: &[String]) -> anyhow::Result<Vec<String>> {
+        super::copy(project, to, own, BYTES_MAX, &|| true)
+    }
+
+    #[test]
+    fn too_much_is_not_copied_at_all() {
+        let (project, tree) = repo();
+        fs::write(project.join("local/big"), vec![b'x'; 3 << 20]).unwrap();
+        let own = list(&[".env*", "local/"]);
+        let max = 2_000_000;
+        let why = super::copy(&project, &tree, &own, max, &|| true).unwrap_err();
+        let why = why.to_string();
+        assert!(
+            why.starts_with("4 MB are to be copied, more than the 2 MB"),
+            "{why}"
+        );
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 0);
+        // Nor what is too much only once it is read.
+        let (rel, mut left) = (Path::new("local/big"), max);
+        assert!(copy_one(&project, &tree, rel, &mut left, &|| true).is_err());
+        assert!(!tree.join(rel).exists());
+        assert_eq!(copy(&project, &tree, &own).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_copy_stops_within_a_file() {
+        let (project, tree) = repo();
+        fs::write(project.join("local/big"), vec![b'x'; 9 << 20]).unwrap();
+        // Before the file, and after each of its first two pieces.
+        let asked = std::cell::Cell::new(0);
+        let go = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        let own = list(&["local/big"]);
+        assert!(super::copy(&project, &tree, &own, BYTES_MAX, &go).is_err());
+        assert_eq!(asked.get(), 3);
+        assert!(
+            !tree.join("local/big").exists(),
+            "nothing half copied stays"
+        );
     }
 
     fn list(patterns: &[&str]) -> Vec<String> {
