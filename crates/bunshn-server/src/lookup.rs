@@ -867,6 +867,53 @@ mod tests {
         assert!(web());
     }
 
+    /// The threads of "No project" are in one project that says nothing about them.
+    #[test]
+    fn threads_with_no_project_do_not_find_each_other() {
+        let mut r = Rig::new("Other");
+        let (none, a, b) = {
+            let mut store = lock(&r.store);
+            let none = store.projects().unwrap().pop().unwrap();
+            assert!(none.main_thread().is_none());
+            let mut new = |title: &str| store.new_top_thread(&none.id, title.into()).unwrap();
+            let (a, b) = (new("A"), new("B"));
+            (none, a, b)
+        };
+        r.say(&a, Role::User, "the needle");
+        r.say(&b, Role::User, "the needle");
+        r.say(&a, Role::User, "now");
+        r.me = a.clone();
+        use bunshn_protocol::AgentAccess;
+        for access in [AgentAccess::Tree, AgentAccess::Project] {
+            let set = Request::SetAgentAccess {
+                thread_id: a.id.clone(),
+                access: Some(access),
+            };
+            lock(&r.store).handle(set).unwrap();
+            let read = r.ask("read_thread", json!({"thread_id": b.id.0}));
+            assert!(read.is_err(), "{read:?}");
+            let found = r.ask("search_threads", json!({"query": "needle"}));
+            let found = found.unwrap();
+            let start = "searched this thread and its sub-threads; 1 place in 1 thread;";
+            assert!(found.starts_with(start), "{found}");
+            let scope = Scope::of(&lock(&r.store), &a.id).unwrap();
+            assert!(!scope.sees(&b) && scope.sees(&a));
+            assert!(!scope.manages(&bunshn_protocol::Automation {
+                id: "a".into(),
+                project_id: none.id.clone(),
+                name: String::new(),
+                prompt: String::new(),
+                trigger: bunshn_protocol::Trigger::Every { minutes: 5 },
+                target: bunshn_protocol::AutomationTarget::NewThread,
+                enabled: true,
+                created_by: None,
+                last_run: None,
+                next_run: None,
+                last_error: None,
+            }));
+        }
+    }
+
     /// A message can name any path. Only what was attached in a thread that may be read is given.
     #[test]
     fn an_attachment_is_only_what_was_attached() {

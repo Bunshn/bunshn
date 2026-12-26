@@ -140,7 +140,7 @@ Access levels guard against an agent's mistakes, not against a hostile one. The 
 
 Further limits:
 
-- Threads without a project share a hidden one, and have nothing to do with each other: with `Project` access too, each reaches only its own tree and the automations made in it.
+- Threads without a project ("No project", and those of the orchestrator) have nothing to do with each other: with `Project` access too, each reaches only its own tree and the automations made in it.
 - Side chats, and what is below them, are reached only from inside.
 - No thread may message, interrupt or wait on itself.
 - The existing depth limit (3) and busy-children limit (8) still apply.
