@@ -3172,6 +3172,79 @@ async fn codex_turns_and_approvals() {
     server.shutdown().await;
 }
 
+/// Codex asks as its turn ends. What an agent or an automation sent meanwhile must not close the
+/// question; it goes once the user has answered or declined.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_message_leaves_a_question_open() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let queued = |n: usize| move |e: &Event| matches!(e, Event::QueueChanged { prompts, .. } if prompts.len() == n);
+    for decline in [false, true] {
+        let child = child_of(&mut rig, &parent).await;
+        rig.thread = child.clone();
+        let codex = Request::SetThreadProvider {
+            thread_id: child.clone(),
+            provider: Provider::Codex,
+            model: Some("gpt-6-luna".into()),
+        };
+        assert_eq!(rig.call(codex).await, Response::Ok);
+        let ask = |text: &str| serde_json::json!({"thread_id": child.0, "text": text});
+        rig.prompt("[slow] [ask]").await;
+        rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+            .await;
+        mcp.tool("send_message", ask("from the agent"))
+            .await
+            .unwrap();
+        rig.wait_event(queued(1)).await;
+        let asked = rig
+            .wait_event(|e| matches!(e, Event::QuestionAsked { .. }))
+            .await;
+        let Event::QuestionAsked { approval_id, .. } = asked else {
+            unreachable!()
+        };
+        // Neither the one that waited nor one that comes now.
+        mcp.tool("send_message", ask("and another")).await.unwrap();
+        rig.wait_event(queued(2)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asks = rig.timeline().await.approvals;
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].approval_id, approval_id);
+        assert!(
+            !rig.events
+                .iter()
+                .any(|(_, e)| matches!(e, Event::ApprovalResolved { .. }))
+        );
+        rig.events.clear();
+        let answer = match decline {
+            true => Request::AnswerApproval {
+                approval_id,
+                decision: ApprovalDecision::Deny,
+                message: None,
+            },
+            false => Request::AnswerQuestion {
+                approval_id,
+                answers: vec![vec!["Blue".into()]],
+            },
+        };
+        assert_eq!(rig.call(answer).await, Response::Ok);
+        let answered = (!decline).then_some("Blue");
+        for text in answered
+            .into_iter()
+            .chain(["from the agent", "and another"])
+        {
+            rig.wait_event(
+                |e| matches!(e, Event::MessageAppended { text: said, .. } if said.contains(text)),
+            )
+            .await;
+        }
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_interrupt_failures_and_resume() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));

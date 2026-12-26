@@ -94,6 +94,7 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
     var folders by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val computers = remember(version) { app.core.computers() }
+    val others = remember(version) { app.core.othersNeed() }
     val update = remember(version) { app.core.updateNote() }
     var switching by remember { mutableStateOf(false) }
     // Ask once the phone is paired: approvals arrive as notifications.
@@ -137,7 +138,19 @@ fun ThreadsScreen(app: App, link: Link, version: Int, onSettings: () -> Unit) {
                         if (computers.size > 1) {
                             TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
                                 val name = computers.firstOrNull { it.current }?.name ?: ""
-                                Text(name, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column {
+                                    Text(name, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (others.isNotEmpty()) Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                                        Text(
+                                            others, color = MaterialTheme.colorScheme.tertiary, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -239,6 +252,12 @@ private fun BoxScope.Menu(
                 item(R.drawable.list_tree, "New sub-thread") { app.core.subThread(row.id) }
                 item(R.drawable.git_fork, "Fork thread") { app.core.fork(row.id) }
             }
+            menu.project?.let { id ->
+                val on = app.core.showsAbove(id)
+                item(R.drawable.layers, if (on) "Hide requests from below" else "Show requests from below") {
+                    app.core.showAbove(id, !on)
+                }
+            }
             menu.archived?.let { on ->
                 val icon = if (on) R.drawable.archive_restore else R.drawable.archive
                 item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
@@ -275,10 +294,13 @@ private fun ProjectRow(row: ListItem.Project, onFolders: () -> Unit, onNew: () -
         Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            row.name, Modifier.weight(1f), color = muted, fontWeight = FontWeight.SemiBold,
-            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
+        Row(Modifier.weight(1f), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+            Text(
+                row.name, Modifier.weight(1f, fill = false), color = muted, fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (row.asking > 0u) Ring(row.asking)
+        }
         IconButton(onFolders) {
             Icon(painterResource(R.drawable.folder), "Folders of ${row.name}", Modifier.size(18.dp), tint = muted)
         }
@@ -350,9 +372,10 @@ private fun RowScope.ThreadLine(row: ListItem.Thread) {
             color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
         )
     }
-    when (row.status) {
-        Status.WORKING -> Spinner()
-        Status.NEEDS_YOU -> Dot()
-        Status.IDLE -> Text(row.age, color = muted, style = MaterialTheme.typography.bodySmall)
+    when {
+        row.status == Status.NEEDS_YOU -> Dot()
+        row.asking > 0u -> Ring(row.asking)
+        row.status == Status.WORKING -> Spinner()
+        else -> Text(row.age, color = muted, style = MaterialTheme.typography.bodySmall)
     }
 }

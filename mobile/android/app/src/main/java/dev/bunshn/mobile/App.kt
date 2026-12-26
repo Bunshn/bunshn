@@ -8,6 +8,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.res.Configuration
+import android.media.AudioManager
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
@@ -15,6 +17,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -41,6 +45,7 @@ import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Listener
 import uniffi.bunshn_mobile_core.Picked
 import uniffi.bunshn_mobile_core.Place
+import uniffi.bunshn_mobile_core.Reach
 
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
 class App : Application(), Listener {
@@ -192,8 +197,9 @@ class App : Application(), Listener {
         core.switchTo(computer)
     }
 
-    /** Open the thread of a notification, on its computer; without one, that computer. */
-    fun openThread(computer: String?, thread: String?) {
+    /** Open the thread of a notification, on its computer; without one, that computer. What it asks
+     * (`ask`, "" if that is not known) opens in the thread at the top. */
+    fun openThread(computer: String?, thread: String?, ask: String?) {
         if (computer != null) {
             // Android takes the notification away too, but later, and its place is free now.
             if (thread != null) synchronized(this) {
@@ -207,7 +213,8 @@ class App : Application(), Listener {
             pairing = false
             sent = false
         }
-        if (thread != null && !held()) core.open(thread)
+        if (thread == null || held()) return
+        if (ask != null) core.openAsk(thread, ask) else core.open(thread)
     }
 
     /** While the mic is on, the open thread must stay: the words go there. */
@@ -254,10 +261,11 @@ class App : Application(), Listener {
         if (core.link() == Link.Unpaired) stopService(service) else startForegroundService(service)
     }
 
-    fun openApp(computer: String? = null, thread: String? = null): PendingIntent {
-        val intent = Intent(this, MainActivity::class.java).putExtra(COMPUTER, computer).putExtra(THREAD, thread)
+    fun openApp(computer: String? = null, thread: String? = null, ask: String? = null): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+            .putExtra(COMPUTER, computer).putExtra(THREAD, thread).putExtra(ASK, ask)
         // Tells the notifications apart: none must open the thread of another.
-        if (computer != null) intent.setData(Uri.fromParts(OPEN, "$computer/${thread ?: ""}", null))
+        if (computer != null) intent.setData(Uri.fromParts(OPEN, "$computer/${thread ?: ""}/${ask ?: ""}", null))
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         return PendingIntent.getActivity(this, 0, intent, flags)
     }
@@ -270,7 +278,11 @@ class App : Application(), Listener {
 
     @Synchronized
     override fun attention(alert: Alert) {
-        if (visible && core.onScreen(alert.threadId)) return
+        if (visible) when (core.reach(alert.threadId)) {
+            Reach.HERE -> return
+            Reach.STRIP -> return heard(alert)
+            Reach.NOTIFY -> {}
+        }
         if (!alert.needsYou && !prefs.notifyFinished) return
         val ended = "${alert.computer}/${alert.threadId}"
         // What asks something has a notification for each ask: it never turns into another one under
@@ -291,9 +303,10 @@ class App : Application(), Listener {
             }
         }
         val ask = alert.ask
-        val note = note(alert.computer, alert.threadId, alert.title)
+        val asks = if (alert.needsYou) ask?.id ?: "" else null
+        val note = note(alert.computer, alert.threadId, alert.title, asks)
             .setContentText(ask?.folded ?: if (alert.needsYou) "Needs you: open the app" else "Finished")
-            .setSubText(alert.computerName.ifEmpty { null })
+            .setSubText(listOf(alert.path, alert.computerName).filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { null })
             .setOnlyAlertOnce(true)
             // Not on a watch, which may not be locked.
             .setLocalOnly(alert.needsYou)
@@ -303,6 +316,28 @@ class App : Application(), Listener {
             if (ask.deny) note.addAction(answer(alert, ask, false))
         }
         post(id, tag, note)
+    }
+
+    /** What was heard of while the open chat had it in its strip. */
+    private val heard = mutableSetOf<String>()
+
+    /** The strip says it already. Who only has the phone beside them hears it, as loud as the user lets
+     * a notification be. */
+    private fun heard(alert: Alert) {
+        if (!alert.needsYou || !heard.add("${alert.computer}/${alert.key}")) return
+        if (heard.size > 500) heard.clear()
+        val notes = getSystemService(NotificationManager::class.java)
+        val its = notes.getNotificationChannel(ATTENTION)
+        val quiet = notes.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+        if (quiet || !notes.areNotificationsEnabled() || its.importance < NotificationManager.IMPORTANCE_DEFAULT) return
+        val ringer = getSystemService(AudioManager::class.java).ringerMode
+        // Not into what is being dictated.
+        if (ringer == AudioManager.RINGER_MODE_NORMAL && !dictation.listening) its.sound?.let { sound ->
+            RingtoneManager.getRingtone(this, sound)?.apply { audioAttributes = its.audioAttributes }?.play()
+        }
+        if (ringer != AudioManager.RINGER_MODE_SILENT) {
+            getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
     }
 
     private data class Up(val id: Int, val tag: String, val at: Long)
@@ -366,10 +401,10 @@ class App : Application(), Listener {
         }
     }
 
-    private fun note(computer: String, thread: String?, title: String) = Notification.Builder(this, ATTENTION)
+    private fun note(computer: String, thread: String?, title: String, ask: String? = null) = Notification.Builder(this, ATTENTION)
         .setSmallIcon(R.drawable.mark)
         .setContentTitle(title)
-        .setContentIntent(openApp(computer, thread))
+        .setContentIntent(openApp(computer, thread, ask))
         .setAutoCancel(true)
 
     private fun answer(alert: Alert, ask: AlertAsk, allow: Boolean): Notification.Action {
@@ -433,7 +468,7 @@ class App : Application(), Listener {
             synchronized(this) {
                 // Answered elsewhere, or by this after all: there is nothing left to say.
                 if (core.outdated(computer, listOf(key)).isEmpty()) {
-                    val note = note(computer, intent.getStringExtra(THREAD), intent.getStringExtra(TITLE) ?: "")
+                    val note = note(computer, intent.getStringExtra(THREAD), intent.getStringExtra(TITLE) ?: "", ask)
                     post(NEEDS_YOU, tag, note.setLocalOnly(true).setContentText(why(e)).setStyle(Notification.BigTextStyle().bigText(why(e))))
                 }
             }
@@ -459,6 +494,7 @@ class App : Application(), Listener {
         const val LINK = "link"
         const val THREAD = "thread"
         const val COMPUTER = "computer"
+        const val ASK = "ask"
 
         /** The scheme of what a notification opens. */
         const val OPEN = "open"
@@ -467,7 +503,6 @@ class App : Application(), Listener {
         /** Milliseconds in which nobody reads what has come up or moved. */
         private const val MOVED = 1000L
         private const val TITLE = "title"
-        private const val ASK = "ask"
         private const val KEY = "key"
         private const val AT = "at"
         private const val ALLOW = "allow"

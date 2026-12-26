@@ -288,6 +288,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "effort", "INTEGER"),
     // 1 when the user queued the prompt (`Request::QueuePrompt`).
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 for the user's answer to a question of the agent: a failed turn does not hold it back.
+    ("prompt_queue", "answer", "INTEGER NOT NULL DEFAULT 0"),
     // Its place, once the queue was reordered; NULL is the order they came in (`seq`).
     ("prompt_queue", "ord", "INTEGER"),
     // An agent question approval's `Vec<Question>` (postcard).
@@ -4082,8 +4084,16 @@ impl Store {
     }
 
     /// Put a popped prompt back, at the front.
-    pub fn requeue(&mut self, p: &QueuedPrompt) -> Result<(), ProtoError> {
-        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user)
+    /// `answer`: as `pop_prompt` said.
+    pub fn requeue(&mut self, p: &QueuedPrompt, answer: bool) -> Result<(), ProtoError> {
+        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user, answer)
+    }
+
+    /// Queue the user's answer to a question of the agent, ahead of the rest.
+    pub fn queue_answer(&mut self, thread: &ThreadId, text: &str) -> Result<(), ProtoError> {
+        self.put_first(thread, None, text, true, true)?;
+        self.sent(MessageTo::Thread(thread.clone()), text);
+        Ok(())
     }
 
     /// Queue `text` for `thread` ahead of the rest.
@@ -4093,7 +4103,7 @@ impl Store {
         text: &str,
         user: bool,
     ) -> Result<(), ProtoError> {
-        self.put_first(thread, None, text, user)?;
+        self.put_first(thread, None, text, user, false)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
     }
@@ -4104,12 +4114,14 @@ impl Store {
         id: Option<i64>,
         text: &str,
         user: bool,
+        answer: bool,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "INSERT INTO prompt_queue(seq, thread_id, text, user, ord) VALUES (?1, ?2, ?3, ?4,
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
                  (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
-                params![id, thread.0, text, user],
+                params![id, thread.0, text, user, answer],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -4186,24 +4198,36 @@ impl Store {
     }
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
-    pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+    /// `users`: only one of the user, whatever is before it. With it, whether it is the user's answer
+    /// to a question: a failed turn does not hold that.
+    pub fn pop_prompt(
+        &mut self,
+        thread: &ThreadId,
+        users: bool,
+    ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
         // After a usage limit the thread goes on first.
         if self.resume_planned(thread) {
             return Ok(None);
         }
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
+            let answers: Vec<i64> = tx
+                .prepare_cached("SELECT seq FROM prompt_queue WHERE thread_id = ?1 AND answer")
+                .and_then(|mut s| s.query_map([&thread.0], |r| r.get(0))?.collect())
+                .map_err(internal)?;
+            let answer = |p: &QueuedPrompt| answers.contains(&p.id);
             let Some(p) = queue_of(tx, Some(thread))
                 .map_err(internal)?
                 .into_iter()
-                .find(|p| !(held && p.user))
+                .find(|p| if p.user { !held || answer(p) } else { !users })
             else {
                 return Ok(None);
             };
+            let answer = answer(&p);
             tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
-            Ok(Some(p))
+            Ok(Some((p, answer)))
         })
     }
 
@@ -4226,7 +4250,7 @@ impl Store {
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
         self.db
             .prepare_cached(
-                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND
+                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND NOT answer AND
                  EXISTS (SELECT 1 FROM queue_hold h WHERE h.thread_id = q.thread_id))",
             )
             .and_then(|mut s| s.exists([&thread.0]))
@@ -5748,18 +5772,18 @@ mod tests {
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         assert!(s.queue_held(&a) && s.has_queued(&a));
-        let two = s.pop_prompt(&a).unwrap().unwrap();
+        let two = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((two.text.as_str(), two.user), ("two", false));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a));
         s.hold_queue(&a, false).unwrap();
         assert!(s.has_queued(&a));
-        let one = s.pop_prompt(&a).unwrap().unwrap();
+        let one = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
-        s.requeue(&one).unwrap();
-        assert_eq!(s.pop_prompt(&a).unwrap(), Some(one));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        s.requeue(&one, false).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some((one, false)));
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);
         assert!(s.cancel_queued(&a, other.id).is_err());

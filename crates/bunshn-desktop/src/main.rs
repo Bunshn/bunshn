@@ -7,6 +7,7 @@ mod add_tool;
 mod ask;
 mod attach;
 mod automations;
+mod below;
 mod cards;
 mod children;
 mod chrome;
@@ -164,6 +165,7 @@ struct BunshnApp {
     kids: subthread::Kids,
     flow: flow::Flow,
     active: active::Strip,
+    below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
     limits: limits::Limits,
@@ -639,6 +641,7 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             active: Default::default(),
+            below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
             limits: limits::Limits::new(window.is_window_active()),
@@ -1007,6 +1010,7 @@ impl BunshnApp {
         self.runs_sync(cx);
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
+        self.below_sync(cx);
         cx.notify();
     }
 
@@ -1391,6 +1395,11 @@ impl BunshnApp {
             // A removed environment's last words.
             return;
         }
+        match &ev {
+            NetEvent::Event(ev) => self.below_hears(ev),
+            NetEvent::Status(_) | NetEvent::Snapshot(_) => self.below_unknown(&env_id),
+            _ => {}
+        }
         match ev {
             NetEvent::Version(v) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1665,6 +1674,7 @@ impl BunshnApp {
                 }
             }
         }
+        self.below_sync(cx);
         cx.notify();
     }
 }
@@ -1773,6 +1783,7 @@ impl Render for BunshnApp {
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
+        self.ensure_say(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
@@ -2258,10 +2269,13 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                         tray::remove();
                         cx.update(|_, cx| cx.quit()).ok();
                     }
-                    // A notification balloon was clicked: show its thread.
-                    tray::TrayEvent::Open(id) => {
-                        view.update_in(cx, |app, window, cx| app.open_thread(id, window, cx))
-                            .ok();
+                    // A notification balloon was clicked: show its request, or its thread.
+                    tray::TrayEvent::Open(id, ask) => {
+                        view.update_in(cx, |app, window, cx| match ask {
+                            Some(ask) => app.go_to_ask((id, Some(ask)), window, cx),
+                            None => app.open_thread(id, window, cx),
+                        })
+                        .ok();
                     }
                 }
             }

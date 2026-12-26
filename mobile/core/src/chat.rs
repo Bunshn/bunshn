@@ -5,8 +5,8 @@ use bunshn_client::words::{
     Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
 };
 use bunshn_protocol::{
-    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, ThreadStatus,
-    TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId,
+    ThreadStatus, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -136,6 +136,11 @@ pub struct Card {
     /// The question its finished reply ends with, to be shown whole after `line`.
     pub question: String,
     pub ask: Option<Ask>,
+    /// The thread further down that has waited longest for the user: `Core::show_ask` opens what
+    /// it asks. "" if there is none.
+    pub below: String,
+    /// How many of those ask.
+    pub asking: u32,
 }
 
 /// What an agent asks before it goes on: a permission (`Core::answer`), or the answers to its
@@ -590,7 +595,7 @@ impl State {
         let t = self.thread(id)?;
         let log = self.logs.get(id);
         let status: Status = t.status.into();
-        let ask = log.and_then(|log| log.asks.last());
+        let ask = log.and_then(|log| log.asks.first());
         let ask = ask.filter(|_| status == Status::NeedsYou);
         let failed = status == Status::Idle && log.is_some_and(|log| log.failed.is_some());
         let (line, question) = match log {
@@ -598,18 +603,21 @@ impl State {
             _ => Default::default(),
         };
         let replied = !line.is_empty() || !question.is_empty();
+        let (below, asking) = self.below(id);
         Some(Card {
             thread_id: id.0.clone(),
             title: t.title.clone(),
             status,
             failed,
-            done: replied || log.is_some_and(Log::went_well),
+            done: asking == 0 && (replied || log.is_some_and(Log::went_well)),
             when: self.turn_time(id),
             asked: log.map_or(String::new(), Log::asked),
             steps: log.map_or(String::new(), |log| run_summary(&log.done())),
             line,
             question,
             ask: ask.map(|a| self.ask(a)),
+            below,
+            asking,
         })
     }
 
@@ -618,18 +626,22 @@ impl State {
         let mut ask = Ask::new(a, &self.place(&a.thread_id));
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
         let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
-        if ask.questions.is_empty() {
-            ask.instead = begun.first().map_or(String::new(), |h| h.typed.clone());
-        }
-        for (q, half) in ask.questions.iter_mut().zip(begun) {
-            (q.picked, q.typed) = (half.picks, half.typed);
-        }
+        ask.fill(begun);
         ask.filled = self.filled;
         ask
     }
 }
 
 impl Ask {
+    pub fn fill(&mut self, begun: Vec<HalfAnswer>) {
+        if self.questions.is_empty() {
+            self.instead = begun.first().map_or(String::new(), |h| h.typed.clone());
+        }
+        for (q, half) in self.questions.iter_mut().zip(begun) {
+            (q.picked, q.typed) = (half.picks, half.typed);
+        }
+    }
+
     pub fn new(a: &Approval, at: &Place) -> Self {
         let label = |id: &str| at.label(id);
         let permit = match a.questions.is_empty() {

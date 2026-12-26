@@ -661,6 +661,20 @@ fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) 
     }
 }
 
+impl From<bunshn_protocol::Approval> for ApprovalItem {
+    fn from(a: bunshn_protocol::Approval) -> Self {
+        let mut item = Self::new(
+            a.approval_id,
+            a.call_id,
+            a.tool_name,
+            a.input_summary,
+            a.input_json,
+        );
+        item.ask(a.questions);
+        item
+    }
+}
+
 impl TimelineState {
     /// Place tool calls after the message whose id equals `after_message_id`, in list order;
     /// pending approvals follow their tool call.
@@ -702,15 +716,7 @@ impl TimelineState {
             }
         }
         for a in t.approvals {
-            let mut item = ApprovalItem::new(
-                a.approval_id,
-                a.call_id,
-                a.tool_name,
-                a.input_summary,
-                a.input_json,
-            );
-            item.ask(a.questions);
-            st.add_approval(item);
+            st.add_approval(a.into());
         }
         st.plan = t.plan;
         st
@@ -803,6 +809,16 @@ impl TimelineState {
             Item::Approval(a) if a.resolved.is_none() => Some(a),
             _ => None,
         })
+    }
+
+    /// The request that waits longest.
+    pub fn first_approval(&self) -> Option<&ApprovalItem> {
+        let its = self.items.iter().filter_map(|i| match i {
+            Item::Approval(a) if a.resolved.is_none() => Some(a),
+            _ => None,
+        });
+        // An id sorts by the time it was made.
+        its.min_by(|a, b| a.id.0.cmp(&b.id.0))
     }
 
     pub fn reasoning(&mut self, text: &str) {

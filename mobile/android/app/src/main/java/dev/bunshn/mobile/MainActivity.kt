@@ -71,8 +71,8 @@ class MainActivity : ComponentActivity() {
         picker.save(outState)
     }
 
-    /** A `bunshn://pair` link offers to pair; a notification opens its thread; what is shared waits
-     * for the user to say where it goes. */
+    /** A `bunshn://pair` link offers to pair; a notification opens its thread, or what it asks; what is
+      * shared waits for the user to say where it goes. */
     private fun handle(intent: Intent) {
         if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             // Back from the list of recent apps, it is an old one.
@@ -83,8 +83,8 @@ class MainActivity : ComponentActivity() {
             if (pairAddress(it) != null) app.offered = it
             else Toast.makeText(this, "That pairing link is broken", Toast.LENGTH_SHORT).show()
         }
-        val (computer, thread) = listOf(App.COMPUTER, App.THREAD).map(intent::getStringExtra)
-        if (computer != null || thread != null) app.openThread(computer, thread)
+        val (computer, thread, ask) = listOf(App.COMPUTER, App.THREAD, App.ASK).map(intent::getStringExtra)
+        if (computer != null || thread != null) app.openThread(computer, thread, ask)
     }
 
     override fun onStart() {

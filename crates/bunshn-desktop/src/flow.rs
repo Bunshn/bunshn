@@ -418,6 +418,11 @@ impl BunshnApp {
     }
 
     pub(crate) fn next_needing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.next_below(cx) {
+            return;
+        }
+        // Those are in the strip.
+        let below = self.waiting_here();
         let threads = &self.threads;
         let done = |t: &&Thread| t.archived || t.settled_at.is_some();
         let unread = threads.iter().filter(|t| t.unread_at.is_some() && !done(t));
@@ -426,13 +431,19 @@ impl BunshnApp {
         let unread: Vec<ThreadId> = unread.into_iter().map(|t| t.id.clone()).collect();
         let mut needs: Vec<&Thread> = threads
             .iter()
-            .filter(|t| t.status == ThreadStatus::NeedsYou)
+            .filter(|t| t.status == ThreadStatus::NeedsYou && !below.contains(&t.id))
             .collect();
         needs.sort_by_key(|t| t.updated_at);
         let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
         let open = self.selected.as_ref().filter(|_| self.view == View::Chat);
         match next_up(&needs, &unread, open) {
             Some(id) => self.open_thread(id, window, cx),
+            // Round again.
+            None if !below.is_empty() && self.view == View::Chat => {
+                if let Some(id) = self.selected.clone() {
+                    self.show_first(&id, cx);
+                }
+            }
             None => {
                 let note = Notification::info("No other thread needs you");
                 window.push_notification(note, cx);
