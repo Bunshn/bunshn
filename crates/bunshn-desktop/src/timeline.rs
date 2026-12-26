@@ -246,6 +246,8 @@ pub enum Row {
     Error,
     /// A sub-thread's card, by the hash of its thread id.
     Kid(u64),
+    /// The conflicts in the thread's checkout.
+    Merge,
 }
 
 /// How a run of steps is listed.
@@ -1319,6 +1321,13 @@ impl BunshnApp {
                     && !self.places(&range, &root).is_empty()
             },
         );
+        let mut rows = rows;
+        if self.merge_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Merge,
+                muted: false,
+            });
+        }
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
@@ -1534,6 +1543,10 @@ impl BunshnApp {
             }
             Row::Error => self.render_turn_error(cx),
             Row::Kid(key) => self.render_kid(key, cx),
+            Row::Merge => match self.merge_on_screen() {
+                Some(m) => self.render_merge(m, cx),
+                None => div().into_any_element(),
+            },
         };
         self.chat_row()
             .when(ix > 0, |d| d.pt(px(14.)))
@@ -2087,6 +2100,7 @@ mod tests {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }
+                    Row::Merge => "merge".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })

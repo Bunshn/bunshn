@@ -1256,7 +1256,10 @@ impl BunshnApp {
         });
         // A request, its own or below it, comes first: it waits for the user.
         let stopped = (t.status != ThreadStatus::NeedsYou && t.asks == 0)
-            .then(|| self.stop_mark(&t.id, pal))
+            .then(|| {
+                self.stop_mark(&t.id, pal)
+                    .or_else(|| self.merge_mark(&t.id, t.status, pal))
+            })
             .flatten();
         // What stands at the end of the first line, with the space around it.
         let trailing_w = match (t.status, &t.pr) {

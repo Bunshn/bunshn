@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     checkpoint::{IDENT, MAX_OUTPUT, MAX_TOTAL_BYTES, Output, parse_diff, remove_file, run_with},
     git::{self, LOCAL, Quiet},
+    merge::Copies,
 };
 
 const LINK: &str = "120000";
@@ -62,6 +63,15 @@ pub enum Back {
     Done,
     /// Nothing was touched.
     Conflicts(Vec<String>),
+}
+
+/// A file of a stash after [`Vault::lay_out`].
+pub struct Laid {
+    pub path: String,
+    /// The places to solve; 0 when all of it is back.
+    pub places: u32,
+    /// There are no lines to choose from: the checkout's own version stays until one is chosen.
+    pub whole: bool,
 }
 
 pub struct Vault {
@@ -257,7 +267,7 @@ fn index_lines<'a>(sides: impl Iterator<Item = (&'a str, Option<&'a Side>)>) -> 
 const INDEX_INFO: [&str; 4] = ["update-index", "--add", "-z", "--index-info"];
 
 /// Put a file with the bytes of `from` at `to`.
-fn put(from: &Path, to: &Path, mode: &str) -> Result<()> {
+pub(crate) fn put(from: &Path, to: &Path, mode: &str) -> Result<()> {
     let parent = to.parent().context("no folder")?;
     std::fs::create_dir_all(parent)?;
     let was_link = std::fs::symlink_metadata(to).is_ok_and(|m| m.is_symlink());
@@ -851,6 +861,155 @@ impl Vault {
             };
         }
         Ok(Back::Done)
+    }
+
+    /// Put stash `id` into the checkout with its conflicts marked, for the user to solve. What the
+    /// files were is in `before` first; `begin` runs after that, before the first file is written.
+    /// An error after `begin` leaves the files to [`Copies::put_back`].
+    pub fn lay_out(
+        &self,
+        id: &str,
+        cwd: &Path,
+        label: &str,
+        before: &Copies,
+        begin: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<Laid>> {
+        enum Do {
+            Nothing,
+            Delete,
+            Write(PathBuf, String),
+        }
+        let _one = AT_WORK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = top(cwd)?;
+        let kept = self.manifest(id)?.entries;
+        let tmp = self.scratch()?;
+        let paths: Vec<&str> = kept.iter().map(|e| e.path.as_str()).collect();
+        let stamps = stamps(&root, &paths);
+        for e in &kept {
+            let found = std::fs::symlink_metadata(root.join(&e.path)).ok();
+            let odd = found.as_ref().is_some_and(|m| !m.is_file())
+                || [&e.head, &e.work]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.mode == LINK);
+            let above = e.path.match_indices('/').map(|(at, _)| &e.path[..at]);
+            let blocked = above
+                .into_iter()
+                .any(|dir| std::fs::symlink_metadata(root.join(dir)).is_ok_and(|m| !m.is_dir()));
+            if odd || blocked {
+                bail!(
+                    "{} is a link, or a folder is in its place; keep the stash as a branch",
+                    e.path
+                );
+            }
+        }
+        let now = self.ids(&root, &paths, false)?;
+        let file = |what: &str, n: usize| tmp.path(&format!("{what}-{n}"));
+        let mut blobs = Vec::new();
+        for (n, e) in kept.iter().enumerate() {
+            blobs.extend(e.work.as_ref().map(|w| (w.id.as_str(), file("work", n))));
+            match &e.base {
+                Some(b) => blobs.push((b, file("base", n))),
+                None => {
+                    std::fs::write(file("base", n), "")?;
+                }
+            }
+        }
+        self.extract(&blobs)?;
+        let mut plan = Vec::new();
+        for (n, e) in kept.iter().enumerate() {
+            let work = e.work.as_ref();
+            let mut laid = Laid {
+                path: e.path.clone(),
+                places: 0,
+                whole: false,
+            };
+            let act = if work.map(|w| &w.id) == now[n].as_ref() {
+                Do::Nothing
+            } else if now[n] == e.base {
+                match work {
+                    Some(w) => Do::Write(file("work", n), w.mode.clone()),
+                    None => Do::Delete,
+                }
+            } else {
+                let mine = file("merged", n);
+                let text = |p: &Path| -> Result<bool> { Ok(!std::fs::read(p)?.contains(&0)) };
+                match work {
+                    Some(w) if now[n].is_some() => {
+                        std::fs::copy(root.join(&e.path), &mine)?;
+                        let sides = [mine.clone(), file("base", n), file("work", n)];
+                        if sides
+                            .iter()
+                            .map(|p| text(p))
+                            .collect::<Result<Vec<_>>>()?
+                            .contains(&false)
+                        {
+                            (laid.places, laid.whole) = (1, true);
+                            Do::Nothing
+                        } else {
+                            let mut cmd = Command::new("git");
+                            cmd.args(["-c", "merge.conflictStyle=merge", "merge-file", "-q"])
+                                .args(["-L", "HEAD", "-L", "base", "-L", label])
+                                .args(&sides)
+                                .current_dir(&tmp.0);
+                            let ok = run_with(cmd, None, LOCAL)?.ok;
+                            laid.places = crate::merge::places_left(&std::fs::read(&mine)?, label);
+                            if ok != (laid.places == 0) {
+                                bail!("git could not merge {}", e.path);
+                            }
+                            Do::Write(mine, w.mode.clone())
+                        }
+                    }
+                    _ => {
+                        (laid.places, laid.whole) = (1, true);
+                        Do::Nothing
+                    }
+                }
+            };
+            plan.push((laid, act));
+        }
+        let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        before.save(&root, &paths)?;
+        begin()?;
+        for (laid, act) in &plan {
+            if !matches!(act, Do::Nothing)
+                && !untouched(&root, &laid.path, stamps[laid.path.as_str()])
+            {
+                bail!("{} changed meanwhile", laid.path);
+            }
+            match act {
+                Do::Nothing => {}
+                Do::Delete => remove_file(&root, &laid.path)?,
+                Do::Write(from, mode) => put(from, &root.join(&laid.path), mode)
+                    .with_context(|| format!("writing {}", laid.path))?,
+            }
+        }
+        Ok(plan.into_iter().map(|(laid, _)| laid).collect())
+    }
+
+    /// The size of `path` as stash `id` has it; `None` if it was deleted there.
+    pub fn size_of(&self, id: &str, path: &str) -> Result<Option<u64>> {
+        Ok(match &self.entry(id, path)?.work {
+            Some(w) => Some(self.git(&["cat-file", "-s", &w.id], None, None)?.parse()?),
+            None => None,
+        })
+    }
+
+    fn entry(&self, id: &str, path: &str) -> Result<Entry> {
+        let all = self.manifest(id)?.entries;
+        let found = all.into_iter().find(|e| e.path == path);
+        found.context("the stash has no such file")
+    }
+
+    /// Put `path` into the checkout as stash `id` has it, whatever is there.
+    pub fn take(&self, id: &str, root: &Path, path: &str) -> Result<()> {
+        let Some(work) = self.entry(id, path)?.work else {
+            return remove_file(root, path);
+        };
+        let tmp = self.scratch()?;
+        let from = tmp.path("file");
+        self.extract(&[(&work.id, from.clone())])?;
+        put(&from, &root.join(path), &work.mode)
     }
 
     /// Stage again what was staged, where the last commit still has the file as it was.

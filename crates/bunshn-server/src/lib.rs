@@ -26,6 +26,7 @@ mod limits;
 mod lookup;
 mod lsp;
 pub mod mcp;
+mod merge;
 mod oauth;
 mod opencode;
 mod opencode_http;
@@ -1087,6 +1088,13 @@ impl Core {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }) => self.branch_request(req).await,
+            req @ (Request::StartMerge { .. }
+            | Request::SolveStash { .. }
+            | Request::PrepareMergeFix { .. }
+            | Request::GetConflict { .. }
+            | Request::ResolveConflict { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }) => self.merge_request(req).await,
             Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
             Request::MergePullRequest {
                 thread_id,
@@ -1346,6 +1354,7 @@ impl Core {
             }
             lock(&store).delete_rows(&doomed)?;
             branches::forget(&store, &doomed);
+            merge::sweep(&store);
             search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
@@ -1590,7 +1599,11 @@ impl Server {
 
         {
             let store = store.clone();
-            tokio::task::spawn_blocking(move || branches::recover(&store)).await?;
+            tokio::task::spawn_blocking(move || {
+                merge::recover(&store);
+                branches::recover(&store);
+            })
+            .await?;
         }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
@@ -2192,6 +2205,7 @@ fn lane(req: &Request) -> Lane {
         | Request::GetPullRequest { .. }
         | Request::GetCheckLog { .. }
         | Request::PrepareCheckFix { .. }
+        | Request::GetConflict { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
@@ -2230,6 +2244,12 @@ fn lane(req: &Request) -> Lane {
         | Request::RestoreStash { .. }
         | Request::StashToBranch { .. }
         | Request::DropStash { .. }
+        | Request::StartMerge { .. }
+        | Request::SolveStash { .. }
+        | Request::PrepareMergeFix { .. }
+        | Request::ResolveConflict { .. }
+        | Request::FinishMerge { .. }
+        | Request::AbortMerge { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }

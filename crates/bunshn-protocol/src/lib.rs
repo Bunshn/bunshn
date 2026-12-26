@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -648,6 +648,8 @@ pub struct Snapshot {
     pub auto_resume: bool,
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
+    /// Every merge with conflicts that is found or under way (appended, v24).
+    pub merges: Vec<OpenMerge>,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1854,6 +1856,152 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
+    // Solving conflicts (appended together, v24). For a person's press only: agents have no tool
+    // for any of them.
+    /// Start the [`OpenMerge`] that was found in the thread's checkout: its files get the places to
+    /// solve. Responds `Sync`: `Blocked` names the changed files in the way, which `stash` puts
+    /// away until the merge is finished or undone.
+    StartMerge {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// The same for a stash whose return conflicts (`Stash::conflicts`). Nothing is committed in
+    /// the end, and the stash stays until `FinishMerge`. Responds `Sync`.
+    SolveStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Get a message for the agent ready about what is left to solve. Sends nothing. Responds
+    /// `CheckFix`, without files.
+    PrepareMergeFix {
+        thread_id: ThreadId,
+    },
+    /// A file of the merge, taken apart at the places left. Responds `Conflicted`.
+    GetConflict {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// Solve a place of a file, or the whole file where it has no lines to choose from (`place`
+    /// is 0). Refused if the file is not at `version` any more. Responds `Conflicted`.
+    ResolveConflict {
+        thread_id: ThreadId,
+        path: String,
+        version: String,
+        place: u32,
+        keep: Keep,
+    },
+    /// Make the merge commit, once nothing is left to solve. Responds `Sync`.
+    FinishMerge {
+        thread_id: ThreadId,
+    },
+    /// Put the checkout back to before the merge; one that was only found is forgotten. Responds
+    /// `Ok`.
+    AbortMerge {
+        thread_id: ThreadId,
+    },
+}
+
+/// A merge with conflicts in a checkout, from when they are found until it is finished or undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenMerge {
+    pub project_id: ProjectId,
+    /// Who asked. The other threads of the checkout have to do with it too.
+    pub thread_id: ThreadId,
+    /// The worktree it is in; `None` for the project's own checkout.
+    pub worktree: Option<String>,
+    pub what: MergeOf,
+    /// The branch that comes in, or the one the stash was taken on.
+    pub from: String,
+    /// The branch that is checked out.
+    pub into: String,
+    /// How many commits come in.
+    pub commits: u32,
+    /// `false`: only found, and no file was touched.
+    pub started: bool,
+    pub files: Vec<MergeFile>,
+    /// Somebody else made the merge commit, such as the agent. `FinishMerge` then leaves it at
+    /// that, and `AbortMerge` works until the next commit or push.
+    pub committed: bool,
+    /// It was cut off half way: `AbortMerge` is all that is left to do.
+    pub stuck: bool,
+}
+
+impl OpenMerge {
+    /// The places left, of all there were.
+    pub fn places(&self) -> (u32, u32) {
+        let sum = |n: fn(&MergeFile) -> u32| self.files.iter().map(n).sum();
+        (sum(|f| f.left), sum(|f| f.places))
+    }
+
+    /// Whether it is in the checkout that `t` works in.
+    pub fn is_in(&self, t: &Thread) -> bool {
+        self.project_id == t.project_id
+            && match (&self.worktree, &t.workspace) {
+                (None, Workspace::Main) => true,
+                (Some(at), Workspace::Worktree { path, .. }) => at == path,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOf {
+    /// `UpdateFromBase`.
+    Base,
+    /// `Pull`.
+    Remote,
+    /// The parent's branch comes in here first, as `MergeIntoParent` found conflicts.
+    Parent,
+    /// A stash comes back: the files stay uncommitted.
+    Stash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeFile {
+    pub path: String,
+    /// The places both sides changed; 1 for a file that has no lines to choose from.
+    pub places: u32,
+    pub left: u32,
+    /// The last commit that comes in and changed it: its first line, and when (Unix ms).
+    pub last: Option<(String, i64)>,
+}
+
+/// `Request::GetConflict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: String,
+    /// For `ResolveConflict`.
+    pub version: String,
+    pub parts: Vec<ConflictPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictPart {
+    /// Whole lines that are not, or no longer, in question.
+    Text(String),
+    /// A place, counted from 0 in the file, as each side has it.
+    Place { ours: String, theirs: String },
+    /// The whole file: one side deleted it, or it is no text.
+    Whole { ours: Side, theirs: Side },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Deleted,
+    /// Its size in bytes.
+    File(u64),
+}
+
+/// What becomes of a place both sides changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keep {
+    /// The checked-out branch's.
+    Ours,
+    /// What comes in.
+    Theirs,
+    /// Ours, then theirs.
+    Both,
+    Text(String),
 }
 
 /// The most of a check's log that is read, from its end.
@@ -1947,7 +2095,8 @@ pub enum SyncOutcome {
     Done,
     /// These changed files are in the way; nothing was done.
     Blocked(Vec<InTheWay>),
-    /// These files conflict; nothing was done.
+    /// These files conflict; nothing was done. For an update or a pull there is an [`OpenMerge`]
+    /// now.
     Conflicts(Vec<String>),
 }
 
@@ -2179,6 +2328,13 @@ impl Request {
             | Request::MergePullRequest { thread_id, .. }
             | Request::SetAutoMerge { thread_id, .. }
             | Request::MarkPullRequestReady { thread_id }
+            | Request::StartMerge { thread_id, .. }
+            | Request::SolveStash { thread_id, .. }
+            | Request::PrepareMergeFix { thread_id }
+            | Request::GetConflict { thread_id, .. }
+            | Request::ResolveConflict { thread_id, .. }
+            | Request::FinishMerge { thread_id }
+            | Request::AbortMerge { thread_id }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2366,6 +2522,8 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
+    /// Appended, v24.
+    Conflicted(ConflictFile),
 }
 
 /// What `Request::Search` found.
@@ -2692,6 +2850,11 @@ pub enum Event {
     StashesChanged {
         project_id: ProjectId,
         stashes: Vec<Stash>,
+    },
+    /// All merges with conflicts of a project now (appended, v24).
+    MergesChanged {
+        project_id: ProjectId,
+        merges: Vec<OpenMerge>,
     },
 }
 

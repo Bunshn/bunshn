@@ -1344,7 +1344,14 @@ pub fn emit(
         .iter()
         .position(|e| matches!(e, Event::TurnCompleted { .. }))
     else {
-        return lock(store).emit(thread_id, status, events);
+        let worked = |e: &Event| matches!(e, Event::ToolCallFinished { .. });
+        let worked = events.iter().any(worked);
+        lock(store).emit(thread_id, status, events)?;
+        if worked {
+            // It may have solved a conflict.
+            crate::merge::refresh_later(store, thread_id);
+        }
+        return Ok(());
     };
     let tail = events.split_off(at);
     if !events.is_empty() {

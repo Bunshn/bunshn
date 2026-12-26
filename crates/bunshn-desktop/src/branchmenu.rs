@@ -176,7 +176,7 @@ impl BunshnApp {
     }
 
     /// Why nothing can be switched or updated just now.
-    fn branches_off(&self, t: &Thread, list: Option<&BranchList>) -> Option<String> {
+    pub(crate) fn branches_off(&self, t: &Thread, list: Option<&BranchList>) -> Option<String> {
         if t.status != ThreadStatus::Idle {
             return Some("after this turn".to_owned());
         }
@@ -295,12 +295,13 @@ impl BunshnApp {
                     }
                     return;
                 }
-                Some(Ok(Response::Sync(SyncOutcome::Conflicts(files)))) => {
+                // Nothing was changed; the card in the chat goes on from there.
+                Some(Ok(Response::Sync(SyncOutcome::Conflicts(_)))) => {
                     app.branch_menu.open = None;
-                    let note = Notification::error(conflict_text(&files))
-                        .title("Conflicts, nothing changed")
-                        .autohide(false);
-                    return window.push_notification(note, cx);
+                    if shown {
+                        app.tl_list.set_follow_mode(FollowMode::Tail);
+                    }
+                    return;
                 }
                 Some(Err(e)) => e,
                 Some(Ok(_)) => return,
@@ -317,7 +318,12 @@ impl BunshnApp {
     }
 
     /// The files on disk are others now.
-    fn checkout_moved(&mut self, thread: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn checkout_moved(
+        &mut self,
+        thread: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.files.stale |= self.files.thread.as_ref() == Some(thread);
         self.code.stale |= self.code.thread.as_ref() == Some(thread);
         self.reload_stale(window, cx);
@@ -771,6 +777,52 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let small = px(theme::text::SM);
+        let back = match act {
+            Act::Switch(_) => "Stashed changes come back when you return to this branch.",
+            _ => "Stashed changes come back right after.",
+        };
+        let label = act.stash_label();
+        let (stash, commit) = ((t.id.clone(), act.clone()), (t.id.clone(), act));
+        self.render_in_the_way(blocked, pal)
+            .pl(px(30.))
+            .pr(px(10.))
+            .pb(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("stash-and-go")
+                            .primary()
+                            .small()
+                            .icon(icon("archive"))
+                            .label(label)
+                            .disabled(!on)
+                            .on_click(cx.listener(move |a, _, window, cx| {
+                                let (id, act) = stash.clone();
+                                a.sync_branch(id, act, true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("commit-and-go")
+                            .outline()
+                            .small()
+                            .icon(icon("git-commit-horizontal"))
+                            .label("Commit…")
+                            .disabled(!on)
+                            .on_click(cx.listener(move |a, _, window, cx| {
+                                let (id, act) = commit.clone();
+                                a.branch_menu.open = None;
+                                a.commit_then(id, act, window, cx)
+                            })),
+                    ),
+            )
+            .child(div().text_size(small).text_color(pal.muted_fg).child(back))
+    }
+
+    /// The changed files in the way, and whose they are.
+    pub(crate) fn render_in_the_way(&self, blocked: &[InTheWay], pal: &Palette) -> Div {
         const SHOWN: usize = 100;
         let n = blocked.len();
         let head = match n {
@@ -809,19 +861,10 @@ impl BunshnApp {
                         .child(self.quoted(id))
                 }))
         });
-        let back = match act {
-            Act::Switch(_) => "Stashed changes come back when you return to this branch.",
-            _ => "Stashed changes come back right after.",
-        };
-        let label = act.stash_label();
-        let (stash, commit) = ((t.id.clone(), act.clone()), (t.id.clone(), act));
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pl(px(30.))
-            .pr(px(10.))
-            .pb(px(8.))
             .child(
                 div()
                     .text_color(pal.warning_fg)
@@ -848,37 +891,6 @@ impl BunshnApp {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("stash-and-go")
-                            .primary()
-                            .small()
-                            .icon(icon("archive"))
-                            .label(label)
-                            .disabled(!on)
-                            .on_click(cx.listener(move |a, _, window, cx| {
-                                let (id, act) = stash.clone();
-                                a.sync_branch(id, act, true, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("commit-and-go")
-                            .outline()
-                            .small()
-                            .icon(icon("git-commit-horizontal"))
-                            .label("Commit…")
-                            .disabled(!on)
-                            .on_click(cx.listener(move |a, _, window, cx| {
-                                let (id, act) = commit.clone();
-                                a.branch_menu.open = None;
-                                a.commit_then(id, act, window, cx)
-                            })),
-                    ),
-            )
-            .child(div().text_size(small).text_color(pal.muted_fg).child(back))
     }
 
     // ---- stashes ------------------------------------------------------------------------------
@@ -1036,6 +1048,9 @@ impl BunshnApp {
     /// The card over the message box for a stash of this branch that conflicts with it.
     pub(crate) fn render_stash_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.selected_thread()?;
+        if self.merge_in(t).is_some() {
+            return None;
+        }
         let branch = self.branch_of(t)?;
         let s = stashes_of(&self.stashes, t).into_iter().rev().find(|s| {
             s.branch == branch && !s.conflicts.is_empty() && !self.branch_menu.aside.contains(&s.id)
@@ -1094,9 +1109,10 @@ impl BunshnApp {
                         .flex()
                         .gap(px(8.))
                         .pl(px(22.))
+                        .children(self.solve_buttons(t, Some(s.id.clone()), cx))
                         .child(
                             Button::new("stash-card-keep")
-                                .primary()
+                                .outline()
                                 .small()
                                 .icon(icon("git-branch-plus"))
                                 .label("Keep as a branch")
@@ -1228,7 +1244,7 @@ enum StashPlace {
     Gone,
 }
 
-fn mark(name: &str, colour: Hsla) -> AnyElement {
+pub(crate) fn mark(name: &str, colour: Hsla) -> AnyElement {
     icon(name)
         .with_size(Size::Size(px(theme::glyph::MD)))
         .text_color(colour)

@@ -15,6 +15,7 @@ mod chrome;
 mod codemap;
 mod complete;
 mod composer;
+mod conflict;
 mod context;
 mod delete;
 mod diagram;
@@ -277,6 +278,7 @@ struct BunshnApp {
     branch_menu: branchmenu::BranchMenu,
     /// Every stash, of all environments, oldest first in each project.
     stashes: Vec<Stash>,
+    conflicts: conflict::Conflicts,
     ws_sel: Entity<Choice>,
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
@@ -588,6 +590,7 @@ impl BunshnApp {
             branches: Vec::new(),
             branch_menu: branchmenu::BranchMenu::new(window, cx),
             stashes: Vec::new(),
+            conflicts: conflict::Conflicts::new(),
             ws_sel,
             base_sel,
             shells: HashMap::new(),
@@ -1476,8 +1479,10 @@ impl BunshnApp {
                 limited,
                 auto_resume,
                 stashes,
+                merges,
             }) => {
                 self.put_stashes(&env_id, stashes);
+                self.put_merges(&env_id, merges);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
@@ -1579,6 +1584,9 @@ impl BunshnApp {
                 project_id,
                 stashes,
             }) => self.stashes_changed(&project_id, stashes, cx),
+            NetEvent::Event(Event::MergesChanged { project_id, merges }) => {
+                self.merges_changed(&project_id, merges, window, cx);
+            }
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 let shown = self.selected.as_ref() == Some(&thread_id);
                 let branch = self.git.get(&thread_id).map(|g| &g.branch);

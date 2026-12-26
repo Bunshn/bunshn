@@ -267,6 +267,10 @@ impl FilesState {
         self.views.get_mut(self.shown)
     }
 
+    pub(crate) fn shown_path(&self) -> Option<String> {
+        self.view().map(|v| v.path.clone())
+    }
+
     /// The shown page's text, once it is made.
     #[cfg(test)]
     pub(crate) fn page_text(&self) -> Option<&str> {
@@ -530,6 +534,9 @@ impl BunshnApp {
         v.goto = None;
         v.error = None;
         cx.notify();
+        if self.places_left(&path) > 0 {
+            self.solve_sync(window, cx);
+        }
         self.request_in(
             Request::ReadFile {
                 thread_id: id.clone(),
@@ -1209,6 +1216,7 @@ impl BunshnApp {
                 .gap(px(6.))
                 .min_w_0()
                 .child(name.to_owned())
+                .children(self.conflict_dot(&v.path, &pal))
                 .when_some(place, |d, place| {
                     d.child(
                         div()
@@ -1354,6 +1362,9 @@ impl BunshnApp {
         let Some(v) = self.files.view() else {
             return note("No file open".into());
         };
+        if let Some(solving) = self.render_solving(cx) {
+            return solving;
+        }
         let body: AnyElement = match (&v.editor, &v.error) {
             (_, Some(e)) => note(e.clone()),
             _ if v.binary => note("Binary file, not shown.".into()),

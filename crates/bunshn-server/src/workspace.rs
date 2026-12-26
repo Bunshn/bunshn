@@ -116,6 +116,8 @@ pub fn refresh(store: &Arc<Mutex<Store>>, thread_id: &ThreadId) -> Result<GitSta
     let mut s = lock(store);
     s.set_branch(thread_id, status.branch.as_deref())?;
     s.record_git_status(thread_id, status.clone());
+    drop(s);
+    crate::merge::refresh(store, thread_id);
     Ok(status)
 }
 
@@ -317,6 +319,7 @@ impl Core {
             } => {
                 self.blocking_ok(move |store| {
                     let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    lock(store).no_merge(&thread_id)?;
                     let paths = paths
                         .map(|ps| {
                             ps.iter()
@@ -337,6 +340,7 @@ impl Core {
             } => {
                 self.blocking_ok(move |store| {
                     let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    lock(store).no_merge(&thread_id)?;
                     for f in &mut files {
                         f.path = clean_path(&f.path).map_err(git_err)?;
                     }
@@ -776,6 +780,9 @@ fn merge_into_parent(
     let _turn = lock(&turn);
     lock(store).hold_merge(child_id, &parent_id, caller)?;
     let outcome = merge_checked(from, into, branch);
+    if matches!(outcome, Ok(MergeOutcome::Conflicts(_))) {
+        crate::merge::found_in_child(store, &child, into);
+    }
     let mut held = vec![child_id.clone(), parent_id.clone()];
     {
         let mut s = lock(store);
@@ -882,6 +889,7 @@ fn remove_worktree(
         false => kept,
     };
     lock(store).set_workspace(thread_id, None, followed)?;
+    crate::merge::sweep(store);
     let _ = refresh(store, thread_id);
     match kept {
         None => Ok(Response::Ok),

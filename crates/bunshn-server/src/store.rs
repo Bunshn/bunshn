@@ -28,6 +28,7 @@ use crate::automation::MAX_AUTO_TURNS;
 use crate::checkpoint::{Checkpoints, Range, Target};
 use crate::handoff::Pending;
 use crate::limits::ChildSetup;
+use crate::merge::{Merging, Phase};
 
 pub type SeqEvent = (u64, Event);
 
@@ -281,6 +282,8 @@ CREATE TABLE IF NOT EXISTS moves(
     thread_id TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL,
     turn INTEGER NOT NULL, switched INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
+CREATE TABLE IF NOT EXISTS merges(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, worktree TEXT, json TEXT NOT NULL);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -823,6 +826,7 @@ impl Store {
             limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
             auto_resume: self.auto_resume(),
             stashes: stashes_of(&self.db, None)?,
+            merges: merges_of(&self.db)?.into_iter().map(|m| m.open).collect(),
         })
     }
 
@@ -1475,6 +1479,13 @@ impl Store {
             | Request::RestoreStash { .. }
             | Request::StashToBranch { .. }
             | Request::DropStash { .. }
+            | Request::StartMerge { .. }
+            | Request::SolveStash { .. }
+            | Request::PrepareMergeFix { .. }
+            | Request::GetConflict { .. }
+            | Request::ResolveConflict { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }
             | Request::GetPullRequest { .. }
             | Request::GetCheckLog { .. }
             | Request::PrepareCheckFix { .. }
@@ -2799,6 +2810,7 @@ impl Store {
         if beside.iter().any(|t| self.held.contains(&t.id)) {
             return Err(bad("the checkout is already being changed"));
         }
+        self.no_merge(thread_id)?;
         self.held.insert(thread_id.clone());
         Ok(())
     }
@@ -2811,6 +2823,8 @@ impl Store {
         parent: &ThreadId,
         caller: Option<&ThreadId>,
     ) -> Result<(), ProtoError> {
+        self.no_merge(child)?;
+        self.no_merge(parent)?;
         let (c, p) = (self.ctx(child)?.thread, self.ctx(parent)?.thread);
         let inside =
             |t: &Thread, of: &Thread| t.project_id == of.project_id && t.workspace == of.workspace;
@@ -2884,6 +2898,12 @@ impl Store {
         switched: bool,
     ) -> Result<(), ProtoError> {
         let threads = self.checkout_threads(thread_id)?;
+        // What was found before is another question now.
+        if let Some(m) = self.merge_in(thread_id)?
+            && m.phase == Phase::Found
+        {
+            self.drop_merge(&m)?;
+        }
         self.mutate(|tx, events| {
             for t in &threads {
                 tx.execute(
@@ -3151,6 +3171,75 @@ impl Store {
             };
             append(tx, events, ev)
         })
+    }
+
+    /// The merge with conflicts in the checkout of this thread.
+    pub fn merge_in(&self, thread_id: &ThreadId) -> Result<Option<Merging>, ProtoError> {
+        let t = self.ctx(thread_id)?.thread;
+        let all = merges_of(&self.db).map_err(internal)?;
+        Ok(all.into_iter().find(|m| m.open.is_in(&t)))
+    }
+
+    pub fn merges(&self) -> Result<Vec<Merging>, ProtoError> {
+        merges_of(&self.db).map_err(internal)
+    }
+
+    /// Refused while conflicts are being solved in this checkout: its files are then not what a
+    /// commit, a rewind or another merge takes them for.
+    pub fn no_merge(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        match self.merge_in(thread_id)? {
+            Some(m) if m.phase != Phase::Found && !m.open.committed => Err(bad(
+                "conflicts are being solved here; finish or undo that first",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record a merge, instead of the one its checkout had.
+    pub fn put_merge(&mut self, m: &Merging) -> Result<(), ProtoError> {
+        let json = serde_json::to_string(m).map_err(internal)?;
+        let (project, worktree) = (&m.open.project_id, &m.open.worktree);
+        self.mutate(|tx, events| {
+            tx.execute(
+                "DELETE FROM merges WHERE project_id = ?1 AND worktree IS ?2",
+                params![project.0, worktree],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "INSERT INTO merges(id, project_id, worktree, json) VALUES (?1, ?2, ?3, ?4)",
+                params![m.id, project.0, worktree, json],
+            )
+            .map_err(internal)?;
+            tell_merges(tx, events, project)
+        })
+    }
+
+    /// `new` instead of `old`, unless that has changed meanwhile.
+    pub fn update_merge(&mut self, old: &Merging, new: &Merging) -> Result<(), ProtoError> {
+        let json = |m| serde_json::to_string(m).map_err(internal);
+        let (was, now) = (json(old)?, json(new)?);
+        self.mutate(|tx, events| {
+            let set = "UPDATE merges SET json = ?3 WHERE id = ?1 AND json = ?2";
+            let n = tx.execute(set, [&old.id, &was, &now]).map_err(internal)?;
+            match n {
+                0 => Ok(()),
+                _ => tell_merges(tx, events, &old.open.project_id),
+            }
+        })
+    }
+
+    pub fn drop_merge(&mut self, m: &Merging) -> Result<(), ProtoError> {
+        self.mutate(|tx, events| {
+            tx.execute("DELETE FROM merges WHERE id = ?1", [&m.id])
+                .map_err(internal)?;
+            tell_merges(tx, events, &m.open.project_id)
+        })
+    }
+
+    /// Whether the checkout of this thread is held for a change.
+    pub fn is_held(&self, thread_id: &ThreadId) -> bool {
+        let threads = self.checkout_threads(thread_id).unwrap_or_default();
+        threads.iter().any(|t| self.held.contains(&t.id))
     }
 
     pub fn release(&mut self, thread_id: &ThreadId) {
@@ -4939,6 +5028,32 @@ fn stashes_of(db: &Connection, project: Option<&ProjectId>) -> rusqlite::Result<
     ))?
     .query_map([project.map(|p| &p.0)], stash_row)?
     .collect()
+}
+
+fn merges_of(db: &Connection) -> rusqlite::Result<Vec<Merging>> {
+    let all: Vec<String> = db
+        .prepare("SELECT json FROM merges ORDER BY rowid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let read = |json: &String| {
+        let read = serde_json::from_str(json);
+        read.map_err(|e| eprintln!("a merge cannot be read: {e}"))
+            .ok()
+    };
+    Ok(all.iter().filter_map(read).collect())
+}
+
+fn tell_merges(
+    tx: &Transaction<'_>,
+    events: &mut Vec<SeqEvent>,
+    project_id: &ProjectId,
+) -> Result<(), ProtoError> {
+    let mut merges: Vec<_> = (merges_of(tx).map_err(internal)?.into_iter())
+        .map(|m| m.open)
+        .collect();
+    merges.retain(|m| m.project_id == *project_id);
+    let project_id = project_id.clone();
+    append(tx, events, Event::MergesChanged { project_id, merges })
 }
 
 /// Add `note` to what the thread's agent is told in front of its next prompt.

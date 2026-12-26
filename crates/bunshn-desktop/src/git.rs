@@ -348,7 +348,10 @@ impl BunshnApp {
             Request::MergeIntoParent { thread_id },
             window,
             cx,
-            move |_, reply, window, cx| match reply {
+            move |app, reply, window, cx| match reply {
+                // The card in its chat says it, and goes on from there.
+                Some(Ok(Response::Merge(MergeOutcome::Conflicts(_))))
+                    if app.selected.as_ref() == Some(&id) && app.merge_on_screen().is_some() => {}
                 Some(Ok(Response::Merge(outcome))) => {
                     let app = cx.entity().downgrade();
                     window.push_notification(merge_note(outcome, app, id), cx);
@@ -498,7 +501,12 @@ impl BunshnApp {
         menu
     }
 
-    fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_commit(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(view) = self.commit_view(thread_id, window, cx) {
             Self::show_commit(view, window, cx);
         }
