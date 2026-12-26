@@ -1454,7 +1454,7 @@ impl Scope {
     }
 
     /// The caller may prompt, interrupt or wait on `id` (never itself).
-    fn reach(&self, id: &str) -> Result<&Thread, String> {
+    pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
         if t.id == self.me.id {
             return Err("that is your own thread".into());

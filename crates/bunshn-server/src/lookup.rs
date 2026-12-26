@@ -587,7 +587,10 @@ fn attachment(
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{Event, PermissionMode, Provider, Request};
+    use bunshn_protocol::{
+        AgentAccess, Automation, AutomationTarget, Event, PermissionMode, ProjectId, Provider,
+        Request, Trigger,
+    };
     use serde_json::json;
 
     use super::*;
@@ -637,6 +640,28 @@ mod tests {
             Self { store, me, other }
         }
 
+        /// Two threads of "No project", and that project.
+        fn loose() -> (Self, ProjectId) {
+            let mut r = Self::new("Other");
+            let mut store = lock(&r.store);
+            let none = store.projects().unwrap().pop().unwrap();
+            assert!(none.main_thread().is_none());
+            let mut new = |title: &str| store.new_top_thread(&none.id, title.into()).unwrap();
+            let (a, b) = (new("A"), new("B"));
+            drop(store);
+            (r.me, r.other) = (a, b);
+            (r, none.id)
+        }
+
+        /// What the agent of `me` may reach.
+        fn allow(&self, access: AgentAccess) {
+            let set = Request::SetAgentAccess {
+                thread_id: self.me.id.clone(),
+                access: Some(access),
+            };
+            lock(&self.store).handle(set).unwrap();
+        }
+
         fn say(&self, t: &Thread, role: Role, text: &str) -> i64 {
             let said = Event::MessageAppended {
                 thread_id: t.id.clone(),
@@ -671,6 +696,26 @@ mod tests {
         fn ask(&self, name: &str, args: Value) -> Result<String, String> {
             let scope = Scope::of(&lock(&self.store), &self.me.id).unwrap();
             call(&self.store, &scope, name, &args)
+        }
+    }
+
+    fn automation(
+        project: &ProjectId,
+        by: Option<&Thread>,
+        target: AutomationTarget,
+    ) -> Automation {
+        Automation {
+            id: "a".into(),
+            project_id: project.clone(),
+            name: String::new(),
+            prompt: String::new(),
+            trigger: Trigger::Every { minutes: 5 },
+            target,
+            enabled: true,
+            created_by: by.map(|t| t.id.clone()),
+            last_run: None,
+            next_run: None,
+            last_error: None,
         }
     }
 
@@ -895,26 +940,13 @@ mod tests {
     /// The threads of "No project" are in one project that says nothing about them.
     #[test]
     fn threads_with_no_project_do_not_find_each_other() {
-        let mut r = Rig::new("Other");
-        let (none, a, b) = {
-            let mut store = lock(&r.store);
-            let none = store.projects().unwrap().pop().unwrap();
-            assert!(none.main_thread().is_none());
-            let mut new = |title: &str| store.new_top_thread(&none.id, title.into()).unwrap();
-            let (a, b) = (new("A"), new("B"));
-            (none, a, b)
-        };
+        let (r, none) = Rig::loose();
+        let (a, b) = (r.me.clone(), r.other.clone());
         r.say(&a, Role::User, "the needle");
         r.say(&b, Role::User, "the needle");
         r.say(&a, Role::User, "now");
-        r.me = a.clone();
-        use bunshn_protocol::AgentAccess;
         for access in [AgentAccess::Tree, AgentAccess::Project] {
-            let set = Request::SetAgentAccess {
-                thread_id: a.id.clone(),
-                access: Some(access),
-            };
-            lock(&r.store).handle(set).unwrap();
+            r.allow(access);
             let read = r.ask("read_thread", json!({"thread_id": b.id.0}));
             assert!(read.is_err(), "{read:?}");
             let found = r.ask("search_threads", json!({"query": "needle"}));
@@ -923,19 +955,86 @@ mod tests {
             assert!(found.starts_with(start), "{found}");
             let scope = Scope::of(&lock(&r.store), &a.id).unwrap();
             assert!(!scope.sees(&b) && scope.sees(&a));
-            assert!(!scope.manages(&bunshn_protocol::Automation {
-                id: "a".into(),
-                project_id: none.id.clone(),
-                name: String::new(),
-                prompt: String::new(),
-                trigger: bunshn_protocol::Trigger::Every { minutes: 5 },
-                target: bunshn_protocol::AutomationTarget::NewThread,
-                enabled: true,
-                created_by: None,
-                last_run: None,
-                next_run: None,
-                last_error: None,
-            }));
+            assert!(!scope.manages(&automation(&none, None, AutomationTarget::NewThread)));
+        }
+    }
+
+    /// At each level of access: a sub-thread is reached from its parent, and another thread of
+    /// "No project" only with All access.
+    #[test]
+    fn a_thread_with_no_project_reaches_its_own_sub_threads() {
+        let (mut r, none) = Rig::loose();
+        let (a, b) = (r.me.clone(), r.other.clone());
+        let child =
+            lock(&r.store).agent_child(&a.id, "Sub".into(), None, false, Default::default());
+        let child = child.unwrap();
+        let data = lock(&r.store).data_dir().to_path_buf();
+        let attach = |t: &Thread| {
+            let dir = attachments::thread_dir(&data, &t.id).join("a".repeat(32));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("spec.pdf");
+            std::fs::write(&path, "hello").unwrap();
+            let paths = [path.to_string_lossy().into_owned()];
+            r.say(
+                t,
+                Role::User,
+                &bunshn_protocol::with_attachments(&paths, "see"),
+            )
+        };
+        let of = [(&child, attach(&child)), (&b, attach(&b))];
+        use AgentAccess::{All, Off, Project, Tree};
+        for (access, to_child, to_b) in [
+            (Off, false, false),
+            (Tree, true, false),
+            (Project, true, false),
+            (All, true, true),
+        ] {
+            r.allow(access);
+            let scope = Scope::of(&lock(&r.store), &a.id).unwrap();
+            for ((t, message), may) in of.iter().zip([to_child, to_b]) {
+                let at = format!("{access:?}, {}", t.title);
+                assert_eq!(scope.reach(&t.id.0).is_ok(), may, "{at}");
+                let id = json!({"thread_id": t.id.0});
+                let file = json!({"thread_id": t.id.0, "message": message, "file": "spec.pdf"});
+                for (tool, args) in [
+                    ("read_thread", id.clone()),
+                    ("read_changes", id),
+                    ("get_attachment", file),
+                ] {
+                    let got = r.ask(tool, args);
+                    let refused = |e: &String| e.ends_with("that you may read");
+                    assert_eq!(
+                        !got.as_ref().is_err_and(refused),
+                        may,
+                        "{at}, {tool}: {got:?}"
+                    );
+                    // These threads never ran, so there are no changes to give.
+                    assert!(
+                        got.is_ok() == may || tool == "read_changes",
+                        "{at}, {tool}: {got:?}"
+                    );
+                }
+            }
+            let new = || AutomationTarget::NewThread;
+            for (by, target, may) in [
+                (&a, new(), access != Off),
+                (&child, new(), to_child),
+                (&b, new(), to_b),
+                // Made before the threads were closed to each other.
+                (&a, AutomationTarget::Thread(b.id.clone()), to_b),
+                (&b, AutomationTarget::Thread(a.id.clone()), to_b),
+            ] {
+                let a = automation(&none, Some(by), target);
+                let at = format!("{access:?}, by {}: {:?}", by.title, a.target);
+                assert_eq!(scope.manages(&a), may, "{at}");
+            }
+        }
+        // Not the other way round.
+        r.me = child;
+        for access in [Tree, Project] {
+            r.allow(access);
+            let scope = Scope::of(&lock(&r.store), &r.me.id).unwrap();
+            assert!(scope.reach(&a.id.0).is_err() && scope.readable(Some(&a.id.0)).is_err());
         }
     }
 
