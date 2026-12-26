@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -61,7 +61,7 @@ pub mod close {
     pub const VERSION_MISMATCH: u32 = 2;
     pub const BAD_HELLO: u32 = 3;
     pub const LAGGED: u32 = 4;
-    /// No hello in time; before protocol 16 that was `BAD_HELLO` too.
+    /// No hello in time; before protocol 18 that was `BAD_HELLO` too.
     pub const HELLO_LATE: u32 = 5;
 }
 
@@ -251,7 +251,7 @@ pub struct Thread {
     pub handoff: Option<HandoffReason>,
     /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
     /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
-    /// report to their parent (appended, v16).
+    /// report to their parent (appended, v18).
     pub unread_at: Option<i64>,
 }
 
@@ -755,7 +755,7 @@ pub enum MessageTo {
     /// and typed on its card but not submitted. `Unsent.text` is then a `Vec<HalfAnswer>` as
     /// JSON, one for each question, or one without picks for a permission: what to say
     /// with a no. Without files and setup. Gone once the question is answered
-    /// (appended, v16).
+    /// (appended, v18).
     Answer(ThreadId, ApprovalId),
 }
 
@@ -1598,7 +1598,7 @@ pub enum Request {
         thread_id: ThreadId,
     },
     /// The user has the thread on screen: clears `Thread.unread_at` for all their devices.
-    /// Broadcast as `ThreadUpdated` if it was set; responds `Ok` (appended, v16).
+    /// Broadcast as `ThreadUpdated` if it was set; responds `Ok` (appended, v18).
     MarkRead {
         thread_id: ThreadId,
     },
