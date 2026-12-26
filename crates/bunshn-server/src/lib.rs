@@ -47,7 +47,7 @@ pub mod vault;
 mod workspace;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -57,9 +57,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
-    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId,
-    ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
+    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, TerminalOf,
+    ThreadId, ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -959,6 +959,18 @@ impl Core {
                     fresh,
                 })
             }
+            Request::WatchTerminal { thread_id } => {
+                let watched = self.terminals.watch(&thread_id);
+                let (scrollback, end, (cols, rows)) = watched.map_err(|e| bad(e.to_string()))?;
+                Ok(Response::RunOpened {
+                    scrollback,
+                    end,
+                    cols,
+                    rows,
+                })
+            }
+            // About one connection, which sees to it.
+            Request::Follow { .. } => Err(bad("only a connection can follow")),
             Request::TerminalInput { thread_id, data } => {
                 self.terminals
                     .input(&thread_id, data)
@@ -1811,6 +1823,8 @@ async fn serve_connection(
     let mut ephemeral = attach.ephemeral;
     let mut kept = attach.kept_changes;
     let mut last_sent = attach.head;
+    let mut follows: Option<Follows> = None;
+    let wants = |f: &Option<Follows>, e: &EphemeralEvent| f.as_ref().is_none_or(|f| f.wants(e));
     loop {
         let (id, result) = tokio::select! {
             msg = req_rx.recv() => {
@@ -1838,6 +1852,13 @@ async fn serve_connection(
                     continue;
                 }
                 let result = match req {
+                    Request::Follow { threads, terminals } => {
+                        follows = Some(Follows {
+                            threads: threads.into_iter().collect(),
+                            terminals: terminals.into_iter().collect(),
+                        });
+                        Ok(Response::Ok)
+                    }
                     Request::PairToken => pair_token(&core, &who, &client_token),
                     // Every client's address, and who may connect.
                     Request::ListClients | Request::RemoveDevice { .. }
@@ -1852,6 +1873,7 @@ async fn serve_connection(
             Some(done) = done_rx.recv() => done,
             ev = ephemeral.recv() => {
                 match ev {
+                    Ok(event) if !wants(&follows, &event) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Deltas are best-effort; the final message covers anything dropped.
                     Err(RecvError::Lagged(_)) => {}
@@ -1862,7 +1884,8 @@ async fn serve_connection(
             change = kept.recv() => {
                 match change {
                     // Only the app on this machine restarts: nothing for a paired device.
-                    Ok(bunshn_protocol::EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
+                    Ok(EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
+                    Ok(event) if !wants(&follows, &event) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {
@@ -1909,6 +1932,37 @@ async fn serve_connection(
             }
         }
         send.write_all(&response_frame(id, result)?).await?;
+    }
+}
+
+/// What a connection has asked for with `Request::Follow`.
+struct Follows {
+    threads: HashSet<ThreadId>,
+    terminals: HashSet<TerminalOf>,
+}
+
+impl Follows {
+    fn wants(&self, e: &EphemeralEvent) -> bool {
+        let terminal = |thread_id: &ThreadId, run| {
+            self.terminals.contains(&TerminalOf {
+                thread_id: thread_id.clone(),
+                run,
+            })
+        };
+        match e {
+            EphemeralEvent::TextDelta { thread_id, .. }
+            | EphemeralEvent::ReasoningDelta { thread_id, .. }
+            | EphemeralEvent::RunChanged { thread_id, .. }
+            | EphemeralEvent::RunRemoved { thread_id, .. } => self.threads.contains(thread_id),
+            EphemeralEvent::TerminalOutput { thread_id, .. } => terminal(thread_id, None),
+            EphemeralEvent::RunOutput { thread_id, id, .. } => terminal(thread_id, Some(*id)),
+            EphemeralEvent::TerminalExited { .. }
+            | EphemeralEvent::UnsentChanged(_)
+            | EphemeralEvent::ScratchChanged { .. }
+            | EphemeralEvent::ScratchDeleted { .. }
+            | EphemeralEvent::Shown { .. }
+            | EphemeralEvent::RestartToUpdate => true,
+        }
     }
 }
 
@@ -2015,6 +2069,46 @@ fn lane(req: &Request) -> Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_hears_only_what_it_follows() {
+        let id = |s: &str| ThreadId(s.into());
+        let follows = Follows {
+            threads: HashSet::from([id("a")]),
+            terminals: HashSet::from([TerminalOf {
+                thread_id: id("b"),
+                run: Some(7),
+            }]),
+        };
+        let text = |t: &str| EphemeralEvent::TextDelta {
+            thread_id: id(t),
+            message_id: "m".into(),
+            text: "x".into(),
+        };
+        let run = |t: &str, run| EphemeralEvent::RunOutput {
+            thread_id: id(t),
+            id: run,
+            offset: 0,
+            data: vec![1],
+        };
+        let shell = |t: &str| EphemeralEvent::TerminalOutput {
+            thread_id: id(t),
+            offset: 0,
+            data: vec![1],
+        };
+        let heard = [text("a"), text("b"), run("b", 7), run("b", 8), run("a", 7)];
+        let heard = heard.map(|e| follows.wants(&e));
+        assert_eq!(heard, [true, false, true, false, false]);
+        // A command is not the thread's shell.
+        assert!(!follows.wants(&shell("a")) && !follows.wants(&shell("b")));
+        // What nobody can ask for again comes in any case.
+        let nothing = Follows {
+            threads: HashSet::new(),
+            terminals: HashSet::new(),
+        };
+        let typed = bunshn_protocol::Unsent::nothing(MessageTo::Thread(id("a")));
+        assert!(nothing.wants(&EphemeralEvent::UnsentChanged(typed)));
+    }
 
     /// The runner acts on every turn end and approval, however many events came in before it
     /// could look.

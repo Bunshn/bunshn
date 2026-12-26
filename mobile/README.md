@@ -19,7 +19,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - What the agent did: "Changed N files" under a turn opens its files, each with its line counts and, folded open, its diff; the button at the top of the chat has those of the whole thread. Long lines wrap. Tap a step to see what went in and what came back. Reasoning is a line that opens, in Show all and Summarised, for what was thought while the app was connected: the server does not store it.
 - Code blocks have colours for the common languages and a button that copies them.
 - Hold a message of yours to edit from there (files changed since then are put back, and its text returns to the box) or to fork from there. A failed turn has Retry, and Edit and resend.
-- The header shows how full the agent's context is. Tap the title for the context, cost and tokens, a new sub-thread or a fork of the thread; the last two are also in the menu of the thread list.
+- The header shows how full the agent's context is. Tap the title for the context, cost and tokens, the thread's changes, a new sub-thread or a fork of the thread; the last two are also in the menu of the thread list.
 - Type `/`, `$` or `@` for the commands, skills and agents that the harness reports.
 - Sub-threads are cards in the chat of their parent, each where its latest turn began. A card shows that turn: its number and time, what was asked, what was done, then the running step, the reply (with the question it ends with) or why it failed, and what it asks. Tap a card to open its thread; Back returns to the same place.
 - Send and Stop. What you send while the agent works waits above the message box for the end of the turn; tap it to change it.
@@ -27,7 +27,9 @@ The Rust core holds everything but the screens, so the wire format has one imple
 - New thread: choose its project, agent, model, effort, permissions and checkout, as on the desktop. The server makes the thread with its first message. In a project with one main thread, New opens that thread.
 - Projects: add one from the project list of a new thread, by choosing a folder on the computer. The folder button beside a project shows the folders its agents work in, to add to or take from.
 - A thread's text box shows the model and effort it runs on. Tap them to change either, or the thread's permissions, or to hand the thread to another agent, which will not know what was said so far. A shield marks a thread with other permissions than the default, and the sheet names the only tools it may use, if it is limited. A long list of models has a search.
-- Unsent text: the server keeps what you typed and did not send, with the files attached on the computer (the phone shows, removes and sends them, but cannot attach any), so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
+- Unsent text: the server keeps what you typed and did not send, with the files attached to it, so you can begin on the computer and finish on the phone, or the other way round. A thread you have not sent yet is in the list with a pencil.
+- Attach: the plus beside the keyboard button, or in the text box, takes a photo or picks photos and files, up to 10 of at most 10 MB each. They go to the computer at once, wait on the phone while it is away, and show there too. A photo is made smaller (2048 pixels, without its location); tap it to send the original instead. If you send or finish dictating before they are there, the message waits for them and says so. Pictures of sent messages show in the chat.
+- Share a photo, a file or text from another app to Bunshn and choose a thread: it goes into that thread's draft. Nothing is sent until you send it.
 - Notifications when a thread asks something or finishes (a sub-thread only when it asks), also while the app is closed (a foreground service keeps the connections). They come from every paired computer. What was asked while the app was not running is announced when it starts; so is again what you had swiped away and not answered. Allow and Deny on them answer without opening the app. Allow is only there for a request of one line that the notification has room to show in full, so rarely with large text, and never for one that writes a whole file, as what it replaces is not shown; the rest is for the app. A locked phone does not answer: from Android 12 on it asks to be unlocked first, before that it says to unlock it and the notification stays. A phone without a PIN, pattern or password is never locked: anyone who holds it can allow from its lock screen.
 - An answer in the first second after the app has put up or taken away a notification is not sent, as another one may have moved under the finger. The app does not see the notifications of other apps move.
 - A computer has at most 8 notifications up, fewer with many computers. One more says that more threads need you and opens that computer; each of those gets its own as soon as there is room.
@@ -40,7 +42,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 17: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 18: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
 
 ## Build for Android
 

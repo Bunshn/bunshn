@@ -5905,6 +5905,79 @@ async fn closing_a_terminal_ends_its_programs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn watching_a_terminal_leaves_it_alone() {
+    let (data, dir) = (temp_dir("watch"), temp_dir("watch-work"));
+    let server = start_offline(&data).await;
+    let mut desk = Rig::new(server.pairing(), &dir).await;
+    let mut phone = Rig::new_existing(server.pairing(), &dir, desk.thread.clone()).await;
+    let thread_id = desk.thread.clone();
+    let watch = Request::WatchTerminal {
+        thread_id: thread_id.clone(),
+    };
+    let follow = |terminals| Request::Follow {
+        threads: Vec::new(),
+        terminals,
+    };
+    assert_eq!(phone.call(follow(Vec::new())).await, Response::Ok);
+    // It starts none.
+    assert!(phone.try_call(watch.clone()).await.is_err());
+    let open = Request::OpenTerminal {
+        thread_id: thread_id.clone(),
+        cols: 100,
+        rows: 30,
+    };
+    let opened = desk.call(open).await;
+    assert!(matches!(opened, Response::Terminal { fresh: true, .. }));
+    let size = |r: Response| match r {
+        Response::RunOpened { cols, rows, .. } => (cols, rows),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(size(phone.call(watch.clone()).await), (100, 30));
+    assert_eq!(size(desk.call(watch.clone()).await), (100, 30));
+
+    let echo = |word: &str| Request::TerminalInput {
+        thread_id: thread_id.clone(),
+        data: format!("\x1b[1;1Recho {word}\r").into_bytes(),
+    };
+    // Reads what comes until the terminal shows `word`; false if something else ends the wait.
+    async fn shows(rig: &mut Rig, word: &str) -> bool {
+        let mut out = Vec::new();
+        let until = terminal_until(&mut rig.rx, 0, &mut out, |e, _| {
+            matches!(e, EphemeralEvent::TerminalOutput { data, .. }
+                if String::from_utf8_lossy(data).contains(word))
+        });
+        tokio::time::timeout(Duration::from_secs(20), until)
+            .await
+            .is_ok()
+    }
+    desk.call(echo("first")).await;
+    assert!(shows(&mut desk, "first").await);
+    // The phone, which follows nothing, has heard none of it: the answer comes first.
+    let id = 1000;
+    let req = Request::ListProjects;
+    phone
+        .tx
+        .send(&ClientMsg::Request { id, req })
+        .await
+        .unwrap();
+    loop {
+        match phone.next_msg().await {
+            ServerMsg::Response { id: 1000, .. } => break,
+            ServerMsg::Ephemeral(e) => panic!("not followed: {e:?}"),
+            _ => {}
+        }
+    }
+    let shell = bunshn_protocol::TerminalOf {
+        thread_id: thread_id.clone(),
+        run: None,
+    };
+    phone.call(follow(vec![shell])).await;
+    desk.call(echo("second")).await;
+    assert!(shows(&mut phone, "second").await);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_runs_reattaches_and_closes() {
     let data = temp_dir("term");
     let work = temp_dir("term-work");
@@ -8914,6 +8987,19 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
         id,
         op,
     };
+    // Who only watches leaves the size as it is.
+    let watch = rig.call(op(RunOp::Watch)).await;
+    assert!(
+        matches!(
+            watch,
+            Response::RunOpened {
+                cols: 120,
+                rows: 30,
+                ..
+            }
+        ),
+        "{watch:?}"
+    );
     // A client gets the output with the size it was written for.
     let open = op(RunOp::Open { cols: 90, rows: 20 });
     let Response::RunOpened {

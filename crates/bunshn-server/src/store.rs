@@ -1317,6 +1317,8 @@ impl Store {
             | Request::TerminalInput { .. }
             | Request::ResizeTerminal { .. }
             | Request::CloseTerminal { .. }
+            | Request::WatchTerminal { .. }
+            | Request::Follow { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
             | Request::ListCommands { .. }
