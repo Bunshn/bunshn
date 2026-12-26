@@ -133,6 +133,11 @@ impl Def {
     }
 }
 
+/// What no agent may see of any shared tool.
+pub fn secrets(defs: &Defs) -> Vec<String> {
+    lock(defs).values().flat_map(Def::secrets).collect()
+}
+
 /// Take `secrets` out of all text in `v`.
 fn clean(v: &mut Value, secrets: &[String]) {
     match v {
@@ -143,7 +148,7 @@ fn clean(v: &mut Value, secrets: &[String]) {
     }
 }
 
-fn clean_text(text: &mut String, secrets: &[String]) {
+pub(crate) fn clean_text(text: &mut String, secrets: &[String]) {
     for s in secrets {
         if text.contains(s) {
             *text = text.replace(s, "[secret]");

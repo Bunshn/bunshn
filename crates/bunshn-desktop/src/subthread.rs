@@ -702,6 +702,7 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(text.clone())
                 .into_any_element(),
+            (Some(Item::HandedOver { info, .. }), _) => self.render_handed_over(&t.id, info, cx),
             (Some(Item::Tool(tool)), _) => {
                 let d = describe(
                     &tool.name,

@@ -282,6 +282,9 @@ impl AcpAdapter {
                 }
                 p
             };
+            if ctx.session_id.is_some() && !can_load {
+                lock(&self.0.store).lost_session(&ctx.thread.id);
+            }
             let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
                 Some(id) => {
                     {
@@ -294,7 +297,11 @@ impl AcpAdapter {
                     match res {
                         Ok(v) => (id.to_owned(), v),
                         // The agent forgot the session (e.g. its store was wiped): start over.
-                        Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
+                        Err(e) if e.code != -1 => {
+                            eprintln!("{}: load failed ({e}); starting over", spec.name);
+                            lock(&self.0.store).lost_session(&ctx.thread.id);
+                            self.new_session(&proc, params(None)).await?
+                        }
                         Err(e) => anyhow::bail!("session/load: {e}"),
                     }
                 }
@@ -466,6 +473,10 @@ impl AcpAdapter {
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         let started = self.ensure_session(&ctx).await;
+        let text = match started {
+            Ok(_) => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
+            Err(_) => text,
+        };
         let interrupted = self.thread_state(&thread_id, |t| {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)

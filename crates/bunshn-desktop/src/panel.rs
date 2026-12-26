@@ -169,6 +169,7 @@ impl PanelTab {
             PanelTab::Code => "Code",
             PanelTab::Thread => "Sub-thread",
             PanelTab::Scratch => "Scratchpad",
+            PanelTab::Handoff => "Handoff",
         }
     }
 
@@ -183,6 +184,7 @@ impl PanelTab {
             PanelTab::Code => "braces",
             PanelTab::Thread => "list-tree",
             PanelTab::Scratch => "notebook-pen",
+            PanelTab::Handoff => "arrow-right-left",
         }
     }
 }
@@ -323,6 +325,7 @@ impl BunshnApp {
         if self.selected.as_ref() != to {
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
+            self.takeover_leave();
             self.offers.at_end = None;
             self.diff.go_to = None;
             self.offers.run = None;
@@ -441,7 +444,7 @@ impl BunshnApp {
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Activity => self.activity_sync(cx),
             PanelTab::Scratch => self.pad_show(window, cx),
-            PanelTab::Automations | PanelTab::Preview | PanelTab::Thread => {}
+            PanelTab::Automations | PanelTab::Preview | PanelTab::Thread | PanelTab::Handoff => {}
         }
         self.save_settings();
         cx.notify();
@@ -459,6 +462,9 @@ impl BunshnApp {
         }
         if tab == PanelTab::Thread {
             self.kids.panel = None;
+        }
+        if tab == PanelTab::Handoff {
+            self.takeover_close();
         }
         let tabs = &mut self.settings.panel_tabs;
         let Some(i) = tabs.iter().position(|&t| t == tab) else {
@@ -491,6 +497,7 @@ impl BunshnApp {
         let tab = match self.settings.panel_tab {
             PanelTab::Preview if self.preview.is_none() => PanelTab::Context,
             PanelTab::Thread if self.kid_in_panel().is_none() => PanelTab::Context,
+            PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             t if !self.settings.panel_tabs.contains(&t) => self
                 .settings
                 .panel_tabs
@@ -513,7 +520,8 @@ impl BunshnApp {
             .iter()
             .copied()
             .filter(|&t| t != PanelTab::Preview || self.preview.is_some())
-            .filter(|&t| t != PanelTab::Thread || kid_title.is_some());
+            .filter(|&t| t != PanelTab::Thread || kid_title.is_some())
+            .filter(|&t| t != PanelTab::Handoff || self.takeover_shown());
         let has_tabs = shown.clone().next().is_some();
         let labels = self.settings.tab_labels;
         let tabs = div().flex().h_full().min_w_0().children(shown.map(|t| {
@@ -596,6 +604,7 @@ impl BunshnApp {
         let body: AnyElement = match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
             _ if tab == PanelTab::Thread => self.render_kid_panel(cx),
+            _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
             None => div()
                 .p_4()
                 .text_size(px(crate::theme::text::MD))
@@ -613,18 +622,20 @@ impl BunshnApp {
                 PanelTab::Code => self.render_code(cx),
                 PanelTab::Automations => self.render_automations(t, cx),
                 PanelTab::Scratch => self.render_scratch(cx),
-                PanelTab::Context | PanelTab::Activity | PanelTab::Preview | PanelTab::Thread => {
-                    div()
-                        .id("panel-body")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .child(if tab == PanelTab::Context {
-                            self.render_context(t, cx)
-                        } else {
-                            self.render_activity(cx)
-                        })
-                        .into_any_element()
-                }
+                PanelTab::Context
+                | PanelTab::Activity
+                | PanelTab::Preview
+                | PanelTab::Thread
+                | PanelTab::Handoff => div()
+                    .id("panel-body")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(if tab == PanelTab::Context {
+                        self.render_context(t, cx)
+                    } else {
+                        self.render_activity(cx)
+                    })
+                    .into_any_element(),
             },
         };
         div()

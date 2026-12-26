@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, ClientInfo, ClientMsg, DiffLineKind, DiffScope, Effort,
-    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, MAX_STEERING, MAX_UNSENT,
-    MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project,
-    ProjectId, Provider, Request, Response, Role, STEERED, ScratchPage, ServerMsg, ShownPlace,
-    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, Workspace,
+    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
+    MAX_STEERING, MAX_UNSENT, MergeOutcome, MessageTo, Pairing, PermissionMode, PlanEntry,
+    PlanStatus, PrState, Project, ProjectId, Provider, Request, Response, Role, STEERED,
+    ScratchPage, ServerMsg, ShownPlace, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
+    Unsent, Workspace,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -2799,7 +2800,7 @@ async fn opencode_resume_and_switching() {
     assert!(log.contains(r#""edit":"allow""#) && log.contains(r#""bash":"allow""#));
     assert!(log.contains("set \"model\"=\"opencode/claude-haiku-5-5\""));
 
-    // Switching harness starts over: no session carries across, and the marker is recorded.
+    // No session carries across: the new agent gets the conversation with the next message.
     let r = rig
         .call(Request::SetThreadProvider {
             thread_id: rig.thread.clone(),
@@ -2808,9 +2809,7 @@ async fn opencode_resume_and_switching() {
         })
         .await;
     assert_eq!(r, Response::Ok);
-    let tl = rig.timeline().await;
-    assert_eq!(tl.messages.last().unwrap().text, "Switched to Claude Code");
-    assert_eq!(tl.messages.last().unwrap().role, Role::System);
+    assert_eq!(thread_now(&rig).await.handoff, Some(HandoffReason::Harness));
     server.shutdown().await;
 }
 
@@ -6160,7 +6159,7 @@ async fn spawned_children_report_back_and_forks_carry_the_conversation() {
         .find(|p| p.contains("next [text]"))
         .expect("fork prompt");
     assert!(seeded.contains("is a fork of the thread"), "{seeded}");
-    assert!(seeded.contains("User: hello [text]") && seeded.contains("Assistant: pong"));
+    assert!(seeded.contains("User: hello [text]") && seeded.contains("Claude: pong"));
     assert!(
         !seeded.contains("do it") && !seeded.contains("again"),
         "only the parent's first exchange: {seeded}"
@@ -12365,4 +12364,266 @@ async fn cancel_leaves_the_desktops_own_download() {
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.shutdown().await;
     }
+}
+
+// ---- the handoff (src/handoff.rs) ----
+
+/// All harnesses as fakes, OpenCode over its HTTP API.
+async fn start_all(data: &Path) -> Server {
+    Server::start(Config {
+        opencode_bin: Some(env!("CARGO_BIN_EXE_fake-opencode").into()),
+        opencode_acp: false,
+        ..fake_config(data, Some(env!("CARGO_BIN_EXE_fake-claude").into()))
+    })
+    .await
+    .unwrap()
+}
+
+/// What the harness was told, as its fake logged it.
+fn told(rig: &Rig, provider: Provider) -> String {
+    match provider {
+        Provider::ClaudeCode => rig.fake_log(),
+        Provider::Codex => rig.codex_log(),
+        Provider::Grok => rig.acp_log(),
+        Provider::OpenCode => http_log(rig),
+    }
+}
+
+async fn switch(rig: &mut Rig, provider: Provider) {
+    let req = Request::SetThreadProvider {
+        thread_id: rig.thread.clone(),
+        provider,
+        model: None,
+    };
+    assert_eq!(rig.call(req).await, Response::Ok);
+}
+
+async fn thread_now(rig: &Rig) -> Thread {
+    let (_, _, w) = connect(&rig.pairing, None).await.unwrap();
+    let threads = w.snapshot.unwrap().threads;
+    threads.into_iter().find(|t| t.id == rig.thread).unwrap()
+}
+
+/// The handoffs the chat shows, each with what its agent got.
+async fn handoffs(rig: &mut Rig) -> Vec<Handoff> {
+    let infos = rig.timeline().await.handoffs;
+    let mut out = Vec::new();
+    for info in infos {
+        let req = Request::GetHandoff {
+            thread_id: rig.thread.clone(),
+            id: info.id,
+        };
+        let Response::Handoff(h) = rig.call(req).await else {
+            panic!("expected a handoff")
+        };
+        assert_eq!(h.info.id, info.id);
+        out.push(h);
+    }
+    out
+}
+
+/// Never silently empty: a harness that lost its session gets the conversation, and the chat says
+/// so. The other way a session starts, by asking for the agents or models, does not hide it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_starts_with_the_conversation() {
+    let harnesses = [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::OpenCode,
+        Provider::Grok,
+    ];
+    let one = async |provider: Provider| {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = start_all(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        if provider != Provider::ClaudeCode {
+            switch(&mut rig, provider).await;
+        }
+        rig.prompt("zero means never retry [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        assert!(handoffs(&mut rig).await.is_empty(), "{provider:?}");
+        let thread = rig.thread.clone();
+        drop(rig);
+        server.shutdown().await;
+
+        for forget in ["fake-forget", "fake-claude-forget"] {
+            std::fs::write(dir.join(forget), "").unwrap();
+        }
+        let server = start_all(&data).await;
+        let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+        if matches!(provider, Provider::OpenCode | Provider::Grok) {
+            let thread_id = rig.thread.clone();
+            rig.call(Request::ListModels { thread_id }).await;
+            let reason = thread_now(&rig).await.handoff;
+            assert_eq!(reason, Some(HandoffReason::SessionLost), "{provider:?}");
+        }
+        rig.prompt("go on [text]").await;
+        assert_eq!(completed(&rig.wait_idle_after_turn().await), (true, None));
+        let log = told(&rig, provider);
+        let after = log.rsplit("zero means never retry").next().unwrap();
+        assert!(after.contains("go on [text]"), "{provider:?}: {log}");
+        assert!(log.contains("the session you had in it is gone"), "{log}");
+        let got = handoffs(&mut rig).await;
+        assert_eq!(got.len(), 1, "{provider:?}");
+        let info = &got[0].info;
+        assert_eq!((info.from, info.to), (provider, provider));
+        assert_eq!(info.reason, HandoffReason::SessionLost);
+        assert_eq!(info.messages, 2);
+        assert!(got[0].text.contains("User: zero means never retry [text]"));
+        let note = rig.timeline().await.messages;
+        let note = note
+            .iter()
+            .find(|m| m.role == Role::System && m.text.contains("no longer had"));
+        assert!(note.is_some_and(|m| m.text.contains("got the conversation (2 messages")));
+        assert_eq!(thread_now(&rig).await.handoff, None);
+
+        // It has a session again: nothing more to hand over.
+        rig.prompt("and on [text]").await;
+        rig.wait_idle_after_turn().await;
+        assert_eq!(handoffs(&mut rig).await.len(), 1, "{provider:?}");
+        server.shutdown().await;
+    };
+    let [a, b, c, d] = harnesses.map(one);
+    tokio::join!(a, b, c, d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_switch_carries_the_conversation() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (paths, _) = send_files(&mut rig, "zero means never retry [text]").await;
+    let preview = Request::PreviewHandoff {
+        thread_id: rig.thread.clone(),
+    };
+    assert!(rig.try_call(preview.clone()).await.is_err());
+
+    switch(&mut rig, Provider::Codex).await;
+    assert_eq!(thread_now(&rig).await.handoff, Some(HandoffReason::Harness));
+    let Response::Handoff(shown) = rig.call(preview.clone()).await else {
+        panic!("expected a handoff")
+    };
+    assert!(shown.text.contains("User: zero means never retry [text]"));
+    assert!(shown.text.contains("Claude: pong"), "{}", shown.text);
+    assert_eq!(shown.attachments.len(), paths.len());
+    assert!(
+        paths.iter().all(|p| shown.text.contains(p.as_str())),
+        "{}",
+        shown.text
+    );
+    assert!(paths.iter().all(|p| Path::new(p).is_file()));
+
+    // Back before a message was sent: Claude has its own session, and the chat says nothing.
+    let before = rig.timeline().await.messages.len();
+    switch(&mut rig, Provider::ClaudeCode).await;
+    assert_eq!(thread_now(&rig).await.handoff, None);
+    assert_eq!(rig.timeline().await.messages.len(), before);
+    rig.prompt("again [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(
+        !rig.fake_log().contains("you take over"),
+        "{}",
+        rig.fake_log()
+    );
+
+    // The first turn fails: the next one carries it again, with one line in the chat.
+    switch(&mut rig, Provider::Codex).await;
+    std::fs::write(dir.join("fake-fail"), "").unwrap();
+    rig.prompt("now the status bar [text]").await;
+    assert!(!completed(&rig.wait_idle_after_turn().await).0);
+    assert_eq!(thread_now(&rig).await.handoff, Some(HandoffReason::Harness));
+    std::fs::remove_file(dir.join("fake-fail")).unwrap();
+    rig.prompt("now the status bar [text]").await;
+    assert!(completed(&rig.wait_idle_after_turn().await).0);
+    assert_eq!(
+        rig.codex_log().matches("you take over this thread").count(),
+        2
+    );
+    let got = handoffs(&mut rig).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].info.from, got[0].info.to),
+        (Provider::ClaudeCode, Provider::Codex)
+    );
+    assert_eq!(
+        got[0].text.matches("now the status bar").count(),
+        0,
+        "{}",
+        got[0].text
+    );
+    assert_eq!(thread_now(&rig).await.handoff, None);
+
+    // On to a third harness, which hears who said what; then one that is to start empty.
+    switch(&mut rig, Provider::Grok).await;
+    rig.prompt("third [text]").await;
+    rig.wait_idle_after_turn().await;
+    let got = handoffs(&mut rig).await;
+    assert!(got[1].text.contains("\n\nClaude: ") && got[1].text.contains("\n\nCodex: "));
+    assert!(
+        rig.acp_log().contains(&got[1].text),
+        "the chat shows what the agent got"
+    );
+    switch(&mut rig, Provider::OpenCode).await;
+    let empty = Request::SetHandoff {
+        thread_id: rig.thread.clone(),
+        empty: true,
+    };
+    rig.call(empty).await;
+    rig.prompt("fourth [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(!http_log(&rig).contains("never retry"));
+    assert_eq!(handoffs(&mut rig).await[2].info.messages, 0);
+
+    // After /clear there is nothing to hand over.
+    let thread_id = rig.thread.clone();
+    rig.call(Request::ClearContext { thread_id }).await;
+    switch(&mut rig, Provider::ClaudeCode).await;
+    assert_eq!(thread_now(&rig).await.handoff, None);
+    server.shutdown().await;
+}
+
+/// A fork goes to another harness with its parent's conversation, and takes it further.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_in_another_harness_keeps_what_it_began_with() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("zero means never retry [text]").await;
+    rig.wait_idle_after_turn().await;
+    let fork = Request::ForkThread {
+        thread_id: rig.thread.clone(),
+        before_user_message: None,
+        title: String::new(),
+    };
+    let Response::Thread(fork) = rig.call(fork).await else {
+        panic!("expected thread")
+    };
+    rig.thread = fork.id;
+    switch(&mut rig, Provider::Codex).await;
+    assert_eq!(thread_now(&rig).await.handoff, Some(HandoffReason::Fork));
+    rig.prompt("mine [text]").await;
+    rig.wait_idle_after_turn().await;
+    let log = rig.codex_log();
+    assert!(
+        log.contains("is a fork of the thread") && log.contains("never retry"),
+        "{log}"
+    );
+
+    switch(&mut rig, Provider::Grok).await;
+    let preview = Request::PreviewHandoff {
+        thread_id: rig.thread.clone(),
+    };
+    let Response::Handoff(h) = rig.call(preview).await else {
+        panic!("expected a handoff")
+    };
+    assert!(
+        h.text.contains("User: zero means never retry"),
+        "{}",
+        h.text
+    );
+    assert!(h.text.contains("Codex: ") && h.text.contains("User: mine [text]"));
+    rig.prompt("theirs [text]").await;
+    rig.wait_idle_after_turn().await;
+    assert!(rig.acp_log().contains(&h.text), "{}", rig.acp_log());
+    server.shutdown().await;
 }
