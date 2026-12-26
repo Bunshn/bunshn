@@ -47,6 +47,27 @@ impl Saved {
         !now.is_empty() && self.kept.get(&now.to) != Some(now)
     }
 
+    /// What to keep of a box on this device's own disk (`here.rs`), where `now` is in it, and what
+    /// its server had before. `away`: that server cannot be told now, or was not when this was
+    /// typed; else only what it is slow to answer for is kept.
+    pub fn keep(&self, mut now: Unsent, away: bool) -> Option<(Unsent, Unsent)> {
+        let had = self.kept.get(&now.to).cloned();
+        let had = had.unwrap_or_else(|| Unsent::nothing(now.to.clone()));
+        let on_way = self.on_way.get(&now.to).and_then(|w| w.back());
+        let slow = on_way.is_some();
+        if now.is_empty() && self.sending.contains_key(&now.to) {
+            // The message may not have left this device either.
+            now = on_way?.clone();
+        }
+        let big = now.text.len() > MAX_UNSENT;
+        ((away || slow) && now != had && !big).then_some((now, had))
+    }
+
+    /// What a server `had` of a box when the last run of this app ended.
+    pub fn restore(&mut self, had: Unsent) {
+        self.kept.insert(had.to.clone(), had);
+    }
+
     /// The text of a box is on its way to a thread. Call `sent` when the answer is there, or
     /// will not come.
     pub fn sending(&mut self, to: &MessageTo) {
@@ -267,6 +288,40 @@ mod tests {
         assert_eq!(meet("", "half", "half b").as_deref(), Some("half b"));
         assert_eq!(meet("half", "half a", ""), None);
         assert_eq!(meet("", "here", "there").as_deref(), Some("there\nhere"));
+    }
+
+    #[test]
+    fn what_the_last_run_left_meets_what_the_server_has() {
+        let mut s = Saved::default();
+        s.arrived(&text(""), text("half"), true);
+        let kept = |now: &str| Some((text(now), text("half")));
+        assert_eq!(s.keep(text("half a"), false), None);
+        assert_eq!(s.keep(text("half"), true), None);
+        assert_eq!(s.keep(text("half a"), true), kept("half a"));
+        assert_eq!(s.keep(text(""), true), kept(""));
+        s.save(text("half a"));
+        assert_eq!(s.keep(text("half a b"), false), kept("half a b"));
+        // Sent, and nobody has said yet that it arrived.
+        s.sending(&text("").to);
+        assert_eq!(s.keep(text(""), false), kept("half a"));
+        s.arrived(&text(""), text("half a"), false);
+        assert_eq!(s.keep(text(""), true), None);
+        let next = |now: &str, theirs: Vec<Unsent>| {
+            let mut s = Saved::default();
+            s.restore(text("half"));
+            let list = s.listed(theirs, |_| true);
+            let put = list
+                .into_iter()
+                .find_map(|u| s.arrived(&text(now), u, true));
+            (put.map(|u| u.text), s.save(text(now)).is_some())
+        };
+        // Typed, or deleted, without a connection: the server gets it.
+        assert_eq!(next("half a", vec![text("half")]), (None, true));
+        assert_eq!(next("", vec![text("half")]), (None, true));
+        assert_eq!(next("half a", vec![]), (None, true));
+        // Changed on both sides.
+        let both = next("here", vec![text("there")]).0;
+        assert_eq!(both.as_deref(), Some("there\nhere"));
     }
 
     fn file(id: &str) -> UnsentFile {

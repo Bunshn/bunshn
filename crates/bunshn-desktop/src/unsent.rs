@@ -3,8 +3,10 @@
 //! every second.
 
 use std::collections::{HashMap, HashSet};
+use std::{path::Path, sync::Arc};
 
 use async_channel::Receiver;
+use bunshn_client::here::{Here, Store, Text};
 use bunshn_client::review::{Comment, join, split};
 use bunshn_client::unsent::{Saved, all, answers_in, both, unattached};
 use bunshn_protocol::{MessageTo, ProjectId, ThreadId, ThreadSetup, ThreadStatus, Unsent};
@@ -22,6 +24,12 @@ pub(crate) struct UnsentState {
     pub saved: Saved,
     /// The answers to the saves, for quitting to wait for.
     replies: Vec<Receiver<Reply>>,
+    /// What no server has yet, on this computer's disk; `None` in tests.
+    pub store: Option<Arc<Store>>,
+    /// The last list it was given, and how many there were.
+    written: (Here, u64),
+    /// Whose server is to have what the last run left, until its threads are known.
+    homes: HashMap<MessageTo, env::EnvId>,
 }
 
 /// A message for a thread that exists: `text` as one that was sent, which may name files.
@@ -246,8 +254,65 @@ impl BunshnApp {
         Some(self.env_of_project(self.project_of(to)?))
     }
 
-    /// Send each text that its server does not have yet.
+    /// Take up what the last run had not given to a server (`bunshn_client::here`). It waits for
+    /// the connect, which settles it with what is there (`unsent_listed`).
+    pub(crate) fn load_unsent(&mut self, data_dir: &Path) {
+        let (store, here) = Store::open(data_dir);
+        self.unsent.store = Some(Arc::new(store));
+        for t in &here.texts {
+            let to = &t.now.to;
+            self.unsent.homes.insert(to.clone(), t.env.clone());
+            self.unsent.saved.restore(t.had.clone());
+            self.put_files(to, t.now.files.clone());
+            self.unsent.texts.insert(to.clone(), t.now.clone());
+        }
+        self.unsent.written.0 = here;
+    }
+
+    /// What this computer has to keep itself. `leaving`: also what is on its way to a server.
+    fn only_here(&self, leaving: bool, cx: &App) -> Here {
+        let mut here = Here::default();
+        let mut boxes: Vec<_> = self.boxes().into_iter().collect();
+        // Always in the same order, so that the same is not written twice.
+        boxes.sort_by_cached_key(|to| format!("{to:?}"));
+        for to in boxes {
+            let live = self.unsent_env(&to);
+            let env = live.or_else(|| self.env(self.unsent.homes.get(&to)?));
+            let Some(env) = env else {
+                continue;
+            };
+            let now = self.typed_all(&to, cx);
+            // What is on the disk stays there until the server says that it has it.
+            let listed = |t: &Text| t.now.to == to;
+            let listed = self.unsent.written.0.texts.iter().any(listed);
+            let away = leaving || listed || !env.connected();
+            if let Some((now, had)) = self.unsent.saved.keep(now, away) {
+                let env = env.cfg.id.clone();
+                here.texts.push(Text { env, now, had });
+            }
+        }
+        here
+    }
+
+    /// The list for the disk, if it is not there yet, with its number.
+    fn to_write(&mut self, leaving: bool, cx: &App) -> Option<(Arc<Store>, u64, Here)> {
+        let store = self.unsent.store.clone()?;
+        let here = self.only_here(leaving, cx);
+        let (last, version) = &mut self.unsent.written;
+        if here == *last && !store.failed() {
+            return None;
+        }
+        last.clone_from(&here);
+        *version += 1;
+        Some((store, *version, here))
+    }
+
+    /// Send each text that its server does not have yet, and keep here what it cannot have now.
     pub(crate) fn save_unsent(&mut self, cx: &App) {
+        if let Some((store, version, here)) = self.to_write(false, cx) {
+            let write = async move { store.write(version, &here, &[]) };
+            cx.background_executor().spawn(write).detach();
+        }
         let waiting = |r: &Receiver<Reply>| r.is_empty() && !r.is_closed();
         self.unsent.replies.retain(waiting);
         for to in self.boxes() {
@@ -266,13 +331,25 @@ impl BunshnApp {
     pub(crate) fn save_unsent_at_quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
         self.keep_comment(cx);
         self.save_unsent(cx);
+        // At once: there is not always time for the servers to answer.
+        let left = self.to_write(true, cx).map(|(store, version, mut here)| {
+            store.write(version, &here, &[]);
+            let away = |t: &Text| !self.env(&t.env).is_some_and(|e| e.connected());
+            here.texts.retain(away);
+            (store, version, here)
+        });
         let mut replies = std::mem::take(&mut self.unsent.replies);
         for (env, _, _, req) in self.unsaved_pads() {
             replies.extend(self.env(&env).and_then(|e| e.dispatch(req)));
         }
         async move {
+            let mut all = true;
             for reply in replies {
-                let _ = reply.recv().await;
+                all &= matches!(reply.recv().await, Ok(Ok(_)));
+            }
+            // They have it, and may change it before the next start.
+            if let Some((store, version, here)) = left.filter(|_| all) {
+                store.write(version + 1, &here, &[]);
             }
         }
     }
@@ -304,6 +381,15 @@ impl BunshnApp {
         let its = |to: &MessageTo| self.unsent_env(to).is_some_and(|e| e.cfg.id == env_id);
         for theirs in self.unsent.saved.listed(list, its) {
             self.unsent_changed(theirs, true, window, cx);
+        }
+        // Its threads are known now: what the last run left for others has nowhere to go.
+        let homes = std::mem::take(&mut self.unsent.homes);
+        for (to, env) in homes {
+            if env != env_id {
+                self.unsent.homes.insert(to, env);
+            } else if self.project_of(&to).is_none() {
+                self.unsent.texts.remove(&to);
+            }
         }
         // Answered while this app was away.
         let asks = |t: &ThreadId| {

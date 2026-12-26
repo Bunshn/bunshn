@@ -31,6 +31,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use bunshn_client::here::{Here, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{answer as unsent_answer, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
@@ -317,6 +318,10 @@ struct Inner {
     pending: HashMap<u64, Pending>,
     /// `save` will run within a second.
     saving: bool,
+    /// What no computer has yet, on the phone's own disk; `None` in tests.
+    store: Option<Store>,
+    /// The last list it was given, of all computers, and how many there were.
+    here: (Here, u64),
     pair_error: String,
     error: String,
     hold: Option<Hold>,
@@ -444,10 +449,52 @@ impl Inner {
     /// Give the server every text it does not have yet.
     fn save(&mut self) {
         self.saving = false;
+        self.keep_here();
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
             }
+        }
+    }
+
+    /// Write down what the computer cannot have now (`bunshn_client::here`), and what others are
+    /// still to have.
+    fn keep_here(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let (last, version) = &mut self.here;
+        let mut texts = last.texts.clone();
+        texts.retain(|t| t.env != self.computer && self.computers.get(&t.env).is_some());
+        let mut boxes: Vec<_> = self.state.unsent.keys().collect();
+        boxes.sort_by_cached_key(|to| key(to));
+        for to in boxes {
+            // What is on the disk stays there until the computer says that it has it.
+            let mut listed = last.texts.iter();
+            let listed = listed.any(|t| t.env == self.computer && t.now.to == *to);
+            let away = listed || self.state.conn != Link::Online;
+            if let Some((now, had)) = self.state.saved.keep(self.state.typed(to), away) {
+                let env = self.computer.clone();
+                texts.push(Text { env, now, had });
+            }
+        }
+        let here = Here {
+            texts,
+            files: Vec::new(),
+        };
+        if here != *last || store.failed() {
+            *version += 1;
+            store.write(*version, &here, &[]);
+            *last = here;
+        }
+    }
+
+    /// Take up what `computer` was not given before, for its next connect to settle.
+    fn take_here(&mut self) {
+        let texts = self.here.0.texts.iter();
+        for t in texts.filter(|t| t.env == self.computer) {
+            self.state.saved.restore(t.had.clone());
+            self.state.unsent.insert(t.now.to.clone(), t.now.clone());
         }
     }
 
@@ -628,6 +675,7 @@ fn connect(
 ) {
     me.disconnect();
     me.computer = id_of(&pairing);
+    me.take_here();
     me.address = computers::host(&pairing.addr).to_owned();
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
@@ -855,6 +903,7 @@ fn on_net(
                     look(inner, listener, me);
                 }
                 me.hang_up();
+                me.keep_here();
             }
             NetMsg::Paired(pairing) => {
                 me.computers.put(pairing);
@@ -912,6 +961,7 @@ fn on_net(
             }
             NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 me.state.unsent_changed(u, false);
+                me.keep_here();
             }
             NetMsg::Ephemeral(e) => {
                 if !me.state.apply_ephemeral(e) {
@@ -1119,6 +1169,9 @@ impl Core {
         {
             let mut me = lock(&core.inner);
             me.computers = Computers::load(&core.dir);
+            let (store, here) = Store::open(&core.dir);
+            me.store = Some(store);
+            me.here.0 = here;
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
@@ -1322,6 +1375,7 @@ impl Core {
                     None => me.disconnect(),
                 }
             }
+            me.keep_here();
         }
         self.listener.changed();
         // Nothing that it asks can be answered from here any more.
@@ -3212,6 +3266,68 @@ mod tests {
         }));
         assert_eq!(rows(), ["1@0", "2@1", "3@2", "card"]);
         asked("kid");
+    }
+
+    #[test]
+    fn text_typed_without_a_connection_outlives_the_app() {
+        let away = |phone: &Phone| {
+            let mut me = lock(&phone.core.inner);
+            let (store, here) = Store::open(&phone.core.dir);
+            (me.store, me.here.0) = (Some(store), here);
+        };
+        let list = |phone: &Phone| Store::open(&phone.core.dir).1.texts;
+        let phone = Phone::new(vec![text(to("a"), "half")]);
+        away(&phone);
+        phone.core.open("a".into());
+        phone.core.typed("half a".into());
+        phone.core.save();
+        assert_eq!(list(&phone), [], "a computer that answers has it");
+        let theirs = text(to("a"), "half a");
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(
+            theirs.clone(),
+        )));
+        phone.hear(gone());
+        phone.core.typed("half a day".into());
+        phone.core.save();
+        assert_eq!(list(&phone)[0].now, text(to("a"), "half a day"));
+
+        // The next start, with the same folder.
+        let next = Phone::new(vec![]);
+        let _ = std::fs::remove_dir_all(&next.core.dir);
+        std::fs::rename(&phone.core.dir, &next.core.dir).unwrap();
+        away(&next);
+        {
+            let mut me = lock(&next.core.inner);
+            me.state = State::default();
+            me.take_here();
+            // What another computer is to have waits for that one.
+            let mut other = me.here.0.texts[0].clone();
+            other.env = "bb".repeat(32);
+            me.computers.put(pairing("bb", "t"));
+            me.here.0.texts.push(other);
+        }
+        next.asked();
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: vec![thread("a", "p", 2)],
+            ..Default::default()
+        };
+        next.hear(NetMsg::Online(Some(snapshot), vec![theirs]));
+        next.core.open("a".into());
+        assert_eq!(next.core.text(), "half a day");
+        let now = text(to("a"), "half a day");
+        assert!(next.asked().0.contains(&Request::SetUnsent(now.clone())));
+        assert_eq!(
+            list(&next).len(),
+            2,
+            "the computer has not said that it has it"
+        );
+        next.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(now)));
+        let left: Vec<_> = list(&next).into_iter().map(|t| t.env).collect();
+        assert_eq!(left, ["bb".repeat(32)]);
+        // Forgotten, it gets nothing any more.
+        next.core.forget("bb".repeat(32));
+        assert_eq!(list(&next), []);
     }
 
     #[test]

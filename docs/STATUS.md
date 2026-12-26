@@ -165,3 +165,4 @@ Genuinely open, roughly by weight:
 - Titles are found by their words, in any order and in part, also with other signs between them, in the palette, the sidebar and the server's search alike (`palette.rs` `fuzzy`, `bunshn_client::find` `is_in_name`).
 - Half-filled answers to an agent's question (picks and typed text) are kept like unsent text (`MessageTo::Answer`, protocol v16; desktop `cards.rs` `answer_begun`, phone `Core::fill`): they stay when you change thread or restart the app, and show on your other devices.
 - A comment on lines that is still being written is saved with the unsent text every second, so a crash leaves it as a chip (desktop `review.rs` `with_draft`).
+- Text typed without a connection, or on a slow one, is also kept on the device's own disk until the server has it, and settled with what the server has at the next connect (`bunshn_client::here`, desktop `unsent.rs` `load_unsent`, phone `Inner::keep_here`).

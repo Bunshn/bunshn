@@ -29,6 +29,7 @@ pub(crate) fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTes
     app.update(cx, |app, _| {
         app.settings.unread = Some("a test".into());
         app.settings_err_shown.set(true);
+        app.unsent.store = None;
     });
     (app, cx)
 }
@@ -71,6 +72,123 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
         steering: String::new(),
         folders: Vec::new(),
     }
+}
+
+/// A new folder for a test's data.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bunshn-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// The next start of the app with its data in `dir`, not connected yet, and what it asks.
+fn start(
+    app: &Entity<BunshnApp>,
+    dir: &std::path::Path,
+    cx: &mut VisualTestContext,
+) -> async_channel::Receiver<crate::net::Cmd> {
+    let (cmds, asked) = async_channel::unbounded();
+    app.update(cx, |app, _| {
+        app.envs[0].cmds = cmds;
+        app.load_unsent(dir);
+    });
+    asked
+}
+
+/// The server says what it has, and is there.
+fn connect(
+    app: &Entity<BunshnApp>,
+    unsent: Vec<bunshn_protocol::Unsent>,
+    cx: &mut VisualTestContext,
+) {
+    use crate::net::{NetEvent, Status};
+    app.update_in(cx, |app, window, cx| {
+        let env = app.envs[0].cfg.id.clone();
+        let snapshot = bunshn_protocol::Snapshot {
+            projects: vec![project("p", "t1")],
+            threads: vec![working(1)],
+            ..Default::default()
+        };
+        app.apply(env.clone(), NetEvent::Snapshot(snapshot), window, cx);
+        app.apply(env.clone(), NetEvent::Unsent(unsent), window, cx);
+        app.apply(env, NetEvent::Status(Status::Connected), window, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn cut_off(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+    app.update(cx, |app, _| {
+        app.envs[0].status = crate::net::Status::Disconnected("cable".into());
+    });
+}
+
+/// What it asked of the server since the last look.
+fn asked_for(asked: &async_channel::Receiver<crate::net::Cmd>) -> Vec<bunshn_protocol::Request> {
+    let all = std::iter::from_fn(|| asked.try_recv().ok());
+    // Never answered, but not lost: the notice about that needs a part of the window that tests
+    // lack.
+    let req = |c: crate::net::Cmd| {
+        std::mem::forget(c.reply);
+        c.req
+    };
+    all.map(req).collect()
+}
+
+#[gpui_kit::test]
+fn text_typed_without_a_connection_outlives_the_app(cx: &mut TestAppContext) {
+    use bunshn_protocol::{MessageTo, Request, Unsent};
+    let dir = folder("typed-away");
+    let to = MessageTo::Thread(ThreadId("t1".into()));
+    let text = |t: &str| Unsent {
+        text: t.into(),
+        ..Unsent::nothing(to.clone())
+    };
+    let list = dir.join("unsent-here").join("list.json");
+    let tick = |app: &Entity<BunshnApp>, cx: &mut VisualTestContext| {
+        app.update(cx, |app, cx| app.save_unsent(cx));
+        cx.run_until_parked();
+    };
+    let write = |app: &Entity<BunshnApp>, t: &str, cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| {
+            app.input
+                .update(cx, |i, cx| i.set_value(t.to_owned(), window, cx));
+        });
+    };
+    {
+        let (app, cx) = app(cx);
+        let _asked = start(&app, &dir, cx);
+        connect(&app, vec![text("half")], cx);
+        write(&app, "half a", cx);
+        tick(&app, cx);
+        assert!(!list.exists(), "a server that answers has it");
+        app.update_in(cx, |app, window, cx| {
+            app.unsent_changed(text("half a"), false, window, cx)
+        });
+        cut_off(&app, cx);
+        write(&app, "half a day", cx);
+        tick(&app, cx);
+        // Killed.
+    }
+    let (app, cx) = app(cx);
+    let asked = start(&app, &dir, cx);
+    // Not a word is lost while there is no connection.
+    tick(&app, cx);
+    assert!(list.exists());
+    connect(&app, vec![text("half a")], cx);
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.input.read(cx).value(), "half a day")
+    });
+    let _ = asked_for(&asked);
+    tick(&app, cx);
+    let saved = |r: &Request| matches!(r, Request::SetUnsent(u) if *u == text("half a day"));
+    assert!(asked_for(&asked).iter().any(saved));
+    assert!(list.exists(), "the server has not said that it has it");
+    app.update_in(cx, |app, window, cx| {
+        app.unsent_changed(text("half a day"), false, window, cx)
+    });
+    tick(&app, cx);
+    assert!(!list.exists());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[gpui_kit::test]

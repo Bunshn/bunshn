@@ -521,7 +521,8 @@ impl BunshnApp {
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let unsent_dir = data_dir.clone();
+        let mut app = Self {
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
@@ -658,7 +659,9 @@ impl BunshnApp {
             },
             tl_rows: Vec::new(),
             asked: Default::default(),
-        }
+        };
+        app.load_unsent(&unsent_dir);
+        app
     }
 
     /// Scroll to the newest content and follow it as it grows, until the user scrolls up.
