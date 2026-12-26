@@ -201,6 +201,12 @@ pub struct Log {
     reply: String,
     /// When the user last wrote, Unix milliseconds; 0 if that is not known.
     pub since: i64,
+    /// All that was heard of the thread is in here. Not before its page has come.
+    pub current: bool,
+    /// From what this phone keeps (`kept`): text only.
+    pub kept: bool,
+    /// When it was last up to date, if that is not when the phone was; Unix milliseconds, else 0.
+    pub saved: i64,
 }
 
 impl Log {
@@ -233,6 +239,7 @@ impl Log {
             users_before: users_before as usize,
             failed: self.failed.take(),
             turns: std::mem::take(&mut self.turns),
+            current: true,
             ..Default::default()
         };
     }

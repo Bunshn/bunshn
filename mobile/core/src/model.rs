@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf};
 use bunshn_client::unsent::Saved;
 use bunshn_protocol::{
     ChildOf, EphemeralEvent, Event, MAX_SPEAK_CHARS, MessageTo, Project, ProjectId, Provider,
-    QueuedPrompt, Snapshot, Thread, ThreadId, Unsent,
+    QueuedPrompt, Snapshot, Thread, ThreadId, ThreadStatus, Unsent,
 };
 
 use crate::Link;
@@ -72,6 +72,11 @@ pub struct State {
 impl State {
     pub fn thread(&self, id: &ThreadId) -> Option<&Thread> {
         self.threads.iter().find(|t| &t.id == id)
+    }
+
+    pub fn idle(&self, id: &ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|t| t.status == ThreadStatus::Idle)
     }
 
     pub fn open_thread(&self) -> Option<&Thread> {

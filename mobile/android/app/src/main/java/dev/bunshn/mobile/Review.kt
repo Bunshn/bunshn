@@ -81,11 +81,11 @@ private fun Counts(additions: UInt, deletions: UInt) {
     }
 }
 
-/** What a turn did to the files, under its reply. */
+/** What a turn did to the files, under its reply. `away`: the computer that has them, if it cannot be asked. */
 @Composable
-fun ChangedRow(item: Item.Changed, onOpen: () -> Unit) = Frame(Modifier.fillMaxWidth(), onOpen) {
+fun ChangedRow(item: Item.Changed, away: String, onOpen: () -> Unit) = Column {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
+    Frame(Modifier.fillMaxWidth(), onOpen.takeIf { away.isEmpty() }) { Row(
         Modifier.heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         Arrangement.spacedBy(10.dp), Alignment.CenterVertically,
     ) {
@@ -95,8 +95,12 @@ fun ChangedRow(item: Item.Changed, onOpen: () -> Unit) = Frame(Modifier.fillMaxW
             style = MaterialTheme.typography.bodyMedium,
         )
         Counts(item.additions, item.deletions)
-        Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
-    }
+        if (away.isEmpty()) Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
+    } }
+    if (away.isNotEmpty()) Text(
+        "Opens when $away is back", Modifier.padding(start = 38.dp, top = 6.dp), color = muted,
+        style = MaterialTheme.typography.bodySmall,
+    )
 }
 
 /**
@@ -262,11 +266,11 @@ private const val FEW = 12
 
 /** What went into a step and what came back. */
 @Composable
-fun StepSheet(app: App, id: String, version: Int, onClose: () -> Unit) {
+fun StepSheet(app: App, id: String, version: Int, online: Boolean, onClose: () -> Unit) {
     var step by remember(id) { mutableStateOf<StepView?>(null) }
     var gone by remember(id) { mutableStateOf(false) }
-    // Read again only while it runs.
-    LaunchedEffect(id, if (step?.running != false) version else 0) {
+    // Read again only while it runs, or the rest of it is still to come.
+    LaunchedEffect(id, online, if (step?.running != false || step?.away == true) version else 0) {
         val got = withContext(Dispatchers.Default) { app.core.step(id) }
         if (got == null) gone = true else step = got
     }
@@ -300,7 +304,9 @@ fun StepSheet(app: App, id: String, version: Int, onClose: () -> Unit) {
                 )
             }
             if (its.output.isEmpty() && !its.running) item {
-                Text("No output", Modifier.padding(top = 10.dp), color = colours.onSurfaceVariant, style = small)
+                val none = if (!its.away) "No output" else if (online) "Getting the output…"
+                else "The output is on ${app.computerName()}"
+                Text(none, Modifier.padding(top = 10.dp), color = colours.onSurfaceVariant, style = small)
             }
         }
     }

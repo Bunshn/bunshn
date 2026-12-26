@@ -71,6 +71,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -149,6 +150,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
     if (sheet) ThreadSheet(app, chat, online, { diff = "" to "Changes" }) { sheet = false }
+    // While it connects, what is opened waits for that.
+    val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -190,16 +193,22 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     ) { inner ->
         if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
         // Back from a sub-thread, its parent's chat is where it was.
+        else if (chat.missing) Box(Modifier.padding(inner).fillMaxSize().padding(28.dp), Alignment.Center) {
+            Text(
+                "This chat is not saved on this phone. It opens when ${app.computerName()} is back.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+            )
+        }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look({ step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }) { diff = it.turnId to it.title }, Modifier.padding(inner))
         }
     }
     diff?.let { (turn, title) -> Changes(app, turn, title, online, chat.changes) { diff = null } }
-    step?.let { StepSheet(app, it, version) { step = null } }
+    step?.let { StepSheet(app, it, version, online) { step = null } }
 }
 
-/** Opens what the agent did: a step by its id, or the files of a turn. */
-private class Look(val step: (String) -> Unit, val changed: (Item.Changed) -> Unit)
+/** Opens what the agent did: a step by its id, or the files of a turn, unless the computer is `away`. */
+private class Look(val away: String, val step: (String) -> Unit, val changed: (Item.Changed) -> Unit)
 
 @Composable
 private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
@@ -423,7 +432,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
 
         is Item.Step -> StepLine(item.verb, item.target, item.failed) { look.step(item.id) }
         is Item.Thought -> Thought(item.heading, item.text)
-        is Item.Changed -> ChangedRow(item) { look.changed(item) }
+        is Item.Changed -> ChangedRow(item, look.away) { look.changed(item) }
 
         // Folded, it still names what failed and what runs.
         is Item.Run -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -580,7 +589,8 @@ private fun AskBox(app: App, ask: Ask, online: Boolean, modifier: Modifier = Mod
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (ask.title.isNotEmpty()) Text(ask.title, fontSize = ASK, fontWeight = FontWeight.Medium)
             if (ask.lines.isNotEmpty()) Allows(ask.lines)
-            if (ask.questions.isNotEmpty()) Questions(app, ask, online)
+            if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
+            else if (ask.questions.isNotEmpty()) Questions(app, ask, online)
             else if (ask.keys.isNotEmpty()) Keys(app, ask, online)
             else Instead(app, ask.id, online) {
                 Primary("Allow once", online) { app.core.answer(ask.id, Answer.ONCE) }

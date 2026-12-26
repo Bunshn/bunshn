@@ -1,5 +1,7 @@
 package dev.bunshn.mobile
 
+import android.text.format.DateFormat
+import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +66,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.ComputerInfo
 import uniffi.bunshn_mobile_core.Link
@@ -83,7 +87,8 @@ fun Dot() = Box(
 /** Something is not as it should be; `act` is what to do about it. */
 @Composable
 fun Note(
-    icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, act: @Composable () -> Unit = {},
+    icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, under: String = "",
+    act: @Composable () -> Unit = {},
 ) = Surface(
     Modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -93,7 +98,12 @@ fun Note(
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tint)
-        Text(text, Modifier.weight(1f).padding(vertical = 11.dp), style = MaterialTheme.typography.bodyMedium)
+        Column(Modifier.weight(1f).padding(vertical = 11.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+            if (under.isNotEmpty()) Text(
+                under, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+            )
+        }
         act()
     }
 }
@@ -117,11 +127,33 @@ fun ComputerInfo.hint(offline: String? = "Offline"): String {
     return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
 }
 
+/** The computer cannot be asked, and how old what is shown is. */
+@Composable
+private fun Away(app: App, what: String) {
+    val context = LocalContext.current
+    val saved = app.core.savedAt()?.let {
+        val time = DateFormat.getTimeFormat(context).format(it)
+        val day = if (DateUtils.isToday(it)) "" else "on ${DateUtils.formatDateTime(context, it, DateUtils.FORMAT_ABBREV_MONTH)} "
+        "Saved on this phone ${day}at $time"
+    }
+    Note(R.drawable.cloud_off, what, under = saved ?: "")
+}
+
 /** What is wrong with the connection, if anything. */
 @Composable
 fun LinkNote(app: App, link: Link) {
     when (link) {
-        is Link.Offline -> Note(R.drawable.cloud_off, "Offline")
+        is Link.Offline -> Away(app, "${app.computerName()} is away")
+        Link.Connecting -> {
+            // Most often it is there in a moment.
+            var late by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                delay(2000)
+                late = true
+            }
+            if (late) Away(app, "Connecting to ${app.computerName()}…")
+        }
+
         Link.OldApp -> {
             val update = app.update
             val idle = update.step == AppUpdate.Step.IDLE

@@ -10,6 +10,7 @@ mod code;
 mod computers;
 mod diagram;
 mod folders;
+mod kept;
 mod list;
 mod log;
 mod model;
@@ -267,10 +268,15 @@ type Reply = Result<Response, ProtoError>;
 
 /// What to do with a response when it arrives.
 enum Pending {
-    Timeline(ThreadId),
+    /// With the last event that was heard when it was asked for.
+    Timeline(ThreadId, u64),
     /// The page before this message.
     Earlier(ThreadId, i64),
     Turns(ThreadId),
+    /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
+    /// is not worth a word.
+    Keep(ThreadId, u64),
+    KeepTurns(ThreadId, u64, kept::Page),
     Sent(Unsent),
     /// An answer to an agent, until the server has it.
     Answer,
@@ -334,6 +340,7 @@ struct Inner {
     look: diagram::Look,
     /// What waits for a connection: dropped when there is one, which wakes it.
     until_online: Vec<smol::channel::Sender<()>>,
+    kept: kept::Kept,
 }
 
 impl Inner {
@@ -346,6 +353,7 @@ impl Inner {
         self.renewed = false;
         self.address.clear();
         self.state = State::default();
+        self.kept.close();
         self.pending.clear();
         self.followed = None;
         self.error.clear();
@@ -374,8 +382,9 @@ impl Inner {
         self.load(false);
     }
 
-    /// Get the chats of the open thread and its sub-threads: those that are not here yet, or all
-    /// of them `again`.
+    /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
+    /// a time without connection, `again` those that missed something. What this phone keeps of
+    /// them is there at once.
     fn load(&mut self, again: bool) {
         self.learn_model();
         let Some(MessageTo::Thread(open)) = self.state.open.clone() else {
@@ -385,21 +394,26 @@ impl Inner {
         let kids = self.state.place(&open).kids().into_iter();
         let mut ids: Vec<_> = kids.map(|k| k.id.clone()).collect();
         ids.insert(0, open);
-        ids.retain(|id| again || !self.state.logs.contains_key(id));
+        ids.retain(|id| match self.state.logs.get(id) {
+            // Streaming text is not sent again.
+            Some(log) => again && !(log.current && self.state.idle(id)),
+            None => true,
+        });
         // From now on they hear what happens.
         for id in &ids {
             self.state.logs.entry(id.clone()).or_default();
         }
         self.follow();
+        ids.retain(|id| {
+            let new = self.state.logs.get(id).is_some_and(|l| l.rows.is_empty());
+            !(new && self.read_kept(id))
+        });
+        if !self.online() || self.kept.catching {
+            return;
+        }
         // A card shows its whole latest turn, so a sub-thread's page is as long.
         for thread_id in ids {
-            let page = Request::GetTimelinePage {
-                thread_id: thread_id.clone(),
-                before: None,
-                limit: PAGE,
-            };
-            self.request(page, Pending::Timeline(thread_id.clone()));
-            self.ask_turns(thread_id);
+            self.ask_chat(thread_id);
         }
     }
 
@@ -436,7 +450,9 @@ impl Inner {
             let at = log.asks.iter().position(|a| a.approval_id == id)?;
             Some(log.asks.remove(at))
         };
-        if let Some(a) = self.state.logs.values_mut().find_map(asks) {
+        // What is kept does not say all that a yes would allow.
+        let mut logs = self.state.logs.values_mut().filter(|log| !log.kept);
+        if let Some(a) = logs.find_map(asks) {
             let thread = a.thread_id.clone();
             let req = req(id, a);
             let what = match &req {
@@ -678,6 +694,7 @@ fn connect(
     me.disconnect();
     me.computer = id_of(&pairing);
     me.address = computers::host(&pairing.addr).to_owned();
+    kept::open(inner, listener, dir, me);
     me.state.open_store(attach::store(dir, &me.computer));
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
@@ -687,7 +704,14 @@ fn connect(
     };
     let token = saved_token(&inner, &me.computer);
     let down = me.down.clone();
-    me.net = Some(Net::start(pairing, token, down, net::MOST, sink));
+    me.net = Some(Net::start(
+        pairing,
+        token,
+        down,
+        net::MOST,
+        me.kept.heard,
+        sink,
+    ));
     watch_others(&inner, &listener, &dir, me);
 }
 
@@ -825,6 +849,9 @@ impl Core {
                 if me.net.is_none() {
                     return Err(failed("Not connected"));
                 }
+                if me.removed() {
+                    return Err(failed("Your computer does not know this phone any more"));
+                }
                 // Without a connection, the screen says that already.
                 hold = (me.state.conn == Link::Online).then_some(why);
                 let changed = me.hold != hold;
@@ -918,9 +945,17 @@ fn on_net(
         }
         let before = me.state.waiting();
         // A whole list may end what was asked before this app was started.
-        let listed = matches!(msg, NetMsg::Online(Some(_), _));
+        let mut listed = matches!(msg, NetMsg::Online(Some(_), _));
+        let head = me.net.as_ref().map_or(0, |net| {
+            // As of `msg`: this is the thread that hears them.
+            me.kept.heard = net.at.heard.load(Ordering::Relaxed);
+            net.at.head.load(Ordering::Relaxed)
+        });
+        // Requests are answered after what was missed.
+        let answered = matches!(msg, NetMsg::Response(..));
         match msg {
             NetMsg::Online(snapshot, unsent) => {
+                me.kept_online(snapshot.is_some());
                 me.state.conn = Link::Online;
                 me.followed = None;
                 me.until_online.clear();
@@ -928,15 +963,16 @@ fn on_net(
                 look(inner, listener, me);
                 if let Some(s) = snapshot {
                     news = me.state.take(s);
+                    me.kept_listed();
                 }
                 me.state.unsent_listed(unsent);
                 me.save();
                 // It may have been changed.
                 me.state.offers = Offers::default();
-                // Streaming text is not replayed, so read the chats again.
                 me.load(true);
             }
             NetMsg::Offline(link) => {
+                me.kept_offline(&link);
                 me.state.conn = link;
                 // Too old to talk to is when an update matters most.
                 if me.state.conn == Link::OldComputer {
@@ -994,7 +1030,12 @@ fn on_net(
                 {
                     me.ask_turns(thread_id.clone());
                 }
+                me.kept_event(&e);
                 news.extend(me.state.hear(e));
+                // What went on before the app was started is not news.
+                if !me.state.listed {
+                    news.clear();
+                }
                 // Of a sub-thread that has just been started.
                 me.load(false);
             }
@@ -1027,15 +1068,24 @@ fn on_net(
                         me.save();
                     }
                     (
-                        Pending::Timeline(thread),
+                        Pending::Timeline(thread, heard),
                         Ok(Response::TimelinePage {
                             timeline,
                             more,
                             users_before,
                         }),
-                    ) => me.state.on_log(&thread, |log, at| {
-                        log.load(timeline, more, users_before, at);
-                    }),
+                    ) => {
+                        if me.state.logs.contains_key(&thread) {
+                            let page = kept::Page::new(&timeline, more, users_before);
+                            me.keep(thread.clone(), heard, page);
+                        }
+                        me.state.on_log(&thread, |log, at| {
+                            log.load(timeline, more, users_before, at);
+                        });
+                    }
+                    (what @ (Pending::Keep(..) | Pending::KeepTurns(..)), reply) => {
+                        me.kept_reply(what, reply);
+                    }
                     (
                         Pending::Earlier(thread, before),
                         Ok(Response::TimelinePage {
@@ -1090,6 +1140,11 @@ fn on_net(
                 me.state.place_cards();
             }
         }
+        if me.kept.catching && me.online() && (me.kept.heard >= head || answered) {
+            listed |= me.caught_up();
+            me.load(true);
+        }
+        me.fetch_next();
         if me.state.conn == Link::Online {
             for id in me.state.take_unasked() {
                 me.request(watch::open_asks(id.clone()), Pending::Asks(id));
@@ -1354,6 +1409,7 @@ impl Core {
         {
             let mut me = lock(&self.inner);
             me.save();
+            me.write_list();
             me.pair_error.clear();
             if !code {
                 me.computers.current = Some(id_of(&p));
@@ -1380,7 +1436,8 @@ impl Core {
 
     /// The user looks at the app again: connect now, if that has to wait.
     pub fn wake(&self) {
-        let me = lock(&self.inner);
+        let mut me = lock(&self.inner);
+        me.kept_sweep();
         if let Some(net) = &me.net {
             net.wake();
         }
@@ -1431,6 +1488,7 @@ impl Core {
                 return;
             };
             me.save();
+            me.write_list();
             me.pair_error.clear();
             me.computers.current = Some(id);
             connect(&self.inner, &self.listener, &self.dir, &mut me, p);
@@ -1457,7 +1515,7 @@ impl Core {
                 return;
             }
             me.computers.remove(&id);
-            let _ = std::fs::remove_dir_all(attach::store(&self.dir, &id));
+            kept::delete(&mut me, &self.dir, &id);
             me.watches.remove(&id);
             me.told.remove(&id);
             me.pair_error.clear();
@@ -1734,7 +1792,9 @@ impl Core {
 
     /// Give the server what is typed now, not in a second: the app may be about to stop.
     pub fn save(&self) {
-        lock(&self.inner).save();
+        let mut me = lock(&self.inner);
+        me.save();
+        me.write_list();
     }
 
     /// What agents ask that the screen has a card for.
@@ -1790,11 +1850,16 @@ impl Core {
 
     /// A step of the open thread, with what went in and came back.
     pub fn step(&self, id: String) -> Option<StepView> {
-        let me = lock(&self.inner);
+        let mut me = lock(&self.inner);
+        me.whole_chat();
         let steps = me.state.log()?.rows.iter().rev().filter_map(log::step);
         let step = steps.into_iter().find(|s| s.call_id == id)?;
         let at = me.state.place(&me.state.open_thread()?.id);
-        Some(StepView::new(step, &at))
+        let kept = me.state.log().is_some_and(|log| log.kept);
+        Some(StepView {
+            away: kept && step.ok.is_some(),
+            ..StepView::new(step, &at)
+        })
     }
 
     /// The open chat is that of this thread, or has its card.
@@ -2223,6 +2288,8 @@ mod tests {
         ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
     };
 
+    mod kept;
+
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
         let e = parse_pairing("bunshn://pair?addr=a:1&fp=ab12&token=pair-x").unwrap_err();
@@ -2287,28 +2354,7 @@ mod tests {
         /// Connected to a server with the project "p", its threads "a" and "b", and these unsent
         /// texts.
         fn new(unsent: Vec<Unsent>) -> Self {
-            let told = Arc::new(Told::default());
-            let core = Core {
-                inner: Default::default(),
-                listener: told.clone(),
-                dir: folder(),
-            };
-            let (net, requests, _) = Net::queue();
-            {
-                let mut me = lock(&core.inner);
-                me.net = Some(net);
-                me.computers.put(pairing("aa", "t"));
-                me.computer = "aa".repeat(32);
-                me.computers.current = Some(me.computer.clone());
-                me.room = PHONE;
-                let store = attach::store(&core.dir, &me.computer);
-                me.state.open_store(store);
-            }
-            let phone = Phone {
-                core,
-                requests,
-                told,
-            };
+            let phone = Phone::start(folder());
             let snapshot = Snapshot {
                 projects: vec![project("p", "Shop")],
                 threads: vec![thread("a", "p", 2), thread("b", "p", 1)],
@@ -2316,6 +2362,36 @@ mod tests {
             };
             phone.hear(NetMsg::Online(Some(snapshot), unsent));
             phone
+        }
+
+        /// The app as it starts, with what is in `dir`: not connected yet.
+        fn start(dir: PathBuf) -> Self {
+            let told = Arc::new(Told::default());
+            let core = Core {
+                inner: Default::default(),
+                listener: told.clone(),
+                dir,
+            };
+            let (net, requests, _) = Net::queue();
+            {
+                let mut me = lock(&core.inner);
+                me.computers.put(pairing("aa", "t"));
+                me.computer = "aa".repeat(32);
+                me.computers.current = Some(me.computer.clone());
+                me.room = PHONE;
+                crate::kept::open(&core.inner, &core.listener, &core.dir, &mut me);
+                let store = attach::store(&core.dir, &me.computer);
+                me.state.open_store(store);
+                let heard = me.kept.heard;
+                net.at.heard.store(heard, Ordering::Relaxed);
+                net.at.head.store(heard, Ordering::Relaxed);
+                me.net = Some(net);
+            }
+            Phone {
+                core,
+                requests,
+                told,
+            }
         }
 
         fn hear(&self, msg: NetMsg) {
@@ -3880,7 +3956,11 @@ mod tests {
         // Without a connection an answer would be lost: nothing happens.
         phone.hear(gone());
         phone.core.answer("ap".into(), Answer::Always);
-        assert_eq!(phone.ask(), ask);
+        let closed = Ask {
+            closed: true,
+            ..ask.clone()
+        };
+        assert_eq!(phone.ask(), closed);
         phone.hear(NetMsg::Online(None, vec![]));
         phone.asked();
         assert_eq!(phone.core.asking(), ["ap"]);

@@ -140,6 +140,9 @@ pub struct StepView {
     pub output: Vec<StepLine>,
     /// The server kept only the start of the output.
     pub cut: bool,
+    /// Only the computer has what came back, and long inputs. They are here in a moment if it is
+    /// connected.
+    pub away: bool,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -189,6 +192,7 @@ impl StepView {
             running: s.ok.is_none(),
             output,
             cut: s.output.len() > KEPT && s.output.ends_with('\u{2026}'),
+            away: false,
         }
     }
 }

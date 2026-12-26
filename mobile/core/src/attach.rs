@@ -257,6 +257,11 @@ pub fn load(store: &Path) -> Vec<Staged> {
     all
 }
 
+/// Whether something waits there that no computer has.
+pub fn holds(store: &Path) -> bool {
+    store.join(TEXTS).exists() || load(store).iter().any(Staged::coming)
+}
+
 /// Goes up with each call, also over restarts.
 pub fn tick() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
