@@ -1,0 +1,188 @@
+//! What a Mac expects of an app: a menu bar with its Cmd keys, a red button that hides the app
+//! while its agents go on, and a Quit that asks first. Quit in the Dock's own menu and logging out
+//! do not ask: GPUI has no way to stop those.
+
+use gpui_kit::component::{
+    WindowExt as _,
+    input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
+};
+use gpui_kit::*;
+
+use crate::{BunshnApp, keymap::Settings};
+
+actions!(
+    bunshn,
+    [
+        Quit,
+        HideApp,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        ZoomWindow,
+        CloseWindow
+    ]
+);
+
+/// Before the first `keymap::bind`, which keeps what is bound then when the shortcuts change.
+pub fn keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-c", Copy, Some("Terminal")),
+        KeyBinding::new("cmd-v", Paste, Some("Terminal")),
+    ]);
+}
+
+/// After each `keymap::bind`: a menu shows the keys that are bound when it is made.
+pub fn menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new(crate::chrome::app_name()).items([
+            MenuItem::action("Settings…", Settings),
+            MenuItem::separator(),
+            MenuItem::action("Hide Bunshn", HideApp),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Bunshn", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        // macOS knows the menu of windows by this name.
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+    ]);
+}
+
+pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
+    menus(cx);
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    on::<Minimize>(&app, window, cx, |_, window, _| window.minimize_window());
+    on::<ZoomWindow>(&app, window, cx, |_, window, _| window.zoom_window());
+    on::<HideApp>(&app, window, cx, hide);
+    on::<CloseWindow>(&app, window, cx, hide);
+    on::<Quit>(&app, window, cx, |app, window, cx| {
+        app.ask_to_quit(crate::net::owns_server(), window, cx)
+    });
+    window.on_window_should_close(cx, move |window, cx| {
+        let _ = app.update(cx, |app, cx| hide(app, window, cx));
+        false
+    });
+}
+
+/// The Dock shows it again.
+fn hide(app: &mut BunshnApp, window: &mut Window, cx: &mut Context<BunshnApp>) {
+    app.window_hidden(window, cx);
+    cx.hide();
+}
+
+/// Do `run` for the action `A`, from wherever it comes: a menu works without a window in front.
+fn on<A: Action>(
+    app: &WeakEntity<BunshnApp>,
+    window: &Window,
+    cx: &mut App,
+    run: fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>),
+) {
+    let (app, window) = (app.clone(), window.window_handle());
+    cx.on_action(move |_: &A, cx| {
+        let app = app.clone();
+        // The window may be the one that handles this action: it is free again after that.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| run(app, window, cx))
+            });
+        });
+    });
+}
+
+impl BunshnApp {
+    /// Quit, but ask first if that ends work. `ends_server`: the server goes with this app.
+    fn ask_to_quit(&mut self, ends_server: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_asked.get() && window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(work) = self.work_here().filter(|_| ends_server) else {
+            return cx.quit();
+        };
+        self.quit_asked.set(true);
+        // It may be minimised.
+        window.activate_window();
+        let asked = self.quit_asked.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let asked = asked.clone();
+            alert
+                .title("Quit Bunshn now?")
+                .description(format!("{work}. Quitting ends that."))
+                .confirm()
+                .ok_text("Quit")
+                .cancel_text("Cancel")
+                .on_close(move |_, _, _| asked.set(false))
+                .on_ok(|_, _, cx| {
+                    cx.quit();
+                    true
+                })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
+
+    use crate::BunshnApp;
+
+    #[gpui_kit::test]
+    fn quit_asks_once_and_only_when_it_ends_work(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&Default::default(), cx);
+        });
+        let (net, _) = async_channel::unbounded();
+        let mut made = None;
+        // With a `Root`, which holds the dialogs.
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let dir = std::env::temp_dir().join("bunshn-no-such-folder");
+            let app = cx.new(|cx| BunshnApp::new(net, dir, Default::default(), window, cx));
+            super::keys(cx);
+            crate::keymap::bind(&Default::default(), cx);
+            super::install(app.downgrade(), window, cx);
+            made = Some(app.clone());
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        let app = made.unwrap();
+        let asks = |ends_server: bool, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                app.update(cx, |app, cx| app.ask_to_quit(ends_server, window, cx));
+                window.has_active_dialog(cx)
+            })
+        };
+        assert!(!asks(true, cx), "nothing is at work");
+        app.update(cx, |app, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, crate::drawn::project("p", "t1"));
+            app.threads = vec![crate::drawn::working(1)];
+            assert_eq!(app.work_here().unwrap(), "1 agent is working");
+        });
+        assert!(!asks(false, cx), "the server goes on without this app");
+        assert!(asks(true, cx) && asks(true, cx));
+        // One question, however often it is asked for.
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+}

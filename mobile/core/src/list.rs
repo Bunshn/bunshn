@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 
+use bunshn_client::asks::waits;
 use bunshn_client::words::deleted_with;
 use bunshn_protocol::{MessageTo, Project, ProjectId, Thread, ThreadId, ThreadStatus, Unsent};
 
@@ -42,6 +43,8 @@ pub struct Menu {
     pub delete: Option<String>,
     /// It can have a new sub-thread, and be forked.
     pub branch: bool,
+    /// The project it is the main thread of, for `Core::show_above`.
+    pub project: Option<String>,
 }
 
 /// When it was pinned. An archived thread has no place to keep.
@@ -107,19 +110,22 @@ impl State {
     /// The threads that keep their place at the top, the new ones that are not sent yet, then the
     /// rest, newest first. Sub-threads are listed while one of them works or needs the user,
     /// otherwise only counted. With `by_project`, all of that for each project that has threads.
-    /// Settled threads leave the list, unless one under them is not settled. They and then the
+    /// Settled threads leave the list, unless they or one under them ask something, or one under
+    /// them is not settled. They and then the
     /// archived ones come last, only with `settled` and `archived`: without it, their heading says
     /// that there are any.
     pub fn list(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListRow<'_>> {
         let all = self.listed();
         let open = |t: &&Thread| {
-            t.settled_at.is_none() || all.desc(t).iter().any(|k| k.settled_at.is_none())
+            // One that asks something is not done, whatever the user said before.
+            let stays = |t: &Thread| t.settled_at.is_none() || waits(t);
+            stays(t) || all.desc(t).into_iter().any(stays)
         };
         let (kept, done): (Vec<_>, Vec<_>) = all.0.iter().copied().partition(open);
         let forest = Forest(kept);
         let roots = forest.roots();
         let new = |u: &&Unsent| {
-            !matches!(u.to, MessageTo::Thread(_))
+            !matches!(u.to, MessageTo::Thread(_) | MessageTo::Answer(..))
                 && !(u.text.trim().is_empty() && self.attached(&u.to).is_empty())
         };
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
@@ -181,8 +187,8 @@ impl State {
     pub fn menu(&self, id: &ThreadId) -> Option<Menu> {
         let t = self.thread(id)?;
         let root = self.listed().roots().iter().any(|r| r.id == *id);
-        let main = self.projects.iter().any(|p| p.default_thread_id == *id)
-            || t.projectless() && t.parent_id.is_none();
+        let project = self.projects.iter().find(|p| p.default_thread_id == *id);
+        let main = project.is_some() || t.projectless() && t.parent_id.is_none();
         // Archived ones go too.
         let all = Forest(self.threads.iter().collect());
         let goes = !main && !all.busy(t);
@@ -192,6 +198,7 @@ impl State {
             archived: (t.archived || goes).then_some(t.archived),
             delete: goes.then(|| deleted_with(&self.threads, id)),
             branch: !t.archived,
+            project: project.map(|p| p.id.0.clone()),
         })
     }
 
@@ -483,6 +490,10 @@ mod tests {
         let lost = s.menu(&tid("done")).unwrap().delete.unwrap();
         assert!(lost.contains("its 1 sub-thread are") && lost.contains("worktree and branch"));
         assert_eq!(s.menu(&tid("gone")), None);
+        // Only the main thread of a project has the project's switch.
+        let project = |id| s.menu(&tid(id)).unwrap().project;
+        assert_eq!(project("main").as_deref(), Some("p"));
+        assert_eq!((project("orchestrator"), project("top")), (None, None));
     }
 
     #[test]

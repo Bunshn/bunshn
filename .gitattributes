@@ -3,3 +3,4 @@
 # So does a shell script copied to Linux.
 *.sh text eol=lf
 packaging/linux/*.desktop text eol=lf
+packaging/macos/Info.plist text eol=lf

@@ -141,9 +141,9 @@ impl BunshnApp {
         }
     }
 
-    /// The window went to the tray: nothing may listen or play behind it. The words said so far
-    /// still go in the message box.
-    #[cfg(windows)]
+    /// The window is hidden (the tray, or the Dock of a Mac): nothing may listen or play behind
+    /// it. The words said so far still go in the message box.
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn window_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.dictation.phase, Phase::Recording { .. }) {
             self.toggle_dictation(window, cx);

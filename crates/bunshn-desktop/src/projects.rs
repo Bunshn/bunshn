@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::prefs::{Page, card, heading, row};
 use crate::settings::NewOpens;
@@ -251,8 +252,7 @@ impl BunshnApp {
             app.fire(Request::SetProjectSingleThread { project_id, on }, cx);
         });
         let id = p.id.clone();
-        let new_key = crate::keymap::hint(crate::keymap::Cmd::NewThread, cx)
-            .map(|k| format!("{k} in this project"));
+        let new_key = hint(Cmd::NewThread, cx).map(|k| format!("{k} in this project"));
         let opens = RadioGroup::horizontal("new-opens")
             .child(Radio::new("opens-default").label("Default thread"))
             .child(Radio::new("opens-fresh").label("Fresh thread"))
@@ -265,6 +265,16 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
+        let id = p.id.clone();
+        let on = !self.settings.quiet_projects.contains(&id);
+        let above = self.switch("asks-above", on, cx, move |app, on, _, cx| {
+            let quiet = &mut app.settings.quiet_projects;
+            match on {
+                true => quiet.remove(&id),
+                false => quiet.insert(id.clone()),
+            };
+            app.below_sync(cx);
+        });
         let (rename, folders, remove) = (p.id.clone(), p.id.clone(), p.id.clone());
         div()
             .pl(px(22.))
@@ -317,6 +327,14 @@ impl BunshnApp {
                     opens,
                 ))
             })
+            .child(row(
+                pal,
+                "Show requests in the threads above",
+                Some(
+                    "What a sub-thread asks can be answered in every thread above it. Set it on each device",
+                ),
+                above,
+            ))
             .child(
                 div()
                     .flex()

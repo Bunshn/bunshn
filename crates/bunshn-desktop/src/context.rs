@@ -214,6 +214,9 @@ impl BunshnApp {
             let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
             c = c.child(self.card("changes", "Changes", summary, true, block, cx));
         }
+        if let Some((summary, rows)) = self.render_stashes(t, cx) {
+            c = c.child(self.card("stashed", "Stashed", summary, true, rows, cx));
+        }
         if !self.turns.is_empty() {
             let summary = self.context_use(&t.id).map(|(used, window)| {
                 format!("{} of {}", crate::tokens(used), crate::tokens(window))

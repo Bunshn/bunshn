@@ -41,7 +41,8 @@ flowchart LR
 - The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
   `grok`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
 - Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
-  Pass `--data-dir DIR` to use another one.
+  Pass `--data-dir DIR` to use another one. Its server then listens on a free port, which it keeps
+  if it can, so it can run beside the normal Bunshn on 7878.
 - On Windows a second launch shows the window that is already running.
 
 ## The window
@@ -158,6 +159,12 @@ flowchart TD
   shows that turn: its number and time, what was asked, what was done, then the running step, the
   reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
   cross means its last turn did not finish.
+- **Requests from further down:** what any thread below the open one asks waits in the strip above
+  the message box, oldest first, and its card says who needs you. **Answer** opens it in full with
+  its buttons, without leaving the thread; Ctrl+Shift+N goes through them. The buttons are off for a
+  second after it comes up. In the sidebar a dot marks a thread that asks, and a ring with a number
+  the threads and projects above it. To see requests only in the thread that asks and on its
+  parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
 - **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
   message box. The arrows on the card open the sub-thread in full.
 - Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
@@ -407,6 +414,10 @@ flowchart LR
   and in the Files tab, until you turn off the wrap button.
 - **Uncommitted / Against a branch:** in a git repository, also what is not committed yet, and
   everything since the branch left another one (the default branch, or one you pick).
+- **Open in an editor:** right-click a line of the diff, a file in the tree or a path in the chat,
+  or press the project's name in the header for the whole folder. The menu lists the editors on
+  this computer; name another one in Settings > General. For a thread on another machine it leads
+  to the Files tab and the terminal instead.
 - **Comments:** press the **+** beside a line, or drag over several, and write. In the Files tab,
   select lines and use the comment button. Comments wait as chips above the message box (click to
   edit, x to remove) and go to the agent with your next message. They are kept when you change
@@ -449,6 +460,18 @@ must have committed its work. Uncommitted changes in the parent stay; git refuse
 would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread
 merge the parent's branch into its own, solve them there and try again. The branch and the
 worktree stay until you remove them.
+
+**Branch menu:** click the branch under the message box or in the header. It shows what there is to
+pull, to update from the branch yours came from (by merge) and to push, and lists the branches. Pick one to switch,
+or type a name to find or create one. A branch that is checked out elsewhere names the thread that
+has it. Threads in the local checkout share it, so switching moves them all; it waits until none of them works.
+On conflicts nothing is changed and the files are named.
+
+**Stash:** when uncommitted changes are in the way, commit them or choose **Stash and switch**.
+Bunshn keeps them, new files too, for that thread and branch, apart from `git stash`, and brings
+them back when the thread returns to the branch. If those files changed meanwhile, nothing is touched and a card
+offers to keep the stash as a branch. The Session tab lists a thread's stashes. Deleting a
+thread or project with stashes asks whether to keep them as branches.
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
 sidebar badge follows their state.
@@ -503,7 +526,8 @@ Windows only.
 - **Tray menu:** Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** while the window is hidden or not focused, Bunshn shows a tray balloon and
   flashes the taskbar. Needs you only (default): approvals and questions. All: also finished or
-  failed turns on top-level threads. Off. Click the balloon to open that thread.
+  failed turns on top-level threads. Off. Click the balloon to open
+  that thread; for a request, the top thread with the request open.
 
 ## Settings
 
@@ -538,8 +562,8 @@ A check asks GitHub for the list of releases, and says nothing about you or your
 
 ## Keyboard shortcuts
 
-These are the defaults; change them in Settings > Keybindings. On macOS the zoom keys also work
-with Cmd.
+These are the defaults; change them in Settings > Keybindings. On macOS they have Cmd in place of
+Ctrl, except Ctrl+` for the terminal.
 
 | Shortcut | Action |
 |---|---|
@@ -559,8 +583,9 @@ with Cmd.
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
-| Ctrl+Shift+N | Next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
+| Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
+| Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 

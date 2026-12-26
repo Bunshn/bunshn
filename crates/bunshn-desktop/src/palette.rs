@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use bunshn_client::find;
 use bunshn_protocol::{ProjectId, Provider, Snippet, Thread, ThreadHits, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
@@ -94,7 +95,8 @@ struct RowSpec {
 /// Threads with matches in what they say that are listed.
 const FOUND: usize = 20;
 
-/// Case-insensitive subsequence match. Returns a score (higher is better) and the matched
+/// Case-insensitive match of `query` in `text`: its letters in order and close together, or else
+/// each of its words somewhere, in any order. Returns a score (higher is better) and the matched
 /// char indices of `text`. Consecutive runs and word starts score more; late starts less.
 pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     let q: Vec<char> = query
@@ -111,31 +113,62 @@ pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     if lower.len() != t.len() {
         return None;
     }
-    let mut hits = Vec::with_capacity(q.len());
-    let (mut ti, mut score, mut prev) = (0usize, 0i32, None::<usize>);
-    for &qc in &q {
-        let found = (ti..t.len()).find(|&i| lower[i] == qc)?;
-        let word_start = found == 0 || !t[found - 1].is_alphanumeric();
+    // From each place that it could start at: the first is often a letter of another word.
+    let starts = (0..t.len()).filter(|&i| lower[i] == q[0]);
+    let close = starts.filter_map(|from| {
+        let mut hits = Vec::with_capacity(q.len());
+        let mut at = from;
+        for &c in &q {
+            // Not scattered: at most two skipped chars inside the matched span.
+            let last = (from + hits.len() + 2).min(t.len() - 1);
+            let found = (at..=last).find(|&i| lower[i] == c)?;
+            hits.push(found);
+            at = found + 1;
+        }
+        Some((rate(&t, &hits), hits))
+    });
+    // The first of equals.
+    close.rev().max_by_key(|(score, _)| *score).or_else(|| {
+        let hits = all_words(query, text)?;
+        Some((rate(&t, &hits) - 10, hits))
+    })
+}
+
+/// The score of a match at these chars.
+fn rate(text: &[char], hits: &[usize]) -> i32 {
+    let mut score = -(hits.first().map_or(0, |&i| i as i32).min(10));
+    let mut prev = None;
+    for &i in hits {
         score += 1;
-        if prev == Some(found.wrapping_sub(1)) {
+        if i > 0 && prev == Some(i - 1) {
             score += 5;
         }
-        if word_start {
+        if i == 0 || !text[i - 1].is_alphanumeric() {
             score += 3;
         }
-        if hits.is_empty() {
-            score -= (found as i32).min(10);
+        prev = Some(i);
+    }
+    score
+}
+
+/// Where the words of `query` are in `text`, if all are. One or two letters must start a word: they
+/// are inside most texts.
+fn all_words(query: &str, text: &str) -> Option<Vec<usize>> {
+    let words = query.split(|c: char| !c.is_alphanumeric());
+    let mut marks = Vec::new();
+    for term in words.flat_map(find::terms) {
+        let long = term.text().chars().count() > 2;
+        let term = if long { term.anywhere() } else { term };
+        let found = term.find_in(text);
+        if found.is_empty() {
+            return None;
         }
-        hits.push(found);
-        prev = Some(found);
-        ti = found + 1;
+        marks.extend(found);
     }
-    // Reject scattered matches: at most two skipped chars inside the matched span.
-    let span = hits.last().unwrap() - hits.first().unwrap() + 1;
-    if span > hits.len() + 2 {
-        return None;
-    }
-    Some((score, hits))
+    let chars = text.char_indices().enumerate();
+    let hits = chars.filter(|(_, (at, _))| marks.iter().any(|m| m.contains(at)));
+    let hits: Vec<usize> = hits.map(|(n, _)| n).collect();
+    (!hits.is_empty()).then_some(hits)
 }
 
 fn kbd_box(pal: &Palette, text: &str) -> Div {
@@ -453,6 +486,12 @@ impl BunshnApp {
                 );
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
+                    cmd(
+                        "Open in editor",
+                        "square-arrow-out-up-right",
+                        key(Cmd::OpenEditor),
+                        Act::Run(Cmd::OpenEditor),
+                    );
                     cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
                     if self.can_ask_aside() {
@@ -1052,6 +1091,31 @@ mod tests {
             app.exec(Act::Project(app.projects[1].id.clone()), window, cx);
             assert_eq!(app.draft.as_ref().unwrap().project_id.0, "none");
         });
+    }
+
+    #[test]
+    fn a_title_is_found_by_its_words() {
+        let title = "Explain the entry point";
+        let hit = |query: &str| {
+            let (_, hits) = fuzzy(query, title)?;
+            let chars: Vec<char> = title.chars().collect();
+            Some(hits.iter().map(|&i| chars[i]).collect::<String>())
+        };
+        // The first "e" is not the one of "entry".
+        assert_eq!(hit("entry point").as_deref(), Some("entrypoint"));
+        assert_eq!(hit("entry").as_deref(), Some("entry"));
+        // Any order, parts of words, other signs between them.
+        assert_eq!(hit("point entry").as_deref(), Some("entrypoint"));
+        assert_eq!(hit("ent poi").as_deref(), Some("entpoi"));
+        assert_eq!(hit("xpl oint").as_deref(), Some("xploint"));
+        assert_eq!(hit("entry-point").as_deref(), Some("entrypoint"));
+        assert_eq!(hit("point, the").as_deref(), Some("thepoint"));
+        for not in ["exit point", "entry points", "point r", "-"] {
+            assert_eq!(hit(not), None, "{not}");
+        }
+        // In order and together comes first.
+        let ordered = fuzzy("entry point", title).unwrap().0;
+        assert!(ordered > fuzzy("point entry", title).unwrap().0);
     }
 
     #[test]

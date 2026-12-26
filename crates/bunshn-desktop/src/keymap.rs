@@ -12,9 +12,10 @@ use crate::BunshnApp;
 /// does not know is kept.
 pub type Keys = BTreeMap<String, Vec<String>>;
 
-/// `Command "name in the settings" "Label" [default keys]`, in the order of the list.
+/// `Command "name in the settings" "Label" [default keys] [those on macOS]`, in the order of the
+/// list. On macOS Ctrl stays free for the shell.
 macro_rules! commands {
-    ($($cmd:ident $id:literal $label:literal [$($key:literal),*])*) => {
+    ($($cmd:ident $id:literal $label:literal [$($key:literal),*] [$($mac:literal),*])*) => {
         /// Everything a key (or the palette) can trigger.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum Cmd { $($cmd),* }
@@ -35,7 +36,11 @@ macro_rules! commands {
 
             /// The first one is shown in tooltips.
             pub fn defaults(self) -> &'static [&'static str] {
-                match self { $(Cmd::$cmd => &[$($key),*]),* }
+                self.defaults_on(MAC)
+            }
+
+            fn defaults_on(self, mac: bool) -> &'static [&'static str] {
+                match self { $(Cmd::$cmd => if mac { &[$($mac),*] } else { &[$($key),*] }),* }
             }
 
             fn action(self) -> Box<dyn Action> {
@@ -54,28 +59,32 @@ macro_rules! commands {
 }
 
 commands! {
-    NewThread "new-thread" "New thread" ["ctrl-n"]
-    Palette "palette" "Command palette" ["ctrl-k", "ctrl-p"]
-    Settings "settings" "Open settings" ["ctrl-,"]
-    Overview "overview" "Overview" ["ctrl-shift-o"]
-    NextNeeding "next-needing" "Next thread that needs you" ["ctrl-shift-n"]
-    SideChat "side-chat" "Side chat about this thread" ["ctrl-shift-b"]
-    Find "find" "Find in thread" ["ctrl-f"]
-    Stop "stop" "Stop the running turn" ["ctrl-."]
-    PickModel "pick-model" "Pick harness and model" ["ctrl-shift-m"]
-    Dictate "dictate" "Dictate into the composer" ["ctrl-shift-space"]
-    ToggleSidebar "toggle-sidebar" "Toggle sidebar" ["ctrl-b"]
-    ToggleDetails "toggle-details" "Toggle details panel" ["ctrl-shift-d"]
-    ToggleDiff "toggle-diff" "Toggle diff panel" ["ctrl-shift-g"]
-    ToggleTerminal "toggle-terminal" "Toggle terminal" ["ctrl-`", "ctrl-j"]
-    ToggleTheme "toggle-theme" "Toggle theme" ["ctrl-shift-l"]
-    ZoomIn "zoom-in" "Zoom in" ["ctrl-=", "ctrl-+"]
-    ZoomOut "zoom-out" "Zoom out" ["ctrl--"]
-    ZoomReset "zoom-reset" "Reset zoom" ["ctrl-0"]
+    NewThread "new-thread" "New thread" ["ctrl-n"] ["cmd-n"]
+    Palette "palette" "Command palette" ["ctrl-k", "ctrl-p"] ["cmd-k", "cmd-p"]
+    Settings "settings" "Open settings" ["ctrl-,"] ["cmd-,"]
+    Overview "overview" "Overview" ["ctrl-shift-o"] ["cmd-shift-o"]
+    NextNeeding "next-needing" "Next thread that needs you" ["ctrl-shift-n"] ["cmd-shift-n"]
+    SideChat "side-chat" "Side chat about this thread" ["ctrl-shift-b"] ["cmd-shift-b"]
+    OpenEditor "open-editor" "Open in the last used editor" ["ctrl-shift-e"] ["cmd-shift-e"]
+    Find "find" "Find in thread" ["ctrl-f"] ["cmd-f"]
+    Stop "stop" "Stop the running turn" ["ctrl-."] ["cmd-."]
+    PickModel "pick-model" "Pick harness and model" ["ctrl-shift-m"] ["cmd-shift-m"]
+    Dictate "dictate" "Dictate into the composer" ["ctrl-shift-space"] ["cmd-shift-space"]
+    ToggleSidebar "toggle-sidebar" "Toggle sidebar" ["ctrl-b"] ["cmd-b"]
+    ToggleDetails "toggle-details" "Toggle details panel" ["ctrl-shift-d"] ["cmd-shift-d"]
+    ToggleDiff "toggle-diff" "Toggle diff panel" ["ctrl-shift-g"] ["cmd-shift-g"]
+    // Cmd+` is the system's, for the windows of an app.
+    ToggleTerminal "toggle-terminal" "Toggle terminal" ["ctrl-`", "ctrl-j"] ["cmd-j", "ctrl-`"]
+    ToggleTheme "toggle-theme" "Toggle theme" ["ctrl-shift-l"] ["cmd-shift-l"]
+    ZoomIn "zoom-in" "Zoom in" ["ctrl-=", "ctrl-+"] ["cmd-=", "cmd-+"]
+    ZoomOut "zoom-out" "Zoom out" ["ctrl--"] ["cmd--"]
+    ZoomReset "zoom-reset" "Reset zoom" ["ctrl-0"] ["cmd-0"]
 }
 
-/// Zoom with Cmd on macOS, whatever the list says (Super elsewhere, where the OS usually keeps
-/// these).
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Zoom with Super too, whatever the list says, where the OS usually keeps these. On macOS they
+/// are in the list.
 const ALSO: [(Cmd, &str); 4] = [
     (Cmd::ZoomIn, "cmd-="),
     (Cmd::ZoomIn, "cmd-+"),
@@ -83,10 +92,13 @@ const ALSO: [(Cmd, &str); 4] = [
     (Cmd::ZoomReset, "cmd-0"),
 ];
 
+/// The key that sends the other way (`flow.rs`); gpui-kit binds it.
+pub const OTHER_ENTER: &str = if MAC { "Cmd+Enter" } else { "Ctrl+Enter" };
+
 pub fn parse(keys: &str) -> Option<Keystroke> {
     // One press, never a sequence. The OS matters only for an alias that Bunshn never writes.
     let one = !keys.contains(char::is_whitespace);
-    let os = if cfg!(target_os = "macos") {
+    let os = if MAC {
         OperatingSystem::Mac
     } else if cfg!(windows) {
         OperatingSystem::Windows
@@ -102,9 +114,9 @@ pub fn written(ks: &Keystroke) -> String {
     let m = &ks.modifiers;
     let mods = [
         (m.control, "ctrl-"),
+        (m.platform, "cmd-"),
         (m.alt, "alt-"),
         (m.shift, "shift-"),
-        (m.platform, "cmd-"),
     ];
     let mods = mods.iter().filter(|(on, _)| *on).map(|(_, s)| *s);
     mods.chain([ks.key.as_str()]).collect()
@@ -116,7 +128,7 @@ pub fn label(keys: &str) -> String {
         return keys.to_owned();
     };
     let m = &ks.modifiers;
-    let own = if cfg!(target_os = "macos") {
+    let own = if MAC {
         "Cmd+"
     } else if cfg!(windows) {
         "Win+"
@@ -125,9 +137,9 @@ pub fn label(keys: &str) -> String {
     };
     let mods = [
         (m.control, "Ctrl+"),
+        (m.platform, own),
         (m.alt, "Alt+"),
         (m.shift, "Shift+"),
-        (m.platform, own),
     ];
     let key = match ks.key.as_str() {
         "pageup" => "Page Up".to_owned(),
@@ -240,7 +252,8 @@ pub fn bind(own: &Keys, cx: &mut App) {
     let shell = shell.map(std::rc::Rc::new);
     let mine = active.iter().flat_map(|(c, keys)| {
         let keys = keys.iter().map(String::as_str);
-        let also = ALSO.iter().filter(move |(a, _)| a == c).map(|(_, k)| *k);
+        let also = ALSO.iter().filter(move |(a, _)| !MAC && a == c);
+        let also = also.map(|(_, k)| *k);
         keys.chain(also).map(|k| (*c, k))
     });
     let bindings: Vec<_> = mine
@@ -254,9 +267,15 @@ pub fn bind(own: &Keys, cx: &mut App) {
     cx.set_global(Bound { base, active });
 }
 
+/// "ctrl-b" as this OS has it, for tests: "cmd-b" on macOS.
+#[cfg(test)]
+pub fn here(keys: &str) -> String {
+    keys.replace("ctrl-", if MAC { "cmd-" } else { "ctrl-" })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cmd, Keys, active, for_shell, give, label, parse, written};
+    use super::{Cmd, Keys, active, for_shell, give, here, label, parse, written};
 
     fn has(own: &Keys, cmd: Cmd) -> Vec<String> {
         let all = active(own);
@@ -266,14 +285,19 @@ mod tests {
     // gpui-kit's glob import has its own `test` attribute.
     #[core::prelude::v1::test]
     fn every_command_has_a_name_and_keys_that_parse_and_no_other_has() {
-        let mut keys = Vec::new();
-        for c in Cmd::ALL {
-            assert_eq!(Cmd::ALL.iter().filter(|o| o.id() == c.id()).count(), 1);
-            for k in c.defaults() {
-                assert_eq!(&written(&parse(k).expect(k)), k);
-                assert!(!keys.contains(k), "{k} is there twice");
-                keys.push(k);
+        for mac in [false, true] {
+            let mut keys = Vec::new();
+            for c in Cmd::ALL {
+                assert_eq!(Cmd::ALL.iter().filter(|o| o.id() == c.id()).count(), 1);
+                assert!(!c.defaults_on(mac).is_empty(), "{c:?}");
+                for k in c.defaults_on(mac) {
+                    assert_eq!(&written(&parse(k).expect(k)), k);
+                    assert!(!keys.contains(k), "{k} is there twice");
+                    keys.push(k);
+                }
             }
+        }
+        for c in Cmd::ALL {
             assert_eq!(has(&Keys::new(), *c), c.defaults());
         }
         assert_eq!(label("ctrl-shift-space"), "Ctrl+Shift+Space");
@@ -285,17 +309,17 @@ mod tests {
     #[core::prelude::v1::test]
     fn a_key_moves_and_comes_back() {
         let mut own = Keys::new();
-        give(&mut own, Cmd::SideChat, vec!["ctrl-b".into()]);
-        assert_eq!(has(&own, Cmd::SideChat), ["ctrl-b"]);
+        give(&mut own, Cmd::SideChat, vec![here("ctrl-b")]);
+        assert_eq!(has(&own, Cmd::SideChat), [here("ctrl-b")]);
         assert!(has(&own, Cmd::ToggleSidebar).is_empty());
         // From a command with keys of its own, which keeps the others.
         give(&mut own, Cmd::Stop, vec!["f8".into(), "f9".into()]);
         give(&mut own, Cmd::Dictate, vec!["f8".into()]);
         assert_eq!(has(&own, Cmd::Stop), ["f9"]);
         // The default again is no entry, and what it gave up is back where it was.
-        give(&mut own, Cmd::SideChat, vec!["ctrl-shift-b".into()]);
+        give(&mut own, Cmd::SideChat, vec![here("ctrl-shift-b")]);
         assert!(!own.contains_key("side-chat"));
-        assert_eq!(has(&own, Cmd::ToggleSidebar), ["ctrl-b"]);
+        assert_eq!(has(&own, Cmd::ToggleSidebar), [here("ctrl-b")]);
         // None at all is a choice too.
         give(&mut own, Cmd::Find, vec![]);
         assert!(has(&own, Cmd::Find).is_empty());
@@ -307,16 +331,16 @@ mod tests {
         // for nonsense, and for a command that is not known here.
         let file = r#"{"stop": ["ctrl-f", "Ctrl-Shift-Q"], "dictate": ["ctrl-f", "f7", "a-b-c"],
                        "read-aloud": ["ctrl-k"]}"#;
-        let own: Keys = serde_json::from_str(file).unwrap();
+        let own: Keys = serde_json::from_str(&here(&file.to_lowercase())).unwrap();
         assert!(has(&own, Cmd::Find).is_empty(), "the user's stays");
-        assert_eq!(has(&own, Cmd::Stop), ["ctrl-f", "ctrl-shift-q"]);
+        assert_eq!(has(&own, Cmd::Stop), [here("ctrl-f"), here("ctrl-shift-q")]);
         assert_eq!(has(&own, Cmd::Dictate), ["f7"]);
-        assert_eq!(has(&own, Cmd::Palette), ["ctrl-k", "ctrl-p"]);
+        assert_eq!(has(&own, Cmd::Palette), [here("ctrl-k"), here("ctrl-p")]);
         let mut own = own;
         give(&mut own, Cmd::ZoomIn, vec!["f5".into()]);
         assert_eq!(
             own["read-aloud"],
-            ["ctrl-k"],
+            [here("ctrl-k")],
             "kept for the version that has it"
         );
     }
