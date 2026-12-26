@@ -184,6 +184,36 @@ jobs:
           path: dist/bunshn-*-update.txt*
           if-no-files-found: ignore
 
+  # The files that are about to go out, installed by the lines that people paste, with the real
+  # signature and the key in the scripts: a release that they refuse is not published. No secret.
+  install-test:
+    needs: [version, build, sign]
+    if: needs.version.outputs.desktop && needs.sign.outputs.update
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ (matrix.os == 'windows-latest' && needs.build.outputs.windows || needs.build.outputs.linux) || 'missing' }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.update || 'missing' }}
+          path: dist
+      - run: node --test --test-reporter=spec scripts/install.test.mjs
+        env:
+          INSTALL_FILES: dist
+          VERSION: ${{ needs.version.outputs.desktop }}
+
   mobile:
     needs: version
     if: ${{ !cancelled() && (needs.version.result == 'success' || github.event_name == 'workflow_dispatch') }}
@@ -298,11 +328,12 @@ jobs:
 
   # One job for both, so that both are published or neither: the phone app first.
   publish:
-    needs: [version, ci, mobile, build, sign, sign-apk, attest-apk, start-apk]
+    needs: [version, ci, mobile, build, sign, install-test, sign-apk, attest-apk, start-apk]
     if: >-
       !cancelled() && needs.ci.result == 'success' && needs.mobile.result == 'success' && needs.version.result == 'success'
       && (needs.version.outputs.desktop || needs.version.outputs.mobile)
       && (!needs.version.outputs.desktop || needs.sign.result == 'success')
+      && (!needs.sign.outputs.update || needs.install-test.result == 'success')
       && (!needs.version.outputs.mobile || (needs.attest-apk.result == 'success' && needs.start-apk.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10

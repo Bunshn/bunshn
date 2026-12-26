@@ -1,0 +1,33 @@
+name: Install scripts
+# The lines that people paste to install Bunshn, against a web server on the runner, with stand-ins for
+# the programs and a throwaway key (scripts/install.test.mjs). It publishes nothing and needs no secret.
+# ci.yml calls it for Windows and Linux, macos.yml for macOS, which may not hold up a release.
+on:
+  push:
+    branches: ['parity/install-*']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      os:
+        description: The runners, as a JSON list; all three if empty.
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  lines:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os || '["windows-latest", "ubuntu-22.04", "macos-26"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As in release.yml: the runner image has no NSIS.
+      - if: runner.os == 'Windows'
+        run: choco install nsis --version=3.13.0 --yes --no-progress
+      - run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs
