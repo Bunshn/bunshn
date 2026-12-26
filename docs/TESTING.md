@@ -172,12 +172,13 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] **Delete thread…** (hover trash or palette): a confirmation, then the thread and its sub-threads leave the sidebar; a worktree only it used is removed. It is refused while the thread works, and for default threads and the orchestrator.
 - [ ] **Remove project…** (right-click the project, Settings > Projects or palette): the project and its threads go; the project folder and your own branches are still there on disk; a deleted thread's `bunshn/…` worktree branch goes with its worktree.
 
-### 8a. Notifications (Windows)
+### 8a. Notifications (Windows, Linux)
 
-- [ ] Settings › General › Notifications is **Needs you only** by default.
-- [ ] Close the window (it hides to the tray), start a turn that needs an approval: a tray balloon appears and the taskbar button flashes. Clicking the balloon opens the window on that thread, in the chat view (also from Overview).
-- [ ] With **All**, a finished or failed turn on a top-level thread also notifies; sub-threads do not. Several events within 5 s give one balloon with a count.
-- [ ] With the window focused, or with **Off**, nothing appears.
+- [ ] Settings › Notifications on new data: everything but **A turn is finished** and **Sound** is on. With an old `desktop.json`, All, Needs you only and Off carry over.
+- [ ] Close or minimise the window, start a turn that needs an approval: a notification says **Needs you**, the thread and what it wants to run, and the taskbar button flashes (Windows, X11). A click opens the window on that thread, in the chat view (also from Overview).
+- [ ] A finished or failed turn on a top-level thread notifies as its switch says; sub-threads do not. Several events within 5 s give one notification with a count.
+- [ ] A limit that stops a thread gives **Limit reached** only, not a failed turn as well; **Goes on again** when the server resumes it.
+- [ ] With the window focused, the open thread stays silent and others notify; with **Never**, nothing appears.
 
 ### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
 

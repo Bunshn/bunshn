@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::{BunshnApp, keymap::OpenSettings};
+use crate::{BunshnApp, keymap::Settings};
 
 actions!(
     bunshn,
@@ -23,8 +23,8 @@ actions!(
     ]
 );
 
-/// After `keymap::bind`: a menu shows the keys that are bound when it is made.
-pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
+/// Before the first `keymap::bind`, which keeps what is bound then when the shortcuts change.
+pub fn keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", HideApp, None),
@@ -34,9 +34,13 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
     ]);
+}
+
+/// After each `keymap::bind`: a menu shows the keys that are bound when it is made.
+pub fn menus(cx: &mut App) {
     cx.set_menus([
         Menu::new(crate::chrome::app_name()).items([
-            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Settings…", Settings),
             MenuItem::separator(),
             MenuItem::action("Hide Bunshn", HideApp),
             MenuItem::action("Hide Others", HideOthers),
@@ -61,6 +65,10 @@ pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
             MenuItem::action("Close Window", CloseWindow),
         ]),
     ]);
+}
+
+pub fn install(app: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
+    menus(cx);
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     on::<Minimize>(&app, window, cx, |_, window, _| window.minimize_window());
@@ -150,7 +158,8 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let dir = std::env::temp_dir().join("bunshn-no-such-folder");
             let app = cx.new(|cx| BunshnApp::new(net, dir, Default::default(), window, cx));
-            crate::keymap::bind(cx);
+            super::keys(cx);
+            crate::keymap::bind(&Default::default(), cx);
             super::install(app.downgrade(), window, cx);
             made = Some(app.clone());
             gpui_kit::component::Root::new(app, window, cx)
