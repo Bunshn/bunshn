@@ -491,6 +491,7 @@ impl BunshnApp {
                 let alive = this.update_in(cx, |app, window, cx| {
                     app.save_unsent(cx);
                     app.save_pads(window, cx);
+                    app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
                     if app.cview().is_some_and(|v| {
                         v.status == ThreadStatus::Working
@@ -528,7 +529,8 @@ impl BunshnApp {
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let unsent_dir = data_dir.clone();
+        let mut app = Self {
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
@@ -668,7 +670,12 @@ impl BunshnApp {
             },
             tl_rows: Vec::new(),
             asked: Default::default(),
+        };
+        // Tests have folders of their own.
+        if !cfg!(test) {
+            app.load_unsent(&unsent_dir);
         }
+        app
     }
 
     /// Scroll to the newest content and follow it as it grows, until the user scrolls up.
@@ -964,7 +971,6 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
-        self.seen(&id);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -1393,6 +1399,7 @@ impl BunshnApp {
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
+                    self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
@@ -1449,11 +1456,8 @@ impl BunshnApp {
             // A remote ask: only the app that started the server that says so restarts.
             NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
                 if env_id == self.envs[0].cfg.id && net::owns_server() {
-                    match self.files_only_here() {
-                        0 => updater::restart(window, cx),
-                        // It would lose them: ask.
-                        _ => self.restart_to_update(window, cx),
-                    }
+                    self.updates.asked = Some(std::time::Instant::now());
+                    self.restart_if_asked(window, cx);
                 }
             }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
@@ -1601,8 +1605,11 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                if let Event::ApprovalResolved { approval_id, .. } = &ev {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.texts.remove(&begun);
+                }
                 self.notify_event(&ev, window, cx);
-                self.note_unseen(&ev);
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1676,6 +1683,7 @@ fn click_focus(
 
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_read(window);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
@@ -1692,7 +1700,12 @@ impl Render for BunshnApp {
                 );
             });
         }
-        if let Some(e) = self.settings_err.take() {
+        for e in self
+            .settings_err
+            .take()
+            .into_iter()
+            .chain(self.unsent.note.take())
+        {
             cx.defer_in(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),

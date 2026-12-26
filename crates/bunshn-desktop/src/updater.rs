@@ -1,7 +1,7 @@
 //! Updates in the window: when to look for one, what Settings > General says about it, and
 //! "Restart to update". What an update does to the files is in `update.rs`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bunshn_protocol::ThreadStatus;
 use gpui_kit::component::{
@@ -20,6 +20,10 @@ use crate::update::{self, Folder, Got, Version};
 /// After the start, so that it is not in the way of it.
 const FIRST: Duration = Duration::from_secs(15);
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How long a restart that another device asked for waits for files that would be lost. That
+/// device gives up after a minute (`RESTART` in the server's `update.rs`).
+const FILES: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum State {
@@ -60,6 +64,15 @@ pub struct Updates {
     state: State,
     /// The look or download in progress; dropping it ends that.
     task: Option<Task<()>>,
+    /// Since when another device waits for this app to restart.
+    pub(crate) asked: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Restart {
+    Now,
+    /// It would lose files: the user says.
+    Ask,
 }
 
 impl BunshnApp {
@@ -145,7 +158,10 @@ impl BunshnApp {
         if on {
             return self.look_for_update(false, cx);
         }
-        self.updates = Updates::default();
+        self.updates = Updates {
+            asked: self.updates.asked,
+            ..Default::default()
+        };
         if let Some(here) = Folder::here() {
             here.discard();
         }
@@ -218,6 +234,28 @@ impl BunshnApp {
                 .tooltip(tip)
                 .on_click(cx.listener(open)),
         )
+    }
+
+    /// What to do now for a device that asked for a restart. A file on its way to the server is on
+    /// this computer's disk and goes on after the restart; one that is still being read is waited
+    /// for.
+    pub(crate) fn asked_restart(&mut self) -> Option<Restart> {
+        let since = self.updates.asked?;
+        let what = match self.files_only_here() {
+            0 => Restart::Now,
+            _ if since.elapsed() < FILES => return None,
+            _ => Restart::Ask,
+        };
+        self.updates.asked = None;
+        Some(what)
+    }
+
+    pub(crate) fn restart_if_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.asked_restart() {
+            Some(Restart::Now) => restart(window, cx),
+            Some(Restart::Ask) => self.restart_to_update(window, cx),
+            None => {}
+        }
     }
 
     /// Quit and start again. Asks first if that ends work on this computer.

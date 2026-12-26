@@ -4,8 +4,8 @@ use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
 use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HandedOver,
-    PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, ChildReport, Event, HANDOFF, HalfAnswer,
+    HandedOver, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -92,6 +92,21 @@ impl ApprovalItem {
     fn ask(&mut self, questions: Vec<Question>) {
         self.picks = vec![Vec::new(); questions.len()];
         self.questions = questions;
+    }
+
+    /// What is filled in so far, for each question.
+    pub(crate) fn half(&self, cx: &App) -> Vec<HalfAnswer> {
+        let typed = |at: usize| {
+            let input = self.other.get(at).and_then(Option::as_ref);
+            input.map_or_else(String::new, |e| e.read(cx).value().to_string())
+        };
+        let picks = self.picks.iter().enumerate();
+        picks
+            .map(|(at, picks)| HalfAnswer {
+                picks: picks.clone(),
+                typed: typed(at),
+            })
+            .collect()
     }
 
     /// One answer list per question: the picks, then any typed "Other" text (which replaces

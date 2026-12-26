@@ -60,10 +60,10 @@ pub struct State {
     pub store: PathBuf,
     /// The messages that go once their files are there.
     pub waits: HashMap<MessageTo, Wait>,
-    /// The texts that `store` has because the computer does not.
-    pub kept_texts: Vec<Unsent>,
     /// Goes up when the open message box gets a text that was not typed in it.
     pub refilled: u32,
+    /// Goes up when the card of a question gets answers that were not filled in on it.
+    pub filled: u32,
     pub offers: Offers,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
@@ -92,7 +92,7 @@ impl State {
         let parent = match &to {
             MessageTo::Thread(id) => self.thread(id).and_then(|t| t.parent_id.clone()),
             MessageTo::Child(_) => to.thread().cloned(),
-            MessageTo::New(_) => None,
+            MessageTo::New(_) | MessageTo::Answer(..) => None,
         };
         // A new one that is made now takes its own place.
         let made = matches!(&self.open, Some(MessageTo::Child(_)));
@@ -241,6 +241,15 @@ impl State {
                     if let Some(log) = parent.and_then(|p| self.logs.get_mut(&p)) {
                         log.moved_here(thread_id);
                     }
+                }
+                if let Event::ApprovalResolved {
+                    thread_id,
+                    approval_id,
+                    ..
+                } = &e
+                {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.remove(&begun);
                 }
                 if let Some(id) = log::of(&e).cloned() {
                     self.note_ask(&id, &e);
@@ -656,6 +665,7 @@ pub mod tests {
             project_id: ProjectId(project.into()),
             title: id.into(),
             pinned_at: None,
+            unread_at: None,
             created_at: 0,
             updated_at,
             status: ThreadStatus::Idle,

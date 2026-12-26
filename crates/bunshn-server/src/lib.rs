@@ -29,6 +29,7 @@ mod oauth;
 mod opencode;
 mod opencode_http;
 mod polish;
+pub mod port;
 mod provider;
 mod review;
 mod runs;
@@ -1425,6 +1426,9 @@ impl Server {
                 config.data_dir.display()
             );
         }
+        if port::taken(config.addr) {
+            return Err(port::taken_error(config.addr));
+        }
         let id = identity::load_or_create(&config.data_dir)?;
         let db = config.data_dir.join("bunshn.db");
         let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
@@ -1460,7 +1464,12 @@ impl Server {
         let mut server_config =
             ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         server_config.transport_config(Arc::new(transport));
-        let endpoint = Endpoint::server(server_config, config.addr)?;
+        let endpoint = Endpoint::server(server_config, config.addr).map_err(|e| {
+            match e.kind() == std::io::ErrorKind::AddrInUse {
+                true => port::taken_error(config.addr),
+                false => e.into(),
+            }
+        })?;
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
         let token = Arc::<str>::from(id.token);
@@ -1585,6 +1594,11 @@ impl Server {
     pub async fn end_unused_agents(&self, time: Duration) {
         let before = store::now_ms() - time.as_millis() as i64;
         self.core.end_unused(before).await;
+    }
+
+    /// Whether an agent waits for `thread` in `wait_thread`; for tests, which act once it does.
+    pub fn is_waited_on(&self, thread: &ThreadId) -> bool {
+        self.core.auto.is_waited_on(thread)
     }
 
     /// Stop accepting and close all connections.
@@ -1736,7 +1750,12 @@ async fn serve_connection(
                 drop(stranger);
                 return update::answer(&core, &conn, send, ask).await;
             }
-            _ => {
+            // Not the same as a wrong one: the client, or this computer, was only slow.
+            Err(_) => {
+                conn.close(close::HELLO_LATE.into(), b"the connection was too slow");
+                return Ok(());
+            }
+            Ok(_) => {
                 conn.close(close::BAD_HELLO.into(), b"expected hello");
                 return Ok(());
             }
