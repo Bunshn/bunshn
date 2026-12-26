@@ -1,12 +1,14 @@
 //! The strip above the message box: the selected thread's sub-threads that work or wait for the
 //! user, which their cards in the chat lose sight of as it goes on. Threads that need the user
-//! come first. More rows than fit fold into one line that opens to a scrolling list.
+//! come first, those further down too, and what they ask is answered here. More rows than fit fold
+//! into one line that opens to a scrolling list; the first that wait keep their rows.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use bunshn_client::asks::{Tree, waited};
 use bunshn_client::words::{describe, ended_verb, one_line, shorten};
-use bunshn_protocol::{ThreadId, ThreadStatus};
+use bunshn_protocol::{Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -15,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::below::way;
 use crate::sidebar::{icon, spinner};
 use crate::subthread::{result_line, turn_label};
 use crate::theme::{palette, text};
@@ -141,6 +144,7 @@ impl BunshnApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let waiting = self.waiting_here();
         let kids: Vec<_> = self
             .kid_threads()
             .into_iter()
@@ -155,7 +159,20 @@ impl BunshnApp {
             })
             .detach();
         }
-        if active.is_empty() {
+        // Those that wait come before, each with its request.
+        let answered = |a: &Active| a.ended && a.status == ThreadStatus::NeedsYou;
+        let others = active.into_iter();
+        let others = others.filter(|a| !waiting.contains(&a.id) && !answered(a));
+        let active: Vec<Active> = (waiting.iter())
+            .map(|id| Active {
+                id: id.clone(),
+                status: ThreadStatus::NeedsYou,
+                ended: false,
+            })
+            .chain(others)
+            .collect();
+        let reads = self.below.open.is_some();
+        if active.is_empty() && !reads {
             return None;
         }
         let pal = palette(cx);
@@ -188,10 +205,25 @@ impl BunshnApp {
             .mb(px(6.))
             .rounded(px(10.))
             .border_1()
-            .border_color(if needs > 0 { pal.warning } else { pal.border })
+            .border_color(if needs > 0 || reads {
+                pal.warning
+            } else {
+                pal.border
+            })
             .overflow_hidden()
             .text_size(px(text::MD));
+        if let Some(open) = self.render_ask_open(height * 0.5, cx) {
+            return Some(strip.child(open).into_any_element());
+        }
+        // The first that wait keep their rows when it is folded.
+        let kept = waiting.len().min(MAX_ROWS);
         let line = |open: bool, cx: &mut Context<Self>| {
+            let kept = if open { 0 } else { kept };
+            let needs = needs - kept;
+            let words = match (count - kept - needs, needs, kept) {
+                (0, n, 1..) => format!("{n} more need{} you", if n == 1 { "s" } else { "" }),
+                (working, n, _) => summary(working, n),
+            };
             div()
                 .id("active-summary")
                 .flex()
@@ -206,13 +238,7 @@ impl BunshnApp {
                 } else {
                     spinner(&pal, 13.)
                 })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(summary(count - needs, needs)),
-                )
+                .child(div().min_w_0().flex_1().truncate().child(words))
                 .child(fold(open).text_color(pal.muted_fg))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.active.choice = Some(!open);
@@ -228,7 +254,14 @@ impl BunshnApp {
                         .map(|(ix, a)| self.render_active_row(a, Some(ix == 0), cx)),
                 )
                 .into_any_element(),
-            Shape::Folded => strip.child(line(false, cx)).into_any_element(),
+            Shape::Folded => {
+                let rows = active[..kept].iter();
+                let rows: Vec<_> = rows.map(|a| self.render_active_row(a, None, cx)).collect();
+                strip
+                    .children(rows)
+                    .when(count > kept, |d| d.child(line(false, cx)))
+                    .into_any_element()
+            }
             Shape::Open => {
                 // A fifth of the window, at least two rows.
                 let max = (height * 0.2).clamp(ROW_H * 2., ROW_H * 6.);
@@ -262,9 +295,13 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let Some(t) = self.kid_threads().into_iter().find(|t| t.id == a.id) else {
+        let Some(t) = self.threads.iter().find(|t| t.id == a.id) else {
             return div().into_any_element();
         };
+        let shown = !self.settings.quiet_projects.contains(&t.project_id);
+        if a.status == ThreadStatus::NeedsYou && shown {
+            return self.render_waiting_row(t, cx);
+        }
         let key = hash(&t.id.0) as usize;
         let needs = a.status == ThreadStatus::NeedsYou;
         let tl = self.kids.tl.get(&t.id);
@@ -383,6 +420,65 @@ impl BunshnApp {
                     slot
                 })
             })
+            .into_any_element()
+    }
+}
+
+impl BunshnApp {
+    /// A thread below the open one that asks something: who, the first line of it and for how
+    /// long. All of it, and the buttons, come with "Answer".
+    fn render_waiting_row(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let key = hash(&t.id.0) as usize;
+        let path = Tree::new(&self.threads).path(&t.id, self.selected.as_ref(), &self.projects);
+        let line = self.first_line(&t.id);
+        let age = line.and_then(|l| waited(&l.id, now_ms()));
+        let id = t.id.clone();
+        let id2 = t.id.clone();
+        let quiet = |s: String| {
+            div()
+                .truncate()
+                .text_size(px(text::SM))
+                .text_color(pal.muted_fg)
+                .child(s)
+        };
+        div()
+            .id(("waiting", key))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .h(px(ROW_H))
+            .px_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.card))
+            .on_click(cx.listener(move |app, _, _, cx| app.show_first_of(&id, cx)))
+            .child(dot(pal.warning_fg))
+            .child(way(&path, &pal).max_w(relative(0.55)).flex_none())
+            .child(
+                quiet(line.map_or_else(String::new, |l| match l.command {
+                    true => format!("$ {}", l.what),
+                    false => l.what.clone(),
+                }))
+                .when(line.is_some_and(|l| l.command), |d| {
+                    d.font_family(crate::theme::mono())
+                })
+                .flex_1()
+                .min_w_0(),
+            )
+            .children(age.map(|s| quiet(s).flex_none()))
+            .child(
+                Button::new(("answer", key))
+                    .label("Answer")
+                    .icon(icon("chevron-up"))
+                    .ghost()
+                    .xsmall()
+                    .text_color(pal.primary)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.show_first_of(&id2, cx)
+                    })),
+            )
             .into_any_element()
     }
 }

@@ -10,7 +10,7 @@ use bunshn_protocol::{
     TurnInfo, Workspace,
 };
 use gpui_kit::component::{
-    Icon, Sizable as _, Size,
+    Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -29,6 +29,13 @@ use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Run, TimelineState, ToolItem, now_ms};
+
+/// A request that waits, in parts: the chat puts a border around them, the strip its own frame.
+pub(crate) struct AskCard {
+    pub head: Div,
+    pub body: Div,
+    pub foot: Div,
+}
 
 pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
@@ -666,22 +673,8 @@ impl BunshnApp {
                 })
                 .into_any_element();
         }
-        if asks {
-            return self.render_question(a, cx);
-        }
-        let shown = a
-            .shown
-            .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
-        let p = &shown.permit;
-        let tile = div()
-            .flex_none()
-            .size(px(28.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(pal.warning_fg.opacity(0.16))
-            .child(glyph(p.glyph, 15., pal.warning_fg));
+        // Enter and Esc answer the open thread only, so a sub-thread's approval does not show them.
+        let keys = !asks && self.tl.pending_approval().is_some_and(|p| p.id == a.id);
         let badge = div()
             .flex_none()
             .flex()
@@ -696,6 +689,60 @@ impl BunshnApp {
             .text_color(pal.warning_fg)
             .child(div().size(px(5.)).rounded_full().bg(pal.warning_fg))
             .child("Needs you");
+        let card = self.ask_card(a, thread, keys, cx);
+        div()
+            // Its buttons are its own: a press on one card must not end as a click on another.
+            .id(SharedString::from(format!("ask-{}", a.id.0)))
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.warning_fg)
+            .overflow_hidden()
+            .child(card.head.children((!asks).then_some(badge)))
+            .child(card.body)
+            .child(card.foot.pb(px(if keys { 6. } else { 10. })))
+            .when(keys, |d| {
+                d.child(
+                    div()
+                        .px(px(14.))
+                        .pb(px(10.))
+                        .text_size(px(crate::theme::text::XS))
+                        .text_color(pal.muted_fg)
+                        .child("Type a reply and press Enter to deny with feedback"),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The parts of a request that waits. `keys`: its buttons name the keys that press them.
+    pub(crate) fn ask_card(
+        &self,
+        a: &ApprovalItem,
+        thread: Option<&Thread>,
+        keys: bool,
+        cx: &mut Context<Self>,
+    ) -> AskCard {
+        if !a.questions.is_empty() {
+            return self.question_card(a, cx);
+        }
+        let pal = palette(cx);
+        let root = thread.map(|t| self.thread_dir(t)).unwrap_or_default();
+        let live = self.may_answer(&a.id);
+        let shown = a
+            .shown
+            .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
+        let p = &shown.permit;
+        let tile = div()
+            .flex_none()
+            .size(px(28.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(pal.warning_fg.opacity(0.16))
+            .child(glyph(p.glyph, 15., pal.warning_fg));
         let folder = p.cwd.clone().unwrap_or(root);
         let body = div()
             .flex()
@@ -775,12 +822,11 @@ impl BunshnApp {
                 .text_size(px(crate::theme::text::XS))
                 .child(label)
         };
-        // Enter and Esc answer the open thread only, so a sub-thread's approval does not show them.
-        let keys = self.tl.pending_approval().is_some_and(|p| p.id == a.id);
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
         let allow = Button::new("once")
             .primary()
+            .disabled(!live)
             .child(
                 div()
                     .flex()
@@ -803,6 +849,7 @@ impl BunshnApp {
         };
         let always = Button::new("always")
             .outline()
+            .disabled(!live)
             .label("Always allow")
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
                 b.tooltip(until)
@@ -812,6 +859,7 @@ impl BunshnApp {
             }));
         let deny = Button::new("deny")
             .ghost()
+            .disabled(!live)
             .child(
                 div()
                     .flex()
@@ -823,59 +871,34 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
             }));
-        div()
-            // Its buttons are its own: a press on one card must not end as a click on another.
-            .id(SharedString::from(format!("ask-{}", a.id.0)))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .bg(pal.card)
-            .border_1()
-            .border_color(pal.warning_fg)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .child(tile)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(crate::theme::text::LG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.title.clone()),
-                    )
-                    .child(badge),
-            )
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .pt(px(10.))
-                    .pb(px(if keys { 6. } else { 10. }))
-                    .child(allow)
-                    // A key is not for always.
-                    .children(p.keys.is_empty().then_some(always))
-                    .child(div().flex_1())
-                    .child(deny),
-            )
-            .when(keys, |d| {
-                d.child(
+        AskCard {
+            head: div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(tile)
+                .child(
                     div()
-                        .px(px(14.))
-                        .pb(px(10.))
-                        .text_size(px(crate::theme::text::XS))
-                        .text_color(pal.muted_fg)
-                        .child("Type a reply and press Enter to deny with feedback"),
-                )
-            })
-            .into_any_element()
+                        .min_w_0()
+                        .text_size(px(crate::theme::text::LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(p.title.clone()),
+                ),
+            body,
+            foot: div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .pt(px(10.))
+                .child(allow)
+                // A key is not for always.
+                .children(p.keys.is_empty().then_some(always))
+                .child(div().flex_1())
+                .child(deny),
+        }
     }
 
     pub(crate) fn render_plan(
@@ -994,8 +1017,9 @@ impl BunshnApp {
 
     /// A pending question approval: each question with its options (radio buttons, or
     /// checkboxes for multi-select) and an "Other" field, then Submit and Decline.
-    fn render_question(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AnyElement {
+    fn question_card(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AskCard {
         let pal = palette(cx);
+        let live = self.may_answer(&a.id);
         let label_el = |label: &str| {
             div()
                 .text_size(px(theme::text::XS))
@@ -1061,59 +1085,59 @@ impl BunshnApp {
             body = body.child(block);
         }
         let (id, id2) = (a.id.clone(), a.id.clone());
-        div()
-            .id(SharedString::from(format!("ask-{}", a.id.0)))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .bg(pal.card)
-            .border_1()
-            .border_color(pal.warning_fg)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .child(glyph(
-                        "message-circle-question-mark",
-                        theme::glyph::MD,
-                        pal.warning_fg,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(theme::text::LG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("The agent asks"),
-                    ),
-            )
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(12.))
-                    .child(Button::new("q-submit").primary().label("Submit").on_click(
-                        cx.listener(move |app, _, _, cx| app.submit_question(id.clone(), cx)),
-                    ))
-                    .child(div().flex_1())
-                    .child(Button::new("q-decline").ghost().label("Decline").on_click(
-                        cx.listener(move |app, _, _, cx| {
+        AskCard {
+            head: div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(glyph(
+                    "message-circle-question-mark",
+                    theme::glyph::MD,
+                    pal.warning_fg,
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::text::LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("The agent asks"),
+                ),
+            body,
+            foot: div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(
+                    Button::new("q-submit")
+                        .primary()
+                        .label("Submit")
+                        .disabled(!live)
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| app.submit_question(id.clone(), cx)),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("q-decline")
+                        .ghost()
+                        .label("Decline")
+                        .disabled(!live)
+                        .on_click(cx.listener(move |app, _, _, cx| {
                             app.answer(id2.clone(), ApprovalDecision::Deny, None, cx)
-                        }),
-                    )),
-            )
-            .into_any_element()
+                        })),
+                ),
+        }
     }
 
-    /// The loaded chats: the open thread's, then its sub-threads'.
+    /// The loaded chats: the open thread's, its sub-threads', then the request from further down
+    /// that is read above the message box.
     fn chats_mut(&mut self) -> impl Iterator<Item = &mut TimelineState> {
-        std::iter::once(&mut self.tl).chain(self.kids.tl.values_mut())
+        std::iter::once(&mut self.tl)
+            .chain(self.kids.tl.values_mut())
+            .chain(self.below.open.iter_mut().map(|o| &mut o.tl))
     }
 
     fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
@@ -1149,6 +1173,9 @@ impl BunshnApp {
 
     /// Allow once, with the keys that are typed on the card.
     pub(crate) fn allow(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        if !self.may_answer(&approval_id) {
+            return;
+        }
         // The fields go, so that nothing keeps the keys.
         let keys = self.question_mut(&approval_id);
         let keys = keys.map(|a| std::mem::take(&mut a.keys));
@@ -1161,7 +1188,8 @@ impl BunshnApp {
         if keys.is_empty() {
             return self.answer(approval_id, ApprovalDecision::AllowOnce, None, cx);
         }
-        self.fire(Request::AllowWithKeys { approval_id, keys }, cx);
+        let id = approval_id.clone();
+        self.send_answer(id, Request::AllowWithKeys { approval_id, keys }, cx);
     }
 
     /// Give pending questions that take free text their "Other" field, and those that ask for keys
@@ -1217,7 +1245,8 @@ impl BunshnApp {
         let Some(answers) = self.question_mut(&approval_id).map(|a| a.answers(cx)) else {
             return;
         };
-        self.fire(
+        self.send_answer(
+            approval_id.clone(),
             Request::AnswerQuestion {
                 approval_id,
                 answers,
@@ -1233,7 +1262,8 @@ impl BunshnApp {
         message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.fire(
+        self.send_answer(
+            approval_id.clone(),
             Request::AnswerApproval {
                 approval_id,
                 decision,

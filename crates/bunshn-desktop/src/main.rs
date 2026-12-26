@@ -7,6 +7,7 @@ mod add_tool;
 mod ask;
 mod attach;
 mod automations;
+mod below;
 mod cards;
 mod children;
 mod chrome;
@@ -157,6 +158,7 @@ struct BunshnApp {
     kids: subthread::Kids,
     flow: flow::Flow,
     active: active::Strip,
+    below: below::Below,
     usage: HashMap<ThreadId, Usage>,
     tools: session::Tools,
     /// History fetch in flight; live events for the thread are covered by its response.
@@ -616,6 +618,7 @@ impl BunshnApp {
             kids: subthread::Kids::default(),
             flow: flow::Flow::default(),
             active: Default::default(),
+            below: Default::default(),
             usage: HashMap::new(),
             tools: session::Tools::default(),
             loading: false,
@@ -979,6 +982,7 @@ impl BunshnApp {
         self.runs_sync(cx);
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
+        self.below_sync(cx);
         cx.notify();
     }
 
@@ -1363,6 +1367,11 @@ impl BunshnApp {
             // A removed environment's last words.
             return;
         }
+        match &ev {
+            NetEvent::Event(ev) => self.below_hears(ev),
+            NetEvent::Status(_) | NetEvent::Snapshot(_) => self.below_unknown(&env_id),
+            _ => {}
+        }
         match ev {
             NetEvent::Version(v) => {
                 if let Some(e) = self.env_mut(&env_id) {
@@ -1615,6 +1624,7 @@ impl BunshnApp {
                 }
             }
         }
+        self.below_sync(cx);
         cx.notify();
     }
 }
@@ -1715,6 +1725,7 @@ impl Render for BunshnApp {
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
+        self.ensure_say(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();

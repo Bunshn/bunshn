@@ -410,6 +410,8 @@ pub struct Settings {
     pub inbox_mode: InboxMode,
     /// By project id.
     pub new_opens: HashMap<String, NewOpens>,
+    /// Requests of these projects' threads show in no thread above them but the direct parent.
+    pub quiet_projects: HashSet<ProjectId>,
     /// The projects as the user put them; those not in it come last.
     pub project_order: Vec<ProjectId>,
     /// Folded in the sidebar.
@@ -508,6 +510,7 @@ impl Default for Settings {
             density: Density::default(),
             inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),
+            quiet_projects: HashSet::new(),
             project_order: Vec::new(),
             collapsed_projects: HashSet::new(),
             disabled_harnesses: Vec::new(),
@@ -666,6 +669,7 @@ mod tests {
         let mut s = Settings::default();
         s.new_opens.insert("p".into(), NewOpens::Default);
         s.disabled_harnesses.push("opencode".into());
+        s.quiet_projects.insert(ProjectId("p".into()));
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.new_opens("p"), NewOpens::Default);
