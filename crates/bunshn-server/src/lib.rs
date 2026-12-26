@@ -4,6 +4,7 @@ mod acp;
 mod acp_adapter;
 mod attachments;
 mod automation;
+mod branches;
 mod checkpoint;
 mod claude;
 mod code;
@@ -38,6 +39,7 @@ mod runs;
 mod search;
 mod shared;
 mod speak;
+mod stash;
 pub mod stdio;
 mod store;
 #[cfg(test)]
@@ -1058,12 +1060,31 @@ impl Core {
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
-                self.delete(doomed).await
+                self.delete_stashed(doomed, None).await
             }
             Request::RemoveProject { project_id } => {
                 let doomed = lock(&self.store).doom_project(&project_id)?;
-                self.delete(doomed).await
+                self.delete_stashed(doomed, None).await
             }
+            Request::DeleteThreadStashed { thread_id, stashes } => {
+                let doomed = lock(&self.store).doom_thread(&thread_id)?;
+                self.delete_stashed(doomed, Some(stashes)).await
+            }
+            Request::RemoveProjectStashed {
+                project_id,
+                stashes,
+            } => {
+                let doomed = lock(&self.store).doom_project(&project_id)?;
+                self.delete_stashed(doomed, Some(stashes)).await
+            }
+            req @ (Request::ListBranchesDetailed { .. }
+            | Request::Fetch { .. }
+            | Request::SwitchBranch { .. }
+            | Request::Pull { .. }
+            | Request::UpdateFromBase { .. }
+            | Request::RestoreStash { .. }
+            | Request::StashToBranch { .. }
+            | Request::DropStash { .. }) => self.branch_request(req).await,
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
                     .await
@@ -1240,6 +1261,28 @@ impl Core {
             .ok_or_else(|| internal(format!("no executable for {provider:?}")))
     }
 
+    /// [`Self::delete`], once it is settled what becomes of the threads' stashes. Without `fate`
+    /// it is refused if there are any.
+    async fn delete_stashed(
+        &self,
+        doomed: store::Doomed,
+        fate: Option<bunshn_protocol::StashFate>,
+    ) -> Result<Response, ProtoError> {
+        if doomed.stashes.is_empty() {
+            return self.delete(doomed).await;
+        }
+        let store = self.store.clone();
+        let settled =
+            tokio::task::spawn_blocking(move || match branches::settle(&store, &doomed, fate) {
+                Ok(()) => Ok(doomed),
+                Err(e) => {
+                    lock(&store).release_doomed(&doomed);
+                    Err(e)
+                }
+            });
+        self.delete(settled.await.map_err(internal)??).await
+    }
+
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
     /// branches) and, with no project, their folder, then their rows and checkpoints. The project
     /// folder itself is never touched.
@@ -1272,6 +1315,7 @@ impl Core {
                 return Err(bad(format!("{e:#}")));
             }
             lock(&store).delete_rows(&doomed)?;
+            branches::forget(&store, &doomed);
             search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
@@ -1512,6 +1556,11 @@ impl Server {
                 Ok((known, drafts)) => attachments::sweep(&config.data_dir, &known, &drafts),
                 Err(e) => eprintln!("attachments not cleared: {}", e.message),
             }
+        }
+
+        {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || branches::recover(&store)).await?;
         }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
@@ -2105,6 +2154,9 @@ fn lane(req: &Request) -> Lane {
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
         | Request::RemoveProject { .. }
+        | Request::RemoveProjectStashed { .. }
+        | Request::ListBranchesDetailed { .. }
+        | Request::Fetch { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
@@ -2133,6 +2185,13 @@ fn lane(req: &Request) -> Lane {
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
         | Request::DeleteThread { .. }
+        | Request::DeleteThreadStashed { .. }
+        | Request::SwitchBranch { .. }
+        | Request::Pull { .. }
+        | Request::UpdateFromBase { .. }
+        | Request::RestoreStash { .. }
+        | Request::StashToBranch { .. }
+        | Request::DropStash { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }

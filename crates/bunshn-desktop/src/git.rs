@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::branchmenu::Act;
 use crate::composer::Opt;
 use crate::net::Reply;
 use crate::sidebar::icon;
@@ -100,7 +101,7 @@ pub fn sync_label(ahead: u32, behind: u32) -> String {
     }
 }
 
-fn status_letter(s: DirtyStatus) -> &'static str {
+pub(crate) fn status_letter(s: DirtyStatus) -> &'static str {
     match s {
         DirtyStatus::Added => "A",
         DirtyStatus::Modified => "M",
@@ -161,7 +162,7 @@ fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) 
 /// The most files a notification about conflicts names.
 const MAX_NAMED: usize = 8;
 
-fn conflict_text(files: &[String]) -> String {
+pub(crate) fn conflict_text(files: &[String]) -> String {
     let mut text = files[..files.len().min(MAX_NAMED)].join("\n");
     if files.len() > MAX_NAMED {
         text += &format!("\nand {} more", files.len() - MAX_NAMED);
@@ -393,13 +394,21 @@ impl BunshnApp {
         }
     }
 
-    fn push(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn push(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.request_in(
             Request::Push { thread_id },
             window,
             cx,
-            |_, reply, window, cx| match reply {
-                Some(Ok(_)) => notify_ok(window, cx, "Pushed"),
+            |app, reply, window, cx| match reply {
+                Some(Ok(_)) => {
+                    notify_ok(window, cx, "Pushed");
+                    app.fetch_branch_list(false, cx);
+                }
                 Some(Err(e)) => notify_err(window, cx, e),
                 None => {}
             },
@@ -489,9 +498,26 @@ impl BunshnApp {
     }
 
     fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.commit_view(thread_id, window, cx) else {
-            return;
-        };
+        if let Some(view) = self.commit_view(thread_id, window, cx) {
+            Self::show_commit(view, window, cx);
+        }
+    }
+
+    /// The commit dialog for files in the way of `act`, which goes on after the commit.
+    pub(crate) fn commit_then(
+        &mut self,
+        thread_id: ThreadId,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(thread_id, window, cx) {
+            view.update(cx, |v, _| v.then = Some(act));
+            Self::show_commit(view, window, cx);
+        }
+    }
+
+    fn show_commit(view: Entity<CommitView>, window: &mut Window, cx: &mut Context<Self>) {
         let focus = std::cell::Cell::new(true);
         let msg = view.read(cx).msg.clone();
         window.open_dialog(cx, move |d, window, cx| {
@@ -568,9 +594,20 @@ impl BunshnApp {
     fn open_remove(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
         let delete_branch = self.settings.delete_branch;
+        let t = self.threads.iter().find(|t| t.id == thread_id);
+        let stashed = t.map_or(0, |t| {
+            let own = crate::branchmenu::stashes_of(&self.stashes, t);
+            own.iter().map(|s| s.files as usize).sum()
+        });
+        let branch = t.and_then(|t| match &t.workspace {
+            Workspace::Worktree { branch, .. } => Some(branch.clone()),
+            _ => None,
+        });
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
+            branch: branch.unwrap_or_default(),
+            stashed,
             delete_branch,
             force: false,
             busy: false,
@@ -655,6 +692,8 @@ pub(crate) struct CommitView {
     generating: bool,
     busy: bool,
     error: Option<String>,
+    /// What the changed files were in the way of.
+    then: Option<Act>,
 }
 
 impl CommitView {
@@ -680,6 +719,19 @@ impl CommitView {
             generating: false,
             busy: false,
             error: None,
+            then: None,
+        }
+    }
+
+    /// The commit is in: close, and go on with what it was for.
+    fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
+        if let Some(act) = self.then.take() {
+            let id = self.thread_id.clone();
+            let go = |a: &mut BunshnApp, cx: &mut Context<BunshnApp>| {
+                a.sync_branch(id, act, false, window, cx)
+            };
+            self.app.update(cx, go).ok();
         }
     }
 
@@ -860,12 +912,12 @@ impl CommitView {
                         |v, reply, window, cx| match reply {
                             Some(Ok(_)) => {
                                 notify_ok(window, cx, "Committed and pushed");
-                                window.close_dialog(cx);
+                                v.done(window, cx);
                             }
                             Some(Err(e)) => {
                                 // The commit is in; only the push failed.
                                 notify_err(window, cx, format!("Committed, push failed: {e}"));
-                                window.close_dialog(cx);
+                                v.done(window, cx);
                             }
                             None => v.busy = false,
                         },
@@ -873,7 +925,7 @@ impl CommitView {
                 }
                 Some(Ok(_)) => {
                     notify_ok(window, cx, "Committed");
-                    window.close_dialog(cx);
+                    v.done(window, cx);
                 }
                 Some(Err(e)) => {
                     v.busy = false;
@@ -1189,6 +1241,10 @@ impl Render for PrView {
 struct RemoveView {
     app: WeakEntity<BunshnApp>,
     thread_id: ThreadId,
+    /// Checked out in the worktree.
+    branch: String,
+    /// Files in the thread's stashes, which are not in the worktree.
+    stashed: usize,
     delete_branch: bool,
     force: bool,
     busy: bool,
@@ -1246,11 +1302,15 @@ impl Render for RemoveView {
                 div()
                     .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
-                    .child("The thread returns to the project's main checkout."),
+                    .child("The thread returns to the project's main checkout.")
+                    .when(self.stashed > 0, |d| {
+                        let files = crate::branchmenu::files(self.stashed);
+                        d.child(format!(" Its stash ({files}) stays with it."))
+                    }),
             )
             .child(
                 Checkbox::new("rm-branch")
-                    .label("Delete branch")
+                    .label(format!("Delete branch {}", self.branch))
                     .checked(self.delete_branch)
                     .disabled(busy)
                     .on_click(cx.listener(|v, on: &bool, _, cx| {

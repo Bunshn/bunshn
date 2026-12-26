@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -536,6 +536,8 @@ pub struct Snapshot {
     pub limited: Vec<LimitStop>,
     /// `Request::SetAutoResume` (appended, v20).
     pub auto_resume: bool,
+    /// Every stash there is, oldest first (appended, v21).
+    pub stashes: Vec<Stash>,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1651,6 +1653,160 @@ pub enum Request {
     SetAutoResume {
         on: bool,
     },
+    // Branches and stashes (appended together, v21).
+    /// The branches the thread's checkout can switch to, and how far it is from its remote and
+    /// its base, as of the last fetch. Responds `BranchList`.
+    ListBranchesDetailed {
+        thread_id: ThreadId,
+    },
+    /// Fetch first, unless that was done less than a minute ago. Responds `BranchList`, with
+    /// `fetch_error` when the remote could not be reached.
+    Fetch {
+        thread_id: ThreadId,
+    },
+    /// Switch the thread's checkout to another branch. Changed files go along when git can carry
+    /// them; else nothing is done and `Sync(Blocked)` names those in the way, unless `stash` puts
+    /// all changes away first. What was stashed on that branch comes back. Responds `Sync`.
+    SwitchBranch {
+        thread_id: ThreadId,
+        to: SwitchTo,
+        stash: bool,
+    },
+    /// Bring in what the branch's remote has, as of the last fetch. Responds `Sync`.
+    Pull {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Merge the newest base (`BranchList::base`), as of the last fetch. Responds `Sync`.
+    UpdateFromBase {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Bring a stash back into this thread's checkout, on whichever branch that is. Responds
+    /// `Sync`: `Conflicts` when files have changed since, and nothing was touched.
+    RestoreStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Turn a stash into a commit on a new branch, made where it was taken. Responds `Branches`
+    /// with its name.
+    StashToBranch {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Delete a stash for good. Responds `Ok`.
+    DropStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// `DeleteThread` for a thread that has stashes, or whose sub-threads do: without this it is
+    /// refused. Responds `Ok`.
+    DeleteThreadStashed {
+        thread_id: ThreadId,
+        stashes: StashFate,
+    },
+    /// The same for `RemoveProject`.
+    RemoveProjectStashed {
+        project_id: ProjectId,
+        stashes: StashFate,
+    },
+}
+
+/// What `Request::SwitchBranch` switches to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchTo {
+    Local(String),
+    /// One of a remote, such as `origin/x`: gets a local branch that follows it.
+    Remote(String),
+    /// A new one, from where the checkout is.
+    New(String),
+}
+
+/// What becomes of the stashes of a thread that is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StashFate {
+    KeepAsBranch,
+    Delete,
+}
+
+/// Uncommitted changes that Bunshn put away: all of a checkout, for one thread and one branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stash {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub thread_id: ThreadId,
+    /// Where it was taken.
+    pub branch: String,
+    /// The worktree it was taken in; `None` for the project's own checkout, which all threads
+    /// without a worktree share: it is theirs as well.
+    pub worktree: Option<String>,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    pub files: u32,
+    /// The files that kept it from coming back, the last time that was tried.
+    pub conflicts: Vec<String>,
+}
+
+/// The branches of a checkout, for its menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchList {
+    /// `None` while HEAD is detached.
+    pub current: Option<String>,
+    /// No commits yet: only a new branch can be made.
+    pub empty: bool,
+    /// `merge` or `rebase` while one is under way: nothing can be switched or updated then.
+    pub busy: Option<String>,
+    /// The last changed first.
+    pub branches: Vec<BranchInfo>,
+    /// The remote the branch is pushed to and pulled from.
+    pub remote: Option<String>,
+    /// Commits the remote has and this branch lacks.
+    pub behind: u32,
+    /// Commits that are on no remote yet.
+    pub ahead: u32,
+    /// What `UpdateFromBase` merges, and how many commits that has more.
+    pub base: Option<String>,
+    pub base_behind: u32,
+    /// Why the remote could not be reached.
+    pub fetch_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    /// `origin/x` for one that only the remote has.
+    pub name: String,
+    pub remote: bool,
+    /// Its last commit, Unix milliseconds.
+    pub at: i64,
+    /// Checked out elsewhere: git allows a branch in one checkout only.
+    pub held: Option<BranchHolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchHolder {
+    /// The worktree of this thread.
+    Thread(ThreadId),
+    /// The project's own checkout.
+    Local,
+    /// A worktree no thread has.
+    Folder(String),
+}
+
+/// How a switch, pull, update or the return of a stash ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncOutcome {
+    Done,
+    /// These changed files are in the way; nothing was done.
+    Blocked(Vec<InTheWay>),
+    /// These files conflict; nothing was done.
+    Conflicts(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InTheWay {
+    pub file: DirtyFile,
+    /// Another thread of this checkout whose turn changed it last.
+    pub thread: Option<ThreadId>,
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1859,7 +2015,16 @@ impl Request {
             | Request::Run { thread_id, .. }
             | Request::ClearContext { thread_id }
             | Request::RestartAgent { thread_id }
-            | Request::ListToolServers { thread_id, .. } => Some(thread_id),
+            | Request::ListToolServers { thread_id, .. }
+            | Request::ListBranchesDetailed { thread_id }
+            | Request::Fetch { thread_id }
+            | Request::SwitchBranch { thread_id, .. }
+            | Request::Pull { thread_id, .. }
+            | Request::UpdateFromBase { thread_id, .. }
+            | Request::RestoreStash { thread_id, .. }
+            | Request::StashToBranch { thread_id, .. }
+            | Request::DropStash { thread_id, .. }
+            | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -1885,6 +2050,7 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
+            | Request::RemoveProjectStashed { .. }
             | Request::SetProjectSingleThread { .. }
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
@@ -2034,6 +2200,9 @@ pub enum Response {
     Handoff(Handoff),
     /// (appended, v19)
     PlanLimits(AccountLimits),
+    /// Appended, v21, as `Sync`.
+    BranchList(BranchList),
+    Sync(SyncOutcome),
 }
 
 /// What `Request::Search` found.
@@ -2356,6 +2525,11 @@ pub enum Event {
     AutoResumeChanged {
         on: bool,
     },
+    /// All stashes of a project now, oldest first (appended, v21).
+    StashesChanged {
+        project_id: ProjectId,
+        stashes: Vec<Stash>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2623,6 +2797,9 @@ pub enum DiffScope {
     /// Where the checked-out branch left this one, to the work tree as it is now. `None`: the
     /// repository's default branch.
     Base(Option<String>),
+    /// What a stash holds, by its id. Only to look at: nothing in it can be reverted (appended,
+    /// v21).
+    Stash(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

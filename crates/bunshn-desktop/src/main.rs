@@ -8,6 +8,7 @@ mod ask;
 mod attach;
 mod automations;
 mod below;
+mod branchmenu;
 mod cards;
 mod children;
 mod chrome;
@@ -84,7 +85,7 @@ use bunshn_client::choices::{MODES, mode_label};
 use bunshn_client::words::tokens;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
-    Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Thread, ThreadId,
+    Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Stash, Thread, ThreadId,
     ThreadStatus, TurnInfo, Unsent, Usage,
 };
 use gpui_kit::component::{
@@ -267,6 +268,9 @@ struct BunshnApp {
     ws: git::WsDraft,
     /// Branches for the base picker.
     branches: Vec<String>,
+    branch_menu: branchmenu::BranchMenu,
+    /// Every stash, of all environments, oldest first in each project.
+    stashes: Vec<Stash>,
     ws_sel: Entity<Choice>,
     base_sel: Entity<Choice>,
     /// The sidebar was on screen in the last frame (open, and the window had room for it).
@@ -572,6 +576,8 @@ impl BunshnApp {
             git: HashMap::new(),
             ws: git::WsDraft::default(),
             branches: Vec::new(),
+            branch_menu: branchmenu::BranchMenu::new(window, cx),
+            stashes: Vec::new(),
             ws_sel,
             base_sel,
             shells: HashMap::new(),
@@ -1457,7 +1463,9 @@ impl BunshnApp {
                 queued,
                 limited,
                 auto_resume,
+                stashes,
             }) => {
+                self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
@@ -1550,8 +1558,16 @@ impl BunshnApp {
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
                 self.queue_changed(thread_id, prompts, window, cx);
             }
+            NetEvent::Event(Event::StashesChanged {
+                project_id,
+                stashes,
+            }) => self.stashes_changed(&project_id, stashes, cx),
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
                 let shown = self.selected.as_ref() == Some(&thread_id);
+                let branch = self.git.get(&thread_id).map(|g| &g.branch);
+                if shown && branch != Some(&status.branch) {
+                    self.fetch_branch_list(false, cx);
+                }
                 self.git.insert(thread_id, status);
                 if shown && self.diff.view.git() {
                     self.refresh_diff(cx);

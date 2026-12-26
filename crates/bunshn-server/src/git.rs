@@ -11,11 +11,11 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 
-use crate::checkpoint::{Output, run_with};
+use crate::checkpoint::{Output, run_with, system_curl};
 
 pub(crate) const LOCAL: Duration = Duration::from_secs(60);
 pub(crate) const NETWORK: Duration = Duration::from_secs(120);
-const WORKTREE_ADD: Duration = Duration::from_secs(300);
+pub(crate) const WORKTREE_ADD: Duration = Duration::from_secs(300);
 const MAX_DIRTY: usize = 5000;
 
 pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
@@ -42,6 +42,15 @@ pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
 /// Run git with no hook ([`Quiet`]): the files a hook would come from are an agent's or
 /// another branch's. Only the user's Commit and Push run them ([`run_hooked`]).
 pub fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
+    run_git_in(cwd, args, None, timeout)
+}
+
+pub(crate) fn run_git_in(
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output> {
     // These write no file, so no hook can start.
     let inert = [
         "rev-parse",
@@ -52,14 +61,17 @@ pub fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Output> {
         "merge-base",
         "merge-tree",
         "remote",
+        "for-each-ref",
+        "rev-list",
+        "check-ignore",
     ];
     if args.first().is_some_and(|a| inert.contains(a)) {
-        return run_hooked(cwd, args, timeout);
+        return run_with(command(cwd, args), stdin, timeout);
     }
     let quiet = Quiet::of(cwd)?;
     let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
     quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
-    run_with(cmd, None, timeout)
+    run_with(cmd, stdin, timeout)
 }
 
 /// Run git with the user's hooks.
@@ -563,7 +575,7 @@ fn fingerprint(cwd: &Path) -> Result<[Vec<u8>; 4]> {
     ])
 }
 
-fn paths(stdout: &[u8]) -> Vec<String> {
+pub(crate) fn paths(stdout: &[u8]) -> Vec<String> {
     stdout
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
@@ -573,7 +585,7 @@ fn paths(stdout: &[u8]) -> Vec<String> {
 
 /// The files that would conflict if `other` were merged into HEAD. Empty also where git cannot
 /// tell (before 2.38, unrelated histories): the merge itself then says.
-fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
+pub(crate) fn conflicts_with(cwd: &Path, other: &str) -> Result<Vec<String>> {
     let args = [
         "merge-tree",
         "--write-tree",
@@ -645,29 +657,76 @@ impl Quiet {
     }
 }
 
-/// `git merge` of `branch` into what `cwd` has checked out. A merge that does not end in a commit
-/// is aborted. Nothing is forced, reset or stashed, and no hook runs ([`run_git`]).
+/// What git is in the middle of in this checkout, if anything.
+pub fn busy(cwd: &Path) -> Result<Option<&'static str>> {
+    for (file, what) in [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        if git_path_exists(cwd, file)? {
+            return Ok(Some(what));
+        }
+    }
+    Ok(None)
+}
+
+/// `git merge` of `branch` into what `cwd`, a parent's checkout, has checked out. A merge that
+/// does not end in a commit is aborted. Nothing is forced, reset or stashed, and no hook runs
+/// ([`run_git`]).
 pub fn merge(cwd: &Path, branch: &str) -> Result<MergeOutcome> {
     merge_within(cwd, branch, WORKTREE_ADD)
 }
 
 fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutcome> {
+    let what = format!("branch '{branch}'");
+    let whose = "the parent's checkout";
+    merge_ref(
+        cwd,
+        &format!("refs/heads/{branch}"),
+        &what,
+        whose,
+        &[],
+        timeout,
+    )
+}
+
+/// [`merge`] of what the branch follows, or of its base, into the thread's own checkout. It moves
+/// straight forward when it can, whatever the user's configuration says.
+pub fn merge_own(cwd: &Path, full: &str) -> Result<MergeOutcome> {
+    let what = match full.strip_prefix("refs/remotes/") {
+        Some(name) => format!("remote-tracking branch '{name}'"),
+        None => format!("branch '{}'", full.trim_start_matches("refs/heads/")),
+    };
+    merge_ref(cwd, full, &what, "the checkout", &["--ff"], WORKTREE_ADD)
+}
+
+/// The full name `full` is merged with the message "Merge `what` into …".
+fn merge_ref(
+    cwd: &Path,
+    full: &str,
+    what: &str,
+    whose: &str,
+    more: &[&str],
+    timeout: Duration,
+) -> Result<MergeOutcome> {
     if git_path_exists(cwd, "MERGE_HEAD")? {
-        bail!("the parent's checkout is in the middle of a merge; finish or abort it first");
+        bail!("{whose} is in the middle of a merge; finish or abort it first");
     }
     if git_path_exists(cwd, "rebase-merge")? || git_path_exists(cwd, "rebase-apply")? {
-        bail!("the parent's checkout is in the middle of a rebase; finish or abort it first");
+        bail!("{whose} is in the middle of a rebase; finish or abort it first");
     }
     let Some(into) = current_branch(cwd) else {
-        bail!("the parent's checkout has a detached HEAD; check out a branch there first");
+        bail!("{whose} has a detached HEAD; check out a branch there first");
     };
-    let full = format!("refs/heads/{branch}");
-    if run_git(cwd, &["merge-base", "--is-ancestor", &full, "HEAD"], LOCAL)?.ok {
+    if run_git(cwd, &["merge-base", "--is-ancestor", full, "HEAD"], LOCAL)?.ok {
         return Ok(MergeOutcome::NothingToMerge);
     }
     // Conflicts are found without touching the checkout: aborting a merge writes the files
     // again, and not always byte for byte (line endings under `core.autocrlf`).
-    let conflicts = conflicts_with(cwd, &full)?;
+    let conflicts = conflicts_with(cwd, full)?;
     if !conflicts.is_empty() {
         return Ok(MergeOutcome::Conflicts(conflicts));
     }
@@ -675,9 +734,9 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
     let old = ok(cwd, &["rev-parse", "HEAD"])?;
     // The full ref, so that a tag of the same name is not taken; git would put all of it into
     // its message.
-    let message = format!("Merge branch '{branch}' into {into}");
+    let message = format!("Merge {what} into {into}");
     // The options override what the user's configuration could add to a plain merge.
-    let args = [
+    let mut args = vec![
         "merge",
         "--no-edit",
         "-m",
@@ -686,8 +745,9 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
         "--no-squash",
         "--no-autostash",
         "--no-rerere-autoupdate",
-        &full,
     ];
+    args.extend(more);
+    args.push(full);
     let done = run_git(cwd, &args, timeout);
     let why = match done {
         Ok(out) if out.ok => {
@@ -718,7 +778,7 @@ fn merge_within(cwd: &Path, branch: &str, timeout: Duration) -> Result<MergeOutc
     };
     if aborted.is_err() || fingerprint(cwd)? != before {
         bail!(
-            "the merge failed and the parent's checkout is not as it was before; check \
+            "the merge failed and {whose} is not as it was before; check \
              `git status` there. git said: {}{left}",
             why.trim()
         );
@@ -985,8 +1045,8 @@ pub fn api_create_pr(cwd: &Path, req: &PrRequest, token: &str) -> ApiOutcome {
 
 /// Send `req` with `curl`: the response body, a newline, then the HTTP status.
 fn curl(cwd: &Path, req: &PrRequest, token: &str) -> Option<String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-K", "-"]).current_dir(cwd);
+    let mut cmd = system_curl().ok()?;
+    cmd.current_dir(cwd);
     run_with(
         cmd,
         Some(curl_config(req, token).as_bytes()),
