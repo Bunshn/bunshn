@@ -186,7 +186,7 @@ class App : Application(), Listener {
         val its = up().filter { it.tag.startsWith("${alert.computer}/") }
         if (its.none { it.id == id && it.tag == tag }) {
             val (asking, over) = its.partition { it.id == NEEDS_YOU }
-            when (core.place(alert.computer, alert.threadId, asking.size.toUInt(), over.size.toUInt(), alert.needsYou)) {
+            when (core.place(alert.computer, alert.key, asking.size.toUInt(), over.size.toUInt(), alert.needsYou)) {
                 Place.BESIDE -> {}
                 Place.INSTEAD -> over.minBy { it.at }.let { cancel(it.id, it.tag) }
                 Place.MORE -> {
@@ -352,9 +352,7 @@ class App : Application(), Listener {
     override fun waiting(computer: String) {
         val asking = up().filter { it.id == NEEDS_YOU }.map { it.tag }
         val its = asking.filter { it.startsWith("$computer/") }.map { it.removePrefix("$computer/") }
-        val more = getSystemService(NotificationManager::class.java).activeNotifications
-            .any { it.id == MORE && it.tag == computer }
-        val review = core.review(computer, its, more)
+        val review = core.review(computer, its)
         for (key in review.gone) cancel(NEEDS_YOU, "$computer/$key")
         if (!review.more) cancel(MORE, computer)
         review.alerts.forEach(::attention)

@@ -2,7 +2,7 @@
 //! of those has a connection of its own that keeps only its list of threads and what they ask.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -80,14 +80,10 @@ pub struct Review {
     pub more: bool,
 }
 
-/// The threads of a computer that ask something and had no place for a notification
-/// (`Place::More`). It outlives the connection.
-#[derive(Debug, Default)]
-pub struct Untold {
-    threads: HashSet<ThreadId>,
-    /// The notifications from before this process have been looked at.
-    seen: bool,
-}
+/// What of a computer's asks (`Alert::key`) was announced: true with a notification of its own,
+/// false if that is still to come, as there was no place (`Place::More`). It outlives the
+/// connection, but not the app: what waits then without a notification is announced again.
+pub type Told = HashMap<String, bool>;
 
 /// What an agent asks, as far as a notification can show it.
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -338,7 +334,14 @@ impl State {
         }
         if !self.asks.contains_key(id) {
             // Without a place for it, its alert says to open the app.
-            if !matches!(e, Event::ApprovalRequested { .. }) || self.asks.len() >= THREADS {
+            if !matches!(e, Event::ApprovalRequested { .. }) {
+                return;
+            }
+            if self.asks.len() >= THREADS {
+                if self.thread(id).is_some() {
+                    let (tell, sent) = (true, false);
+                    self.unasked.insert(id.clone(), Unasked { tell, sent });
+                }
                 return;
             }
         }
@@ -373,7 +376,7 @@ impl State {
     }
 
     /// Take a whole list in the place of the events of a long time away, and say what is worth an
-    /// alert. The first one only says how things are.
+    /// alert. What waits already in the first one is for `Core::review`.
     pub fn take(&mut self, s: Snapshot) -> Vec<(ThreadId, bool)> {
         let known = !self.threads.is_empty();
         let news = s.threads.iter().filter_map(|t| turned(self, t));
@@ -385,7 +388,7 @@ impl State {
             .retain(|id, _| waiting.iter().any(|w| w.thread == *id));
         // The list does not say what they ask. What is new is told once that is here.
         let old = std::mem::take(&mut self.unasked);
-        for Waits { thread, .. } in waiting.into_iter().take(THREADS) {
+        for Waits { thread, .. } in waiting {
             let new = news.iter().any(|(id, _)| *id == thread);
             let tell = new || old.get(&thread).is_some_and(|u| u.tell);
             self.unasked.insert(thread, Unasked { tell, sent: false });
@@ -399,14 +402,17 @@ impl State {
         self.unasked.values_mut().for_each(|u| u.sent = false);
     }
 
-    /// The threads whose asks are to be asked for now (`open_asks`).
+    /// The threads whose asks are to be asked for now (`open_asks`): as many as there is room for,
+    /// and the others when some are answered.
     pub fn take_unasked(&mut self) -> Vec<ThreadId> {
+        let known = self.asks.keys().filter(|id| !self.unasked.contains_key(id));
+        let taken = known.count() + self.unasked.values().filter(|u| u.sent).count();
         let left = self.unasked.iter_mut().filter(|(_, u)| !u.sent);
         let ask = |(id, u): (&ThreadId, &mut Unasked)| {
             u.sent = true;
             id.clone()
         };
-        left.map(ask).collect()
+        left.take(THREADS.saturating_sub(taken)).map(ask).collect()
     }
 
     /// The approvals a thread has open; `None` if the computer does not say.
@@ -414,6 +420,9 @@ impl State {
         let tell = self.unasked.remove(&id).is_some_and(|u| u.tell);
         let first = |s: &Self| s.first_ask(&id).map(|a| a.approval_id.clone());
         let before = first(self);
+        // It waits for something that is not known here: that is worth an alert too.
+        let said = asks.is_some_and(|all| all.is_empty() || !Asks::of(all).list.is_empty());
+        let unclear = !said && before.is_none();
         if let Some(asks) = asks.map(Asks::of) {
             match asks.list.is_empty() {
                 true => drop(self.asks.remove(&id)),
@@ -422,7 +431,7 @@ impl State {
         }
         let now = first(self);
         let moved = before.is_some() && now.is_some() && before != now;
-        (self.needs_you(&id) && (tell || moved)).then_some((id, true))
+        (self.needs_you(&id) && (tell || moved || unclear)).then_some((id, true))
     }
 
     /// Whether the notification `key` still says what is so. Without a list, nobody knows better.
@@ -466,6 +475,9 @@ impl State {
                 t.workspace = Workspace::Folder { path };
             }
         }
+        let threads = &self.threads;
+        self.unasked
+            .retain(|id, _| threads.iter().any(|t| t.id == *id));
         self.projects.retain(|p| p.id.0.len() <= ID);
         self.projects.truncate(LIST);
         for p in &mut self.projects {
@@ -685,7 +697,7 @@ impl Inner {
     }
 
     /// See `Core::review`.
-    fn review(&self, computer: &str, up: Vec<String>, more: bool, untold: &mut Untold) -> Review {
+    fn review(&self, computer: &str, up: Vec<String>, told: &mut Told) -> Review {
         let state = self.state_of(computer);
         // Until it has said what it asks, all stays.
         if state.is_some_and(|s| !s.listed) {
@@ -699,34 +711,35 @@ impl Inner {
             let its = key(&w.thread, None);
             keys.iter().any(|k| k.starts_with(&its))
         };
-        untold
-            .threads
-            .retain(|id| waiting.iter().any(|w| w.thread == *id));
-        // Which they were is not known from before: any that is not up.
-        if !std::mem::replace(&mut untold.seen, true) && more {
-            let left = waiting.iter().filter(|w| !of(&up, w));
-            untold.threads.extend(left.map(|w| w.thread.clone()));
-        }
+        told.retain(|its, _| state.is_some_and(|s| s.holds(its)));
+        told.extend(up.iter().map(|its| (its.clone(), true)));
         // One that has just been answered still waits for a moment, for nothing.
         let asks = |w: &&Waits| w.known && w.ask.is_some() && !of(&up, w);
         let (next, others): (Vec<_>, Vec<_>) =
             waiting.iter().filter(asks).partition(|w| of(&gone, w));
+        let its = |w: &Waits| key(&w.thread, w.ask.as_ref());
         let free = self.notes().saturating_sub(up.len() + next.len());
-        let others = others
-            .into_iter()
-            .filter(|w| untold.threads.contains(&w.thread));
-        let now: Vec<_> = next.into_iter().chain(others.take(free)).collect();
-        let news = now
-            .into_iter()
-            .map(|w| (w.thread.clone(), true))
-            .collect::<Vec<_>>();
-        for (id, _) in &news {
-            untold.threads.remove(id);
-        }
-        Review {
-            gone,
-            alerts: state.map_or_else(Vec::new, |s| self.alerts(s, computer, news)),
-            more: !untold.threads.is_empty(),
+        let mut others = (others.into_iter()).filter(|w| told.get(&its(w)) != Some(&true));
+        let mut now: Vec<_> = next.into_iter().chain(others.by_ref().take(free)).collect();
+        let left: Vec<_> = others.collect();
+        // They have no place, and one of them says so for all: not one on screen, if there is
+        // another, as the app says nothing about that.
+        let new = left.iter().filter(|w| !told.contains_key(&its(w)));
+        now.extend(new.min_by_key(|w| state.is_some_and(|s| s.on_screen(&w.thread))));
+        told.extend(left.iter().map(|w| (its(w), false)));
+        let done = now.iter().filter(|w| !left.contains(w));
+        told.extend(done.map(|w| (its(w), true)));
+        let more = waiting.iter().any(|w| told.get(&its(w)) != Some(&true));
+        let news = now.into_iter().map(|w| (w.thread.clone(), true)).collect();
+        let alerts = state.map_or_else(Vec::new, |s| self.alerts(s, computer, news));
+        Review { gone, alerts, more }
+    }
+
+    /// The app is about to hear `tell`: `review` must not say it a second time.
+    pub fn telling(&mut self, computer: &str, tell: &Tell) {
+        let told = self.told.entry(computer.to_owned()).or_default();
+        for alert in tell.alerts.iter().filter(|a| a.needs_you) {
+            told.entry(alert.key.clone()).or_insert(false);
         }
     }
 
@@ -819,6 +832,7 @@ pub fn on_watch(
         let news = w.hear(msg);
         let moved = w.state.conn != link;
         let tell = Tell::new(&me, &w.state, computer, news, &before, listed);
+        me.telling(computer, &tell);
         me.watches.insert(computer.to_owned(), w);
         (tell, moved)
     };
@@ -849,24 +863,24 @@ impl Core {
     }
 
     /// What is to change about the notifications of a computer: `up` are the keys of those that ask
-    /// something, `more` says that the one of `Place::More` is up. For when `Listener::waiting`
-    /// says so, and when the user has taken one away.
-    pub fn review(&self, computer: String, up: Vec<String>, more: bool) -> Review {
+    /// something. For when `Listener::waiting` says so, and when the user has taken one away. What
+    /// waits is announced once, whenever the phone hears of it.
+    pub fn review(&self, computer: String, up: Vec<String>) -> Review {
         let mut me = lock(&self.inner);
-        let mut untold = me.untold.remove(&computer).unwrap_or_default();
-        let review = me.review(&computer, up, more, &mut untold);
+        let mut told = me.told.remove(&computer).unwrap_or_default();
+        let review = me.review(&computer, up, &mut told);
         if me.computers.get(&computer).is_some() {
-            me.untold.insert(computer, untold);
+            me.told.insert(computer, told);
         }
         review
     }
 
-    /// Where one more notification goes, about `thread_id` on a computer that has so many up which
+    /// Where one more notification goes, `Alert::key` of a computer that has so many up which
     /// ask something (`asking`) and which say a turn `ended`.
     pub fn place(
         &self,
         computer: String,
-        thread_id: String,
+        key: String,
         asking: u32,
         ended: u32,
         needs_you: bool,
@@ -878,11 +892,10 @@ impl Core {
             _ if needs_you => Place::More,
             _ => Place::Nowhere,
         };
-        let (thread, untold) = (ThreadId(thread_id), me.untold.entry(computer).or_default());
-        // `review` finds it a place.
-        match place {
-            Place::More => drop(untold.threads.insert(thread)),
-            _ => drop(untold.threads.remove(&thread)),
+        if needs_you {
+            // Without a place, `review` finds it one.
+            let told = me.told.entry(computer).or_default();
+            told.insert(key, place != Place::More);
         }
         place
     }

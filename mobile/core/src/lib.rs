@@ -43,7 +43,7 @@ use log::{Log, Row};
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
 use setup::{Completing, Learn, Offers, Part, Pick};
-use watch::{Alert, Room, Tell, Untold, Watch, watch_others};
+use watch::{Alert, Room, Tell, Told, Watch, watch_others};
 
 const VOICE: &str = "bf_emma";
 /// Messages asked for at a time.
@@ -291,8 +291,8 @@ struct Inner {
     watches: HashMap<String, Watch>,
     /// Counts them.
     watched: u64,
-    /// What each computer asks without a notification, by its id.
-    untold: HashMap<String, Untold>,
+    /// What was announced of what each computer asks, by its id.
+    told: HashMap<String, Told>,
     /// The id of the computer `net` is for.
     computer: String,
     /// Which connection `net` is; what an earlier one still says is not for the screen.
@@ -956,7 +956,9 @@ fn on_net(
             }
         }
         draw_new_diagrams(me, inner, listener);
-        Tell::new(me, &me.state, computer, news, &before, listed)
+        let tell = Tell::new(me, &me.state, computer, news, &before, listed);
+        me.telling(computer, &tell);
+        tell
     };
     listener.changed();
     tell.tell(listener, computer);
@@ -1282,7 +1284,7 @@ impl Core {
             }
             me.computers.remove(&id);
             me.watches.remove(&id);
-            me.untold.remove(&id);
+            me.told.remove(&id);
             me.pair_error.clear();
             me.save_computers(&self.dir);
             if me.computer == id {
@@ -1536,10 +1538,7 @@ impl Core {
 
     /// The open chat is that of this thread, or has its card.
     pub fn on_screen(&self, thread_id: String) -> bool {
-        let me = lock(&self.inner);
-        let id = ThreadId(thread_id);
-        let parent = me.state.thread(&id).and_then(|t| t.parent_id.as_ref());
-        me.state.is_open(&id) || parent.is_some_and(|p| me.state.is_open(p))
+        lock(&self.inner).state.on_screen(&ThreadId(thread_id))
     }
 
     /// "Working for 2m 5s", "" when the open thread does not work.
@@ -3691,6 +3690,11 @@ mod tests {
                 ..Default::default()
             };
             self.hear(NetMsg::Online(Some(now), vec![]));
+            self.answer_asks(asks);
+        }
+
+        /// The computer says what the threads ask that it was asked about.
+        fn answer_asks(&self, asks: &[(&str, &str)]) {
             for (id, req) in std::iter::from_fn(|| self.requests.try_recv().ok()) {
                 let Request::GetTimelinePage { thread_id, .. } = req else {
                     continue;
@@ -3702,9 +3706,9 @@ mod tests {
         }
 
         /// What goes, what is said, and whether something is left without a notification.
-        fn review(&self, up: &[&str], more: bool) -> (Vec<String>, Vec<String>, bool) {
+        fn review(&self, up: &[&str]) -> (Vec<String>, Vec<String>, bool) {
             let up = up.iter().map(|k| (*k).to_owned()).collect();
-            let r = self.core.review("aa".repeat(32), up, more);
+            let r = self.core.review("aa".repeat(32), up);
             let keys = r.alerts.into_iter().map(|a| a.key).collect();
             (r.gone, keys, r.more)
         }
@@ -3721,59 +3725,125 @@ mod tests {
         let phone = Phone::new(vec![]);
         phone.restart();
         // "a/one" is still up from before. Until the computer has spoken, it stays.
-        assert_eq!(phone.review(&["a/one"], false), (vec![], vec![], true));
-        phone.list_asks(&[("a", "two"), ("b", "x")]);
+        assert_eq!(phone.review(&["a/one"]), (vec![], vec![], true));
+        phone.list_asks(&[("a", "two")]);
         assert_eq!(phone.alerts(), []);
-        let (gone, now, more) = phone.review(&["a/one"], false);
         assert_eq!(
-            (gone, now, more),
+            phone.review(&["a/one"]),
             (vec!["a/one".into()], vec!["a/two".into()], false)
         );
-        assert_eq!(phone.review(&["a/two"], false), (vec![], vec![], false));
+        assert_eq!(phone.review(&["a/two"]), (vec![], vec![], false));
         // One that the user has swiped away does not come back.
-        assert_eq!(phone.review(&[], false), (vec![], vec![], false));
+        assert_eq!(phone.review(&[]), (vec![], vec![], false));
         // Answered, the thread waits for nothing until its turn goes on.
         phone.hear(NetMsg::Event(done("two")));
-        assert_eq!(
-            phone.review(&["a/two"], false),
-            (vec!["a/two".into()], vec![], false)
-        );
+        let (gone, now, _) = phone.review(&["a/two"]);
+        assert_eq!((gone, now), (vec!["a/two".into()], vec![]));
+    }
+
+    #[test]
+    fn what_was_asked_while_the_app_was_away_is_told() {
+        let phone = Phone::new(vec![]);
+        // The app starts, and nothing is up.
+        phone.restart();
+        phone.list_asks(&[("a", "one")]);
+        assert_eq!(phone.review(&[]), (vec![], vec!["a/one".into()], false));
+        // It is swiped away, and the computer is switched to again: only what is new is told.
+        assert!(phone.review(&[]).1.is_empty());
+        phone.restart();
+        phone.list_asks(&[("a", "one"), ("b", "two")]);
+        assert_eq!(phone.review(&[]), (vec![], vec!["b/two".into()], false));
+        // So is what comes with the list after the link was gone.
+        phone.hear(gone());
+        phone.list_asks(&[("a", "three"), ("b", "two")]);
+        assert_eq!(phone.review(&["b/two"]).1, ["a/three"]);
+
+        // The computer does not say what it asks: it needs the user all the same.
+        phone.restart();
+        phone.alerts();
+        let waits = Snapshot {
+            threads: vec![Thread {
+                status: ThreadStatus::NeedsYou,
+                ..thread("a", "p", 9)
+            }],
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(waits), vec![]));
+        let (_, id) = phone.asked();
+        let (code, message) = (ErrorCode::BadRequest, "no".to_owned());
+        phone.hear(NetMsg::Response(id, Err(ProtoError { code, message })));
+        assert_eq!(phone.alerts(), [("a".into(), "".into(), false)]);
     }
 
     #[test]
     fn what_had_no_place_is_told_when_there_is_one() {
         let phone = Phone::new(vec![]);
-        let (ids, asks): (Vec<_>, Vec<_>) = (0..10).map(|n| (format!("t{n}"), "x")).unzip();
+        phone.restart();
+        let (ids, asks): (Vec<_>, Vec<_>) = (0..11).map(|n| (format!("t{n}"), "x")).unzip();
         let all: Vec<_> = ids.iter().map(String::as_str).zip(asks).collect();
-        phone.list_asks(&all);
+        phone.list_asks(&all[..10]);
         let keys: Vec<_> = ids.iter().map(|id| format!("{id}/x")).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let more = |id: &str| {
-            let place = phone.core.place("aa".repeat(32), id.into(), 8, 0, true);
-            assert_eq!(place, watch::Place::More);
-        };
-        more("t8");
-        more("t9");
-        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], true));
-        // A swipe makes room for one of the two, and an answer for the other.
+        // Eight have a place, and the ninth says that there are more.
+        let (_, now, more) = phone.review(&[]);
         assert_eq!(
-            phone.review(&keys[1..8], true),
-            (vec![], vec!["t8/x".into()], true)
+            (now, more),
+            (keys[..9].iter().map(|k| (*k).to_owned()).collect(), true)
         );
+        let place = |key: &str, asking| {
+            let computer = "aa".repeat(32);
+            phone.core.place(computer, key.into(), asking, 0, true)
+        };
+        assert_eq!(place(keys[8], 8), watch::Place::More);
+        assert_eq!(phone.review(&keys[..8]), (vec![], vec![], true));
+        // A swipe makes room for one of the two, and an answer for the other.
+        assert_eq!(phone.review(&keys[1..8]).1, ["t8/x"]);
         assert_eq!(
-            phone.review(&keys[2..9], true),
+            phone.review(&keys[2..9]),
             (vec![], vec!["t9/x".into()], false)
         );
-        // After a restart the app does not know which had no place: all that are not up.
-        phone.restart();
-        lock(&phone.core.inner).untold.clear();
-        phone.list_asks(&all);
-        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], true));
-        assert_eq!(phone.review(&keys[..7], true).1, ["t8/x"]);
+        // One that comes now is told by its alert, and not a second time.
+        phone.alerts();
+        let hear = |e| phone.hear(NetMsg::Event(e));
+        let asks = Thread {
+            status: ThreadStatus::NeedsYou,
+            ..thread("t10", "p", 9)
+        };
+        hear(wants_of("t10", "x", "ls"));
+        hear(Event::ThreadUpdated(asks));
+        assert_eq!(phone.review(&keys[2..10]), (vec![], vec![], true));
+        assert_eq!(phone.alerts().len(), 1);
         // What ends elsewhere is not left.
-        more("t9");
         phone.list_asks(&all[..8]);
-        assert_eq!(phone.review(&keys[..8], true), (vec![], vec![], false));
+        assert_eq!(phone.review(&keys[..8]), (vec![], vec![], false));
+    }
+
+    #[test]
+    fn of_very_many_threads_the_last_is_told_too() {
+        let phone = Phone::new(vec![]);
+        phone.restart();
+        let ids: Vec<_> = (0..150).map(|n| format!("t{n}")).collect();
+        let all: Vec<_> = ids.iter().map(|id| (id.as_str(), "x")).collect();
+        phone.list_asks(&all);
+        assert_eq!(lock(&phone.core.inner).state.asks.len(), 100);
+        // The user swipes each away. What is answered makes room for what was not kept.
+        let mut told = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let (_, now, _) = phone.review(&[]);
+            for key in now {
+                let id = key.strip_suffix("/x").unwrap().to_owned();
+                told.insert(id.clone());
+                let over = Event::ThreadUpdated(thread(&id, "p", 10));
+                phone.hear(NetMsg::Event(Event::ApprovalResolved {
+                    approval_id: ApprovalId("x".into()),
+                    decision: ApprovalDecision::AllowOnce,
+                    thread_id: tid(&id),
+                }));
+                phone.hear(NetMsg::Event(over));
+                phone.answer_asks(&all);
+            }
+        }
+        assert_eq!(told.len(), 150);
     }
 
     #[test]
@@ -3917,7 +3987,7 @@ mod tests {
         let (phone, _) = two();
         let core = &phone.core;
         let place = |asking, ended, needs_you| {
-            core.place("aa".repeat(32), "a".into(), asking, ended, needs_you)
+            core.place("aa".repeat(32), "a/x".into(), asking, ended, needs_you)
         };
         assert_eq!(place(7, 0, true), Beside);
         assert_eq!(place(8, 0, true), More);
@@ -4006,6 +4076,8 @@ mod tests {
         assert!(phone.told.4.lock().unwrap().is_empty());
         hear(NetMsg::Event(asks));
         let told = phone.told.4.lock().unwrap().pop().unwrap();
+        // Until it has a place, `Core::review` knows that its alert says so.
+        assert_eq!(lock(&core.inner).told[&b].get("far/ap"), Some(&false));
         assert_eq!((&*told.computer, &*told.computer_name), (&*b, "127.0.0.1"));
         assert!(told.ask.is_some_and(|a| a.allow && a.id == "ap"));
         // It is asked again for what it did not say before the connection went.

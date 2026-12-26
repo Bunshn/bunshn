@@ -218,6 +218,7 @@ impl State {
             Event::ThreadDeleted { thread_id } => {
                 self.threads.retain(|t| t.id != thread_id);
                 self.asks.remove(&thread_id);
+                self.unasked.remove(&thread_id);
                 self.forget(|to| to.thread() == Some(&thread_id));
             }
             Event::QueueChanged { thread_id, prompts } => {
@@ -251,6 +252,12 @@ impl State {
         };
         self.on_log(&thread_id, |log, _| log.stream(message_id, &text));
         self.is_open(&thread_id)
+    }
+
+    /// The open chat is that of this thread, or has its card.
+    pub fn on_screen(&self, id: &ThreadId) -> bool {
+        let parent = self.thread(id).and_then(|t| t.parent_id.as_ref());
+        self.is_open(id) || parent.is_some_and(|p| self.is_open(p))
     }
 
     pub fn is_open(&self, id: &ThreadId) -> bool {
