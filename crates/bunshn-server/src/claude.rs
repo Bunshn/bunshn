@@ -20,12 +20,11 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{SUMMARY_MAX, approval_json, input_json, truncate},
+    acp_adapter::{approval_json, input_json},
     checkpoint::fail_turn,
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
     },
-    shared::clean_text,
     store::{Store, ThreadCtx, bad, lock, now_ms},
 };
 
@@ -603,9 +602,7 @@ impl ClaudeAdapter {
         } else if v["owned_by_subagent"] != true {
             // Of a command: `Background command "…" completed (exit code 0)`.
             let line = summary.lines().next().unwrap_or_default();
-            let mut line = line.to_owned();
-            clean_text(&mut line, &lock(&self.0.store).shared_secrets());
-            st.woke = Some(truncate(&line, SUMMARY_MAX));
+            st.woke = Some(lock(&self.0.store).short_line(line));
         }
         if st.agent_calls.remove(call_id) {
             drop(st);
@@ -1573,7 +1570,7 @@ fn todo_plan(input: &Value) -> Vec<PlanEntry> {
         .collect()
 }
 
-/// One-line description of a tool call for cards and approval prompts. `Store::emit` cuts it.
+/// One-line description of a tool call for cards and approval prompts. The store cuts it.
 fn summarize(tool: &str, input: &Value) -> String {
     let field = |k: &str| input[k].as_str();
     let text = match tool {
@@ -1600,6 +1597,7 @@ mod tests {
 
     #[test]
     fn truncates_on_char_boundary() {
+        use crate::acp_adapter::truncate;
         assert_eq!(truncate("abc", 8), "abc");
         assert_eq!(truncate("aéé", 2), "a…");
     }
@@ -1609,6 +1607,9 @@ mod tests {
         assert_eq!(summarize("Bash", &json!({"command": "ls\nmore"})), "ls");
         assert_eq!(summarize("Edit", &json!({"file_path": "a.rs"})), "a.rs");
         assert_eq!(summarize("Other", &json!({"x": 1})), r#"{"x":1}"#);
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        assert_eq!(summarize("Bash", &json!({"command": long})), long);
     }
 
     #[test]

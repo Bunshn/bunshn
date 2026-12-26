@@ -341,7 +341,7 @@ impl Store {
             if !output.is_empty() {
                 let _ = write!(text, "\n{output}");
             }
-            if output.len() > crate::acp_adapter::OUTPUT_EXCERPT_MAX {
+            if output.len() > crate::store::OUTPUT_EXCERPT_MAX {
                 text += "\n[Bunshn kept only the first 4 KB of this output. The rest is gone.]";
             }
             Ok(text)
@@ -842,7 +842,7 @@ mod tests {
     fn an_answer_says_what_is_gone_and_what_came_from_the_web() {
         let r = Rig::new("Other");
         r.say(&r.other, Role::User, "look it up");
-        let kept = crate::acp_adapter::OUTPUT_EXCERPT_MAX;
+        let kept = crate::store::OUTPUT_EXCERPT_MAX;
         r.ran(&r.other, "big", "Bash", &"y".repeat(kept + 9));
         let args = json!({"thread_id": r.other.id.0, "tools": true});
         let web = |r: &Rig| r.ask("read_thread", args.clone()).unwrap();
@@ -901,7 +901,7 @@ mod tests {
     fn a_kept_output_hides_a_key_at_its_end() {
         let r = Rig::new("Other");
         r.shares_key();
-        let kept = crate::acp_adapter::OUTPUT_EXCERPT_MAX;
+        let kept = crate::store::OUTPUT_EXCERPT_MAX;
         for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
             let output = format!("{}{KEY}{}", "x".repeat(kept - of_key), " more".repeat(9));
             r.ran(&r.me, "cut", "Bash", &output);
@@ -909,9 +909,31 @@ mod tests {
             let text = calls.last().unwrap();
             assert!(!text.contains("k3") && !text.contains("k…"), "{of_key}");
             assert!(text.contains("kept only the first 4 KB"));
+            // Also of one that comes with the end of a turn.
+            let mut store = lock(&r.store);
+            let ended = Event::ToolCallFinished {
+                thread_id: r.me.id.clone(),
+                call_id: "cut".into(),
+                ok: true,
+                output_excerpt: output,
+            };
+            let turn = bunshn_protocol::TurnId("none".into());
+            store
+                .finish_turn(
+                    &r.me.id,
+                    &turn,
+                    true,
+                    None,
+                    (0, 0, 0),
+                    None,
+                    None,
+                    vec![ended],
+                )
+                .unwrap();
+            assert_eq!(store.calls_after(&r.me.id, 0).unwrap().last(), Some(text));
         }
         // The same for the line that says what a tool does, or what it asks for.
-        let max = crate::acp_adapter::SUMMARY_MAX;
+        let max = crate::store::SUMMARY_MAX;
         for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
             let start = "x".repeat(max - "run ".len() - of_key);
             let call = format!("{start}{KEY}{}", " more".repeat(9));
@@ -934,6 +956,7 @@ mod tests {
             let read = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
             let asked = store.db().query_row(asked, [&call], read).unwrap();
             assert!(text.contains(&asked), "{asked}");
+            assert_eq!(store.short_line(&format!("run {call}")), asked);
         }
         // One that is short enough stays whole.
         r.ran(&r.me, "short", "Bash", &format!("a {KEY} b"));

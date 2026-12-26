@@ -25,12 +25,10 @@ use crate::{
     store::{Store, ThreadCtx, bad, lock},
 };
 
-pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 /// An approval carries its input whole, since the user says yes to all of it. This is far more
 /// than an agent writes in one call, and fits a frame; the card says when it was not enough.
 const APPROVAL_JSON_MAX: usize = 1024 * 1024;
-pub(crate) const SUMMARY_MAX: usize = 160;
 /// How long an agent may take to end a cancelled turn before its process is killed.
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1215,7 +1213,7 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
     }
 }
 
-/// One-line description of a tool call for cards and approval prompts. `Store::emit` cuts it.
+/// One-line description of a tool call for cards and approval prompts. The store cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     let text = [
         "command",
@@ -1491,6 +1489,9 @@ mod tests {
         assert_eq!(summarize("write", "t", &json!({"path": "a.rs"})), "a.rs");
         assert_eq!(summarize("read", "title", &Value::Null), "title");
         assert_eq!(summarize("read", "", &Value::Null), "read");
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        assert_eq!(summarize("shell", "", &json!({"command": long})), long);
     }
 
     #[test]
