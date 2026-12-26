@@ -127,6 +127,15 @@ impl ThreadCtx {
     }
 }
 
+/// Which turns of a thread are undone.
+#[derive(Clone, Copy)]
+pub enum Undo<'a> {
+    Only(&'a TurnId),
+    /// This one and all later ones that were not undone yet.
+    From(&'a TurnId),
+    All,
+}
+
 /// Threads checked and held for deletion, and what to clean up outside the database.
 pub struct Doomed {
     /// Children before parents.
@@ -1567,8 +1576,8 @@ impl Store {
             }
             let sql = if beside {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
-                    (workspace_path, workspace_branch, branch, agent, tools) =
-                    (SELECT workspace_path, workspace_branch, branch, agent, tools
+                    (workspace_path, workspace_branch, switched, branch, agent, tools) =
+                    (SELECT workspace_path, workspace_branch, switched, branch, agent, tools
                      FROM threads WHERE id = ?2)
                  WHERE id = ?1"
             } else {
@@ -2680,17 +2689,15 @@ impl Store {
         }
         // Worktrees share the project's other folders.
         let shares = !ctx.folders.is_empty();
-        let busy_beside = self.threads()?.iter().any(|t| {
-            t.project_id == me.project_id
-                && (shares || t.workspace == me.workspace)
-                && t.status != ThreadStatus::Idle
-        });
-        if busy_beside {
+        let mut beside = self.threads()?;
+        beside.retain(|t| t.project_id == me.project_id && (shares || t.workspace == me.workspace));
+        if beside.iter().any(|t| t.status != ThreadStatus::Idle) {
             return Err(bad("another thread is working in this checkout"));
         }
-        if !self.held.insert(thread_id.clone()) {
+        if beside.iter().any(|t| self.held.contains(&t.id)) {
             return Err(bad("the checkout is already being changed"));
         }
+        self.held.insert(thread_id.clone());
         Ok(())
     }
 
@@ -2879,44 +2886,86 @@ impl Store {
             .map_err(internal)
     }
 
-    /// Rewinding to `turn_id` must not put one branch's files on another: refused when the user
-    /// has switched since, unless all that is undone was done on the branch that is there now.
+    /// Undoing turns must not put one branch's files on another: refused when the user has
+    /// switched since, unless all that is undone was done on the branch that is there now.
     pub fn check_branch(
         &self,
         thread_id: &ThreadId,
-        turn_id: &TurnId,
+        undo: Undo<'_>,
         now: Option<&str>,
     ) -> Result<(), ProtoError> {
-        let of = "thread_id = ?1 AND {} >= (SELECT rowid FROM turns WHERE turn_id = ?2)";
+        let (which, turn_id) = match undo {
+            Undo::Only(id) => ("t.turn_id = ?2", id.0.as_str()),
+            Undo::From(id) => (
+                "t.reverted = 0
+                 AND t.rowid >= (SELECT rowid FROM turns WHERE turn_id = ?2)",
+                id.0.as_str(),
+            ),
+            Undo::All => ("t.reverted = 0 AND ?2 = ''", ""),
+        };
+        // Without a checkpoint there is nothing to undo.
         let sql = format!(
-            "SELECT branch FROM turns WHERE reverted = 0 AND branch IS NOT NULL AND {}
-                AND EXISTS (SELECT 1 FROM moves WHERE switched = 1 AND {}) ORDER BY rowid",
-            of.replace("{}", "rowid"),
-            of.replace("{}", "turn"),
+            "SELECT t.branch, EXISTS (SELECT 1 FROM moves m WHERE m.thread_id = t.thread_id
+                                      AND m.switched = 1 AND m.turn >= t.rowid)
+             FROM turns t
+             WHERE t.thread_id = ?1 AND t.before_commit IS NOT NULL AND {which} ORDER BY t.rowid"
         );
-        let on: Vec<String> = self
+        let turns: Vec<(Option<String>, bool)> = self
             .db
             .prepare(&sql)
             .and_then(|mut s| {
-                s.query_map([&thread_id.0, &turn_id.0], |r| r.get(0))?
+                s.query_map([&thread_id.0, turn_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect()
             })
             .map_err(internal)?;
+        if !turns.iter().any(|(_, followed)| *followed) {
+            return Ok(());
+        }
+        // Older than this record, or on a detached HEAD.
+        if turns.iter().any(|(on, followed)| on.is_none() && *followed) {
+            return Err(bad(
+                "this checkout was switched since, and it is not known which branch that work \
+                 was done on",
+            ));
+        }
+        let on: Vec<String> = turns.into_iter().filter_map(|t| t.0).collect();
         match on.first() {
             Some(first) if Some(first.as_str()) != now => {
                 Err(bad(format!("Switch back to {first} first")))
             }
             _ if on.iter().any(|b| Some(b.as_str()) != now) => Err(bad(
                 "the thread worked on another branch since; only turns after the last switch can \
-                 be rewound",
+                 be undone",
             )),
             _ => Ok(()),
         }
     }
 
+    /// Every stash of these threads, in whatever project and state: also one that is not whole,
+    /// which holds the only copy of the files it took.
+    fn stashes_of_threads(&self, ids: &[ThreadId]) -> Result<Vec<Stash>, ProtoError> {
+        let sql = format!("SELECT {STASH_COLS} FROM stashes ORDER BY created_at, id");
+        let mut all: Vec<Stash> = self
+            .db
+            .prepare(&sql)
+            .and_then(|mut s| s.query_map([], stash_row)?.collect())
+            .map_err(internal)?;
+        all.retain(|s| ids.contains(&s.thread_id));
+        Ok(all)
+    }
+
     /// Every stash of a project that is whole, oldest first.
     pub fn stashes(&self, project_id: &ProjectId) -> Result<Vec<Stash>, ProtoError> {
         stashes_of(&self.db, Some(project_id)).map_err(internal)
+    }
+
+    /// Whether the thread's worktree was switched to another branch than the one made for it: what
+    /// is checked out there is then not known to be Bunshn's to delete.
+    pub fn switched(&self, thread_id: &ThreadId) -> Result<bool, ProtoError> {
+        let switched = "SELECT switched FROM threads WHERE id = ?1";
+        self.db
+            .query_row(switched, [&thread_id.0], |r| r.get(0))
+            .map_err(internal)
     }
 
     /// One a crash cut off: its state too.
@@ -3556,22 +3605,17 @@ impl Store {
             .and_then(|mut s| s.query_map([key], |r| Ok(ThreadId(r.get(0)?)))?.collect())
             .map_err(internal)?;
         let mut doomed = Doomed {
-            ids,
             checkpoints: Vec::new(),
             worktrees: Vec::new(),
             folders: Vec::new(),
-            stashes: Vec::new(),
+            stashes: self.stashes_of_threads(&ids)?,
+            ids,
             project,
         };
         let threads = self.threads()?;
         for id in &doomed.ids {
             let ctx = self.ctx(id)?;
             let t = &ctx.thread;
-            if doomed.stashes.is_empty() {
-                let mut stashes = self.stashes(&t.project_id)?;
-                stashes.retain(|s| doomed.ids.contains(&s.thread_id));
-                doomed.stashes = stashes;
-            }
             if doomed.project.is_none() && self.is_default(id)? {
                 return Err(bad(
                     "a project's default thread and the orchestrator cannot be deleted",
@@ -3591,10 +3635,7 @@ impl Store {
                 Workspace::Worktree { path, branch }
                     if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) =>
                 {
-                    let switched = "SELECT switched FROM threads WHERE id = ?1";
-                    let switched = self.db.query_row(switched, [&t.id.0], |r| r.get(0));
-                    // No branch: it is not known to be Bunshn's.
-                    let branch = match switched.map_err(internal)? {
+                    let branch = match self.switched(&t.id)? {
                         true => String::new(),
                         false => branch.clone(),
                     };
@@ -5164,6 +5205,8 @@ mod tests {
         };
         s.hold(&t).unwrap();
         assert!(s.hold(&t).is_err());
+        // Nor may another thread there change it as well.
+        assert!(s.hold(&other.id).is_err());
         // Same checkout (the project's main one): neither thread may start a turn.
         assert!(s.begin_turn(&t, "x").is_err());
         assert!(s.begin_turn(&other.id, "x").is_err());

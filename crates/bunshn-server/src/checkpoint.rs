@@ -22,7 +22,7 @@ use bunshn_protocol::{
 
 use crate::{
     review,
-    store::{Store, ThreadCtx, bad, internal, lock},
+    store::{Store, ThreadCtx, Undo, bad, internal, lock},
 };
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
@@ -1209,6 +1209,7 @@ pub fn revert_file(
         Some((n, _)) => format!("{}/{rel}", crate::files::slashed(&r.target.folders[n])),
     };
     held(store, thread_id, || {
+        same_branch(store, thread_id, scope)?;
         cp.revert_file(&r.target, thread_id, &r.from, &clean)
             .map_err(internal)
     })?;
@@ -1225,6 +1226,30 @@ fn held(
     let done = work();
     lock(store).release(thread_id);
     done
+}
+
+/// [`Store::check_branch`] for a scope of the checkpoints. Only while the checkout is held: a
+/// switch could come in between.
+fn same_branch(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+) -> Result<(), ProtoError> {
+    let undo = match scope {
+        DiffScope::Turn(id) => Undo::Only(id),
+        _ => Undo::All,
+    };
+    check_branch(store, thread_id, undo)
+}
+
+fn check_branch(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    undo: Undo<'_>,
+) -> Result<(), ProtoError> {
+    let checkout = lock(store).ctx(thread_id)?.cwd;
+    let now = crate::git::current_branch(Path::new(&checkout));
+    lock(store).check_branch(thread_id, undo, now.as_deref())
 }
 
 fn reverted(
@@ -1260,6 +1285,7 @@ pub fn revert_hunk(
     }
     let r = range(store, thread_id, scope)?;
     held(store, thread_id, || {
+        same_branch(store, thread_id, scope)?;
         cp.revert_hunk(&r.target, thread_id, &r.from, &r.to, path, old_path, hunk)
             .map_err(refused)
     })?;
@@ -1272,21 +1298,14 @@ pub fn rewind(
     thread_id: &ThreadId,
     turn_id: &TurnId,
 ) -> Result<Response, ProtoError> {
-    let checkout = lock(store).ctx(thread_id)?.cwd;
-    let branch = crate::git::current_branch(Path::new(&checkout));
-    let (target, commit, turns) = {
-        let mut s = lock(store);
-        let found = s.rewind_target(thread_id, turn_id)?;
-        s.check_branch(thread_id, turn_id, branch.as_deref())?;
-        s.hold(thread_id)?;
-        found
-    };
-    let res = cp
-        .rewind(&target, thread_id, &commit, &turns)
-        .map_err(internal)
-        .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
-    lock(store).release(thread_id);
-    res.map(|()| Response::Ok)
+    held(store, thread_id, || {
+        let (target, commit, turns) = lock(store).rewind_target(thread_id, turn_id)?;
+        check_branch(store, thread_id, Undo::From(turn_id))?;
+        cp.rewind(&target, thread_id, &commit, &turns)
+            .map_err(internal)?;
+        lock(store).finish_rewind(thread_id, turn_id)
+    })?;
+    Ok(Response::Ok)
 }
 
 /// Snapshot the work tree as it is before the turn. A failure is logged and the turn runs without
