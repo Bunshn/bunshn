@@ -234,6 +234,29 @@ pub fn store(dir: &Path, computer: &str) -> PathBuf {
     dir.join("staged").join(safe.collect::<String>())
 }
 
+/// What a test build of December 2026 kept of the texts that a computer did not have. It is read
+/// once and goes with `drop_old_texts`.
+const OLD_TEXTS: &str = "texts.json";
+
+/// Those texts, and whether all of them could be read. `None` if there are none, or not now.
+pub fn old_texts(store: &Path) -> Option<(Vec<Unsent>, bool)> {
+    let json = fs::read(store.join(OLD_TEXTS)).ok()?;
+    let Ok(all) = serde_json::from_slice::<Vec<serde_json::Value>>(&json) else {
+        return Some((Vec::new(), false));
+    };
+    let count = all.len();
+    let texts = all
+        .into_iter()
+        .filter_map(|u| serde_json::from_value(u).ok());
+    let texts: Vec<Unsent> = texts.collect();
+    let whole = texts.len() == count;
+    Some((texts, whole))
+}
+
+pub fn drop_old_texts(store: &Path) {
+    let _ = fs::remove_file(store.join(OLD_TEXTS));
+}
+
 /// The files that wait for a computer, the oldest first.
 pub fn load(store: &Path) -> Vec<Staged> {
     let mut all: Vec<Staged> = Vec::new();

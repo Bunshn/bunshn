@@ -35,7 +35,7 @@ use std::{
 use attach::{At, Picked};
 use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
-use bunshn_client::unsent::{answer as unsent_answer, both, message_request, unattached};
+use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode,
@@ -542,6 +542,55 @@ impl Inner {
             store.write(*version, &here, &[]);
             *last = here;
         }
+    }
+
+    /// Take over the texts that a test build kept in files of its own (`attach::old_texts`). Says
+    /// what is to be told to the user.
+    fn take_old_texts(&mut self, dir: &Path) -> Option<String> {
+        // Without a store they wait for the next start.
+        let store = self.store.as_ref()?;
+        let (here, version) = &mut self.here;
+        let (mut read, mut lost) = (Vec::new(), false);
+        for computer in &self.computers.list {
+            let env = id_of(&computer.pairing);
+            let files = attach::store(dir, &env);
+            let Some((texts, whole)) = attach::old_texts(&files) else {
+                continue;
+            };
+            read.push(files);
+            lost |= !whole;
+            for old in texts.into_iter().filter(|u| !u.is_empty()) {
+                let mut its = here.texts.iter_mut();
+                match its.find(|t| t.env == env && t.now.to == old.to) {
+                    // Both are only here: neither may be lost, and none is there twice.
+                    Some(t) => {
+                        if old.text.contains(&t.now.text) {
+                            t.now.text = old.text;
+                        } else if !t.now.text.contains(&old.text) {
+                            t.now.text = both(&old.text, &t.now.text);
+                        }
+                        t.now.files = all(&old.files, &t.now.files);
+                    }
+                    // What the computer had was not kept: the connect puts the two together.
+                    None => here.texts.push(Text {
+                        env: env.clone(),
+                        had: Unsent::nothing(old.to.clone()),
+                        now: old,
+                    }),
+                }
+            }
+        }
+        if read.is_empty() {
+            return None;
+        }
+        *version += 1;
+        store.write(*version, here, &[]);
+        // Else they are read again at the next start.
+        if !store.failed() {
+            read.iter().for_each(|files| attach::drop_old_texts(files));
+        }
+        let why = "Some of what you had typed without a connection could not be read and is lost.";
+        lost.then(|| why.to_owned())
     }
 
     /// Take up what `computer` was not given before, for its next connect to settle.
@@ -1352,10 +1401,12 @@ impl Core {
             me.computers = Computers::load(&core.dir);
             let Opened { store, here, note } = Store::open(&core.dir);
             (me.store, me.here.0) = (store, here);
+            let old = me.take_old_texts(&core.dir);
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
-            me.error = note.unwrap_or_default();
+            let notes: Vec<_> = note.into_iter().chain(old).collect();
+            me.error = notes.join("\n");
         }
         core
     }
@@ -4052,6 +4103,74 @@ mod tests {
         next.core.forget("bb".repeat(32));
         assert_eq!(list(&next), []);
         lock(&next.core.inner).store = None;
+    }
+
+    #[test]
+    fn texts_of_a_test_build_are_taken_over_once() {
+        let phone = Phone::new(vec![]);
+        phone.keeps();
+        let mut me = lock(&phone.core.inner);
+        let dir = &phone.core.dir;
+        me.computers.put(pairing("aa", "t"));
+        me.computers.put(pairing("bb", "t"));
+        let file = |computer: &str| {
+            let store = attach::store(dir, &computer.repeat(32));
+            std::fs::create_dir_all(&store).unwrap();
+            store.join("texts.json")
+        };
+        let json = |u: &[Unsent]| serde_json::to_string(u).unwrap();
+        let draft = text(to("a"), "half a day");
+        std::fs::write(file("aa"), json(std::slice::from_ref(&draft))).unwrap();
+        // One entry of the other is not a text; the rest of it still counts.
+        let other = text(to("b"), "for the other");
+        let damaged = json(std::slice::from_ref(&other)).replacen('[', "[7,", 1);
+        std::fs::write(file("bb"), damaged).unwrap();
+        // Something of the same box is here already.
+        let newer = Text {
+            env: "bb".repeat(32),
+            now: text(to("b"), "newer"),
+            had: Unsent::nothing(to("b")),
+        };
+        me.here.0.texts.push(newer);
+        // A photo that waits is not touched.
+        let photo = attach::store(dir, &"aa".repeat(32)).join("5");
+        std::fs::create_dir_all(&photo).unwrap();
+
+        // While the list cannot be written, the files stay for the next start.
+        let blocked = dir.join(bunshn_protocol::UNSENT_HERE).join("list.json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(me.take_old_texts(dir).is_some_and(|e| e.contains("lost")));
+        assert!(file("aa").exists() && file("bb").exists());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(me.take_old_texts(dir).is_some());
+        assert!(!file("aa").exists() && !file("bb").exists() && photo.exists());
+        assert_eq!(me.take_old_texts(dir), None);
+
+        // They are on the disk as what no computer has, each once.
+        me.store = None;
+        let found = Store::open(dir).here.texts;
+        let found: Vec<_> = found.iter().map(|t| (&t.env[..2], &*t.now.text)).collect();
+        assert_eq!(
+            found,
+            [("bb", "for the other\nnewer"), ("aa", "half a day")]
+        );
+
+        // And the computer gets its own.
+        me.take_here();
+        drop(me);
+        phone.asked();
+        phone.hear(NetMsg::Online(None, vec![text(to("a"), "half")]));
+        phone.core.open("a".into());
+        assert_eq!(phone.core.text(), "half a day");
+        assert!(phone.asked().0.contains(&Request::SetUnsent(draft)));
+
+        // Cut off in the middle: nothing of it can be read, and it does not come up again.
+        let mut me = lock(&phone.core.inner);
+        me.store = Store::open(dir).store;
+        std::fs::write(file("aa"), "[{\"to\":{\"Thr").unwrap();
+        assert!(me.take_old_texts(dir).is_some_and(|e| e.contains("lost")));
+        assert!(!file("aa").exists());
+        assert_eq!(me.take_old_texts(dir), None);
     }
 
     #[test]
