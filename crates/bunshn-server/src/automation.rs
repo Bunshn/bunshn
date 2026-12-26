@@ -309,13 +309,14 @@ impl Core {
         thread: &ThreadId,
         text: String,
     ) -> Result<(), ProtoError> {
+        lock(&self.store).user_wrote(thread)?;
         match self.send_prompt(thread.clone(), text.clone()).await {
             Err(e) if e.code == ErrorCode::BadRequest => {}
             sent => return sent,
         }
         let idle = {
             let mut st = lock(&self.store);
-            st.queue_first(thread, &text, true)?;
+            st.queue_answer(thread, &text)?;
             // A turn that ended before the insert left the queue to us.
             st.ctx(thread)?.thread.status == ThreadStatus::Idle
         };
@@ -376,12 +377,12 @@ impl Core {
             }
             // While the agent asks the user something, only the user's own prompts go.
             let asks = self.codex.asks(thread_id);
-            let next = match lock(&self.store).pop_prompt(thread_id, asks) {
+            let (next, answer) = match lock(&self.store).pop_prompt(thread_id, asks) {
                 Ok(Some(next)) => next,
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
-            let keep = IfRestarting::PutBack(next.clone());
+            let keep = IfRestarting::PutBack(next.clone(), answer);
             match self
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)
                 .await
@@ -392,7 +393,7 @@ impl Core {
                 // Still busy (a user prompt won the race): keep it at the front.
                 Err(e) => {
                     eprintln!("automation: queued prompt not sent yet: {}", e.message);
-                    if let Err(e) = lock(&self.store).requeue(&next) {
+                    if let Err(e) = lock(&self.store).requeue(&next, answer) {
                         eprintln!("automation: queued prompt lost: {}", e.message);
                     }
                     self.claude.make_way(thread_id);

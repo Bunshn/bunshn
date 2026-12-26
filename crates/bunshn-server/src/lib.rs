@@ -135,8 +135,9 @@ impl Default for Timeouts {
 enum IfRestarting {
     /// Queued at the back; `user`: the user wrote it.
     Queue { user: bool },
-    /// It came from the queue: back to its place.
-    PutBack(bunshn_protocol::QueuedPrompt),
+    /// It came from the queue: back to its place. With it, whether it answers a question
+    /// (`Store::pop_prompt`).
+    PutBack(bunshn_protocol::QueuedPrompt, bool),
 }
 
 pub struct Server {
@@ -283,7 +284,7 @@ impl Core {
         // waits in the queue.
         let user = match &keep {
             IfRestarting::Queue { user } => *user,
-            IfRestarting::PutBack(prompt) => prompt.user,
+            IfRestarting::PutBack(prompt, _) => prompt.user,
         };
         if user {
             self.codex.dismiss_question(&thread_id);
@@ -299,7 +300,7 @@ impl Core {
             if store.restarting {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
-                    IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                    IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
                 };
             }
             let begun = if compact {
@@ -612,7 +613,7 @@ impl Core {
                 let p = lock(&self.store).take_queued(&thread_id, id)?;
                 let sent = self.steer(&thread_id, p.text.clone(), p.user).await;
                 if sent.is_err() {
-                    lock(&self.store).requeue(&p)?;
+                    lock(&self.store).requeue(&p, false)?;
                 }
                 sent.map(|()| Response::Ok)
             }
@@ -2331,13 +2332,13 @@ mod tests {
             let thread = p.default_thread_id;
             st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
             st.queue_prompt(&thread, "mine", true).unwrap();
-            let popped = st.pop_prompt(&thread, false).unwrap().unwrap();
+            let (popped, _) = st.pop_prompt(&thread, false).unwrap().unwrap();
             // The update starts between the queue being read and the prompt being sent.
             st.restarting = true;
             (thread, popped)
         };
         let text = popped.text.clone();
-        let keep = IfRestarting::PutBack(popped);
+        let keep = IfRestarting::PutBack(popped, false);
         server.core.start_prompt(thread, text, keep).await.unwrap();
         let queue: Vec<(String, bool)> = {
             let st = lock(&server.core.store);
@@ -2386,13 +2387,31 @@ mod tests {
             let thread = p.default_thread_id;
             st.begin_turn(&thread, "from an agent").unwrap();
             st.queue_prompt(&thread, "another", false).unwrap();
+            st.queue_prompt(&thread, "for later", true).unwrap();
             thread
         };
         let answer = "Which?: Blue".to_owned();
         server.core.send_or_queue(&thread, answer).await.unwrap();
-        let next = lock(&server.core.store).pop_prompt(&thread, false);
-        let next = next.unwrap().unwrap();
-        assert_eq!((&*next.text, next.user), ("Which?: Blue", true));
+        {
+            let mut st = lock(&server.core.store);
+            // The turn that came first fails: what the user queued is held, but not the answer.
+            st.hold_queue(&thread, true).unwrap();
+            let (next, answer) = st.pop_prompt(&thread, false).unwrap().unwrap();
+            assert_eq!((&*next.text, next.user), ("Which?: Blue", true));
+            // Not sent after all, it is still that.
+            st.requeue(&next, answer).unwrap();
+            assert!(st.has_queued(&thread));
+            let mut order = Vec::new();
+            while let Some((p, _)) = st.pop_prompt(&thread, false).unwrap() {
+                order.push(p.text);
+            }
+            assert_eq!(order, ["Which?: Blue", "another"]);
+            assert!(st.queue_held(&thread) && !st.has_queued(&thread));
+        }
+        // An answer is something the user wrote: what was held may go after it.
+        let again = "Which?: Red".to_owned();
+        server.core.send_or_queue(&thread, again).await.unwrap();
+        assert!(!lock(&server.core.store).queue_held(&thread));
         server.shutdown().await;
     }
 
