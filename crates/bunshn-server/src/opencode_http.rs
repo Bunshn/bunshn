@@ -26,8 +26,7 @@ use tokio::{
 use crate::{
     acp_adapter::effort_words,
     acp_adapter::{
-        OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode,
-        summarize, truncate,
+        SUMMARY_MAX, approval_json, changes_input, input_json, pick_mode, summarize, truncate,
     },
     checkpoint::fail_turn,
     http::{Endpoint, base64},
@@ -1116,7 +1115,7 @@ impl OpenCodeHttp {
                             thread_id: thread_id.clone(),
                             call_id: id.to_owned(),
                             ok: ty == "session.tool.success",
-                            output_excerpt: truncate(&out, OUTPUT_EXCERPT_MAX),
+                            output_excerpt: out,
                         });
                     }
                 }

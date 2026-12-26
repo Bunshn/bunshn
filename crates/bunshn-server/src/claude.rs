@@ -20,7 +20,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, input_json, truncate},
+    acp_adapter::{SUMMARY_MAX, approval_json, input_json, truncate},
     checkpoint::fail_turn,
     provider::{
         Left, ProviderAdapter, compacted, is_compact, note, still_running, tool_state, unused,
@@ -610,7 +610,7 @@ impl ClaudeAdapter {
                 thread_id: s.thread_id.clone(),
                 call_id: call_id.to_owned(),
                 ok: v["status"] == "completed",
-                output_excerpt: truncate(summary, OUTPUT_EXCERPT_MAX),
+                output_excerpt: summary.to_owned(),
             };
             self.emit(&s.thread_id, None, vec![ended]);
         }
@@ -813,10 +813,7 @@ impl ClaudeAdapter {
                             thread_id: thread_id.clone(),
                             call_id,
                             ok: !block["is_error"].as_bool().unwrap_or(false),
-                            output_excerpt: truncate(
-                                &tool_result_text(&block["content"]),
-                                OUTPUT_EXCERPT_MAX,
-                            ),
+                            output_excerpt: tool_result_text(&block["content"]),
                         });
                     }
                 }

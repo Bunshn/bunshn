@@ -598,7 +598,20 @@ mod tests {
         other: Thread,
     }
 
+    /// The key of a shared tool.
+    const KEY: &str = "k3y-0123456789-abcdefghij";
+
     impl Rig {
+        fn shares_key(&self) {
+            let def = json!({"url": "https://a.dev/mcp", "keys": {"API_KEY": KEY}, "on": true,
+                "per_thread": false});
+            let defs = [("docs".to_owned(), serde_json::from_value(def).unwrap())];
+            lock(&self.store).set_mcp_launch(crate::mcp::Launch {
+                bin: "none".into(),
+                defs: std::sync::Arc::new(Mutex::new(defs.into())),
+            });
+        }
+
         fn new(title: &str) -> Self {
             let dir = crate::temp::temp_dir("lookup");
             let mut store = Store::open(&dir.join("bunshn.db")).unwrap();
@@ -785,8 +798,7 @@ mod tests {
         let r = Rig::new("Other");
         r.say(&r.other, Role::User, "look it up");
         let kept = crate::acp_adapter::OUTPUT_EXCERPT_MAX;
-        let cut = crate::acp_adapter::truncate(&"y".repeat(kept + 9), kept);
-        r.ran(&r.other, "big", "Bash", &cut);
+        r.ran(&r.other, "big", "Bash", &"y".repeat(kept + 9));
         let args = json!({"thread_id": r.other.id.0, "tools": true});
         let web = |r: &Rig| r.ask("read_thread", args.clone()).unwrap();
         let got = web(&r);
@@ -819,19 +831,12 @@ mod tests {
     /// An excerpt that starts or ends within a key does not show the rest of it.
     #[test]
     fn a_search_hides_keys_before_it_cuts() {
-        let key = "k3y-0123456789-abcdefghij";
-        let r = Rig::new(&format!("Title {} {key}", "t".repeat(160)));
-        let def = json!({"url": "https://a.dev/mcp", "keys": {"API_KEY": key}, "on": true,
-            "per_thread": false});
-        let defs = [("docs".to_owned(), serde_json::from_value(def).unwrap())];
-        lock(&r.store).set_mcp_launch(crate::mcp::Launch {
-            bin: "none".into(),
-            defs: std::sync::Arc::new(Mutex::new(defs.into())),
-        });
+        let r = Rig::new(&format!("Title {} {KEY}", "t".repeat(160)));
+        r.shares_key();
         // One at the end of the excerpt, and one just before the word that is searched.
         for t in [&r.me, &r.other] {
-            r.say(t, Role::User, &format!("needle {} {key}", "x".repeat(160)));
-            r.say(t, Role::User, &format!("{key}{} needle", "-".repeat(20)));
+            r.say(t, Role::User, &format!("needle {} {KEY}", "x".repeat(160)));
+            r.say(t, Role::User, &format!("{KEY}{} needle", "-".repeat(20)));
         }
         r.say(&r.me, Role::User, "now");
         for query in ["needle", "title"] {
@@ -844,6 +849,26 @@ mod tests {
         // Nor does it say that a guess is right.
         let guess = r.ask("search_threads", json!({"query": "0123456789"}));
         assert!(guess.unwrap().contains("; 0 places in 0 threads"));
+    }
+
+    /// Nor does what is kept of a tool's output, wherever in the key it is cut.
+    #[test]
+    fn a_kept_output_hides_a_key_at_its_end() {
+        let r = Rig::new("Other");
+        r.shares_key();
+        let kept = crate::acp_adapter::OUTPUT_EXCERPT_MAX;
+        for of_key in [0, 1, 6, KEY.len() - 1, KEY.len()] {
+            let output = format!("{}{KEY}{}", "x".repeat(kept - of_key), " more".repeat(9));
+            r.ran(&r.me, "cut", "Bash", &output);
+            let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+            let text = calls.last().unwrap();
+            assert!(!text.contains("k3") && !text.contains("k…"), "{of_key}");
+            assert!(text.contains("kept only the first 4 KB"));
+        }
+        // One that is short enough stays whole.
+        r.ran(&r.me, "short", "Bash", &format!("a {KEY} b"));
+        let calls = lock(&r.store).calls_after(&r.me.id, 0).unwrap();
+        assert!(calls.last().unwrap().ends_with("\na [secret] b"));
     }
 
     /// Only the start of a tool's output is kept. It says so for all that a search found.

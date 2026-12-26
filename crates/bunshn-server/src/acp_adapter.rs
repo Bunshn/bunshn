@@ -821,10 +821,7 @@ impl AcpAdapter {
                             thread_id: thread_id.clone(),
                             call_id: call_id.to_owned(),
                             ok: status == "completed",
-                            output_excerpt: truncate(
-                                &content_text(&u["content"]),
-                                OUTPUT_EXCERPT_MAX,
-                            ),
+                            output_excerpt: content_text(&u["content"]),
                         });
                     }
                 }

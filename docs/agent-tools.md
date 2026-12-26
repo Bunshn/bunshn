@@ -62,7 +62,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 ### Look-ups
 
-`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`.
+`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`; they are taken out of a tool's output before the 4 KB of it are stored (`Store::emit`).
 
 - **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
 - **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.

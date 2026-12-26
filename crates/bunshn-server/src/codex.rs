@@ -25,8 +25,8 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{
-        INPUT_JSON_MAX, OUTPUT_EXCERPT_MAX, SUMMARY_MAX, approval_json, changes_input, input_json,
-        resolve_program, truncate,
+        INPUT_JSON_MAX, SUMMARY_MAX, approval_json, changes_input, input_json, resolve_program,
+        truncate,
     },
     checkpoint::fail_turn,
     provider::{Left, ProviderAdapter, compacted, is_compact, tool_state},
@@ -876,7 +876,7 @@ impl CodexAdapter {
                         thread_id: thread_id.clone(),
                         call_id: id.to_owned(),
                         ok,
-                        output_excerpt: truncate(&output, OUTPUT_EXCERPT_MAX),
+                        output_excerpt: output,
                     });
                 }
             }
