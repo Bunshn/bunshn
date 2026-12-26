@@ -112,7 +112,10 @@ fn rows(h: &Handoff) -> Vec<(&'static str, &'static str, String, Option<u32>)> {
     let size = Some(h.conversation_tokens);
     out.push(("message-square", "Conversation", said, size));
     if h.files > 0 {
-        let files = count(h.files, "file");
+        let mut files = count(h.files, "file");
+        if looks_up(h) {
+            files += ", with the diff to read on demand";
+        }
         out.push(("file-diff", "Changed files", files, Some(h.files_tokens)));
     }
     if h.tasks_done + h.tasks_open > 0 {
@@ -131,6 +134,12 @@ fn rows(h: &Handoff) -> Vec<(&'static str, &'static str, String, Option<u32>)> {
     out
 }
 
+/// Whether the text told the agent that it can look up the rest. It does that at its end.
+fn looks_up(h: &Handoff) -> bool {
+    let end = h.text.rsplit_once("\n\nNot included: ");
+    end.is_some_and(|(_, end)| end.contains("read_changes"))
+}
+
 fn left_behind(h: &Handoff) -> String {
     let from = h.info.from;
     let mut what = vec![format!("{}\u{2019}s reasoning", from.agent())];
@@ -144,11 +153,16 @@ fn left_behind(h: &Handoff) -> String {
             count(h.tool_calls, "tool call")
         ));
     }
-    match what.pop() {
+    let what = match what.pop() {
         Some(last) if what.len() == 1 => format!("{} and {last}.", what[0]),
         Some(last) if !what.is_empty() => format!("{}, and {last}.", what.join(", ")),
         last => last.unwrap_or_default() + ".",
+    };
+    if h.tool_calls > 0 && looks_up(h) {
+        let to = h.info.to.agent();
+        return format!("{what} {to} can look those outputs up in this thread when it needs them.");
     }
+    what
 }
 
 fn harness(p: Provider, color: Hsla) -> impl IntoElement {
@@ -711,6 +725,15 @@ mod tests {
             left_behind(&h),
             "Claude\u{2019}s reasoning, its own memory, and the output of 31 tool calls."
         );
+        let text = std::mem::replace(
+            &mut h.text,
+            "Context\n\nNot included: x.\n\nread_changes the diffs".into(),
+        );
+        assert_eq!(rows(&h)[1].2, "4 files, with the diff to read on demand");
+        assert!(left_behind(&h).ends_with(
+            "tool calls. Codex can look those outputs up in this thread when it needs them."
+        ));
+        h.text = text;
         h.info.to = Provider::ClaudeCode;
         h.info.reason = HandoffReason::SessionLost;
         assert_eq!(

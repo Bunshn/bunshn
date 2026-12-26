@@ -3,7 +3,7 @@
 //! (`bunshn-desktop` `timeline.rs` and `subthread.rs`): keep the two the same.
 
 use bunshn_client::words::{
-    UNFINISHED, describe, error_text, fmt_secs, is_report, one_line, own_tool,
+    UNFINISHED, describe, error_text, fmt_secs, is_report, looked_up, one_line, own_tool,
 };
 use bunshn_protocol::{
     Approval, CONTEXT_CLEARED, Event, Message, PlanEntry, PlanStatus, Project, Role, STEERED,
@@ -108,6 +108,15 @@ impl Step {
     }
 
     pub fn finish(&mut self, ok: bool, output: &str, finished_at: i64, at: &Place) {
+        let look = |id: &str| at.label(id);
+        let agent = |_: &str| String::new();
+        let looked = looked_up(&self.name, &self.input, Some(output), &look, &agent);
+        if let Some(looked) = looked.filter(|_| ok) {
+            self.target = looked.target;
+            if looked.other.is_some() {
+                self.target += " (other thread)";
+            }
+        }
         self.ok = Some(ok);
         self.output = output.to_owned();
         self.finished_at = Some(finished_at);
