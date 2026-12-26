@@ -20,9 +20,9 @@ use crate::{
     Core, attachments,
     branches::{commit_of, contains},
     forge::{self, Account, Body},
-    git::{self, NETWORK},
-    lookup,
-    store::{Store, bad, lock},
+    git::{self, LOCAL, NETWORK},
+    lookup, stash,
+    store::{Store, Tidy, bad, lock},
     workspace::{self, Hosts},
 };
 
@@ -462,7 +462,6 @@ impl Repo {
             of.copied()
                 .ok_or_else(|| bad("the repository does not allow this way of merging"))
         };
-        // Bitbucket takes no commit: `head` was compared just before this.
         let done = match self.acct.kind {
             ForgeKind::GitHub => {
                 let way = match method {
@@ -478,20 +477,67 @@ impl Repo {
                 self.send(&url, Body::Put(json!({ "sha": head, "squash": squash })))?
             }
             ForgeKind::Bitbucket => {
+                let strategy = strategy()?;
+                self.unchanged(v, head)?;
                 let body = json!({
                     "type": "pullrequest_merge_parameters",
-                    "merge_strategy": strategy()?,
+                    "merge_strategy": strategy,
                     "close_source_branch": false,
                 });
                 self.send(&url, Body::Json(body))?
             }
             ForgeKind::BitbucketServer => {
-                let version = &v["version"];
-                let body = json!({ "strategyId": strategy()?, "version": version });
+                let strategy = strategy()?;
+                let version = &self.unchanged(v, head)?["version"];
+                let body = json!({ "strategyId": strategy, "version": version });
                 self.send(&format!("{url}?version={version}"), Body::Json(body))?
             }
         };
         Ok(git::parse_pr_state(&done) == Some(PrState::Merged))
+    }
+
+    /// The pull request `v` as it is now, if it still is at `head` and goes to the same branch.
+    /// Bitbucket takes no commit with a merge, and it is not known whether a push changes the
+    /// version of Data Center: so this is asked right before. What is pushed between this answer
+    /// and the merge is merged unseen.
+    fn unchanged(&self, v: &Value, head: &str) -> Result<Value, ProtoError> {
+        let now = match self.get(&self.pull_url()) {
+            Ok(now) => now,
+            Err(Miss::Failed(why)) => return Err(bad(why)),
+            Err(Miss::Refused(_)) => return Err(bad("cannot read the pull request again")),
+        };
+        let kind = self.acct.kind;
+        let same = git::parse_pr_state(&now) == Some(PrState::Open)
+            && head_of(kind, &now).as_deref() == Some(head)
+            && base_of(kind, &now) == base_of(kind, v);
+        match same {
+            true => Ok(now),
+            false => Err(bad(
+                "the pull request changed on the host just now: look at it again",
+            )),
+        }
+    }
+
+    /// Whether `v` is the pull request at `url`. The remote of a repository can be changed: its
+    /// number then is another one's.
+    fn is_at(&self, v: &Value, url: &str) -> Option<bool> {
+        let there = match self.acct.kind {
+            ForgeKind::GitHub => &v["html_url"],
+            ForgeKind::GitLab => &v["web_url"],
+            ForgeKind::Bitbucket => &v["links"]["html"]["href"],
+            ForgeKind::BitbucketServer => &v["links"]["self"][0]["href"],
+        };
+        let bare = |u: &str| u.trim_end_matches('/').to_ascii_lowercase();
+        Some(bare(there.as_str()?) == bare(url))
+    }
+
+    /// Nothing is asked of the host for another pull request than the one at `url`.
+    fn must_be_at(&self, v: &Value, url: &str) -> Result<(), ProtoError> {
+        match self.is_at(v, url) {
+            Some(true) => Ok(()),
+            Some(false) => Err(bad(MOVED)),
+            None => Err(bad("the host does not say which pull request this is")),
+        }
     }
 
     /// Have the host merge `v` once it is ready, or no longer.
@@ -613,6 +659,7 @@ impl Repo {
 }
 
 const RULE: &str = "A rule of the repository blocks it";
+const MOVED: &str = "The remote is another repository now than the one of this pull request";
 const NOT_YOU: &str = "You cannot merge here";
 
 fn words(name: &str) -> String {
@@ -858,6 +905,11 @@ fn look_at(
             return Ok((details, Value::Null));
         }
     };
+    if repo.is_at(&v, &pr.url) == Some(false) {
+        details.missing = Some(MOVED.into());
+        lock(store).set_pr_state(thread_id, pr.state, "", None)?;
+        return Ok((details, Value::Null));
+    }
     let words = |v: &Value| text(v, 300);
     details.state = git::parse_pr_state(&v).unwrap_or(pr.state);
     details.title = words(&v["title"]);
@@ -884,7 +936,11 @@ fn look_at(
         }
         details.checks.sort_by_key(|c| c.state);
         match repo.merge_state(&v, &details) {
-            Ok(m) => details.merge = Some(m),
+            Ok(mut m) => {
+                m.branch = branch_of(&v).unwrap_or_default();
+                m.keeps = keeps(store, thread_id, &v, &details.base)?;
+                details.merge = Some(m);
+            }
             Err(Miss::Failed(why)) => return Err(bad(why)),
             Err(Miss::Refused(_)) => {
                 details.missing.get_or_insert_with(|| {
@@ -895,7 +951,12 @@ fn look_at(
     }
     let mut store = lock(store);
     let auto = details.merge.as_ref().map(|m| m.auto == Some(true));
-    if details.state == PrState::Closed || auto == Some(false) {
+    let over = match store.tidy_of(thread_id).and_then(|t| t.merging) {
+        // The host works on it, whatever it says of merging by itself, but not on newer commits.
+        Some(at) => details.state == PrState::Open && at != details.head,
+        None => auto == Some(false),
+    };
+    if details.state == PrState::Closed || over {
         // Taken back, here or on the host: a later merge is another one.
         store.set_tidy(thread_id, None)?;
     }
@@ -1053,6 +1114,17 @@ pub fn prepare_fix(
 
 // ---- merging ----
 
+/// The branch that the pull request `v` goes to.
+fn base_of(kind: ForgeKind, v: &Value) -> Option<&str> {
+    match kind {
+        ForgeKind::GitHub => &v["base"]["ref"],
+        ForgeKind::GitLab => &v["target_branch"],
+        ForgeKind::Bitbucket => &v["destination"]["branch"]["name"],
+        ForgeKind::BitbucketServer => &v["toRef"]["displayId"],
+    }
+    .as_str()
+}
+
 /// The branch of the pull request `v`.
 fn branch_of(v: &Value) -> Option<String> {
     let name = [
@@ -1079,6 +1151,13 @@ fn as_seen(
     if d.state != PrState::Open {
         return Err(bad("the pull request is not open any more"));
     }
+    if v.is_null() {
+        let why = d
+            .missing
+            .unwrap_or_else(|| "it cannot be merged now".into());
+        return Err(bad(why));
+    }
+    repo.must_be_at(&v, &pr.url)?;
     if d.head != head {
         return Err(bad(
             "there are other commits on the host now: look at it again",
@@ -1090,17 +1169,55 @@ fn as_seen(
     Ok((d, m, v, repo))
 }
 
-/// Nothing that is only here gets left out.
-fn all_pushed(store: &Arc<Mutex<Store>>, id: &ThreadId, v: &Value) -> Result<(), ProtoError> {
+/// Nothing that is only here gets left out of the merge of `head`.
+fn all_pushed(
+    store: &Arc<Mutex<Store>>,
+    id: &ThreadId,
+    v: &Value,
+    head: &str,
+) -> Result<(), ProtoError> {
     let cwd = workspace::repo_cwd(&workspace::ctx(store, id)?)?;
-    let status = git::status(&cwd, false).map_err(workspace::git_err)?;
-    match status.ahead {
-        n if n > 0 && status.branch == branch_of(v) => {
-            let s = if n == 1 { "" } else { "s" };
-            Err(bad(format!("{n} commit{s} not pushed")))
-        }
-        _ => Ok(()),
+    let here = git::current_branch(&cwd);
+    if here.is_none() || here != branch_of(v) {
+        return Ok(());
     }
+    // Commits on the host that were not fetched yet: what no remote has is only here.
+    let head = commit_of(&cwd, head);
+    let pushed = head.as_deref().unwrap_or("--remotes");
+    let args = ["rev-list", "--count", "HEAD", "--not", pushed];
+    let n = git::ok(&cwd, &args).map_err(workspace::git_err)?;
+    match n.as_str() {
+        "0" => Ok(()),
+        "1" => Err(bad("1 commit not pushed")),
+        n => Err(bad(format!("{n} commits not pushed"))),
+    }
+}
+
+/// Why the branch of the pull request `v` into `base` is not deleted after the merge: only one that
+/// Bunshn made for the worktree of the thread goes, never one of the user's own.
+fn keeps(
+    store: &Arc<Mutex<Store>>,
+    id: &ThreadId,
+    v: &Value,
+    base: &str,
+) -> Result<Option<String>, ProtoError> {
+    let (ctx, switched, prefix) = {
+        let s = lock(store);
+        (s.ctx(id)?, s.switched(id)?, s.branch_prefix())
+    };
+    let name = branch_of(v).unwrap_or_default();
+    let project = Path::new(&ctx.project_path);
+    let default = git::default_branch(project);
+    if name == base
+        || default.as_ref() == Some(&name)
+        || v["base"]["repo"]["default_branch"] == name
+    {
+        return Ok(Some("a main branch".into()));
+    }
+    let own = matches!(&ctx.thread.workspace,
+        Workspace::Worktree { branch, .. } if *branch == name);
+    let made = own && !switched && name.starts_with(&prefix);
+    Ok((!made).then(|| "not made by Bunshn".into()))
 }
 
 fn merge(
@@ -1108,7 +1225,7 @@ fn merge(
     hosts: &Hosts,
     id: &ThreadId,
     head: &str,
-    method: MergeMethod,
+    how: MergeHow,
 ) -> Result<(PullRequestDetails, Value), ProtoError> {
     let (mut d, m, v, repo) = as_seen(store, hosts, id, head)?;
     let counts = d.counts().unwrap_or_default();
@@ -1117,15 +1234,17 @@ fn merge(
         _ if m.blocked.is_some() => m.blocked,
         _ if counts.failed > 0 => Some("a check fails".into()),
         _ if counts.running > 0 => Some("its checks still run".into()),
-        _ if !m.methods.contains(&method) => Some("this way of merging is not allowed".into()),
+        _ if !m.methods.contains(&how.method) => Some("this way of merging is not allowed".into()),
         _ => None,
     };
     if let Some(why) = why {
         return Err(bad(why));
     }
-    all_pushed(store, id, &v)?;
-    if !repo.merge(&v, head, method)? {
-        // It takes its time, such as in a queue: a later look finds it merged.
+    all_pushed(store, id, &v, head)?;
+    if !repo.merge(&v, head, how.method)? {
+        // It takes its time, such as in a queue: a later look finds it merged, and tidies up.
+        let merging = Some(head.to_owned());
+        lock(store).set_tidy(id, Some(&Tidy { how, merging }))?;
         return Ok((d, v));
     }
     d.state = PrState::Merged;
@@ -1146,10 +1265,11 @@ fn set_auto(
         if m.auto.is_none() || d.draft || !m.methods.contains(&how.method) {
             return Err(bad("the host cannot merge it by itself now"));
         }
-        all_pushed(store, id, &v)?;
+        all_pushed(store, id, &v, head)?;
     }
     repo.auto(&v, head, how.map(|h| h.method))?;
-    lock(store).set_tidy(id, how)
+    let tidy = how.map(|how| Tidy { how, merging: None });
+    lock(store).set_tidy(id, tidy.as_ref())
 }
 
 pub fn mark_ready(
@@ -1157,10 +1277,13 @@ pub fn mark_ready(
     hosts: &Hosts,
     id: &ThreadId,
 ) -> Result<(), ProtoError> {
-    let (_, repo) = Repo::of(store, hosts, id)?;
+    let (pr, repo) = Repo::of(store, hosts, id)?;
     let repo = repo.map_err(bad)?;
     match repo.pull() {
-        Ok(v) => repo.ready(&v),
+        Ok(v) => {
+            repo.must_be_at(&v, &pr.url)?;
+            repo.ready(&v)
+        }
         Err(Miss::Failed(why)) => Err(bad(why)),
         Err(Miss::Refused(_)) => Err(bad(format!(
             "The token for {} lacks the right to read pull requests",
@@ -1200,13 +1323,63 @@ fn merged_tip(cwd: &Path, branch: &str, head: &str) -> Result<String, ProtoError
         .ok_or_else(|| bad("it has commits that were not merged"))
 }
 
-/// Delete the local `branch`, if it still is at `tip`. Squashed, git would not call it merged, so
-/// this is what keeps a commit made since.
+/// Delete the local `branch`, if it still is at `tip`: git compares it in the same step, so that a
+/// commit made since is kept. Squashed, git would not call it merged.
 fn delete_local(project: &Path, branch: &str, tip: &str) -> anyhow::Result<()> {
-    if commit_of(project, &format!("refs/heads/{branch}")).as_deref() != Some(tip) {
-        anyhow::bail!("it has commits that were not merged");
+    let full = format!("refs/heads/{branch}");
+    let at = ["for-each-ref", "--format=%(worktreepath)", &full];
+    if !git::ok(project, &at)?.is_empty() {
+        anyhow::bail!("it is checked out");
     }
-    git::ok(project, &["branch", "-D", "--", branch]).map(drop)
+    if let Err(e) = git::ok(project, &["update-ref", "-d", &full, tip]) {
+        if commit_of(project, &full).is_some_and(|now| now != tip) {
+            anyhow::bail!("it has commits that were not merged");
+        }
+        return Err(e);
+    }
+    // What it followed, which `git branch -D` would have taken along.
+    let section = format!("branch.{branch}");
+    let _ = git::run_git(project, &["config", "--remove-section", &section], LOCAL);
+    Ok(())
+}
+
+/// What git ignores in the worktree at `path`, and would be gone with it: files, and whole folders.
+/// Not the files that `project` has just the same.
+fn ignored(path: &Path, project: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    ];
+    let out = git::run_git(path, &args, LOCAL)?;
+    if !out.ok {
+        anyhow::bail!("git ls-files: {}", out.stderr.trim());
+    }
+    let main = stash::top(project)?;
+    let all = git::paths(&out.stdout);
+    let (folders, mut files): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| p.ends_with('/'));
+    files.retain(|f| !same_file(&path.join(f), &main.join(f)));
+    Ok((files, folders))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    // A larger one is not one of settings.
+    const MOST: u64 = 1 << 20;
+    let small =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MOST);
+    small(a) && small(b) && matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The first few of `names`.
+fn few(names: &[String]) -> String {
+    let first: Vec<_> = names.iter().take(3).map(|n| text(&json!(n), 80)).collect();
+    match names.len() - first.len() {
+        0 => first.join(", "),
+        n => format!("{} and {n} more", first.join(", ")),
+    }
 }
 
 impl Core {
@@ -1239,7 +1412,7 @@ impl Core {
     ) -> Result<Response, ProtoError> {
         let (of, hosts) = (id.clone(), self.pr.hosts.clone());
         let (d, v) = self
-            .blocking_ok(move |store| merge(store, &hosts, &of, &head, how.method))
+            .blocking_ok(move |store| merge(store, &hosts, &of, &head, how))
             .await?;
         if d.state == PrState::Merged {
             // Only this press counts now.
@@ -1270,22 +1443,40 @@ impl Core {
         if let (Ok(ctx), Some(branch)) = (ctx, branch_of(v).filter(|b| *b != d.base)) {
             let mut stays = Vec::new();
             let project = PathBuf::from(&ctx.project_path);
-            let own = matches!(ctx.thread.workspace, Workspace::Worktree { .. });
+            let worktree = match &ctx.thread.workspace {
+                Workspace::Worktree { path, .. } => Some(PathBuf::from(path)),
+                _ => None,
+            };
             let (cwd, name, at) = (project.clone(), branch.clone(), d.head.clone());
-            let worktree = PathBuf::from(&ctx.cwd);
+            let (of, asked, base) = (id.clone(), v.clone(), d.base.clone());
             let (mut deleted, mut removed) = (None, None);
             let looked = self
-                .blocking_ok(move |_| {
+                .blocking_ok(move |store| {
                     // Bitbucket gives only the start of it.
                     let head = commit_of(&cwd, &at).unwrap_or(at);
-                    // Looked at before anything goes.
-                    let tip =
-                        (own && how.remove_worktree).then(|| merged_tip(&worktree, &name, &head));
-                    let gone = (how.delete_branch).then(|| delete_remote(&cwd, &name, &head));
-                    Ok((tip, gone))
+                    // Looked at before anything goes: without its worktree the thread no longer
+                    // tells whose the branch is.
+                    let keeps = keeps(store, &of, &asked, &base)?;
+                    let tip = worktree.filter(|_| how.remove_worktree).map(|path| {
+                        let tip = merged_tip(&path, &name, &head)?;
+                        let (files, folders) = ignored(&path, &cwd).map_err(workspace::git_err)?;
+                        match files.is_empty() {
+                            true => Ok((tip, folders)),
+                            false => Err(bad(format!("git ignores {} in it", few(&files)))),
+                        }
+                    });
+                    let delete = how.delete_branch && keeps.is_none();
+                    let gone = delete.then(|| delete_remote(&cwd, &name, &head));
+                    Ok((keeps.filter(|_| how.delete_branch), tip, gone))
                 })
                 .await;
-            let (tip, gone) = looked.unwrap_or_default();
+            let (keeps, tip, gone) = looked.unwrap_or_else(|e| {
+                eprintln!("pull: nothing is tidied up: {}", e.message);
+                (None, None, None)
+            });
+            if let Some(why) = keeps {
+                stays.push(format!("The branch {branch} stays: {why}"));
+            }
             match gone {
                 Some(Ok(())) => deleted = Some(format!("deleted {branch} on the remote")),
                 Some(Err(e)) => stays.push(format!("The branch stays on the remote: {e:#}")),
@@ -1294,20 +1485,23 @@ impl Core {
             if let Some(tip) = tip {
                 let gone = match tip {
                     Err(why) => Err(why),
-                    Ok(tip) => self
+                    Ok((tip, folders)) => self
                         .git_request(Request::RemoveWorktree {
                             thread_id: id.clone(),
                             delete_branch: false,
                             force: false,
                         })
                         .await
-                        .map(|_| tip),
+                        .map(|_| (tip, folders)),
                 };
                 match gone {
-                    Ok(tip) => {
+                    Ok((tip, folders)) => {
                         self.terminals.close(id);
                         self.shared.close(id);
-                        removed = Some("removed the worktree".to_owned());
+                        removed = Some(match folders.is_empty() {
+                            true => "removed the worktree".to_owned(),
+                            false => format!("removed the worktree with {}", few(&folders)),
+                        });
                         if deleted.is_some() {
                             let name = branch.clone();
                             let gone = self
@@ -1379,8 +1573,14 @@ mod tests {
         run(&["switch", "-q", "main"]);
         assert!(delete_local(&dir, "retry", &tip).is_err());
         assert_eq!(run(&["rev-parse", "retry"]), later);
+        // Nor is one that is checked out somewhere.
+        run(&["switch", "-q", "retry"]);
+        assert!(delete_local(&dir, "retry", &later).is_err());
+        run(&["switch", "-q", "main"]);
+        run(&["config", "branch.retry.remote", "origin"]);
         delete_local(&dir, "retry", &later).unwrap();
         assert!(commit_of(&dir, "retry").is_none());
+        assert!(git::ok(&dir, &["config", "branch.retry.remote"]).is_err());
     }
 
     #[test]

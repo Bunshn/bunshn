@@ -8124,6 +8124,8 @@ struct Merging {
     pull: String,
     routes: Routes,
     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The address of the pull request for a person.
+    url: String,
 }
 
 impl Merging {
@@ -8159,7 +8161,15 @@ impl Merging {
         let routes = Routes::default();
         let answers = routes.clone();
         let (host, seen) = fake_host(move |what, signed_in| {
-            let known = answers.lock().unwrap().get(what).cloned();
+            let mut answers = answers.lock().unwrap();
+            let known = answers.get(what).cloned();
+            // What changes once this was asked: `after WHAT`, an object of other answers.
+            if let Some((_, then)) = answers.remove(&format!("after {what}")) {
+                let then: serde_json::Value = serde_json::from_str(&then).unwrap();
+                for (what, body) in then.as_object().unwrap() {
+                    answers.insert(what.clone(), (200, body.to_string()));
+                }
+            }
             match known {
                 Some(known) if signed_in => known,
                 _ => (if signed_in { 404 } else { 401 }, "{}".into()),
@@ -8197,6 +8207,7 @@ impl Merging {
         .await
         .unwrap();
         let mut rig = Rig::new(server.pairing(), &dir).await;
+        let url = format!("{host}/7");
         rig.call(Request::ForgeSetToken {
             host,
             user: None,
@@ -8234,6 +8245,7 @@ impl Merging {
             pull: format!("{repo}/{pulls}/7"),
             routes,
             seen,
+            url,
         };
         m.open(kind);
         m
@@ -8249,7 +8261,7 @@ impl Merging {
 
     /// Everything is there to merge it.
     fn open(&mut self, kind: ForgeKind) {
-        let (head, branch) = (self.head.clone(), self.branch.clone());
+        let (head, branch, url) = (self.head.clone(), self.branch.clone(), self.url.clone());
         match kind {
             ForgeKind::GitHub => {
                 self.github("clean", serde_json::json!({}));
@@ -8266,7 +8278,7 @@ impl Merging {
                 self.set(
                     "GET $PULL",
                     serde_json::json!({"state": "opened", "title": "Retry", "sha": head,
-                        "target_branch": "main", "source_branch": branch,
+                        "target_branch": "main", "source_branch": branch, "web_url": url,
                         "detailed_merge_status": "mergeable"}),
                 );
                 self.set(
@@ -8285,7 +8297,8 @@ impl Merging {
                     // Only the start of a commit's name.
                     serde_json::json!({"state": "OPEN", "title": "Retry",
                         "source": {"commit": {"hash": head[..12]}, "branch": {"name": branch}},
-                        "destination": {"branch": {"name": "main"}}}),
+                        "destination": {"branch": {"name": "main"}},
+                        "links": {"html": {"href": url}}}),
                 );
                 self.set(
                     &format!("GET $REPO/commit/{}/statuses?pagelen=100", &head[..12]),
@@ -8307,7 +8320,7 @@ impl Merging {
                     "GET $PULL",
                     serde_json::json!({"state": "OPEN", "title": "Retry", "version": 3,
                         "fromRef": {"latestCommit": head, "displayId": branch},
-                        "toRef": {"displayId": "main"}}),
+                        "toRef": {"displayId": "main"}, "links": {"self": [{"href": url}]}}),
                 );
                 let builds = format!("GET /rest/build-status/1.0/commits/{head}?limit=100");
                 let one = serde_json::json!({"values": [{"state": "SUCCESSFUL", "key": "unit"}]});
@@ -8334,6 +8347,7 @@ impl Merging {
     fn github(&mut self, state: &str, more: serde_json::Value) {
         let mut v = serde_json::json!({"state": "open", "title": "Retry", "node_id": "PR_7",
             "mergeable_state": state, "commits": 1, "base": {"ref": "main"},
+            "html_url": self.url,
             "head": {"sha": self.head, "ref": self.branch}});
         for (k, field) in more.as_object().unwrap() {
             v[k] = field.clone();
@@ -8512,12 +8526,24 @@ async fn a_merge_is_refused_when_something_is_in_the_way() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_not_merged_stays() {
     let mut m = Merging::new(ForgeKind::GitHub).await;
-    // The host shows an older commit than the remote has by now.
+    m.checks(&["running"]);
+    m.github("blocked", serde_json::json!({"auto_merge": {}}));
+    m.set("POST /api/graphql", serde_json::json!({"data": {}}));
+    m.rig
+        .call(Request::SetAutoMerge {
+            thread_id: m.rig.thread.clone(),
+            head: m.head.clone(),
+            how: Some(ALL_GONE),
+        })
+        .await;
+    // The host merges an older commit than the remote has by now.
     std::fs::write(m.worktree.join("g.txt"), "g\n").unwrap();
     git_in(&m.worktree, &["add", "."]);
     git_in(&m.worktree, &["commit", "-qm", "pushed late"]);
     git_in(&m.worktree, &["push", "-q", "origin", &m.branch]);
-    m.merge().await.unwrap();
+    let merged = serde_json::json!({"state": "closed", "merged_at": "2026-01-31T10:00:00Z"});
+    m.github("clean", merged);
+    pull_request(&mut m.rig).await;
     assert!(m.on_remote() && m.is_here() && m.worktree.join("g.txt").exists());
     let note = m.note().await;
     assert_eq!(
@@ -8589,13 +8615,20 @@ async fn merged_when_ready_and_tidied_up_after() {
 async fn a_draft_is_marked_as_ready() {
     let mut m = Merging::new(ForgeKind::GitLab).await;
     let pull = serde_json::json!({"state": "opened", "title": "Draft: Retry", "draft": true,
-        "sha": m.head, "target_branch": "main", "detailed_merge_status": "draft_status"});
-    m.set("GET $PULL", pull);
+        "sha": m.head, "target_branch": "main", "detailed_merge_status": "draft_status",
+        "web_url": m.url});
+    // Another one of that number, where the remote is now.
+    let mut other = pull.clone();
+    other["web_url"] = "https://example.com/other/7".into();
+    m.set("GET $PULL", other);
     m.set("PUT $PULL", serde_json::json!({}));
     let thread_id = m.rig.thread.clone();
-    m.rig
-        .call(Request::MarkPullRequestReady { thread_id })
-        .await;
+    let ready = Request::MarkPullRequestReady { thread_id };
+    let r = m.rig.try_call(ready.clone()).await;
+    assert!(r.unwrap_err().message.contains("another repository"));
+    assert!(!m.asked("PUT $PULL", &[]));
+    m.set("GET $PULL", pull);
+    m.rig.call(ready).await;
     assert!(m.asked("PUT $PULL", &[r#"{"title":"Retry"}"#]));
     m.server.shutdown().await;
 }
@@ -14614,4 +14647,197 @@ async fn a_branch_named_like_an_option_is_refused() {
     assert!(refused.contains("option"), "{refused}");
     assert_eq!(exactly(&dir), before);
     server.shutdown().await;
+}
+
+/// The user's own branches are never deleted by a merge, wherever they are checked out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_deletes_no_branch_of_the_users_own() {
+    for in_worktree in [false, true] {
+        let mut m = Merging::new(ForgeKind::GitHub).await;
+        let branch = "develop";
+        git_in(&m.dir, &["branch", branch, &m.head]);
+        git_in(&m.dir, &["push", "-q", "origin", branch]);
+        if in_worktree {
+            let t = m.rig.thread.clone();
+            m.rig.switch(&t, branch, false).await.unwrap();
+        } else {
+            // From the local checkout: its thread has no worktree any more.
+            m.rig
+                .call(Request::RemoveWorktree {
+                    thread_id: m.rig.thread.clone(),
+                    delete_branch: true,
+                    force: true,
+                })
+                .await;
+            git_in(&m.dir, &["switch", "-q", branch]);
+        }
+        m.branch = branch.into();
+        m.github("clean", serde_json::json!({}));
+        let state = m.look().await;
+        assert_eq!(state.branch, branch);
+        assert_eq!(state.keeps.as_deref(), Some("not made by Bunshn"));
+
+        // Even if a client asks for it.
+        assert_eq!(m.merge().await.unwrap().state, PrState::Merged);
+        assert!(m.on_remote() && m.is_here(), "worktree: {in_worktree}");
+        let gone = if in_worktree {
+            ", removed the worktree"
+        } else {
+            ""
+        };
+        assert_eq!(
+            m.note().await,
+            format!("Merged #7 into main{gone}. The branch develop stays: not made by Bunshn")
+        );
+        m.server.shutdown().await;
+    }
+}
+
+/// One that the host calls its default is never deleted, whatever its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_never_deletes_the_default_branch() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    assert_eq!(m.look().await.keeps, None);
+    let base = serde_json::json!({"ref": "release", "repo": {"default_branch": m.branch}});
+    m.github("clean", serde_json::json!({ "base": base }));
+    assert_eq!(m.look().await.keeps.as_deref(), Some("a main branch"));
+    m.merge().await.unwrap();
+    assert!(m.on_remote() && m.is_here());
+    m.server.shutdown().await;
+}
+
+/// Bitbucket takes no commit with a merge: a push after the first look is seen at the second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_right_before_a_merge_on_bitbucket_stops_it() {
+    for (kind, asked, last) in [
+        (
+            ForgeKind::Bitbucket,
+            "POST $PULL/merge",
+            "GET $PULL/mergeability/checks",
+        ),
+        (
+            ForgeKind::BitbucketServer,
+            "POST $PULL/merge?version=3",
+            "GET $PULL/merge",
+        ),
+    ] {
+        let mut m = Merging::new(kind).await;
+        let head = pull_request(&mut m.rig).await.head;
+        let key = format!("GET {}", m.pull);
+        let body = m.routes.lock().unwrap()[&key].1.clone();
+        let pushed = body.replace(&head, &"ab".repeat(head.len() / 2));
+        let pushed: serde_json::Value = serde_json::from_str(&pushed).unwrap();
+        let mut then = serde_json::Map::new();
+        then.insert(key, pushed);
+        m.set(&format!("after {last}"), then.into());
+        let why = m.merge_at(&head).await.unwrap_err();
+        assert!(why.contains("changed on the host just now"), "{why}");
+        assert!(!m.asked(asked, &[]), "it was merged");
+        m.server.shutdown().await;
+    }
+}
+
+/// The remote is another repository now, which has a pull request of that number too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_of_another_repository_is_not_merged() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let head = m.head.clone();
+    let mine = std::mem::replace(&mut m.url, "https://github.com/o/other/pull/7".into());
+    m.github("clean", serde_json::json!({}));
+    let d = pull_request(&mut m.rig).await;
+    assert!(d.merge.is_none() && d.checks.is_empty());
+    let why = m.merge_at(&head).await.unwrap_err();
+    assert!(why.contains("another repository"), "{why}");
+    let ready = Request::MarkPullRequestReady {
+        thread_id: m.rig.thread.clone(),
+    };
+    let why = m.rig.try_call(ready).await.unwrap_err().message;
+    assert!(why.contains("another repository"), "{why}");
+    // One that it says nothing of is not merged either.
+    m.github("clean", serde_json::json!({ "html_url": null }));
+    let why = m.merge_at(&head).await.unwrap_err();
+    assert!(why.contains("which pull request"), "{why}");
+    assert!(!m.asked("PUT $PULL/merge", &[]));
+    m.url = mine;
+    m.github("clean", serde_json::json!({}));
+    m.merge().await.unwrap();
+    m.server.shutdown().await;
+}
+
+/// The host takes its time to merge: what was ticked is tidied up when it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_ends_later_is_tidied_up_then() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    m.set("PUT $PULL/merge", serde_json::json!({"merged": false}));
+    assert_eq!(m.merge().await.unwrap().state, PrState::Open);
+    // Not merging by itself is no reason to forget it.
+    m.checks(&["running"]);
+    m.github("blocked", serde_json::json!({}));
+    assert_eq!(m.look().await.auto, Some(false));
+    assert!(m.on_remote() && m.worktree.exists());
+    let merged = serde_json::json!({"state": "closed", "merged_at": "2026-01-31T10:00:00Z"});
+    m.github("clean", merged.clone());
+    assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
+    assert!(!m.on_remote() && !m.is_here() && !m.worktree.exists());
+    m.server.shutdown().await;
+
+    // Another commit came instead: that press is over.
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    m.set("PUT $PULL/merge", serde_json::json!({"merged": false}));
+    m.merge().await.unwrap();
+    let head = std::mem::replace(&mut m.head, "ab".repeat(20));
+    m.checks(&["success"]);
+    m.github("clean", serde_json::json!({}));
+    m.look().await;
+    m.head = head;
+    m.github("clean", merged);
+    pull_request(&mut m.rig).await;
+    assert!(m.on_remote() && m.worktree.exists());
+    m.server.shutdown().await;
+}
+
+/// The branch follows none on the remote: git counts nothing as ahead then.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_of_a_branch_without_an_upstream_are_not_left_out() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    git_in(&m.worktree, &["branch", "--unset-upstream"]);
+    std::fs::write(m.worktree.join("g.txt"), "g\n").unwrap();
+    git_in(&m.worktree, &["add", "."]);
+    git_in(&m.worktree, &["commit", "-qm", "only here"]);
+    assert_eq!(m.merge().await.unwrap_err(), "1 commit not pushed");
+    m.server.shutdown().await;
+}
+
+/// Files that git ignores would be gone with the worktree, and nobody would know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_with_ignored_files_of_its_own_stays() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    std::fs::write(m.dir.join(".git/info/exclude"), "*.env\ntarget/\n").unwrap();
+    std::fs::write(m.dir.join("same.env"), "A=1\n").unwrap();
+    std::fs::write(m.worktree.join("same.env"), "A=1\n").unwrap();
+    std::fs::write(m.worktree.join("my.env"), "B=2\n").unwrap();
+    m.merge().await.unwrap();
+    assert!(m.worktree.join("my.env").exists());
+    let note = m.note().await;
+    assert!(
+        note.ends_with("The worktree stays: git ignores my.env in it"),
+        "{note}"
+    );
+    m.server.shutdown().await;
+
+    // The same file as in the project is no loss, and a folder of build output is named.
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    std::fs::write(m.dir.join(".git/info/exclude"), "*.env\ntarget/\n").unwrap();
+    std::fs::write(m.dir.join("same.env"), "A=1\n").unwrap();
+    std::fs::write(m.worktree.join("same.env"), "A=1\n").unwrap();
+    std::fs::create_dir(m.worktree.join("target")).unwrap();
+    std::fs::write(m.worktree.join("target/x"), "x").unwrap();
+    m.merge().await.unwrap();
+    assert!(!m.worktree.exists());
+    let note = m.note().await;
+    assert!(
+        note.ends_with("removed the worktree with target/"),
+        "{note}"
+    );
+    m.server.shutdown().await;
 }

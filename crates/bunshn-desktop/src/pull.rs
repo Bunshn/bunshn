@@ -25,6 +25,7 @@ use crate::cards::glyph;
 use crate::linked_image::open_web;
 use crate::prefs::Page;
 use crate::settings::PanelTab;
+use crate::shell::ellipsize_middle;
 use crate::sidebar::{icon, spinner};
 use crate::theme::{self, Palette, palette, text};
 use crate::timeline::now_ms;
@@ -84,7 +85,7 @@ impl How {
         let picked = self.method.filter(|p| m.methods.contains(p));
         Some(MergeHow {
             method: picked.or(m.methods.first().copied())?,
-            delete_branch: !self.keep_branch,
+            delete_branch: !self.keep_branch && m.keeps.is_none(),
             remove_worktree: !self.keep_worktree && own_worktree(t),
         })
     }
@@ -105,6 +106,36 @@ impl Pull {
     fn details(&self, id: &ThreadId) -> Option<&PullRequestDetails> {
         self.of.get(id)?.details.as_ref()
     }
+}
+
+/// What the press that merges says of the branch that goes with it.
+fn deletes(how: MergeHow, m: &MergeState) -> String {
+    match how.delete_branch {
+        true => format!(" and delete {}", m.branch),
+        false => String::new(),
+    }
+}
+
+/// What the second press says it does, in a tool panel of `width`: long names lose their middle, the
+/// tooltip has all of it.
+fn asks(number: Option<u64>, base: &str, how: MergeHow, m: &MergeState, width: f32) -> String {
+    let number = number.map_or(String::new(), |n| format!(" #{n}"));
+    let whole = format!("Merge{number} into {base}{}?", deletes(how, m));
+    // What is left beside the edges, the icon and the menu, at the width of a letter.
+    let most = ((width - 100.) / 6.2) as usize;
+    let over = whole.chars().count().saturating_sub(most);
+    let names = |s: &str| s.chars().count();
+    let branch = names(&m.branch).saturating_sub(over).max(12);
+    let left = match how.delete_branch {
+        true => over.saturating_sub(names(&m.branch).saturating_sub(branch)),
+        false => over,
+    };
+    let m = MergeState {
+        branch: ellipsize_middle(&m.branch, branch),
+        ..MergeState::default()
+    };
+    let base = ellipsize_middle(base, names(base).saturating_sub(left).max(12));
+    format!("Merge{number} into {base}{}?", deletes(how, &m))
 }
 
 /// The one thing to do next with a pull request.
@@ -507,6 +538,7 @@ impl BunshnApp {
                 let b = button("pull-auto")
                     .icon(icon("git-merge"))
                     .label("Merge when ready")
+                    .tooltip(format!("{}{}", method_label(how.method), deletes(how, m)))
                     .on_click(act);
                 named("pull-auto", self.with_ways(key, b, m, how, t, cx))
             }
@@ -516,10 +548,7 @@ impl BunshnApp {
                 let sure = sure.is_some_and(|(of, at, _)| (of, at) == (&id, &head));
                 let label = match (mine, sure) {
                     (true, _) => "Merging\u{2026}".into(),
-                    (_, true) => {
-                        let number = d.number.map_or(String::new(), |n| format!(" #{n}"));
-                        format!("Merge{number} into {}?", d.base)
-                    }
+                    (_, true) => asks(d.number, &d.base, how, m, self.panel_w),
                     _ => "Merge".to_owned(),
                 };
                 let act = cx.listener(move |app, _, window, cx| {
@@ -529,7 +558,7 @@ impl BunshnApp {
                 let b = button("pull-merge")
                     .icon(icon("git-merge"))
                     .label(label)
-                    .tooltip(method_label(how.method))
+                    .tooltip(format!("{}{}", method_label(how.method), deletes(how, m)))
                     .on_click(act);
                 named("pull-merge", self.with_ways(key, b, m, how, t, cx))
             }
@@ -583,7 +612,20 @@ impl BunshnApp {
                 .checked(way == how.method);
                 menu.item(set(item, |how, to| how.method = to, Some(way)))
             });
-            let branch = PopupMenuItem::new("Then delete the branch").checked(how.delete_branch);
+            let branch = match m.keeps.clone() {
+                None => PopupMenuItem::new("Then delete the branch"),
+                Some(why) => PopupMenuItem::element(move |_, _| {
+                    div()
+                        .flex()
+                        .w_full()
+                        .gap(px(24.))
+                        .child(div().flex_1().child("Then delete the branch"))
+                        .child(div().text_size(px(text::SM)).child(why.clone()))
+                })
+                .accessibility_label("Then delete the branch")
+                .disabled(true),
+            };
+            let branch = branch.checked(how.delete_branch);
             let menu = menu.separator().item(set(
                 branch,
                 |how, _| how.keep_branch = !how.keep_branch,
@@ -1045,7 +1087,8 @@ mod tests {
 
     use super::{
         CheckCounts, CheckRun, CheckState, LOOK, MergeMethod, MergeState, Offer, PrInfo, PrState,
-        PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, badge, offer, says,
+        PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge, deletes, offer,
+        says,
     };
     use crate::drawn::{self, working};
 
@@ -1080,6 +1123,7 @@ mod tests {
         let mut merge = MergeState {
             methods: vec![MergeMethod::Squash, MergeMethod::Merge],
             commits: Some(3),
+            branch: "bunshn/retry".into(),
             ..MergeState::default()
         };
         change(&mut merge);
@@ -1288,6 +1332,28 @@ mod tests {
             assert!(!how.remove_worktree, "it has none");
             app.threads = vec![t];
             app.pull.of.insert(id.clone(), seen(d.clone()));
+        });
+        // Only a branch that Bunshn made goes, and the press that merges names it.
+        app.update(cx, |app, _| {
+            let mut m = d.merge.clone().unwrap();
+            let how = app.pull.how.of(&m, &app.threads[0]).unwrap();
+            assert_eq!(deletes(how, &m), " and delete bunshn/retry");
+            assert_eq!(
+                asks(Some(42), "main", how, &m, 440.),
+                "Merge #42 into main and delete bunshn/retry?"
+            );
+            // Long names stay in the card, however narrow, and keep both ends.
+            m.branch = "bunshn/cover-the-retry-budget-and-its-settings".into();
+            let base = "release/of-the-year-with-a-long-name";
+            for (width, base) in [(440., "main"), (360., "main"), (440., base)] {
+                let label = asks(Some(42), base, how, &m, width);
+                assert!(label.chars().count() as f32 * 6.2 <= width - 80., "{label}");
+                assert!(label.contains("delete bun") && label.ends_with("ings?"));
+            }
+            m.keeps = Some("not made by Bunshn".into());
+            let how = app.pull.how.of(&m, &app.threads[0]).unwrap();
+            assert!(!how.delete_branch);
+            assert_eq!(deletes(how, &m), "");
         });
         let press = |cx: &mut gpui_kit::VisualTestContext, head: &str| {
             app.update_in(cx, |app, window, cx| {

@@ -567,6 +567,11 @@ pub struct MergeState {
     pub update: bool,
     /// Whether the host will merge it once it is ready; `None` when that cannot be asked of it now.
     pub auto: Option<bool>,
+    /// Its branch.
+    pub branch: String,
+    /// Why Bunshn does not delete that branch after the merge, in a few words. `None`: Bunshn made
+    /// it, and deletes it if asked.
+    pub keeps: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,7 +586,8 @@ pub enum MergeMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeHow {
     pub method: MergeMethod,
-    /// On the remote, and here when its worktree goes too.
+    /// On the remote, and here when its worktree goes too. Only one that Bunshn made
+    /// (`MergeState::keeps`).
     pub delete_branch: bool,
     /// Only one that is clean and holds nothing that was not merged.
     pub remove_worktree: bool,

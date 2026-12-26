@@ -127,6 +127,15 @@ impl ThreadCtx {
     }
 }
 
+/// What to tidy up once a pull request is merged.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Tidy {
+    pub how: MergeHow,
+    /// The commit that the host was told to merge, when it still was at it. Otherwise it merges by
+    /// itself once all is ready.
+    pub merging: Option<String>,
+}
+
 /// Which turns of a thread are undone.
 #[derive(Clone, Copy)]
 pub enum Undo<'a> {
@@ -341,7 +350,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
     ("threads", "pr_checks", "TEXT"),
-    // `MergeHow` as JSON: what to tidy up when the host has merged it by itself.
+    // `Tidy` as JSON: what to tidy up when the host has merged it.
     ("threads", "pr_tidy", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
@@ -3318,8 +3327,8 @@ impl Store {
     }
 
     /// What to tidy up once the host has merged the thread's pull request.
-    pub fn set_tidy(&self, thread_id: &ThreadId, how: Option<MergeHow>) -> Result<(), ProtoError> {
-        let json = how.map(|h| serde_json::to_string(&h)).transpose();
+    pub fn set_tidy(&self, thread_id: &ThreadId, tidy: Option<&Tidy>) -> Result<(), ProtoError> {
+        let json = tidy.map(|h| serde_json::to_string(&h)).transpose();
         self.db
             .execute(
                 "UPDATE threads SET pr_tidy = ?2 WHERE id = ?1",
@@ -3331,14 +3340,14 @@ impl Store {
 
     /// The same, for the one that does it now.
     pub fn take_tidy(&self, thread_id: &ThreadId) -> Result<Option<MergeHow>, ProtoError> {
-        let how = self.tidy_of(thread_id);
-        if how.is_some() {
+        let tidy = self.tidy_of(thread_id);
+        if tidy.is_some() {
             self.set_tidy(thread_id, None)?;
         }
-        Ok(how)
+        Ok(tidy.map(|t| t.how))
     }
 
-    pub fn tidy_of(&self, thread_id: &ThreadId) -> Option<MergeHow> {
+    pub fn tidy_of(&self, thread_id: &ThreadId) -> Option<Tidy> {
         let sql = "SELECT pr_tidy FROM threads WHERE id = ?1";
         let json: Option<String> = (self.db)
             .query_row(sql, [&thread_id.0], |r| r.get(0))
