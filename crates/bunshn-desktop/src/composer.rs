@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use bunshn_client::choices::{DEFAULT_MODEL, MODES, mode_label, model_list};
 use bunshn_protocol::{
-    AgentInfo, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request, Response,
-    ThreadId, ThreadStatus,
+    AgentInfo, ChildReport, ModelInfo, PermissionMode, Project, ProjectId, Provider, Request,
+    Response, ThreadId, ThreadStatus,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -314,6 +314,8 @@ impl BunshnApp {
         let working = view.status == ThreadStatus::Working;
         let live = self.connected();
         let busy = view.status != ThreadStatus::Idle;
+        let to = self.unsent.to.clone();
+        let uploading = to.as_ref().is_some_and(|to| self.uploading(to));
         let action = if working {
             Button::new("stop")
                 .primary()
@@ -330,7 +332,7 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
-                .disabled(!live || busy)
+                .disabled(!live || busy || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         };
         // While a turn runs, Send queues (Enter too, unless it answers a pending approval).
@@ -340,7 +342,7 @@ impl BunshnApp {
                 .icon(icon("list-end"))
                 .rounded(px(999.))
                 .tooltip("Queue prompt")
-                .disabled(!live)
+                .disabled(!live || uploading)
                 .on_click(cx.listener(|app, _, window, cx| app.send(window, cx)))
         });
         // Ghost dropdowns: a leading icon, the value and a caret, no box until hovered.
@@ -557,19 +559,16 @@ impl BunshnApp {
             .border_1()
             .border_color(pal.border)
             .children(self.render_complete(cx))
-            .children(
-                self.unsent
-                    .to
-                    .as_ref()
-                    .and_then(|to| self.render_comments(to, cx)),
-            )
+            .children(to.as_ref().and_then(|to| self.render_chips(to, cx)))
+            .children(to.as_ref().and_then(|to| self.render_comments(to, cx)))
             .child(
-                Textarea::new(&self.input)
+                self.paste_area(to.clone(), Textarea::new(&self.input), cx)
                     .appearance(false)
                     .bordered(false)
                     .disabled(!live),
             )
             .child(footer);
+        let card = self.drop_area(to, card, cx);
         div()
             .flex()
             .flex_col()
@@ -597,14 +596,20 @@ impl BunshnApp {
                 .flex_wrap()
                 .gap(px(4.))
                 .children(list.iter().map(|p| {
-                    let text = bunshn_client::review::brief(&p.text);
-                    let first = text.lines().next().unwrap_or_default();
-                    let label: String = first.chars().take(48).collect();
-                    let label = if label.len() < text.len() {
-                        format!("{label}…")
-                    } else {
-                        label
+                    let (files, text) = bunshn_protocol::split_attachments(&p.text);
+                    // A sub-thread's report waits under its heading, as the chat shows it.
+                    let text = match ChildReport::parse(&p.text) {
+                        Some(report) => report.heading(),
+                        None => bunshn_client::review::brief(&text),
                     };
+                    let first = text.lines().next().unwrap_or_default();
+                    let mut label: String = first.chars().take(48).collect();
+                    let cut = label.len() < text.len();
+                    if !files.is_empty() {
+                        let s = if files.len() == 1 { "" } else { "s" };
+                        label = format!("{label} +{} file{s}", files.len());
+                    }
+                    let label = if cut { format!("{label}…") } else { label };
                     let (edit, cancel) = (p.clone(), p.clone());
                     div()
                         .flex()

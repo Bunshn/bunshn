@@ -281,6 +281,9 @@ fn list_files(root: &Path) -> Vec<String> {
         .args([
             "-c",
             "core.quotepath=false",
+            // A program the configuration names to watch files, which may be one in the project.
+            "-c",
+            "core.fsmonitor=false",
             "ls-files",
             "-co",
             "--exclude-standard",

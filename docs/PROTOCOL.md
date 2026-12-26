@@ -66,6 +66,19 @@ Over `--stdio` there are no close codes. A version mismatch, or an upstream serv
 
 The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cannot decode it, `welcome_protocol()` still reads its version. A version refusal, from any transport, comes back as `bunshn_client::Refused`: retrying cannot help, so the desktop shows the reason and retries every 60 s. A bad token is not `Refused`; re-pairing fixes it.
 
+### Update: the first message that works across versions
+
+`ClientMsg::Update { token, ask }` is sent **instead of** `Hello`, on a connection of its own, and answered by one `ServerMsg::Update` (`UpdateState`). No version is compared: it is how a client and a server of different protocols catch up.
+
+- `ask` is `Look`, `WhenIdle`, `Now` or `Cancel`. There is no field for a URL, a file or a version: the server finds, downloads and verifies the release itself (`bunshn-update`).
+- The token must be the local one (from this machine) or a paired device's. A pairing code is refused and not spent. Otherwise: `UNAUTHORIZED`.
+- Over `--stdio` the proxy puts in the local token and forwards to the running server; with none it answers `ByHand` itself and starts no server.
+- A server released before this closes with `BAD_HELLO`, and its `--stdio` proxy exits with a codec error: `bunshn_client::TooOld`.
+
+**What holds it back.** `WhenIdle` waits for turns, `ScheduleWakeup` timers, commands (Bunshn's and those a harness left running) and terminals, and `words` names each with its thread. `CronCreate` timers are only mentioned there: they stop until the thread's next prompt.
+
+**Frozen.** `ClientMsg::Update`, `UpdateAsk`, `ServerMsg::Update`, `UpdateState` and `UpdateStep` never change, not even by appending. `tests/frozen.rs` pins their bytes to `tests/frozen.txt`, and `packaging/release/protocol.mjs` compares that file with each product's last release, also when `PROTOCOL_VERSION` differs; it also checks the variants of `UpdateAsk` and `UpdateStep` in the source against the file.
+
 ### Close codes
 
 | Code | Name | When |
@@ -73,7 +86,7 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 0 | none | Normal close (`bye`, `shutdown`, `probe`). |
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
-| 3 | `BAD_HELLO` | First frame missing, late or not a `Hello`; or a second `Hello`. |
+| 3 | `BAD_HELLO` | First frame missing, late or neither `Hello` nor `Update`; or a second `Hello`. |
 | 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text and scratchpad pages, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
 
 ## Connect and a turn with an approval
@@ -114,9 +127,9 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
-  - in order among themselves in one thread: `Commit`, `CommitHunks`, `Push`, `CreatePullRequest`, `GetGitStatus`, `GetDiff` with a scope of git;
-  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RevertHunk`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `PolishText`, `Transcribe`, `Speak`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in order among themselves in one thread: `Commit`, `CommitHunks`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
+  - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RevertHunk`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
 - `Request::thread_id()` names the thread a request is about, so a client with several servers can route it.
 
@@ -214,6 +227,14 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `RestartAgent{thread_id}` | `Ok` | none. Ends the agent's process; the next turn starts it again in the same session, with its MCP servers. Idle threads only |
 | `ListToolServers{thread_id, start}` | `ToolServers`: each MCP server with its `state`, number of tools and `error` | none. Empty when no agent runs, unless `start` starts one. Waits up to 15 seconds for servers that are still starting. Always empty for Grok |
 
+| Request | Response | Events |
+|---|---|---|
+| `Upload{to, name, bytes}` | `Uploaded(id)` | none. Takes a file for the next message of the box `to` (as in `SetUnsent`), at most `MAX_ATTACHMENT` (10 MiB). Only the last part of `name` counts, made safe. An upload no message names is deleted after a day; at most 50 files or 100 MiB wait at once: the oldest that no request is sending make room, and a message that names one then fails with its file's name. Runs in order, so uploads do not pile up in memory |
+| `StartWithFiles{files, start}` | as `StartThread` | as `StartThread`; `files` are upload ids, at most `MAX_ATTACHMENTS` (10) files per message |
+| `SendWithFiles{files, thread_id, text, queue}` | as `SendPrompt` or, if `queue`, `QueuePrompt` | as those; `files` as above. No request holds another request |
+
+The server keeps a message's files in `<data>/attachments/<thread>/` until the thread is deleted (old uploads go when the server starts, and a folder that could not be deleted then at a start 7 days or more after the one that first missed its thread; a start that made the database deletes nothing), and names them by absolute path in a block in the message's text (`with_attachments`, read back with `split_attachments`): before the text, or after it for a slash command. The agent gets the same text, may read that folder (a sub-thread also its direct parent's when both are in one project, read-only: Claude Code by an allow rule, Codex because it reads anywhere; OpenCode and Grok cannot grant reading alone, so they are given nothing and ask), and gets images as image input too where the harness takes them (PNG, JPEG, GIF, WebP up to about 3.5 MB). Paths a message already names (one edited and sent again) are kept, and copied to the thread when they belong to another. `/clear`, `/compact` and `/mcp` take no files. A client shows the block as attachments and reads images with `ReadImage`.
+
 `SendPrompt` and `QueuePrompt` also take three texts that never reach the agent as a prompt: `/compact` (`COMPACT`; a turn of its own that ends with the System note `COMPACTED`; refused for Grok), `/clear` (as `ClearContext`, and it waits in the queue; see below) and `/mcp` (`RestartAgent`).
 
 A prompt whose trimmed text is exactly `/clear` (from either request) reaches no harness: the thread's agent ends, its session is forgotten, and `MessageAppended` (System, "Context cleared") and `ThreadUpdated` follow. No turn starts; queued prompts behind it are sent at once. `SendPrompt` still refuses it while a turn runs.
@@ -244,6 +265,7 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `RemoveWorktree{thread_id, delete_branch, force}` | `Ok` (error if the branch was kept) | `MessageAppended` (System note), `ThreadUpdated`, `GitStatusChanged` |
 | `Commit{thread_id, message, paths}` | `Ok` | `GitStatusChanged` (`ThreadUpdated` if the branch changed) |
 | `CommitHunks{thread_id, message, files}` | `Ok` | as `Commit`. `CommitFile{path, hunks}`: `None` is the whole file, else hunks from `GetDiff{Uncommitted}`. The files on disk stay as they are; what else is staged stays staged. Refused if a file has changed since, and during a merge. |
+| `MergeIntoParent{thread_id}` | `Merge(Merged{commit, files} \| NothingToMerge \| Conflicts(files))` | `GitStatusChanged` for the sub-thread and its parent after a merge. `git merge` of the sub-thread's branch into what its parent has checked out. An error when either checkout has a working thread, the sub-thread has uncommitted changes, the parent is detached, merging or rebasing, or git refuses; nothing is changed then (v10) |
 | `Push{thread_id}` | `Ok` | `GitStatusChanged` |
 | `CreatePullRequest{thread_id, title, body, base, draft}` | `PullRequest{url, number}` | `PullRequestCreated`, `ThreadUpdated`; none when the reply is only a compare link to open |
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
@@ -330,7 +352,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PairToken` | `Text` | none. The token to present at the next hello: a pairing code is swapped for the device's own token, an old device token for a fresh one; otherwise the one presented. Answered by the connection |
 | `ListClients` | `Clients` (`ClientInfo{addr, local, since, device, connected}`) | none. Connections past their hello, newest first and each paired device once, then the paired devices that are away. `since` is when it connected, or when it was last here. Local token only; a paired device gets `BadRequest` |
 | `RemoveDevice{id}` | `Clients` | none. Unpairs the device with that `ClientInfo.device`: its token stops working and its connections close with `UNAUTHORIZED`. Local token only, as above |
-| `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 8 MiB |
+| `ReadImage{thread_id, path}` | `Image` (the file's bytes) | none. `path` absolute or relative to the thread's workspace; image files only, at most 10 MiB |
 
 ### Events
 

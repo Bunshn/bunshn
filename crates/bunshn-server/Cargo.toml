@@ -20,6 +20,8 @@ bunshn-protocol = { path = "../bunshn-protocol" }
 # load on the first request and unload after 5 minutes idle.
 bunshn-dictate = { path = "../bunshn-dictate" }
 bunshn-speak = { path = "../bunshn-speak" }
+# Updating itself on a client's ask (update.rs).
+bunshn-update = { path = "../bunshn-update" }
 # Signing in to a shared tool (oauth.rs). Already in the tree via bunshn-client.
 sha2 = "0.11.3"
 # The keys of shared tools and the Git sign-ins (vault.rs): ring, already in the tree via quinn,

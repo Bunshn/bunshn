@@ -137,6 +137,9 @@ fn main() {
             "session/prompt" => {
                 let text = p["prompt"][0]["text"].as_str().unwrap_or_default();
                 log(&format!("prompt: {text}"));
+                for part in p["prompt"].as_array().into_iter().flatten().skip(1) {
+                    log(&format!("part: {} {}", part["type"], part["mimeType"]));
+                }
                 match text {
                     t if t.contains("[crash]") => {
                         send(

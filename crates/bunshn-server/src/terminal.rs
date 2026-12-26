@@ -250,6 +250,12 @@ impl Terminals {
         Ok((Vec::new(), 0, true))
     }
 
+    /// How many shells are open.
+    /// The threads that have a terminal open.
+    pub fn open_threads(&self) -> Vec<ThreadId> {
+        lock(&self.map).keys().cloned().collect()
+    }
+
     fn get(&self, thread_id: &ThreadId) -> Result<Arc<Term>> {
         lock(&self.map)
             .get(thread_id)

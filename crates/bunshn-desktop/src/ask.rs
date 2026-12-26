@@ -115,6 +115,10 @@ impl BunshnApp {
         let Some(typed) = self.unsent.to.clone().map(|to| self.typed(&to, cx)) else {
             return;
         };
+        // Attached files are a message of their own.
+        if self.has_attached(&typed.to) {
+            return self.send(window, cx);
+        }
         // Comments alone answer nothing: they wait for the next message.
         let nothing = self.input.read(cx).value().trim().is_empty();
         match (nothing, question) {
@@ -192,13 +196,15 @@ mod tests {
         };
         let first = field(0, cx).expect("a field for the key");
         assert!(field(1, cx).is_some());
-        while asked.try_recv().is_ok() {}
+        let _early: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
         first.update_in(cx, |input, window, cx| {
             input.set_value(" s3cret ", window, cx)
         });
         app.update(cx, |app, cx| app.allow(id.clone(), cx));
         cx.run_until_parked();
-        let sent = std::iter::from_fn(|| asked.try_recv().ok()).map(|c| c.req);
+        // Kept to the end: a dropped one reads as a lost connection.
+        let waiting: Vec<_> = std::iter::from_fn(|| asked.try_recv().ok()).collect();
+        let sent = waiting.iter().map(|c| c.req.clone());
         let sent: Vec<_> = sent
             .filter(|r| {
                 matches!(
@@ -217,6 +223,10 @@ mod tests {
         // New fields, for if the server did not get it.
         let left = field(0, cx).map(|i| i.read_with(cx, |i, _| i.value().to_string()));
         assert_eq!(left.unwrap_or_default(), "");
+        // Left unanswered, they would read as a lost connection while the test closes.
+        for c in waiting {
+            let _ = c.reply.try_send(Err("test over".into()));
+        }
     }
 
     #[core::prelude::v1::test]

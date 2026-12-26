@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The phone app is a workspace of its own, so desktop builds pull in nothing of Android.
+exclude = ["mobile"]
 
 # One version for every crate. release.yml puts the real one in (docs/RELEASING.md).
 [workspace.package]

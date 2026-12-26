@@ -448,7 +448,12 @@ mod tests {
 
     fn sent(asked: &async_channel::Receiver<Cmd>) -> Vec<Request> {
         std::iter::from_fn(|| asked.try_recv().ok())
-            .map(|c| c.req)
+            .map(|c| {
+                // Never answered, but not lost: the notice about that needs a part of the window
+                // that tests lack.
+                std::mem::forget(c.reply);
+                c.req
+            })
             .collect()
     }
 

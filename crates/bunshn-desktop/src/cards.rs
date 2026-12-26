@@ -2,11 +2,11 @@
 //! Sizes follow `docs/design/cards.js`.
 
 use bunshn_client::words::{
-    Described, Permit, Text, TextKind, bunshn_call, describe, fmt_secs, own_tool, permit,
-    scratch_page, shorten, shown_place, step_run, visible,
+    Described, Permit, Text, TextKind, bunshn_call, describe, ended_verb, fmt_secs, own_tool,
+    permit, run_summary, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Role, Secret, ShownPlace, Thread,
+    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Secret, ShownPlace, Thread,
     TurnInfo, Workspace,
 };
 use gpui_kit::component::{
@@ -52,51 +52,6 @@ pub fn fmt_ms(ms: i64) -> String {
     } else {
         format!("{}m {}s", s / 60, s % 60)
     }
-}
-
-/// `Changed 3 files, ran 2 commands`: what a run of steps did, from the icon and target of each.
-pub(crate) fn run_summary(steps: &[(&str, &str)]) -> String {
-    const KINDS: [&str; 5] = ["file-pen", "terminal", "file-text", "search", "globe"];
-    let mut parts = Vec::new();
-    let mut said = 0;
-    for kind in KINDS {
-        let mut targets: Vec<&str> = steps
-            .iter()
-            .filter(|(icon, _)| *icon == kind)
-            .map(|(_, target)| *target)
-            .collect();
-        let n = targets.len();
-        if n == 0 || parts.len() == 2 {
-            continue;
-        }
-        said += n;
-        // Two edits of one file changed one file.
-        targets.sort_unstable();
-        targets.dedup();
-        let files = targets.len();
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        parts.push(match kind {
-            "file-pen" => format!("changed {files} file{}", s(files)),
-            "file-text" => format!("read {files} file{}", s(files)),
-            "terminal" => format!("ran {n} command{}", s(n)),
-            "search" if n == 1 => "searched once".into(),
-            "search" => format!("searched {n} times"),
-            _ => format!("fetched {n} page{}", s(n)),
-        });
-    }
-    let rest = steps.len() - said;
-    if rest > 0 {
-        let s = if rest == 1 { "" } else { "s" };
-        parts.push(match said {
-            0 => format!("used {rest} tool{s}"),
-            _ => format!("{rest} other action{s}"),
-        });
-    }
-    let mut out = parts.join(", ");
-    if let Some(first) = out.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    out
 }
 
 /// `Process exited with code 101`, `Exit code 1`.
@@ -201,8 +156,8 @@ impl BunshnApp {
             .collect();
         let items = &self.tl.items;
         // The k-th user message belongs to the k-th turn.
-        let asked = |i: &&Item| matches!(i, Item::Msg { role, .. } if *role == Role::User);
-        let users = self.tl.users_before + items[..range.start].iter().filter(asked).count();
+        let before = items[..range.start].iter().filter(|i| i.is_user()).count();
+        let users = self.tl.users_before + before;
         let turn = users.checked_sub(1).and_then(|n| self.turns.get(n));
         let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
         for item in &items[range.clone()] {
@@ -365,7 +320,7 @@ impl BunshnApp {
             return div().flex().child(line).into_any_element();
         };
         let d = self.step_words(t, root);
-        let verb = if t.ok.is_none() { d.verb_run } else { d.verb };
+        let verb = t.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok));
         let open = self.tl.run_open(start);
         let key = match self.tl.items.get(start) {
             Some(Item::Tool(first)) => first.call_id.clone(),
@@ -565,7 +520,7 @@ impl BunshnApp {
         } else if failed && d.icon == "terminal" {
             "Failed"
         } else {
-            d.verb
+            ended_verb(d.verb, !failed)
         };
         let row = div()
             .id(("tool", ix))
@@ -702,10 +657,11 @@ impl BunshnApp {
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child("\u{b7}")
                 .child(match bunshn.filter(|c| c.glyph != "terminal") {
-                    Some(c) => div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{} {}", c.verb, c.target)),
+                    Some(c) => div().min_w_0().truncate().child(format!(
+                        "{} {}",
+                        ended_verb(c.verb, decision != ApprovalDecision::Deny),
+                        c.target
+                    )),
                     None => mono(shorten(&a.summary, &root), 12.).min_w_0().truncate(),
                 })
                 .into_any_element();
@@ -1516,22 +1472,6 @@ fn name_label(name: &str, pal: &Palette) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[core::prelude::v1::test]
-    fn a_run_says_what_it_did() {
-        let edit = ("file-pen", "a.rs");
-        let ran = ("terminal", "cargo test");
-        assert_eq!(
-            run_summary(&[ran, edit, edit, ran]),
-            "Changed 1 file, ran 2 commands"
-        );
-        let read = ("file-text", "b.rs");
-        assert_eq!(
-            run_summary(&[read, edit, ran, ("wrench", "x")]),
-            "Changed 1 file, ran 1 command, 2 other actions"
-        );
-        assert_eq!(run_summary(&[("wrench", "x")]), "Used 1 tool");
-    }
 
     #[core::prelude::v1::test]
     fn formats_durations_and_exit_codes() {

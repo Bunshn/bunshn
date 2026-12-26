@@ -1,0 +1,758 @@
+//! What a new thread starts with: the choices of the desktop's message box. They are kept with the
+//! text, so they too go on from one device to the other. And the agent that a thread goes on with
+//! once it is made.
+
+use bunshn_client::choices::{
+    EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, default_label, effort_label, effort_word,
+    harness_key, harness_name, matches, mode_label, model_list,
+};
+use bunshn_client::unsent::both;
+use bunshn_protocol::{
+    ChildOf, HarnessInfo, MessageTo, ModelInfo, PermissionMode, ProjectId, Provider, Request,
+    Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent,
+};
+use serde_json::{from_str, to_string};
+
+use crate::log::Row;
+use crate::model::State;
+use crate::{Inner, Link, Pending};
+
+/// What a new thread starts with, in words.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Setup {
+    /// It may go to another project: it is not for a certain thread.
+    pub movable: bool,
+    /// "claude", "opencode", "codex" or "grok".
+    pub harness: String,
+    /// "Claude Code · Opus 5.5 · High".
+    pub agent: String,
+    pub mode: String,
+    pub worktree: bool,
+    /// "New worktree from main"; "" where there is no repository, as the thread is for no project.
+    pub checkout: String,
+}
+
+/// What a thread runs on, in words.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Runs {
+    /// As in `Setup::harness`.
+    pub harness: String,
+    /// "Opus 5.5 · High".
+    pub model: String,
+    /// "Default", "Accept edits", "Plan", "Auto" or "Bypass": as it is now, whoever changed it.
+    pub mode: String,
+    /// What its agent is held to: "Only tools that read". "" if nothing.
+    pub limits: String,
+    /// Something was said in it, which another harness would not know.
+    pub begun: bool,
+}
+
+/// A part of the setup that can be changed.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum Part {
+    Project,
+    Harness,
+    Model,
+    Effort,
+    Mode,
+    /// The project's folder first, then the branches a new worktree can start from.
+    Checkout,
+}
+
+/// Something to choose for a part: `Core::pick` takes its `id`. That of a harness is as in
+/// `Setup::harness`.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Pick {
+    pub id: String,
+    pub name: String,
+    /// It is chosen now.
+    pub on: bool,
+    /// It can be chosen now.
+    pub free: bool,
+    /// Not on the computer.
+    pub missing: bool,
+    /// The harness whose models are listed.
+    pub listed: bool,
+}
+
+/// What the computer has to choose from, as far as it was asked since it was connected.
+#[derive(Default)]
+pub struct Offers {
+    asked: Vec<Request>,
+    harnesses: Option<Vec<HarnessInfo>>,
+    models: Vec<(Provider, Vec<ModelInfo>)>,
+    /// What each harness runs when nothing is picked.
+    defaults: Vec<(Provider, Option<ModelInfo>, Option<String>)>,
+    /// Of the repository a thread is in.
+    branches: Option<(ThreadId, Vec<String>)>,
+}
+
+/// Puts an answer into the offers.
+pub type Learn = Box<dyn FnOnce(&mut Offers, Response) + Send>;
+
+/// What a thread runs with.
+fn like(t: &Thread) -> ThreadSetup {
+    ThreadSetup {
+        provider: t.provider,
+        model: t.model.clone(),
+        permission_mode: t.permission_mode,
+        effort: t.effort,
+        worktree: false,
+        base: None,
+    }
+}
+
+impl Offers {
+    fn missing(&self, p: Provider) -> bool {
+        let its = |h: &HarnessInfo| h.provider == p && h.version.is_some();
+        let list = self.harnesses.as_ref();
+        list.is_some_and(|list| !list.iter().any(its))
+    }
+
+    fn default(&self, p: Provider) -> (Option<&ModelInfo>, Option<&str>) {
+        let its = self.defaults.iter().find(|(of, ..)| *of == p);
+        its.map_or((None, None), |(_, m, e)| (m.as_ref(), e.as_deref()))
+    }
+
+    /// The models of a harness by name; the first is its own choice.
+    fn models(&self, p: Provider) -> Vec<(String, Option<String>)> {
+        let listed = self
+            .models
+            .iter()
+            .find(|(of, list)| *of == p && !list.is_empty());
+        let (model, effort) = self.default(p);
+        model_list(
+            p,
+            listed.map(|(_, list)| &list[..]),
+            default_label(model, effort),
+        )
+    }
+}
+
+impl State {
+    /// What a thread will start with: as chosen, here or on the computer, else as the desktop
+    /// begins one: with the harness and model of the newest thread of its project, or like its
+    /// parent. `None` for a thread that needs nothing more.
+    pub fn setup(&self, to: &MessageTo) -> Option<ThreadSetup> {
+        if let Some(chosen) = self.unsent.get(to).and_then(|u| u.setup.clone()) {
+            return Some(chosen);
+        }
+        match to {
+            MessageTo::Thread(_) => None,
+            MessageTo::Child(_) => self.thread(to.thread()?).map(like),
+            MessageTo::New(id) => {
+                self.project_of(to)?;
+                // "No project" may have no thread yet.
+                let newest = |t: &&Thread| (t.project_id == *id, !t.archived, t.updated_at);
+                let t = self.threads.iter().max_by_key(newest);
+                let (provider, model) = t.map_or((Provider::ClaudeCode, None), |t| {
+                    (t.provider, t.model.clone())
+                });
+                Some(ThreadSetup {
+                    provider,
+                    model,
+                    permission_mode: PermissionMode::Default,
+                    effort: None,
+                    worktree: false,
+                    base: None,
+                })
+            }
+        }
+    }
+
+    /// What a thread runs with, or will once it is made.
+    fn runs_with(&self, to: &MessageTo) -> Option<ThreadSetup> {
+        let made = || self.thread(to.thread()?).map(like);
+        self.setup(to).or_else(made)
+    }
+
+    /// The harness of a thread, also of one that is still to be made.
+    pub fn provider(&self, to: &MessageTo) -> Option<Provider> {
+        self.runs_with(to).map(|s| s.provider)
+    }
+
+    /// The harness whose models there are to choose from: the one looked at, else its own. No
+    /// other one can take over in the middle of a turn.
+    fn browsed(&self) -> Option<Provider> {
+        let own = self.provider(self.open.as_ref()?);
+        self.looked_at.filter(|_| !self.works()).or(own)
+    }
+
+    /// The open thread is in the middle of a turn.
+    fn works(&self) -> bool {
+        let t = self.open_thread();
+        t.is_some_and(|t| t.status != ThreadStatus::Idle)
+    }
+
+    /// The thread whose repository a new one starts in: its parent, or the main one of its project.
+    fn beside(&self, to: &MessageTo) -> Option<&Thread> {
+        let project = self.project_of(to)?;
+        let main = self.projects.iter().find(|p| p.id == *project)?;
+        self.thread(to.thread().unwrap_or(&main.default_thread_id))
+    }
+
+    /// It is for a project, which has a folder to start in: "No project" has none.
+    fn has_folder(&self, to: &MessageTo) -> bool {
+        let of = self.project_of(to);
+        let mut projects = self.projects.iter();
+        projects.any(|p| Some(&p.id) == of && p.main_thread().is_some())
+    }
+
+    /// It is for a project, not for a thread: also where a project keeps one main thread, which
+    /// all others go under.
+    fn movable(&self, to: &MessageTo) -> bool {
+        match to {
+            MessageTo::Child(ChildOf::Spawn(id)) => {
+                let mut projects = self.projects.iter();
+                projects.any(|p| p.single_thread && p.default_thread_id == *id)
+            }
+            to => matches!(to, MessageTo::New(_)),
+        }
+    }
+
+    /// Model and effort in words, also where the harness chooses them.
+    fn model(&self, s: &ThreadSetup) -> String {
+        let (model, effort) = self.offers.default(s.provider);
+        let picked = |id: &String| {
+            let list = self.offers.models(s.provider).into_iter();
+            let mut its = list.filter(|(_, m)| m.as_ref() == Some(id));
+            its.next().map_or(id.clone(), |(name, _)| name)
+        };
+        let model = match &s.model {
+            Some(id) => picked(id),
+            None => model.map_or("Default".to_owned(), |m| m.name.clone()),
+        };
+        let effort = match s.effort {
+            Some(e) => Some(effort_label(Some(e)).to_owned()),
+            None => effort.map(effort_word),
+        };
+        match effort {
+            Some(effort) => format!("{model} · {effort}"),
+            None => model,
+        }
+    }
+
+    /// What the open thread runs on, if it is made.
+    pub fn runs(&self) -> Option<Runs> {
+        let t = self.open_thread()?;
+        let s = like(t);
+        let said = |r: &Row| !matches!(r, Row::Note(_));
+        Some(Runs {
+            harness: harness_key(s.provider).to_owned(),
+            model: self.model(&s),
+            mode: mode_label(s.permission_mode).to_owned(),
+            // In the words of the desktop (`context.rs`).
+            limits: match t.tools.as_deref() {
+                None => String::new(),
+                Some([]) => "Only tools that read".to_owned(),
+                Some(tools) => format!("Reads, and only: {}", tools.join(", ")),
+            },
+            begun: self
+                .logs
+                .get(&t.id)
+                .is_some_and(|l| l.rows.iter().any(said)),
+        })
+    }
+
+    /// The setup of the open thread in words, if it is still to be made.
+    pub fn shown_setup(&self) -> Option<Setup> {
+        let to = self.open.as_ref()?;
+        let s = self.setup(to)?;
+        let base = s.base.as_ref();
+        let base = base.or_else(|| self.beside(to)?.branch.as_ref());
+        Some(Setup {
+            movable: self.movable(to),
+            harness: harness_key(s.provider).to_owned(),
+            agent: format!("{} · {}", harness_name(s.provider), self.model(&s)),
+            mode: mode_label(s.permission_mode).to_owned(),
+            worktree: s.worktree,
+            checkout: match base {
+                _ if !self.has_folder(to) => String::new(),
+                _ if !s.worktree => LOCAL.to_owned(),
+                Some(base) => format!("{NEW_WORKTREE} from {base}"),
+                None => NEW_WORKTREE.to_owned(),
+            },
+        })
+    }
+
+    /// What there is to choose for a part of the open thread. With a search, only what has all
+    /// its words.
+    pub fn picks(&self, part: Part, search: &str) -> Vec<Pick> {
+        let mut all = self.all_picks(part);
+        all.retain(|p| matches(&p.name, search));
+        all
+    }
+
+    fn all_picks(&self, part: Part) -> Vec<Pick> {
+        let Some(to) = self.open.as_ref() else {
+            return Vec::new();
+        };
+        let Some(s) = self.runs_with(to) else {
+            return Vec::new();
+        };
+        let listed = self.browsed().unwrap_or(s.provider);
+        let pick = |id: serde_json::Result<String>, name: &str, on: bool| Pick {
+            id: id.unwrap_or_default(),
+            name: name.to_owned(),
+            on,
+            free: true,
+            missing: false,
+            listed: false,
+        };
+        match part {
+            Part::Project => {
+                let now = self.project_of(to);
+                let one = |p: &bunshn_protocol::Project| {
+                    pick(Ok(p.id.0.clone()), &p.name, now == Some(&p.id))
+                };
+                self.projects.iter().map(one).collect()
+            }
+            Part::Harness => {
+                let one = |h: &bunshn_client::choices::Harness| {
+                    let own = h.provider == s.provider;
+                    let missing = self.offers.missing(h.provider);
+                    Pick {
+                        free: !missing && (own || !self.works()),
+                        missing,
+                        listed: h.provider == listed,
+                        ..pick(Ok(h.key.to_owned()), h.name, own)
+                    }
+                };
+                HARNESSES.iter().map(one).collect()
+            }
+            Part::Model => {
+                let list = self.offers.models(listed).into_iter();
+                let on = |m: &Option<String>| listed == s.provider && *m == s.model;
+                list.map(|(name, m)| pick(to_string(&m), &name, on(&m)))
+                    .collect()
+            }
+            Part::Effort => {
+                let one = |(name, e): &(&str, _)| pick(to_string(e), name, *e == s.effort);
+                EFFORTS.iter().map(one).collect()
+            }
+            Part::Mode => {
+                let one = |(name, m): &(&str, _)| pick(to_string(m), name, *m == s.permission_mode);
+                MODES.iter().map(one).collect()
+            }
+            Part::Checkout => {
+                let beside = self.beside(to);
+                let now = s.base.as_ref().or(beside.and_then(|t| t.branch.as_ref()));
+                let its = |(of, _): &&(ThreadId, _)| beside.is_some_and(|t| t.id == *of);
+                let list = self.offers.branches.as_ref().filter(its);
+                let one = |b: &String| {
+                    let on = s.worktree && now == Some(b);
+                    pick(to_string(&(true, Some(b))), b, on)
+                };
+                let folder = pick(to_string(&(false, None::<String>)), LOCAL, !s.worktree);
+                let from = list.map_or(&[][..], |(_, list)| list);
+                std::iter::once(folder)
+                    .chain(from.iter().map(one))
+                    .collect()
+            }
+        }
+    }
+
+    /// Choose for the open thread, which is still to be made.
+    pub fn pick(&mut self, part: Part, id: &str) -> Option<()> {
+        let to = self.open.clone()?;
+        let mut s = self.setup(&to)?;
+        match part {
+            Part::Project => return self.move_to(ProjectId(id.to_owned())),
+            Part::Harness => {
+                let p = HARNESSES.iter().find(|h| h.key == id)?.provider;
+                if s.provider != p {
+                    (s.provider, s.model) = (p, None);
+                }
+            }
+            Part::Model => s.model = from_str(id).ok()?,
+            Part::Effort => s.effort = from_str(id).ok()?,
+            Part::Mode => s.permission_mode = from_str(id).ok()?,
+            Part::Checkout => (s.worktree, s.base) = from_str(id).ok()?,
+        }
+        let text = self.typed(&to).text;
+        let setup = Some(s);
+        self.unsent.insert(to.clone(), Unsent { to, text, setup });
+        Some(())
+    }
+
+    /// Choose for the open thread, which is made: the request that does it. Another harness starts
+    /// afresh, without what was said so far. So a tap on one only lists its models, and it takes
+    /// over with the model that is picked then.
+    pub fn change(&mut self, part: Part, id: &str) -> Option<Request> {
+        let t = self.open_thread()?;
+        let thread_id = t.id.clone();
+        Some(match part {
+            Part::Harness => {
+                let its = HARNESSES.iter().find(|h| h.key == id);
+                self.looked_at = its.map(|h| h.provider);
+                return None;
+            }
+            Part::Model => {
+                let model = from_str(id).ok()?;
+                match self.browsed()? {
+                    p if p == t.provider => Request::SetThreadOptions {
+                        thread_id,
+                        model,
+                        permission_mode: t.permission_mode,
+                    },
+                    provider => Request::SetThreadProvider {
+                        thread_id,
+                        provider,
+                        model,
+                    },
+                }
+            }
+            Part::Effort => Request::SetThreadEffort {
+                thread_id,
+                effort: from_str(id).ok()?,
+            },
+            Part::Mode => Request::SetThreadOptions {
+                thread_id,
+                model: t.model.clone(),
+                permission_mode: from_str(id).ok()?,
+            },
+            Part::Project | Part::Checkout => return None,
+        })
+    }
+
+    /// The open thread, with what is typed for it, is for another project.
+    fn move_to(&mut self, project: ProjectId) -> Option<()> {
+        let old = self.open.clone().filter(|to| self.movable(to))?;
+        let p = self.projects.iter().find(|p| p.id == project)?;
+        let to = match p.main_thread() {
+            Some(id) if p.single_thread => MessageTo::Child(ChildOf::Spawn(id.clone())),
+            _ => MessageTo::New(project),
+        };
+        if to == old {
+            return None;
+        }
+        // The other repository has other branches, and "No project" is none.
+        let folder = self.has_folder(&to);
+        let setup = self.setup(&old).map(|s| ThreadSetup {
+            worktree: s.worktree && folder,
+            base: None,
+            ..s
+        });
+        let text = both(&self.typed(&to).text, &self.typed(&old).text);
+        self.put(Unsent::nothing(old));
+        self.show(to.clone());
+        self.put(Unsent { to, text, setup });
+        Some(())
+    }
+}
+
+impl Inner {
+    /// Ask the computer for something to choose from, once per connection.
+    fn learn(&mut self, req: Request, take: impl FnOnce(&mut Offers, Response) + Send + 'static) {
+        if self.state.conn == Link::Online && !self.state.offers.asked.contains(&req) {
+            self.state.offers.asked.push(req.clone());
+            self.request(req, Pending::Offer(Box::new(take)));
+        }
+    }
+
+    /// The harness whose models there are to choose from: ask what it runs when nothing is picked.
+    fn learn_default(&mut self) -> Option<Provider> {
+        let provider = self.state.browsed()?;
+        self.learn(Request::HarnessDefault { provider }, move |offers, r| {
+            if let Response::DefaultModel { model, effort } = r {
+                offers.defaults.push((provider, model, effort));
+            }
+        });
+        Some(provider)
+    }
+
+    /// Ask what names the model of the open thread.
+    pub fn learn_model(&mut self) {
+        let to = self.state.open.as_ref();
+        let runs = to.and_then(|to| self.state.runs_with(to));
+        let picked = runs.is_some_and(|s| s.model.is_some());
+        // To list theirs, the others need a running agent: too much for a name.
+        if self.learn_default() == Some(Provider::ClaudeCode) && picked {
+            self.learn_models(Provider::ClaudeCode);
+        }
+    }
+
+    /// A harness lists its models for a thread it has.
+    fn learn_models(&mut self, p: Provider) {
+        let to = self.state.open.as_ref();
+        let here = to.and_then(|to| self.state.project_of(to));
+        let its = self.state.threads.iter().filter(|t| t.provider == p);
+        let newest = its.max_by_key(|t| (here == Some(&t.project_id), t.updated_at));
+        if let Some(thread_id) = newest.map(|t| t.id.clone())
+            && !self.state.offers.models.iter().any(|(of, _)| *of == p)
+        {
+            self.learn(Request::ListModels { thread_id }, move |offers, r| {
+                if let Response::Models { models, .. } = r {
+                    offers.models.push((p, models));
+                }
+            });
+        }
+    }
+
+    /// Ask what there is to choose for a part, before it is shown.
+    pub fn learn_picks(&mut self, part: Part) {
+        match part {
+            Part::Harness => {
+                self.learn(Request::ListHarnesses, |offers, r| {
+                    if let Response::Harnesses(list) = r {
+                        offers.harnesses = Some(list);
+                    }
+                });
+                if let Some(p) = self.learn_default() {
+                    self.learn_models(p);
+                }
+            }
+            Part::Checkout => {
+                let to = self.state.open.as_ref();
+                let beside = to.and_then(|to| self.state.beside(to));
+                if let Some(thread_id) = beside.map(|t| t.id.clone()) {
+                    let req = Request::ListBranches {
+                        thread_id: thread_id.clone(),
+                    };
+                    // They change often.
+                    self.state.offers.asked.retain(|asked| *asked != req);
+                    self.learn(req, move |offers, r| {
+                        if let Response::Branches(list) = r {
+                            offers.branches = Some((thread_id, list));
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::Snapshot;
+
+    use super::*;
+    use crate::model::tests::{project, thread, tid};
+
+    /// The new thread of "Shop" open. Its newest thread is Codex's; "One" keeps one main thread.
+    fn state() -> State {
+        let mut one = project("one", "One");
+        (one.single_thread, one.default_thread_id) = (true, tid("main"));
+        let mut newest = thread("newest", "shop", 5);
+        newest.provider = Provider::Codex;
+        newest.model = Some("gpt-6-luna".into());
+        newest.permission_mode = PermissionMode::BypassPermissions;
+        let mut d = thread("d", "shop", 1);
+        d.branch = Some("main".into());
+        let mut s = State::default();
+        s.apply_snapshot(Snapshot {
+            projects: vec![project("shop", "Shop"), one],
+            threads: vec![newest, d, thread("main", "one", 2)],
+            ..Default::default()
+        });
+        s.show(MessageTo::New(ProjectId("shop".into())));
+        s
+    }
+
+    fn choose(s: &mut State, part: Part, name: &str) {
+        // A search for all of its name finds it.
+        let picks = s.picks(part, name);
+        let its = picks.iter().find(|p| p.name == name);
+        let id = &its.unwrap_or_else(|| panic!("{name} in {picks:?}")).id;
+        s.pick(part, id).unwrap();
+        let on: Vec<_> = s.picks(part, "").into_iter().filter(|p| p.on).collect();
+        assert_eq!((on.len(), &*on[0].name), (1, name));
+    }
+
+    #[test]
+    fn a_new_thread_starts_as_chosen() {
+        let mut s = state();
+        let shown = s.shown_setup().unwrap();
+        // Like the newest thread of its project, but not free to do anything.
+        assert_eq!(shown.agent, "Codex · gpt-6-luna");
+        assert_eq!((&*shown.mode, &*shown.checkout), ("Default", LOCAL));
+        s.offers.models = vec![(
+            Provider::ClaudeCode,
+            vec![ModelInfo {
+                id: "opus".into(),
+                name: "Opus 5.5".into(),
+            }],
+        )];
+        s.offers.branches = Some((tid("d"), vec!["dev".into(), "main".into()]));
+        choose(&mut s, Part::Mode, "Plan");
+        // Another harness does not have the model.
+        choose(&mut s, Part::Harness, "Claude Code");
+        assert_eq!(s.shown_setup().unwrap().agent, "Claude Code · Default");
+        assert!(s.picks(Part::Model, "gpt").is_empty());
+        choose(&mut s, Part::Model, "Opus 5.5");
+        choose(&mut s, Part::Effort, "Extra high");
+        choose(&mut s, Part::Checkout, "main");
+        choose(&mut s, Part::Checkout, "dev");
+        // What is typed after that starts it so.
+        assert!(s.unsaved().is_empty());
+        let to = s.open.clone().unwrap();
+        s.type_text(to.clone(), "Fix it".into());
+        let setup = ThreadSetup {
+            provider: Provider::ClaudeCode,
+            model: Some("opus".into()),
+            permission_mode: PermissionMode::Plan,
+            effort: Some(bunshn_protocol::Effort::XHigh),
+            worktree: true,
+            base: Some("dev".into()),
+        };
+        assert_eq!(s.typed(&to).setup, Some(setup));
+        let shown = s.shown_setup().unwrap();
+        assert_eq!(shown.agent, "Claude Code · Opus 5.5 · Extra high");
+        assert_eq!(shown.checkout, "New worktree from dev");
+        choose(&mut s, Part::Checkout, LOCAL);
+        assert_eq!(s.typed(&to).text, "Fix it");
+    }
+
+    #[test]
+    fn another_agent_takes_over_a_thread() {
+        let mut s = state();
+        s.show(MessageTo::Thread(tid("newest")));
+        assert!(s.shown_setup().is_none());
+        let runs = s.runs().unwrap();
+        assert_eq!((&*runs.harness, &*runs.model), ("codex", "gpt-6-luna"));
+        let thread_id = tid("newest");
+        // A switch leaves a note, and that is nothing another one would miss.
+        let note = Row::Note("Switched to Codex".into());
+        for (row, begun) in [(note, false), (Row::User("Fix it".into()), true)] {
+            let log = s.logs.entry(thread_id.clone()).or_default();
+            log.rows.push(row);
+            assert_eq!(s.runs().unwrap().begun, begun);
+        }
+        // The harnesses that are on, listed and free.
+        let harnesses = |s: &State| {
+            let all = s.picks(Part::Harness, "");
+            let of = |its: fn(&Pick) -> bool| {
+                let ids = all.iter().filter(|p| its(p)).map(|p| &*p.id);
+                ids.collect::<Vec<_>>().join(" ")
+            };
+            [of(|p| p.on), of(|p| p.listed), of(|p| p.free)]
+        };
+        let all = "claude opencode codex grok";
+        assert_eq!(harnesses(&s), ["codex", "codex", all]);
+        // A look at another one changes nothing.
+        assert_eq!(s.change(Part::Harness, "claude"), None);
+        assert_eq!(harnesses(&s), ["codex", "claude", all]);
+        let models = s.picks(Part::Model, "");
+        assert!(models.iter().all(|p| !p.on));
+        assert_eq!(models[1].name, "haiku");
+        let takes_over = Request::SetThreadProvider {
+            thread_id: thread_id.clone(),
+            provider: Provider::ClaudeCode,
+            model: Some("haiku".into()),
+        };
+        let haiku = &models[1].id;
+        assert_eq!(s.change(Part::Model, haiku), Some(takes_over));
+
+        // In the middle of a turn none can take over, but its own may get another model.
+        let mut busy = s.open_thread().unwrap().clone();
+        busy.status = ThreadStatus::Working;
+        s.apply_event(bunshn_protocol::Event::ThreadUpdated(busy));
+        assert_eq!(harnesses(&s), ["codex", "codex", "codex"]);
+        let models = s.picks(Part::Model, "");
+        let on: Vec<_> = models.iter().filter(|p| p.on).collect();
+        assert_eq!((on.len(), &*on[0].name), (1, "gpt-6-luna"));
+        let default = Request::SetThreadOptions {
+            thread_id: thread_id.clone(),
+            model: None,
+            permission_mode: PermissionMode::BypassPermissions,
+        };
+        assert_eq!(s.change(Part::Model, &models[0].id), Some(default));
+        let effort = Some(bunshn_protocol::Effort::Low);
+        let low = &s.picks(Part::Effort, "low")[0].id;
+        let less = Request::SetThreadEffort { thread_id, effort };
+        assert_eq!(s.change(Part::Effort, low), Some(less));
+
+        // A look ends with its chat.
+        s.change(Part::Harness, "grok");
+        s.show(MessageTo::Thread(tid("d")));
+        assert_eq!(harnesses(&s), ["claude", "claude", all]);
+    }
+
+    #[test]
+    fn a_thread_shows_and_changes_what_its_agent_may_do() {
+        let mut s = state();
+        let thread_id = tid("newest");
+        s.show(MessageTo::Thread(thread_id.clone()));
+        let may = |s: &State| s.runs().map(|r| (r.mode, r.limits)).unwrap();
+        assert_eq!(may(&s), ("Bypass".to_owned(), String::new()));
+        let auto = s.picks(Part::Mode, "auto")[0].id.clone();
+        // Its model stays, also while another harness is looked at.
+        s.change(Part::Harness, "claude");
+        let req = Request::SetThreadOptions {
+            thread_id,
+            model: Some("gpt-6-luna".into()),
+            permission_mode: PermissionMode::Auto,
+        };
+        assert_eq!(s.change(Part::Mode, &auto), Some(req));
+        // It counts once the computer says so, whoever changed it.
+        assert_eq!(may(&s).0, "Bypass");
+        let mut t = s.open_thread().unwrap().clone();
+        t.permission_mode = PermissionMode::Plan;
+        for (tools, limits) in [
+            (vec![], "Only tools that read"),
+            (vec!["edit", "web"], "Reads, and only: edit, web"),
+        ] {
+            t.tools = Some(tools.into_iter().map(str::to_owned).collect());
+            s.apply_event(bunshn_protocol::Event::ThreadUpdated(t.clone()));
+            assert_eq!(may(&s), ("Plan".to_owned(), limits.to_owned()));
+        }
+        let on: Vec<_> = s
+            .picks(Part::Mode, "")
+            .into_iter()
+            .filter(|p| p.on)
+            .collect();
+        assert_eq!((on.len(), &*on[0].name), (1, "Plan"));
+    }
+
+    #[test]
+    fn a_new_thread_can_be_for_no_project() {
+        let mut s = state();
+        let mut none = project("none", "No project");
+        none.default_thread_id = tid("");
+        s.projects.push(none);
+        choose(&mut s, Part::Checkout, LOCAL);
+        let to = s.open.clone().unwrap();
+        let worktree = |s: &State, to| s.setup(to).unwrap().worktree;
+        s.pick(Part::Checkout, &to_string(&(true, Some("dev"))).unwrap());
+        assert!(worktree(&s, &to));
+        choose(&mut s, Part::Project, "No project");
+        let none = MessageTo::New(ProjectId("none".into()));
+        assert_eq!(s.open, Some(none.clone()));
+        // It has no repository.
+        assert!(!worktree(&s, &none));
+        assert_eq!(s.shown_setup().unwrap().checkout, "");
+        // No thread is in it yet: it begins like the newest one.
+        s.put(Unsent::nothing(none));
+        assert_eq!(s.shown_setup().unwrap().agent, "Codex · gpt-6-luna");
+        // One of a project that is gone does not begin.
+        assert_eq!(s.setup(&MessageTo::New(ProjectId("gone".into()))), None);
+    }
+
+    #[test]
+    fn a_new_thread_goes_to_another_project_with_its_text() {
+        let mut s = state();
+        let shop = s.open.clone().unwrap();
+        s.offers.branches = Some((tid("d"), vec!["dev".into()]));
+        choose(&mut s, Part::Checkout, "dev");
+        s.type_text(shop.clone(), "Fix it".into());
+        choose(&mut s, Part::Project, "One");
+        // All its threads go under the main one.
+        let under = MessageTo::Child(ChildOf::Spawn(tid("main")));
+        assert_eq!(s.open, Some(under.clone()));
+        let shown = s.shown_setup().unwrap();
+        assert!(shown.movable && shown.worktree);
+        // It has other branches.
+        assert_eq!(shown.checkout, NEW_WORKTREE);
+        assert_eq!(s.typed(&under).text, "Fix it");
+        assert_eq!(s.typed(&shop), Unsent::nothing(shop.clone()));
+        choose(&mut s, Part::Project, "Shop");
+        assert_eq!((&s.open, &*s.typed(&shop).text), (&Some(shop), "Fix it"));
+
+        // One that belongs under a thread stays.
+        s.show(MessageTo::Child(ChildOf::Fork(tid("d"), None)));
+        assert!(!s.shown_setup().unwrap().movable);
+        let id = s.picks(Part::Project, "")[1].id.clone();
+        assert_eq!(s.pick(Part::Project, &id), None);
+    }
+}

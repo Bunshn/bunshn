@@ -5,6 +5,7 @@
 pub mod choices;
 pub mod review;
 pub mod scratch;
+pub mod server_update;
 pub mod unsent;
 pub mod words;
 
@@ -12,11 +13,13 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, close, write_frame,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, UpdateAsk,
+    UpdateState, close, write_frame,
 };
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
@@ -362,7 +365,36 @@ fn ring_provider() -> CryptoProvider {
     ring::default_provider()
 }
 
-fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> {
+/// How often an idle connection says it is there, and how long without a word means the other
+/// end is gone (the lower of both sides' counts; the server's is QUIC's default, 30s).
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    pub keep_alive: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Patience {
+    /// The desktop's: a server that is gone shows as disconnected within seconds.
+    fn default() -> Self {
+        Patience {
+            keep_alive: Duration::from_secs(2),
+            idle: Duration::from_secs(8),
+        }
+    }
+}
+
+impl Patience {
+    /// The phone's: it spares the battery and outlives a short sleep.
+    pub const PHONE: Patience = Patience {
+        keep_alive: Duration::from_secs(15),
+        idle: Duration::from_secs(30),
+    };
+}
+
+fn client_config(
+    verifier: Arc<dyn ServerCertVerifier>,
+    patience: Patience,
+) -> Result<ClientConfig> {
     let provider = Arc::new(ring_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -371,14 +403,9 @@ fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> Result<ClientConfig> 
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    // Keep-alives every 2s hold an idle connection open, and an 8s idle timeout (the
-    // effective one is the lower of both sides') means a server that is gone shows as
-    // disconnected within seconds instead of after QUIC's default 30s.
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(8)).expect("8s fits"),
-    ));
+    transport.keep_alive_interval(Some(patience.keep_alive));
+    transport.max_idle_timeout(Some(patience.idle.try_into()?));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
@@ -425,6 +452,15 @@ impl ClientTx {
         Ok(())
     }
 
+    /// The datagrams that have come in over QUIC, the other end's acknowledgements included;
+    /// 0 over anything else.
+    pub fn received(&self) -> u64 {
+        match &self.keep {
+            Keep::Quic(conn, _) => conn.stats().udp_rx.datagrams,
+            Keep::Other(_) => 0,
+        }
+    }
+
     pub fn close(&self) {
         if let Keep::Quic(conn, _) = &self.keep {
             conn.close(0u32.into(), b"bye");
@@ -434,6 +470,15 @@ impl ClientTx {
     /// Why the server closed the QUIC connection, in words, if it did.
     pub fn close_reason(&self) -> Option<String> {
         self.closed().map(|why| why.to_string())
+    }
+
+    /// Whether the server closed because it could not read the first message.
+    fn bad_hello(&self) -> bool {
+        matches!(&self.keep, Keep::Quic(conn, _) if matches!(
+            conn.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(c))
+                if c.error_code.into_inner() == u64::from(close::BAD_HELLO)
+        ))
     }
 
     /// Why the server closed the connection: `Refused`, `Unauthorized` or something else.
@@ -584,12 +629,17 @@ fn endpoint_for(addr: SocketAddr) -> Result<Endpoint> {
 
 /// Open the QUIC stream to a paired server, without the hello.
 pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
+    open_quic_with(pairing, Patience::default()).await
+}
+
+async fn open_quic_with(pairing: &Pairing, patience: Patience) -> Result<(ClientTx, ClientRx)> {
     let addr = resolve(&pairing.addr)?;
     let mut endpoint = endpoint_for(addr)?;
-    endpoint.set_default_client_config(client_config(Arc::new(PinnedCert {
+    let cert = Arc::new(PinnedCert {
         sha256: pairing.cert_sha256.clone(),
         provider: Arc::new(ring_provider()),
-    }))?);
+    });
+    endpoint.set_default_client_config(client_config(cert, patience)?);
     let conn = match endpoint.connect(addr, "bunshn")?.await {
         Err(quinn::ConnectionError::TransportError(e)) if e.reason.contains(OTHER_CERT) => {
             return Err(OtherServer.into());
@@ -606,6 +656,47 @@ pub async fn open_quic(pairing: &Pairing) -> Result<(ClientTx, ClientRx)> {
             recv: Box::new(recv),
         },
     ))
+}
+
+/// The server was released before `ClientMsg::Update`: it has to be updated on its computer.
+#[derive(Debug)]
+pub struct TooOld;
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("that server is too old to be updated from here: update it on that computer")
+    }
+}
+
+impl std::error::Error for TooOld {}
+
+/// Whether `ssh`'s stderr shows that the program at the other end could not read
+/// `ClientMsg::Update`: an older `bunshn-server --stdio`, or an older server behind a newer one.
+pub fn too_old_over_ssh(stderr: &str) -> bool {
+    stderr.contains("Error: codec:") || stderr.contains("expected hello")
+}
+
+/// Send `ClientMsg::Update` as the only message of a connection just opened, and read the answer.
+/// `TooOld` and `Unauthorized` are told apart.
+pub async fn ask_update(
+    tx: &mut ClientTx,
+    rx: &mut ClientRx,
+    token: &str,
+    ask: UpdateAsk,
+) -> Result<UpdateState> {
+    let token = token.to_owned();
+    let sent = tx.send(&ClientMsg::Update { token, ask }).await;
+    let answer = match sent {
+        Ok(()) => rx.recv().await,
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(ServerMsg::Update(state)) => Ok(state),
+        Ok(ServerMsg::Response { result: Err(e), .. }) => bail!("{}", e.message),
+        Ok(_) => bail!("the server did not answer the question"),
+        Err(_) if tx.bad_hello() => Err(TooOld.into()),
+        Err(e) => Err(tx.closed().unwrap_or(e)),
+    }
 }
 
 /// Ask which token to present next time (`Request::PairToken`), right after a handshake
@@ -701,7 +792,16 @@ pub async fn connect(
     pairing: &Pairing,
     last_seq: Option<u64>,
 ) -> Result<(ClientTx, ClientRx, Welcome)> {
-    let (mut tx, mut rx) = open_quic(pairing).await?;
+    connect_with(pairing, last_seq, Patience::default()).await
+}
+
+/// [`connect`], with other timings than the desktop's.
+pub async fn connect_with(
+    pairing: &Pairing,
+    last_seq: Option<u64>,
+    patience: Patience,
+) -> Result<(ClientTx, ClientRx, Welcome)> {
+    let (mut tx, mut rx) = open_quic_with(pairing, patience).await?;
     let welcome = handshake(&mut tx, &mut rx, &pairing.token, last_seq).await?;
     Ok((tx, rx, welcome))
 }
@@ -716,7 +816,7 @@ pub async fn probe(addr: &str) -> Result<String> {
         seen: Default::default(),
         provider: Arc::new(ring_provider()),
     });
-    endpoint.set_default_client_config(client_config(seen.clone())?);
+    endpoint.set_default_client_config(client_config(seen.clone(), Patience::default())?);
     let conn = endpoint
         .connect(sock, "bunshn")?
         .await

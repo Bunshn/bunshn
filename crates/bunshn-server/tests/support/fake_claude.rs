@@ -4,9 +4,13 @@
 //! the scenario from a tag in the user's prompt: `[text]`, `[tool]`, `[todo]`, `[allow]`, `[deny]`,
 //! `[question]`, `[slow]`, `[hang]` (ignores the interrupt), `[resume]`, `[crash]`,
 //! `[crash-after-approval]` (fails the turn once the approval is answered), `[timer]` (sets itself
-//! one for in an hour), `[timer off]`, `[command]` (leaves one running), `[command ends]`, `[agent]`
+//! one for in an hour), `[timer off]`, `[wakeup]` (`ScheduleWakeup`, in an hour), `[wakeup off]`,
+//! `[command]` (leaves one running), `[command ends]`, `[command then]` (leaves one running and
+//! replies again once there is `go-on`), `[commands]`
+//! (three in a row, each ending with `go-on-N`), `[agent]`
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
-//! late), `[plan]` (goes into plan mode by itself) or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
+//! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
+//! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
 //! `[fs write a.txt=hi; rm b; mv a b; bin c]` also changes files
 //! in the working directory first. Everything it receives that matters (argv, control
@@ -160,6 +164,54 @@ impl Fake {
             }
             if !stopped.load(Ordering::Relaxed) {
                 emit(&session, &rest);
+            }
+        });
+    }
+
+    /// A reply that leaves a command running; once there is `go-on`, another one about it.
+    fn command_then(&mut self) {
+        let mut lines = text_turn_with(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
+        );
+        lines.push(
+            r#"{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command completed"}"#
+                .to_owned(),
+        );
+        lines.push(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        );
+        lines.extend(
+            fixture("text_turn")
+                .iter()
+                .map(|l| l.replace("pong", "BUILT").replace("msg_011", "msg_022")),
+        );
+        self.goes_on(&lines, false);
+    }
+
+    /// A reply that leaves a command running. When it ends (`go-on-1` to `-3`) there is another
+    /// reply, which starts the next one; the last starts none.
+    fn commands(&mut self) {
+        const RUNS: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#;
+        self.emit(&text_turn_with(RUNS));
+        let session = self.session_id.clone();
+        std::thread::spawn(move || {
+            for round in 1..=3 {
+                while !Path::new(&format!("go-on-{round}")).exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut lines = vec![
+                    r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+                    r#"{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command completed"}"#.to_owned(),
+                ];
+                let mut reply = fixture("text_turn");
+                if round < 3 {
+                    reply.insert(1, RUNS.to_owned());
+                }
+                lines.extend(reply.iter().map(|l| {
+                    l.replace("pong", &format!("ROUND {round}"))
+                        .replace("msg_011", &format!("msg_03{round}"))
+                }));
+                emit(&session, &lines);
             }
         });
     }
@@ -347,7 +399,11 @@ fn main() {
         return;
     }
     while let Some(msg) = fake.wait_for("user") {
-        let text = msg["message"]["content"].as_str().unwrap_or_default();
+        // With images the content is a list of blocks, the text last.
+        let content = &msg["message"]["content"];
+        let last = content.as_array().and_then(|blocks| blocks.last());
+        let text = content.as_str().or_else(|| last?["text"].as_str());
+        let text = text.unwrap_or_default();
         apply_fs_ops(text);
         match text {
             t if t.contains("[crash]") => {
@@ -377,6 +433,18 @@ fn main() {
             t if t.contains("[timer off]") => fake.emit(&text_turn_with(
                 r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"id":"5d794c23"}}"#,
             )),
+            t if t.contains("[wakeup]") => {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+                fake.emit(&text_turn_with(&format!(
+                    r#"{{"type":"user","message":{{"role":"user","content":[]}},"tool_use_result":{{"scheduledFor":{}}}}}"#,
+                    now + 3_600_000
+                )))
+            }
+            t if t.contains("[wakeup off]") => fake.emit(&text_turn_with(
+                r#"{"type":"user","message":{"role":"user","content":[]},"tool_use_result":{"scheduledFor":0}}"#,
+            )),
+            t if t.contains("[command then]") => fake.command_then(),
+            t if t.contains("[commands]") => fake.commands(),
             t if t.contains("[command]") => fake.emit(&text_turn_with(
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_type":"local_bash"}]}"#,
             )),
@@ -384,6 +452,11 @@ fn main() {
                 r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
             )),
             t if t.contains("[agent") => fake.agent(t),
+            t if t.contains("[long]") => {
+                let long = format!("{}END", "x".repeat(17_000));
+                let lines = fixture("text_turn");
+                fake.emit(&lines.iter().map(|l| l.replace("pong", &long)).collect::<Vec<_>>());
+            }
             t if t.contains("[plan]") => {
                 fake.emit(&fixture("text_turn")[..1]);
                 *MODE.lock().unwrap() = "plan".to_owned();

@@ -210,6 +210,8 @@ pub(crate) fn whole(out: Output) -> Result<Vec<u8>> {
 struct Aside<'a> {
     cwd: &'a Path,
     index: Scratch,
+    /// No hook runs, but for the commit itself.
+    quiet: git::Quiet,
 }
 
 impl<'a> Aside<'a> {
@@ -219,11 +221,23 @@ impl<'a> Aside<'a> {
         match std::fs::copy(cwd.join(own), &index.0) {
             // Nothing was ever staged.
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
-            _ => Ok(Self { cwd, index }),
+            _ => Ok(Self {
+                cwd,
+                index,
+                quiet: git::Quiet::of(cwd)?,
+            }),
         }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = self.hooked(&[&self.quiet.args()[..], args].concat());
+        let count = std::env::var("GIT_CONFIG_COUNT").ok();
+        self.quiet.env(&mut cmd, count);
+        cmd
+    }
+
+    /// With the user's hooks.
+    fn hooked(&self, args: &[&str]) -> Command {
         let mut cmd = git::command(self.cwd, args);
         cmd.env("GIT_INDEX_FILE", &self.index.0);
         cmd
@@ -463,7 +477,7 @@ pub(crate) fn commit_hunks(cwd: &Path, message: &str, files: &[CommitFile]) -> R
     if run_with(aside.cmd(&["diff", "--cached", "--quiet"]), None, LOCAL)?.ok {
         bail!("nothing to commit");
     }
-    let commit = aside.cmd(&["commit", "-F", "-"]);
+    let commit = aside.hooked(&["commit", "-F", "-"]);
     let out = run_with(commit, Some(message.trim().as_bytes()), NETWORK)?;
     if !out.ok {
         let said = String::from_utf8_lossy(&out.stdout);
@@ -758,6 +772,29 @@ mod tests {
         };
         let refused = commit_hunks(&dir, "part", &[whole]).unwrap_err();
         assert!(refused.to_string().contains("merge"), "{refused}");
+    }
+
+    #[test]
+    fn a_diff_runs_no_hook() {
+        let dir = repo(&[("a.txt", "a\n")]);
+        save(
+            &dir,
+            &[(
+                ".hooks/post-index-change",
+                "#!/bin/sh\necho ran > .git/ran\n",
+            )],
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let hook = dir.join(".hooks/post-index-change");
+            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git::ok(&dir, &["config", "core.hooksPath", ".hooks"]).unwrap();
+        // A new file is added to the copy of the index.
+        let f = only(diff(&dir, &NOW).unwrap());
+        assert_eq!(f.path, ".hooks/post-index-change");
+        assert!(!dir.join(".git/ran").exists());
     }
 
     #[test]
