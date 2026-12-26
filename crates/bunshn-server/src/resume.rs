@@ -10,7 +10,7 @@
 use bunshn_client::limits::{Model, counts};
 use bunshn_protocol::{
     AccountLimits, Event, LimitState, LimitStop, LimitWindow, ProtoError, Provider, ThreadId,
-    ThreadStatus,
+    ThreadStatus, TurnId,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
@@ -36,7 +36,7 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS limit_stops(
     thread_id TEXT PRIMARY KEY, name TEXT NOT NULL, resets_at INTEGER, resume_at INTEGER,
     held INTEGER NOT NULL, tries INTEGER NOT NULL, open INTEGER NOT NULL, at INTEGER NOT NULL,
-    told INTEGER NOT NULL DEFAULT 0);";
+    told INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0);";
 
 const COLS: &str = "thread_id, name, resets_at, resume_at, held, tries";
 
@@ -205,6 +205,15 @@ pub fn progress(tx: &Transaction<'_>, thread: &ThreadId) -> Result<(), ProtoErro
 /// The turns that ran when the server ended are over, and what held them up with them.
 pub fn set_up(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
+    // Not there in databases from before a plan could be taken back for good.
+    let has = db
+        .prepare("SELECT 1 FROM pragma_table_info('limit_stops') WHERE name = 'cancelled'")?
+        .exists([])?;
+    if !has {
+        db.execute_batch(
+            "ALTER TABLE limit_stops ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     db.execute("DELETE FROM limit_stops WHERE held = 1 OR open = 0", [])?;
     Ok(())
 }
@@ -221,9 +230,13 @@ impl Store {
     }
 
     pub fn limit_stops(&self) -> Result<Vec<LimitStop>, ProtoError> {
+        self.stops_where("open = 1")
+    }
+
+    fn stops_where(&self, which: &str) -> Result<Vec<LimitStop>, ProtoError> {
         self.db()
             .prepare(&format!(
-                "SELECT {COLS} FROM limit_stops WHERE open = 1 ORDER BY at, rowid"
+                "SELECT {COLS} FROM limit_stops WHERE {which} ORDER BY at, rowid"
             ))
             .and_then(|mut q| q.query_map([], row)?.collect())
             .map_err(internal)
@@ -233,10 +246,11 @@ impl Store {
         always(self.db())
     }
 
-    /// The switch "Always go on after a reset". On, it also plans the threads that wait now.
+    /// The switch "Always go on after a reset". On, it also plans the threads that wait now, but
+    /// for those whose plan was taken back.
     pub fn set_auto_resume(&mut self, on: bool) -> Result<(), ProtoError> {
         self.set_config("auto_resume", on.then_some("1"))?;
-        let waiting = self.limit_stops()?;
+        let waiting = self.stops_where("open = 1 AND cancelled = 0")?;
         self.mutate(|tx, events| {
             append(tx, events, Event::AutoResumeChanged { on })?;
             for mut s in waiting.into_iter().filter(|s| on && s.resume_at.is_none()) {
@@ -270,6 +284,11 @@ impl Store {
             };
             s.resume_at = None;
             put(tx, events, s)?;
+            tx.execute(
+                "UPDATE limit_stops SET cancelled = 1 WHERE thread_id = ?1",
+                [&thread.0],
+            )
+            .map_err(internal)?;
             Ok(true)
         })
     }
@@ -368,9 +387,9 @@ fn full<'a>(read: &'a AccountLimits, model: Option<&str>, now: i64) -> Option<&'
 }
 
 impl Core {
-    /// A turn of `thread` failed: find out what the harness did not say of the limit that stopped
+    /// `turn` of `thread` failed: find out what the harness did not say of the limit that stopped
     /// it. Grok says nothing that is known, so there the account is asked whether it was one.
-    pub(crate) async fn limit_facts(&self, thread: &ThreadId) {
+    pub(crate) async fn limit_facts(&self, thread: &ThreadId, turn: &TurnId) {
         let (stop, t) = {
             let st = lock(&self.store);
             let Ok(ctx) = st.ctx(thread) else { return };
@@ -388,11 +407,11 @@ impl Core {
             return;
         };
         let mut st = lock(&self.store);
-        // Something else began while the harness was asked.
-        if st
-            .ctx(thread)
-            .is_ok_and(|c| c.thread.status != ThreadStatus::Idle)
-        {
+        // Something else happened while the harness was asked, which can take half a minute.
+        let same = st.ctx(thread).is_ok_and(|c| {
+            c.thread.status == ThreadStatus::Idle && c.thread.provider == t.provider
+        });
+        if !same || st.last_finished_turn(thread).as_ref() != Some(turn) {
             return;
         }
         let known = match stop {
@@ -462,5 +481,30 @@ impl Core {
             Ok(false) => {}
             Err(e) => eprintln!("limits: {}", e.message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_from_before_keeps_its_stops() {
+        let db = Connection::open_in_memory().unwrap();
+        let old = SCHEMA.replace(", cancelled INTEGER NOT NULL DEFAULT 0", "");
+        assert_ne!(old, SCHEMA);
+        db.execute_batch(&old).unwrap();
+        db.execute(
+            "INSERT INTO limit_stops(thread_id, name, resume_at, held, tries, open, at)
+             VALUES ('t', '5-hour', 5, 0, 0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            set_up(&db).unwrap();
+        }
+        let left = "SELECT resume_at FROM limit_stops WHERE cancelled = 0";
+        let at: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(at, 5);
     }
 }
