@@ -78,6 +78,8 @@ impl BunshnApp {
             && self.open_project == self.prefs.steering.of;
         if std::mem::replace(&mut self.prefs.steering.open, open) && !open {
             self.save_steering(cx);
+            // The files may have changed when it is looked at again.
+            self.prefs.offered = Default::default();
         }
     }
 
@@ -135,6 +137,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.sync_steering(window, cx);
+        self.sync_offered(cx);
         let mut page = div().child(
             div().flex().justify_end().mt(px(22.)).mb(px(8.)).child(
                 Button::new("settings-add-project")
@@ -317,6 +320,7 @@ impl BunshnApp {
                         )
                     }),
             )
+            .child(self.action_settings(pal, p, cx))
             // One main thread decides it.
             .when(!p.single_thread, |d| {
                 let new = hint(Cmd::NewThread).unwrap_or_default();

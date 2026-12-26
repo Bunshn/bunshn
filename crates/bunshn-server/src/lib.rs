@@ -2,6 +2,7 @@
 
 mod acp;
 mod acp_adapter;
+mod actions;
 mod attachments;
 mod automation;
 mod branches;
@@ -1057,6 +1058,23 @@ impl Core {
             }
             Request::GetRuns { thread_id } => {
                 Ok(Response::Runs(self.terminals.runs.list(&thread_id)))
+            }
+            Request::SuggestActions { project_id } => {
+                self.blocking_ok(move |store| actions::suggest(store, &project_id))
+                    .await
+            }
+            Request::RunAction { thread_id, name } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |_| {
+                    let run = runs.begin_action(&thread_id, &name)?;
+                    Ok(Response::Runs(vec![run]))
+                })
+                .await
+            }
+            Request::PrepareRunFix { thread_id, id } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |store| actions::prepare_fix(store, &runs, &thread_id, id))
+                    .await
             }
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
@@ -2191,6 +2209,9 @@ fn lane(req: &Request) -> Lane {
         | Request::GetPullRequest { .. }
         | Request::GetCheckLog { .. }
         | Request::PrepareCheckFix { .. }
+        | Request::SuggestActions { .. }
+        | Request::RunAction { .. }
+        | Request::PrepareRunFix { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }

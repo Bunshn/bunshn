@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -103,7 +103,24 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
+    /// The commands the user saved, in their order (appended, v24).
+    pub actions: Vec<ProjectAction>,
 }
+
+/// A command of a project that the user saved under a name, and runs with a press. No agent can
+/// add, change or run one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAction {
+    /// Used once in its project, whatever the case.
+    pub name: String,
+    /// One line for the shell that `Request::Run` commands have too.
+    pub run: String,
+}
+
+/// The most actions of a project, and the most characters of a name and of a command.
+pub const MAX_ACTIONS: usize = 50;
+pub const MAX_ACTION_NAME: usize = 40;
+pub const MAX_ACTION_RUN: usize = 2000;
 
 impl Project {
     /// The project's default thread. Only "No project" has none: the last entry of every server's
@@ -829,6 +846,9 @@ pub struct Run {
     pub code: Option<i32>,
     /// The last line it has written that is not blank.
     pub last_line: String,
+    /// The name of the project's action that the user started with it; `None`: a command of the
+    /// agent (appended, v24).
+    pub action: Option<String>,
 }
 
 /// What a user does with a `Run`.
@@ -1854,6 +1874,29 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
+    /// Replace the actions of a project. Responds `Ok` (appended, v24, as the next three).
+    SetProjectActions {
+        project_id: ProjectId,
+        actions: Vec<ProjectAction>,
+    },
+    /// What the project's own files offer as actions and it has not yet. Nothing is added or run.
+    /// Responds `ActionSuggestions`.
+    SuggestActions {
+        project_id: ProjectId,
+    },
+    /// Run the project's action `name` in the thread's folder. For a person's press only: agents
+    /// have no tool for it. Responds `Runs` with the one run, which is the one that goes on
+    /// already if there is one.
+    RunAction {
+        thread_id: ThreadId,
+        name: String,
+    },
+    /// Get a message for the agent ready about an action's run that failed, with its output kept
+    /// as an upload. Sends nothing. Responds `CheckFix`.
+    PrepareRunFix {
+        thread_id: ThreadId,
+        id: u64,
+    },
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2179,6 +2222,8 @@ impl Request {
             | Request::MergePullRequest { thread_id, .. }
             | Request::SetAutoMerge { thread_id, .. }
             | Request::MarkPullRequestReady { thread_id }
+            | Request::RunAction { thread_id, .. }
+            | Request::PrepareRunFix { thread_id, .. }
             | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -2210,6 +2255,8 @@ impl Request {
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
             | Request::SetProjectSteering { .. }
+            | Request::SetProjectActions { .. }
+            | Request::SuggestActions { .. }
             | Request::Search { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
@@ -2366,6 +2413,16 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
+    /// The files that offer something, each with what it offers (appended, v24).
+    ActionSuggestions(Vec<SuggestedActions>),
+}
+
+/// What one file of a project offers as actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedActions {
+    /// "package.json".
+    pub file: String,
+    pub actions: Vec<ProjectAction>,
 }
 
 /// What `Request::Search` found.

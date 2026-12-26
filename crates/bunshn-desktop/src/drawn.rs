@@ -70,6 +70,7 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
         default_thread_id: ThreadId(main_thread.into()),
         single_thread: false,
         steering: String::new(),
+        actions: Vec::new(),
         folders: Vec::new(),
     }
 }

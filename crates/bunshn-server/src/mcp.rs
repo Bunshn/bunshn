@@ -360,6 +360,7 @@ pub(crate) async fn handle(
         "tools/list" => {
             let (access, line) = caller_may(core, &caller);
             let mut tools = tools(access);
+            with_actions(&mut tools, &lock(&core.store).actions(&caller));
             if access != AgentAccess::Off {
                 tools.extend(core.shared.tools());
             }
@@ -1031,6 +1032,29 @@ fn server_tools() -> Vec<Value> {
             "annotations": own,
         }),
     ]
+}
+
+/// The most characters of the project's actions that an agent is told.
+const ACTIONS_TOLD: usize = 2000;
+
+/// Tell the agent which commands the user has saved, so that "run the tests" finds the right one.
+/// It runs one as any other command: with `run_command`, which asks the user.
+fn with_actions(tools: &mut [Value], actions: &[bunshn_protocol::ProjectAction]) {
+    let Some(tool) = tools.iter_mut().find(|t| t["name"] == "run_command") else {
+        return;
+    };
+    let mut told = String::new();
+    for a in actions {
+        let line = format!("\n- {}: {}", a.name, a.run);
+        if told.chars().count() + line.chars().count() > ACTIONS_TOLD {
+            break;
+        }
+        told += &line;
+    }
+    if let (false, Some(text)) = (told.is_empty(), tool["description"].as_str()) {
+        tool["description"] =
+            format!("{text}\nCommands the user has saved for this project:{told}").into();
+    }
 }
 
 /// What the user has beside the chat: the scratchpad of the caller's own tree, whatever its
@@ -1942,6 +1966,7 @@ fn project_json(p: &Project, threads: &[Thread]) -> Value {
         "main_thread_id": main.0,
         "one_main_thread": p.single_thread,
         "steering": p.steering,
+        "actions": p.actions,
         "harness": t.map(|t| harness_str(t.provider)),
         "model": t.and_then(|t| t.model.as_ref()),
         "effort": t.and_then(|t| t.effort).map(|e| format!("{e:?}").to_lowercase()),

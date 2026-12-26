@@ -1,6 +1,7 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actions;
 mod active;
 mod activity;
 mod add_tool;
@@ -814,6 +815,8 @@ impl BunshnApp {
             | Request::SetProjectFolders { project_id, .. }
             | Request::RenameProject { project_id, .. }
             | Request::SetProjectSteering { project_id, .. }
+            | Request::SetProjectActions { project_id, .. }
+            | Request::SuggestActions { project_id }
             | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
             r => r
                 .thread_id()

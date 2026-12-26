@@ -16,9 +16,9 @@ use bunshn_protocol::{
     ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
     MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
     MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
-    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
-    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
+    ProjectAction, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED,
+    ScratchPage, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
+    Timeline, ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -352,6 +352,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
+    // `Project.actions` as a JSON list.
+    ("projects", "actions", "TEXT NOT NULL DEFAULT '[]'"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
     // `CheckCounts` as JSON; NULL when it has no checks.
@@ -571,6 +573,7 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         single_thread: r.get::<_, i64>(4)? != 0,
         folders: folder_list(&r.get::<_, String>(5)?),
         steering: r.get(6)?,
+        actions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
     })
 }
 
@@ -632,7 +635,8 @@ const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
      pinned_at, tools, handoff, unread_at, pr_checks";
 
-const PROJECT_COLS: &str = "id, path, name, default_thread_id, single_thread, folders, steering";
+const PROJECT_COLS: &str =
+    "id, path, name, default_thread_id, single_thread, folders, steering, actions";
 
 fn message_row(r: &rusqlite::Row<'_>, thread_id: &ThreadId) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -1366,6 +1370,10 @@ impl Store {
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
+            Request::SetProjectActions {
+                project_id,
+                actions,
+            } => self.set_actions(&project_id, actions),
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
@@ -1481,6 +1489,9 @@ impl Store {
             | Request::MergePullRequest { .. }
             | Request::SetAutoMerge { .. }
             | Request::MarkPullRequestReady { .. }
+            | Request::SuggestActions { .. }
+            | Request::RunAction { .. }
+            | Request::PrepareRunFix { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -1569,6 +1580,7 @@ impl Store {
                 single_thread: false,
                 folders: Vec::new(),
                 steering: String::new(),
+                actions: Vec::new(),
             };
             append(tx, events, Event::ProjectAdded(project.clone()))?;
             append(tx, events, Event::ThreadCreated(default_thread))?;
@@ -4033,6 +4045,65 @@ impl Store {
             append(tx, events, Event::ProjectUpdated(updated))?;
             Ok(Response::Ok)
         })
+    }
+
+    fn set_actions(
+        &mut self,
+        project_id: &ProjectId,
+        actions: Vec<ProjectAction>,
+    ) -> Result<Response, ProtoError> {
+        let actions = crate::actions::checked(actions).map_err(bad)?;
+        let project = self
+            .projects()?
+            .into_iter()
+            .find(|p| p.id == *project_id && p.main_thread().is_some())
+            .ok_or_else(|| not_found("project"))?;
+        let json = serde_json::to_string(&actions).map_err(internal)?;
+        self.mutate(|tx, events| {
+            tx.execute(
+                "UPDATE projects SET actions = ?2 WHERE id = ?1",
+                params![project_id.0, json],
+            )
+            .map_err(internal)?;
+            let updated = Project { actions, ..project };
+            append(tx, events, Event::ProjectUpdated(updated))?;
+            Ok(Response::Ok)
+        })
+    }
+
+    /// The actions of the thread's project.
+    pub fn actions(&self, thread_id: &ThreadId) -> Vec<ProjectAction> {
+        let json: Option<String> = self
+            .db
+            .query_row(
+                "SELECT p.actions FROM projects p JOIN threads t ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                [&thread_id.0],
+                |r| r.get(0),
+            )
+            .ok();
+        json.and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default()
+    }
+
+    /// The action `name` of the thread's project, if it can run in the thread's folder now.
+    pub fn action(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+    ) -> Result<(ThreadCtx, ProjectAction), ProtoError> {
+        let ctx = self.ctx(thread_id)?;
+        if ctx.thread.archived {
+            return Err(bad("this thread is archived"));
+        }
+        let same = |id: &ThreadId| id == thread_id || self.ctx(id).is_ok_and(|c| c.cwd == ctx.cwd);
+        if self.held.iter().any(same) {
+            return Err(bad("the checkout is being changed"));
+        }
+        let mut actions = self.actions(thread_id).into_iter();
+        let action = actions.find(|a| crate::actions::same_name(&a.name, name));
+        let action = action.ok_or_else(|| bad(format!("this project has no action {name}")))?;
+        Ok((ctx, action))
     }
 
     /// The steering of the thread's project; empty when it has none.

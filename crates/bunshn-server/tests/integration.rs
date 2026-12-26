@@ -633,6 +633,7 @@ impl Rig {
                 default_thread_id: ThreadId(String::new()),
                 single_thread: false,
                 steering: String::new(),
+                actions: Vec::new(),
                 folders: Vec::new(),
             },
             thread: ThreadId(String::new()),
@@ -10055,6 +10056,142 @@ async fn the_user_types_in_an_agents_command_and_stops_it() {
     assert_eq!(rig.call(get).await, Response::Runs(Vec::new()));
     let said = mcp.say("read_command", json!({"id": id})).await;
     assert!(said.contains("no command"), "{said}");
+    server.shutdown().await;
+}
+
+/// An action runs by a press of the user, without a question, once at a time and in the thread's
+/// folder. The agent sees it and learns of the saved commands, but has no tool to start, add or
+/// change one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_runs_only_by_the_users_press() {
+    use bunshn_protocol::{ProjectAction, RunOp};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let me = rig.thread.clone();
+    turn_in(&mut rig, &me, &dir, "[text]").await;
+    let action = |name: &str, run: &str| ProjectAction {
+        name: name.into(),
+        run: run.into(),
+    };
+    let dirs = match cfg!(windows) {
+        true => "\"$env:BUNSHN_PROJECT_DIR|$env:BUNSHN_WORKSPACE_DIR\" > dirs.txt; exit 3",
+        false => "echo \"$BUNSHN_PROJECT_DIR|$BUNSHN_WORKSPACE_DIR\" > dirs.txt; exit 3",
+    };
+    let set = |actions| Request::SetProjectActions {
+        project_id: rig.project.id.clone(),
+        actions,
+    };
+    let saved = vec![action("Dev", "sleep 60"), action("Dirs", dirs)];
+    let twice = set(vec![action("a", "x"), action("A", "y")]);
+    let set = set(saved.clone());
+    assert!(rig.try_call(twice).await.is_err());
+    rig.call(set).await;
+    let press = |name: &str| Request::RunAction {
+        thread_id: me.clone(),
+        name: name.into(),
+    };
+    let one = |r: Response| match r {
+        Response::Runs(mut runs) if runs.len() == 1 => runs.remove(0),
+        other => panic!("{other:?}"),
+    };
+    let none = rig.try_call(press("sleep 60")).await.unwrap_err();
+    assert!(none.message.contains("no action"), "{}", none.message);
+
+    // A second press gives the same run. A name counts whatever its case.
+    let dev = one(rig.call(press("Dev")).await);
+    assert_eq!(
+        (dev.action.as_deref(), &*dev.command),
+        (Some("Dev"), "sleep 60")
+    );
+    assert_eq!(one(rig.call(press("dev")).await).id, dev.id);
+
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let first = one(rig.call(press("Dirs")).await);
+    let said = mcp
+        .say("read_command", json!({"id": first.id, "wait_seconds": 20}))
+        .await;
+    assert!(said.contains("the user's action Dirs"), "{said}");
+    assert!(said.contains("exit code 3"), "{said}");
+    let wrote = std::fs::read(dir.join("dirs.txt")).unwrap();
+    let wrote = String::from_utf8_lossy(&wrote).replace('\0', "");
+    let here = dir.to_string_lossy();
+    assert!(wrote.contains(&format!("{here}|{here}")), "{wrote}");
+
+    // A message about it names the command, and has its output only if there is some.
+    let fix = |id| Request::PrepareRunFix {
+        thread_id: me.clone(),
+        id,
+    };
+    let Response::CheckFix { text, files } = rig.call(fix(first.id)).await else {
+        panic!("expected a message")
+    };
+    assert!(
+        text.contains("\"Dirs\"") && text.contains("exit code 3"),
+        "{text}"
+    );
+    assert!(files.is_empty(), "{files:?}");
+    assert!(rig.try_call(fix(dev.id)).await.is_err());
+
+    // Run again takes the place of the last run.
+    let again = one(rig.call(press("Dirs")).await);
+    assert!(again.id > first.id);
+    let get = || Request::GetRuns {
+        thread_id: me.clone(),
+    };
+    let Response::Runs(runs) = rig.call(get()).await else {
+        panic!("expected runs")
+    };
+    let ids: Vec<_> = runs.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [dev.id, again.id]);
+
+    // The agent is told of the commands, and its own way to run one still asks.
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    let run = tools.iter().find(|t| t["name"] == "run_command").unwrap();
+    let about = run["description"].as_str().unwrap();
+    assert!(about.contains("\n- Dev: sleep 60"), "{about}");
+    for tool in &tools {
+        let takes = tool["inputSchema"].to_string();
+        let changes = tool["annotations"]["readOnlyHint"] != true;
+        assert!(!(changes && takes.contains("\"actions\"")), "{tool}");
+        assert!(!tool["name"].as_str().unwrap().contains("action"), "{tool}");
+    }
+    let asked = mcp.say(
+        "run_command",
+        json!({"command": "echo x", "wait_seconds": 0}),
+    );
+    let (said, ()) = tokio::join!(asked, async {
+        let ask = approval_id(&rig.wait_event(asks_to_run).await);
+        rig.answer(&ask, ApprovalDecision::Deny, None).await;
+    });
+    assert!(said.contains("did not run"), "{said}");
+
+    // Archiving the thread ends it, and nothing starts there any more.
+    rig.call(Request::Run {
+        thread_id: me.clone(),
+        id: dev.id,
+        op: RunOp::Stop,
+    })
+    .await;
+    let child = rig.new_thread("Put away").await;
+    let there = |name: &str| Request::RunAction {
+        thread_id: child.clone(),
+        name: name.into(),
+    };
+    rig.call(there("Dev")).await;
+    rig.call(Request::ArchiveThread {
+        thread_id: child.clone(),
+        archived: true,
+    })
+    .await;
+    assert!(rig.try_call(there("Dev")).await.is_err());
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let (_tx, _rx, w) = welcome(server.pairing(), None).await;
+    assert_eq!(w.snapshot.unwrap().projects[0].actions, saved);
     server.shutdown().await;
 }
 

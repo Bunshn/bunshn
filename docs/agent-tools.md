@@ -93,6 +93,7 @@ A shell can reach the web and change files, whatever the list says about `web` a
 
 `run_command` (`runs.rs`) is for what goes on for longer or needs the user: a development server, a watcher, a long build, a sign-in.
 
+- **The user's own actions** (`Project.actions`) run here too, by their press and without a question. The description of `run_command` lists them, so that "run the tests" finds the right command, and `read_command` and `stop_command` work on their runs. No tool starts, adds or changes one: `run_command` with the same command asks like any other.
 - **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. Auto does not ask about plain commands that only read (`limits.rs` `only_reads`). "Always allow" covers this exact command in this thread until the server stops. A question goes away when the agent's turn ends.
 - **Shell:** the one of the user's terminal, without their profile, in the thread's workspace. For `cmd.exe` it is Windows PowerShell, because cmd's rules for quotes could change what the user allowed.
 - **It outlives the turn,** but not the thread (archived, deleted, its worktree removed) or the server. Stop sends Ctrl+C, and three seconds later kills what is left, with everything it started (`job.rs` `Tree::kill`).

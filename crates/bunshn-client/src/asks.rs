@@ -340,6 +340,7 @@ mod tests {
             single_thread: true,
             folders: Vec::new(),
             steering: String::new(),
+            actions: Vec::new(),
         }
     }
 

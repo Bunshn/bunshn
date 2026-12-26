@@ -1828,6 +1828,7 @@ mod tests {
             default_thread_id: ThreadId(default.into()),
             single_thread: false,
             steering: String::new(),
+            actions: Vec::new(),
             folders: Vec::new(),
         }
     }

@@ -70,6 +70,8 @@ enum Act {
     RemoveProject(ProjectId),
     ProjectFolders(ProjectId),
     RenameProject(ProjectId),
+    /// An action of the project, by its name.
+    Action(String),
 }
 
 type Scored = (&'static str, Vec<(i32, Act, RowSpec)>);
@@ -484,6 +486,12 @@ impl BunshnApp {
                     key(Cmd::NextNeeding),
                     Act::Run(Cmd::NextNeeding),
                 );
+                if view.as_ref().is_some_and(|v| !v.draft) {
+                    for a in self.actions_here() {
+                        let label = format!("Run {}", a.name);
+                        cmd(&label, "play", Right::None, Act::Action(a.name.clone()));
+                    }
+                }
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd(
@@ -1056,6 +1064,7 @@ impl BunshnApp {
             Act::ProjectFolders(id) => self.open_project_folders(id, window, cx),
             Act::RenameProject(id) => self.open_rename(Renamed::Project(id), window, cx),
             Act::RemoveProject(id) => self.confirm_remove_project(id, window, cx),
+            Act::Action(name) => self.run_action(&name, window, cx),
             Act::Pick(_) => {}
         }
     }

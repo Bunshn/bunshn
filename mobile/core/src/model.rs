@@ -727,6 +727,7 @@ pub mod tests {
             single_thread: false,
             folders: Vec::new(),
             steering: String::new(),
+            actions: Vec::new(),
         }
     }
 
