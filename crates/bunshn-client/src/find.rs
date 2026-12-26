@@ -260,6 +260,11 @@ fn inline(line: &str, out: &mut String) {
         let run = &rest[..rest.len() - rest.trim_start_matches(c).len()];
         let after = &rest[run.len()..];
         let next = after.chars().next().unwrap_or(' ');
+        #[cfg(test)]
+        if "`*_~![".contains(c) {
+            // The most that the look for its other half can read.
+            tests::READ.set(tests::READ.get() + rest.len());
+        }
         // What is written instead of the sign, and what goes on after it.
         let (text, tail) = match c {
             '\\' if rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) => {
@@ -364,6 +369,11 @@ pub fn snippet(text: &str, terms: &[Term]) -> Snippet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        /// Bytes that `inline` may have read again for the signs in a text.
+        pub static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn found<'a>(query: &str, text: &'a str) -> Vec<&'a str> {
         marks(text, &terms(query))
@@ -494,13 +504,25 @@ mod tests {
             let got: Vec<_> = got.split_whitespace().collect();
             assert_eq!(got.join(" "), text, "{markdown}");
         }
-        // Signs without end, as an agent could send them, take no time.
-        let start = std::time::Instant::now();
+    }
+
+    /// Signs without end, as an agent could send them, take no time. Counted, not timed: a busy
+    /// computer takes longer for the same work.
+    #[test]
+    fn signs_without_end_are_read_a_few_times_only() {
         for signs in ["_a ", "[", "`a ``b ", "**a "] {
-            plain(&signs.repeat(300_000));
-            plain(&format!("{}\n", signs.repeat(500)).repeat(200));
+            // One long line, and many that are just short enough to be looked through.
+            let most = LONG / signs.len();
+            for text in [
+                signs.repeat(30_000),
+                format!("{}\n", signs.repeat(most)).repeat(10),
+            ] {
+                READ.set(0);
+                plain(&text);
+                let times = READ.get() / text.len();
+                assert!(times <= LONG, "{signs}: each byte read {times} times");
+            }
         }
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
