@@ -28,6 +28,7 @@ mod find;
 mod flow;
 mod forge;
 mod git;
+mod goal;
 mod html;
 mod image_gallery;
 mod keymap;
@@ -162,6 +163,7 @@ struct BunshnApp {
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
     /// The threads that a usage limit stops.
     stops: limitstop::Stops,
+    goals: goal::Goals,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
@@ -649,6 +651,7 @@ impl BunshnApp {
             automations: Vec::new(),
             queued: HashMap::new(),
             stops: Default::default(),
+            goals: Default::default(),
             attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
@@ -1239,6 +1242,9 @@ impl BunshnApp {
         if let (MessageTo::Thread(id), "/mcp", true) = (to, u.text.as_str(), u.files.is_empty()) {
             return self.refresh_tools(id.clone(), cx);
         }
+        if self.send_goal(&u, window, cx) {
+            return;
+        }
         let steer = match to {
             MessageTo::Thread(id) => self.busy_action(id, &u.text, other),
             _ => None,
@@ -1476,13 +1482,17 @@ impl BunshnApp {
                 limited,
                 auto_resume,
                 stashes,
+                goals,
+                goal_cap,
             }) => {
                 self.put_stashes(&env_id, stashes);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
                 self.put_stops(&ids, limited);
+                self.put_goals(&ids, goals);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.auto_resume = auto_resume;
+                    e.goal_cap = goal_cap;
                 }
                 for p in queued {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
@@ -1570,6 +1580,21 @@ impl BunshnApp {
             NetEvent::Event(Event::AutoResumeChanged { on }) => {
                 if let Some(e) = self.env_mut(&env_id) {
                     e.auto_resume = on;
+                }
+            }
+            NetEvent::Event(Event::GoalChanged { thread_id, goal }) => {
+                let was = self.goal_changed(thread_id.clone(), goal);
+                self.notify_goal(&thread_id, was, window, cx);
+            }
+            NetEvent::Event(Event::GoalRound {
+                thread_id,
+                round,
+                cents,
+                tokens,
+            }) => self.goal_round(&thread_id, round, cents, tokens),
+            NetEvent::Event(Event::GoalDefaultsChanged(cap)) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.goal_cap = cap;
                 }
             }
             NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
@@ -1738,6 +1763,7 @@ fn start_env(
         defaults: Vec::new(),
         limits: Vec::new(),
         auto_resume: false,
+        goal_cap: Default::default(),
     }
 }
 
@@ -1767,6 +1793,7 @@ impl Render for BunshnApp {
         self.mark_read(window);
         self.steering_left(cx);
         self.sync_placeholder(window, cx);
+        self.goal_sync(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();

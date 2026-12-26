@@ -10,7 +10,9 @@
 //! points where the real exchange waited for the client (an approval answer or
 //! `turn/interrupt`). One process serves every thread, like the real app-server, so what the
 //! client sends is appended to `fake-codex.log` in the working directory of the thread it
-//! concerns. With a file `hang-start` there, that thread is never opened.
+//! concerns. A goal (`thread/goal/set`) begins a turn of its own for every round, as Codex 0.180
+//! does (`Fake::rounds`); `[own goal]` has the model set one itself.
+//! With a file `hang-start` there, that thread is never opened.
 
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -26,12 +28,14 @@ fn log(cwd: &str, line: &str) {
 }
 
 struct Fake {
-    stdin: std::io::StdinLock<'static>,
+    stdin: std::sync::mpsc::Receiver<Value>,
     /// Codex thread id -> cwd.
     threads: HashMap<String, String>,
     next: u32,
     /// Codex thread -> its `[hang]` turn, which still has late events to send.
     hung: HashMap<String, String>,
+    /// Codex thread -> its goal.
+    goals: HashMap<String, Value>,
     /// Our request id -> cwd, so the client's answer is logged with its thread.
     asked: HashMap<String, String>,
 }
@@ -45,7 +49,7 @@ impl Fake {
         for line in common::fixture("codex", name) {
             let (dir, body) = line.split_at(2);
             if dir == "> " {
-                let Some(m) = next_msg(&mut self.stdin) else {
+                let Ok(m) = self.stdin.recv() else {
                     return;
                 };
                 log(cwd, &format!("client: {m}"));
@@ -62,6 +66,133 @@ impl Fake {
             .unwrap();
             send(&v);
         }
+    }
+
+    fn goal_news(&self, thread: &str) {
+        let goal = &self.goals[thread];
+        send(&json!({"method": "thread/goal/updated",
+            "params": {"threadId": thread, "turnId": null, "goal": goal}}));
+    }
+
+    /// Answer what the client says of the goal; false when it said something else.
+    fn goal_request(&mut self, m: &Value) -> bool {
+        let (id, p) = (&m["id"], &m["params"]);
+        let thread = p["threadId"].as_str().unwrap_or_default().to_owned();
+        let cwd = self.threads.get(&thread).cloned().unwrap_or_default();
+        match m["method"].as_str().unwrap_or_default() {
+            "thread/goal/set" => {
+                log(&cwd, &format!("goal set {p}"));
+                let goal = self
+                    .goals
+                    .entry(thread.clone())
+                    .or_insert(json!({"tokensUsed": 0}));
+                for k in ["objective", "tokenBudget", "status"] {
+                    if !p[k].is_null() {
+                        goal[k] = p[k].clone();
+                    }
+                }
+                let goal = goal.clone();
+                self.reply(id, json!({"goal": goal}));
+                self.goal_news(&thread);
+            }
+            "thread/goal/clear" => {
+                log(&cwd, "goal clear");
+                let had = self.goals.remove(&thread).is_some();
+                self.reply(id, json!({"cleared": had}));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The turn `turn` and, for as long as the goal is active, those Codex begins after it. Each
+    /// uses 1,000 new tokens and 50,000 from the cache. `[met N]`, `[blocked N]`: how round N ends.
+    /// `[hold N]` stays in round N until it is stopped.
+    fn rounds(&mut self, thread: &str, first: &str, cwd: &str, text: &str) {
+        let tag = |name: &str| -> Option<u32> {
+            let rest = text.split_once(&format!("[{name} "))?.1;
+            rest.split_once(']')?.0.parse().ok()
+        };
+        let say = |method: &str, mut p: Value| {
+            p["threadId"] = json!(thread);
+            send(&json!({"method": method, "params": p}));
+        };
+        let mut turn = first.to_owned();
+        for round in 1.. {
+            assert!(round < 60, "Bunshn is to stop it long before");
+            log(cwd, &format!("round {round}"));
+            say(
+                "turn/started",
+                json!({"turn": {"id": turn, "status": "inProgress"}}),
+            );
+            // The client gives the goal in the first round, and pauses it in the last.
+            let mut stopped = false;
+            // It may clear one that the model set, before the round ends.
+            let mut given = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            while (round == 1 && !given)
+                || tag("hold") == Some(round)
+                || std::time::Instant::now() < deadline
+            {
+                given |= self.goals.contains_key(thread);
+                let Some(m) = self.next_within(std::time::Duration::from_millis(50)) else {
+                    continue;
+                };
+                if m["method"] == "turn/interrupt" {
+                    log(cwd, "goal interrupted");
+                    self.reply(&m["id"], json!({}));
+                    stopped = true;
+                    break;
+                }
+                if !self.goal_request(&m) && !m["id"].is_null() {
+                    self.reply(&m["id"], json!({}));
+                }
+            }
+            let item = json!({"type": "commandExecution", "id": format!("exec_{round}"),
+                "command": "ls", "cwd": ".", "status": "completed"});
+            say("item/started", json!({"turnId": turn, "item": item}));
+            say("item/completed", json!({"turnId": turn, "item": item}));
+            say(
+                "thread/tokenUsage/updated",
+                json!({"turnId": turn, "tokenUsage": {"last":
+                {"inputTokens": 50_900, "cachedInputTokens": 50_000, "outputTokens": 100,
+                 "totalTokens": 51_000}, "modelContextWindow": 200_000}}),
+            );
+            if let Some(g) = self.goals.get_mut(thread) {
+                let used = g["tokensUsed"].as_u64().unwrap() + 1000;
+                g["tokensUsed"] = json!(used);
+                if tag("met") == Some(round) {
+                    g["status"] = json!("complete");
+                } else if tag("blocked") == Some(round) {
+                    g["status"] = json!("blocked");
+                } else if g["status"] == "active"
+                    && g["tokenBudget"].as_u64().is_some_and(|b| used >= b)
+                {
+                    g["status"] = json!("budgetLimited");
+                }
+                self.goal_news(thread);
+            }
+            let status = if stopped { "interrupted" } else { "completed" };
+            say(
+                "turn/completed",
+                json!({"turn": {"id": turn, "status": status, "error": null}}),
+            );
+            if stopped
+                || self
+                    .goals
+                    .get(thread)
+                    .is_none_or(|g| g["status"] != "active")
+            {
+                return;
+            }
+            self.next += 1;
+            turn = format!("turn_fake{}", self.next);
+        }
+    }
+
+    /// The client's next message, if one comes in time.
+    fn next_within(&mut self, wait: std::time::Duration) -> Option<Value> {
+        self.stdin.recv_timeout(wait).ok()
     }
 
     fn open(&mut self, id: &Value, thread: String, p: &Value) {
@@ -81,15 +212,30 @@ fn main() {
     )
     .unwrap();
     let mut fake = Fake {
-        stdin: Box::leak(Box::new(std::io::stdin())).lock(),
+        stdin: {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut stdin = std::io::stdin().lock();
+                while let Some(m) = next_msg(&mut stdin) {
+                    if tx.send(m).is_err() {
+                        return;
+                    }
+                }
+            });
+            rx
+        },
         threads: HashMap::new(),
         next: 0,
         hung: HashMap::new(),
+        goals: HashMap::new(),
         asked: HashMap::new(),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pid = std::process::id();
-    while let Some(m) = next_msg(&mut fake.stdin) {
+    while let Ok(m) = fake.stdin.recv() {
+        if fake.goal_request(&m) {
+            continue;
+        }
         let method = m["method"].as_str().unwrap_or_default().to_owned();
         let id = m["id"].clone();
         let p = &m["params"];
@@ -117,7 +263,8 @@ fn main() {
                     send(&json!({"id": id, "error": {"code": -32600, "message": "no rollout found"}}));
                     continue;
                 }
-                log(cwd, &format!("resume {thread} {p}"));
+                let holds = fake.goals.contains_key(&thread);
+                log(cwd, &format!("resume {thread} {p}{}", if holds { " LOOSE" } else { "" }));
                 fake.open(&id, thread, p);
             }
             "turn/start" => {
@@ -162,6 +309,18 @@ fn main() {
                                 "command": "npm run dev", "status": status}}}),
                         );
                     }
+                }
+                if text.contains("[own goal]") {
+                    // The model's tool, while the turn runs; another turn follows it.
+                    let own = json!({"objective": "mine", "status": "active", "tokensUsed": 0});
+                    fake.goals.insert(thread.clone(), own);
+                    fake.goal_news(&thread);
+                    fake.rounds(&thread, &turn, &cwd, "");
+                    continue;
+                }
+                if text.contains("[rounds]") {
+                    fake.rounds(&thread, &turn, &cwd, &text);
+                    continue;
                 }
                 let name = match text.as_str() {
                     t if t.contains("[crash]") => {

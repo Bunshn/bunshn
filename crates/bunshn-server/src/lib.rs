@@ -16,6 +16,7 @@ mod files;
 mod folders;
 mod forge;
 mod git;
+mod goal;
 mod grok;
 mod handoff;
 mod harness;
@@ -92,6 +93,8 @@ pub struct Config {
     pub addr: SocketAddr,
     /// The `claude` executable; defaults to `BUNSHN_CLAUDE_BIN`, then a lookup on `PATH`.
     pub claude_bin: Option<PathBuf>,
+    /// Where Claude keeps its sessions; defaults to `CLAUDE_CONFIG_DIR`, then `~/.claude`.
+    pub claude_home: Option<PathBuf>,
     /// The `opencode` executable; defaults to `BUNSHN_OPENCODE_BIN`, then a lookup on `PATH`.
     pub opencode_bin: Option<PathBuf>,
     /// Speak to OpenCode through `opencode acp` instead of its HTTP API
@@ -153,6 +156,8 @@ enum IfRestarting {
     /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
     /// stands.
     Resume,
+    /// It works on the thread's goal, because a user said so (`goal.rs`).
+    Goal,
 }
 
 pub struct Server {
@@ -302,7 +307,30 @@ impl Core {
             IfRestarting::Queue { user } => *user,
             IfRestarting::PutBack(prompt, _) => prompt.user,
             IfRestarting::Resume => false,
+            IfRestarting::Goal => true,
         };
+        let mut text = text;
+        if !matches!(keep, IfRestarting::Goal)
+            && let Some(word) = bunshn_client::goals::command(&text)
+        {
+            // Only what a user wrote as a message of their own is a command. From anybody else, and
+            // in the answer to an agent's question, Claude would take it for one, without a cap.
+            if user && !matches!(keep, IfRestarting::PutBack(_, true)) {
+                if lock(&self.store).ctx(&thread_id)?.thread.status != ThreadStatus::Idle {
+                    return Err(bad("a turn is already in progress"));
+                }
+                let queued = matches!(keep, IfRestarting::PutBack(..));
+                return match Box::pin(self.goal_word(&thread_id, word, &text)).await {
+                    // Nobody waits for the answer, and it would block the queue.
+                    Err(e) if queued => {
+                        let why = format!("The goal did not start: {}", e.message);
+                        lock(&self.store).note(&thread_id, why)
+                    }
+                    done => done.map(drop),
+                };
+            }
+            text = format!("[Bunshn] Not a command:\n{text}");
+        }
         if user {
             self.codex.dismiss_question(&thread_id);
         } else if self.codex.asks(&thread_id) {
@@ -325,13 +353,33 @@ impl Core {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
                     IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
                     IfRestarting::Resume => Ok(()),
+                    IfRestarting::Goal => Err(bad("Bunshn is restarting to update")),
                 };
             }
+            // A goal that a usage limit held up goes on with its thread.
+            let held = text == resume::GO_ON
+                && (store.goal(&thread_id))
+                    .is_some_and(|g| g.status == bunshn_protocol::GoalStatus::Limited);
+            let run = match keep {
+                IfRestarting::Goal => Some(store.goal_run(&thread_id)?),
+                _ if held => store.goal_run(&thread_id).ok(),
+                _ => None,
+            };
             let begun = if compact {
                 store.begin_own_turn(&thread_id, &text)?
             } else {
                 store.begin_turn(&thread_id, &text)?
             };
+            let mut begun: (store::ThreadCtx, _) = begun;
+            if run.is_some() {
+                if let Err(e) = store.goal_begins(&thread_id) {
+                    let (ctx, turn_id) = begun;
+                    drop(store);
+                    self.end_before_start(&ctx, turn_id);
+                    return Err(e);
+                }
+                begun.0.goal = run;
+            }
             // Under the store lock: whoever sees the thread working finds it here.
             lock(&self.starting).insert(thread_id.clone(), false);
             begun
@@ -342,6 +390,10 @@ impl Core {
             self.end_before_start(&ctx, turn_id);
             return Ok(());
         }
+        let text = match &ctx.goal {
+            Some(run) => run.prompt(ctx.thread.provider),
+            None => text,
+        };
         // A harness runs a slash command or skill only when the prompt starts with it.
         let command = text.starts_with('/');
         ctx.asked = text.clone();
@@ -502,7 +554,9 @@ impl Core {
         if files.is_empty() && named.is_empty() {
             return Ok((text.to_owned(), Vec::new()));
         }
-        if commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp" {
+        let goal = bunshn_client::goals::command(&rest).is_some();
+        if goal || commands::is_clear(&rest) || provider::is_compact(&rest) || rest.trim() == "/mcp"
+        {
             return Err(bad(format!("{} takes no files", rest.trim())));
         }
         let data_dir = {
@@ -601,6 +655,21 @@ impl Core {
             Request::ListToolServers { thread_id, start } => {
                 self.tool_servers(&thread_id, start).await
             }
+            Request::SendPrompt { thread_id, text } | Request::QueuePrompt { thread_id, text }
+                if bunshn_client::goals::command(&text).is_some() =>
+            {
+                let word = bunshn_client::goals::command(&text).expect("asked above");
+                self.goal_word(&thread_id, word, &text).await
+            }
+            Request::SetGoal {
+                thread_id,
+                text,
+                cap,
+                anyway,
+            } => self.set_goal(&thread_id, &text, cap, anyway).await,
+            Request::PauseGoal { thread_id } => self.pause_goal(&thread_id).await,
+            Request::ResumeGoal { thread_id, cap } => self.resume_goal(&thread_id, cap).await,
+            Request::ClearGoal { thread_id } => self.clear_goal(&thread_id).await,
             Request::SendPrompt { thread_id, text } => {
                 if let Err(e) = lock(&self.store).user_wrote(&thread_id) {
                     eprintln!("automation: resetting the budget: {}", e.message);
@@ -1649,7 +1718,7 @@ impl Server {
                 },
                 pending: Mutex::default(),
             },
-            claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
+            claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone()), config.claude_home),
             opencode: if config.opencode_acp {
                 opencode::OpenCode::Acp(AcpAdapter::new(store.clone(), opencode_spec))
             } else {
@@ -2305,6 +2374,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2437,6 +2507,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2481,6 +2552,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),
@@ -2536,6 +2608,7 @@ mod tests {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
+            claude_home: None,
             opencode_bin: none.clone(),
             opencode_acp: true,
             codex_bin: none.clone(),

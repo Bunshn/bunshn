@@ -1344,9 +1344,19 @@ impl BunshnApp {
             let what = "Threads that a usage limit stopped, when it resets within a day";
             rows.push(row(pal, &title, (i == 0).then_some(what), switch));
         }
+        let goals = self.goal_defaults(pal).into_iter().enumerate();
+        let goals: Vec<_> = goals
+            .map(|(i, (title, fields))| {
+                let what = "Whichever comes first. Tokens count where the harness gives no price";
+                row(pal, &title, (i == 0).then_some(what), fields)
+            })
+            .collect();
         div()
             .mt(px(22.))
             .child(card(pal, rows))
+            .when(!goals.is_empty(), |d| {
+                d.child(heading("Goals", pal)).child(card(pal, goals))
+            })
             .child(heading("Updates", pal))
             .child(card(pal, self.update_rows(pal, cx)))
             .into_any_element()

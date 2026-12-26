@@ -150,6 +150,7 @@ impl BunshnApp {
         self.models.retain(|id, _| live(id));
         self.queued.retain(|id, _| live(id));
         self.stops.retain(live);
+        self.goals.retain(live);
         self.activity_subs.retain(|id, _| live(id));
         self.auto_forms.retain(|id, _| live(id));
         self.files.kept.retain(|id, _| live(id));

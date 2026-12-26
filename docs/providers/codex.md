@@ -100,6 +100,17 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 - Without a plan it is an error; `account/read` then says `account: null` (signed out) or `type: "apiKey"`.
 - The shared app-server is asked if it runs, which does not count as use of it. Else one is started for the question, about a second.
 
+## Goals
+
+`thread/goal/set {threadId, objective, tokenBudget, status}`, `thread/goal/clear` and the notice `thread/goal/updated` (0.180.0, tried live).
+
+- Codex begins each round as a turn of its own, at once after the last one. Bunshn sets the goal during its first turn, and takes all of them for one turn.
+- There is no limit of rounds: Bunshn sets the goal to `paused` when the last one begins, and interrupts when that fails.
+- `tokenBudget` ends it with `budgetLimited`. `tokensUsed` leaves out input that came from the cache; so does Bunshn's own count.
+- `complete` is Codex's own word for met, `blocked` for "cannot be met". A paused goal can become `complete` too.
+- An active goal starts turns as soon as its thread is resumed. So Bunshn clears it before `thread/resume`, and before an interrupt.
+- The model can set a goal itself, without a budget. Bunshn clears that one, says so in the chat, and interrupts a turn that nobody asked for.
+
 ## Not used
 
 `thread/fork`, `thread/revert`, `review/start`, `collaborationMode`, `thread/settings/update`, `mcpServerStatus/list`, images.

@@ -63,6 +63,7 @@ enum Act {
     Archive(ThreadId, bool),
     Settle(ThreadId, bool),
     Compact(ThreadId),
+    Goal,
     Clear(ThreadId),
     RefreshTools(ThreadId),
     ShowArchived,
@@ -484,6 +485,9 @@ impl BunshnApp {
                     key(Cmd::NextNeeding),
                     Act::Run(Cmd::NextNeeding),
                 );
+                if self.can_have_goal() {
+                    cmd("Set a goal…", "target", Right::None, Act::Goal);
+                }
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
                     cmd(
@@ -1049,6 +1053,7 @@ impl BunshnApp {
             Act::Archive(id, on) => self.archive(id, on, cx),
             Act::Settle(id, on) => self.settle(id, on, cx),
             Act::Compact(id) => self.compact(id, cx),
+            Act::Goal => self.begin_goal(window, cx),
             Act::Clear(id) => self.clear_context(id, cx),
             Act::RefreshTools(id) => self.refresh_tools(id, cx),
             Act::ShowArchived => self.show_archived = !self.show_archived,

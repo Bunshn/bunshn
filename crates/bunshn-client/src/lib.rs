@@ -6,6 +6,7 @@ pub mod asks;
 pub mod choices;
 pub mod complete;
 pub mod find;
+pub mod goals;
 pub mod here;
 pub mod limits;
 pub mod review;

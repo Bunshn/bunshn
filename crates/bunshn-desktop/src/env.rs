@@ -138,6 +138,8 @@ pub struct Env {
     pub limits: Vec<bunshn_client::limits::Reading>,
     /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).
     pub auto_resume: bool,
+    /// Where a new goal stops there.
+    pub goal_cap: bunshn_protocol::GoalCap,
 }
 
 impl Env {

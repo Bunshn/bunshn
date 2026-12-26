@@ -112,6 +112,12 @@ impl BunshnApp {
             let own = matches(std::slice::from_ref(btw), c.sigil, &c.query);
             hits.splice(0..0, own.into_iter().map(Hit::command));
         }
+        if self.can_have_goal() {
+            let goal = crate::goal::command();
+            hits.retain(|h| h.label != goal.text);
+            let own = matches(std::slice::from_ref(goal), c.sigil, &c.query);
+            hits.splice(0..0, own.into_iter().map(Hit::command));
+        }
         if c.sigil == '@'
             && let Some(found) = &self.found
             && self.unsent.to.as_ref() == Some(&found.to)

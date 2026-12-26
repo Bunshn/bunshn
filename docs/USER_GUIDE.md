@@ -229,6 +229,14 @@ sub-threads in any project. It cannot be archived or deleted.
   waits for it; until then it is only in the app. Files are deleted with their thread. A
   sub-thread may also read the files of the thread that started it, if that is in the same
   project (Claude Code and Codex; OpenCode and Grok ask first).
+- **Goals** (Claude Code, Codex): `/goal` and what must be true at the end, such as
+  `/goal all tests pass`. The agent works round after round until a check of its harness says it
+  is so. The strip above the message box shows the round, the time and the cost. It stops at 25
+  rounds or $10, for Codex at 10 million tokens, and asks whether to go on; the numbers for new
+  goals are in Settings > General. On a subscription the cost is what the tokens would cost, not a
+  bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
+  strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
+  rounds. What you queue meanwhile goes after the goal, unless you send it now.
 - **Queue or steer while a turn runs:** Enter queues the prompt, Ctrl+Enter gives it to the
   running turn at once. Settings > Appearance > Steer the running turn swaps the two; the button beside
   Stop says what Enter does. Grok takes nothing into a running turn: it is stopped, then gets the
@@ -523,7 +531,7 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
   Turn off Settings > Notifications > Keep running in the tray to make it quit instead.
 - **Tray menu** (Windows): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
-  finished (off at first), a turn failed, a limit stops a thread or it goes on again. Sub-threads tell
+  finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
   you only when they need you. Click a notification to open its thread; for a request, the top
   thread with the request open.
 - **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
@@ -536,7 +544,7 @@ Ctrl+, opens settings. Esc closes them.
 
 | Page | Contains |
 |---|---|
-| General | sidebar, details panel, archive settled threads, [updates](#updates) |
+| General | sidebar, details panel, archive settled threads, where new goals stop, [updates](#updates) |
 | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, how much of the agent's work the chat shows (Show all, Summarised, Minimal), sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator |
 | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
 | Providers | each harness per environment: installed version or "not found", on or off |

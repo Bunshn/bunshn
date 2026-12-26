@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -29,6 +29,9 @@ pub const STEERED: &str = "steer";
 /// Before the number of a handoff (`HandedOver::id`) in the `message_id` of the system message that
 /// says an agent got the conversation. Its text says the same in plain words (appended, v16).
 pub const HANDOFF: &str = "handoff:";
+/// The `message_id` of a system message about the thread's goal: how a round ended, or the goal
+/// (appended, v25).
+pub const GOAL_NOTE: &str = "goal";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -648,6 +651,87 @@ pub struct Snapshot {
     pub auto_resume: bool,
     /// Every stash there is, oldest first (appended, v21).
     pub stashes: Vec<Stash>,
+    /// The last goal of each thread that had one (appended, v25).
+    pub goals: Vec<Goal>,
+    /// What a new goal starts with (appended, v25).
+    pub goal_cap: GoalCap,
+}
+
+/// What a thread works towards, round after round, until a check of its harness says that it is
+/// so. Only a user starts one or raises its cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub thread_id: ThreadId,
+    /// What must be true at the end.
+    pub text: String,
+    pub status: GoalStatus,
+    pub cap: GoalCap,
+    /// Oldest first; the last one runs while the goal is `Working`.
+    pub rounds: Vec<GoalRound>,
+    /// Spent so far, with the sub-threads: what has a price, in US cents,
+    pub cents: u32,
+    /// and the tokens of what has none.
+    pub tokens: u64,
+}
+
+/// Where a goal stops, whichever comes first. Totals for the whole goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCap {
+    pub rounds: u32,
+    /// US cents.
+    pub cents: u32,
+    /// Of work that has no price (Codex).
+    pub tokens: u64,
+}
+
+impl Default for GoalCap {
+    fn default() -> Self {
+        Self {
+            rounds: 25,
+            cents: 1000,
+            tokens: 10_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalStatus {
+    Working,
+    /// The user paused it, or stopped its turn.
+    Paused,
+    /// A usage limit stops the thread (`LimitStop`); it goes on with the thread.
+    Limited,
+    /// At its rounds, money or tokens.
+    Capped,
+    /// Rounds that got nowhere.
+    Stuck,
+    /// Its turn failed, or the server ended meanwhile.
+    Failed,
+    // From here on it is over.
+    Met,
+    /// The harness says that it cannot be met.
+    Unmet,
+    /// Over, and the harness did not say how.
+    Ended,
+}
+
+impl GoalStatus {
+    /// It can still go on.
+    pub fn open(self) -> bool {
+        !matches!(self, Self::Met | Self::Unmet | Self::Ended)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalRound {
+    /// From 1.
+    pub number: u32,
+    /// Unix ms.
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub tokens: u64,
+    /// Why it was not enough; empty when the harness did not say.
+    pub reason: String,
 }
 
 /// A usage limit of the harness's account stops a thread.
@@ -1854,6 +1938,31 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
+    // Goals (appended together, v25).
+    /// Without `cap`: give the idle thread a new goal, with the machine's cap, which starts at
+    /// once. With `cap`: change the one it has; its counts go on, and a round that runs starts
+    /// again. Responds `Ok`, or `GoalWouldEnd` unless `anyway`.
+    SetGoal {
+        thread_id: ThreadId,
+        text: String,
+        cap: Option<GoalCap>,
+        anyway: bool,
+    },
+    /// End the running turn and keep the goal. Responds `Ok`.
+    PauseGoal {
+        thread_id: ThreadId,
+    },
+    /// Go on with a goal that is not working, with `cap` as its new one. Responds `Ok`.
+    ResumeGoal {
+        thread_id: ThreadId,
+        cap: Option<GoalCap>,
+    },
+    /// Forget the goal; a turn that works on it ends. Responds `Ok`.
+    ClearGoal {
+        thread_id: ThreadId,
+    },
+    /// The cap of new goals on this machine. Responds `Ok`.
+    SetGoalDefaults(GoalCap),
 }
 
 /// The most of a check's log that is read, from its end.
@@ -2157,6 +2266,10 @@ impl Request {
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
             | Request::MarkRead { thread_id }
+            | Request::SetGoal { thread_id, .. }
+            | Request::PauseGoal { thread_id }
+            | Request::ResumeGoal { thread_id, .. }
+            | Request::ClearGoal { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }
@@ -2202,6 +2315,7 @@ impl Request {
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
             | Request::SetAutoResume { .. }
+            | Request::SetGoalDefaults(_)
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
@@ -2366,6 +2480,8 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
+    /// What runs in the thread's background and would end if the goal started (appended, v25).
+    GoalWouldEnd(Vec<String>),
 }
 
 /// What `Request::Search` found.
@@ -2693,6 +2809,21 @@ pub enum Event {
         project_id: ProjectId,
         stashes: Vec<Stash>,
     },
+    /// The thread's goal as it is now; `None`: it was cleared (appended, v25).
+    GoalChanged {
+        thread_id: ThreadId,
+        goal: Option<Goal>,
+    },
+    /// A round of the goal began, went on or ended; `cents` and `tokens` are the goal's
+    /// (appended, v25).
+    GoalRound {
+        thread_id: ThreadId,
+        round: GoalRound,
+        cents: u32,
+        tokens: u64,
+    },
+    /// `Request::SetGoalDefaults` (appended, v25).
+    GoalDefaultsChanged(GoalCap),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
