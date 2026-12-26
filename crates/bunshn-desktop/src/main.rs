@@ -35,6 +35,7 @@ mod menus;
 mod modelpick;
 mod net;
 mod notify;
+mod open_in;
 mod overview;
 mod pairphone;
 mod palette;
@@ -235,6 +236,7 @@ struct BunshnApp {
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
     review: review::Review,
+    open_in: open_in::OpenIn,
     offers: panel::Offers,
     pads: scratchpad::Pads,
     files: files::FilesState,
@@ -535,6 +537,7 @@ impl BunshnApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            open_in: Default::default(),
             offers: Default::default(),
             pads: Default::default(),
             files: Default::default(),
@@ -1939,7 +1942,8 @@ impl Render for BunshnApp {
             .children(status_bar)
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
-            .children(viewer);
+            .children(viewer)
+            .children(self.render_open_in());
         keymap::handlers(root, cx)
     }
 }
@@ -2063,6 +2067,7 @@ impl BunshnApp {
             Key::Find => self.open_find(window, cx),
             Key::NextNeeding => self.next_needing(window, cx),
             Key::SideChat => self.ask_aside(window, cx),
+            Key::OpenEditor => self.open_editor(window, cx),
         }
     }
 

@@ -399,6 +399,10 @@ flowchart LR
   and in the Files tab, until you turn off the wrap button.
 - **Uncommitted / Against a branch:** in a git repository, also what is not committed yet, and
   everything since the branch left another one (the default branch, or one you pick).
+- **Open in an editor:** right-click a line of the diff, a file in the tree or a path in the chat,
+  or press the project's name in the header for the whole folder. The menu lists the editors on
+  this computer; name another one in Settings > General. For a thread on another machine it leads
+  to the Files tab and the terminal instead.
 - **Comments:** press the **+** beside a line, or drag over several, and write. In the Files tab,
   select lines and use the comment button. Comments wait as chips above the message box (click to
   edit, x to remove) and go to the agent with your next message. They are kept when you change
@@ -553,6 +557,7 @@ with Cmd.
 | Ctrl+Shift+M | Harness and model picker |
 | Ctrl+Shift+N | Next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
+| Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 

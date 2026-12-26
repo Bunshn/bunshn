@@ -26,6 +26,7 @@ pub enum Cmd {
     Find,
     NextNeeding,
     SideChat,
+    OpenEditor,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
@@ -51,6 +52,7 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::Find, "ctrl-f", "Ctrl+F"),
     (Cmd::NextNeeding, "ctrl-shift-n", "Ctrl+Shift+N"),
     (Cmd::SideChat, "ctrl-shift-b", "Ctrl+Shift+B"),
+    (Cmd::OpenEditor, "ctrl-shift-e", "Ctrl+Shift+E"),
     // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
@@ -78,7 +80,8 @@ actions!(
         PickModel,
         Find,
         NextNeeding,
-        SideChat
+        SideChat,
+        OpenEditor
     ]
 );
 
@@ -111,6 +114,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::Find => KeyBinding::new(keys, Find, ctx),
         Cmd::NextNeeding => KeyBinding::new(keys, NextNeeding, ctx),
         Cmd::SideChat => KeyBinding::new(keys, SideChat, ctx),
+        Cmd::OpenEditor => KeyBinding::new(keys, OpenEditor, ctx),
     }
 }
 
@@ -141,7 +145,8 @@ pub fn handlers(root: Div, cx: &mut Context<BunshnApp>) -> Div {
     let root = on::<PickModel>(root, Cmd::PickModel, cx);
     let root = on::<Find>(root, Cmd::Find, cx);
     let root = on::<NextNeeding>(root, Cmd::NextNeeding, cx);
-    on::<SideChat>(root, Cmd::SideChat, cx)
+    let root = on::<SideChat>(root, Cmd::SideChat, cx);
+    on::<OpenEditor>(root, Cmd::OpenEditor, cx)
 }
 
 #[cfg(test)]

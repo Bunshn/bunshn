@@ -453,6 +453,12 @@ impl BunshnApp {
                 );
                 if view.is_some() && !view.as_ref().is_some_and(|v| v.draft) {
                     cmd("Rename thread…", "pencil", Right::None, Act::Rename);
+                    cmd(
+                        "Open in editor",
+                        "square-arrow-out-up-right",
+                        key(Cmd::OpenEditor),
+                        Act::Run(Cmd::OpenEditor),
+                    );
                     cmd("New sub-thread", "list-tree", Right::None, Act::NewChild);
                     cmd("Fork thread", "git-fork", Right::None, Act::Fork);
                     if self.can_ask_aside() {
