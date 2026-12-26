@@ -572,6 +572,9 @@ pub struct MergeState {
     /// Why Bunshn does not delete that branch after the merge, in a few words. `None`: Bunshn made
     /// it, and deletes it if asked.
     pub keeps: Option<String>,
+    /// The folders of build output, which git ignores, that go with the thread's worktree. Empty
+    /// also when it stays because of something else that git ignores in it.
+    pub removes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

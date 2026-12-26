@@ -134,6 +134,19 @@ fn asks(number: Option<u64>, how: &MergeHow, width: f32) -> String {
     says(&how)
 }
 
+/// What goes with the worktree that git ignores.
+fn takes(how: &MergeHow, m: &MergeState) -> Option<String> {
+    const MOST: usize = 8;
+    if !how.remove_worktree || m.removes.is_empty() {
+        return None;
+    }
+    let names = m.removes[..m.removes.len().min(MOST)].join(", ");
+    Some(match m.removes.len().saturating_sub(MOST) {
+        0 => format!("Then removes the worktree with {names}"),
+        n => format!("Then removes the worktree with {names} and {n} more folders"),
+    })
+}
+
 /// The one thing to do next with a pull request.
 #[derive(Debug, PartialEq, Eq)]
 enum Offer {
@@ -442,6 +455,17 @@ impl BunshnApp {
             .ok();
         })
         .detach();
+    }
+
+    /// What a merge takes along, to read before the press.
+    fn pull_takes(&self, t: &Thread, d: &PullRequestDetails) -> Option<Stateful<Div>> {
+        let ahead = self.git.get(&t.id).map_or(0, |g| g.ahead);
+        if !matches!(offer(d, ahead), Offer::Merge | Offer::WhenReady) {
+            return None;
+        }
+        let says = takes(&self.pull.how.of(d, t)?, d.merge.as_ref()?)?;
+        let line = div().id("pull-takes").text_size(px(text::SM)).child(says);
+        Some(line.debug_selector(|| "pull-takes".into()))
     }
 
     /// The button for what comes next with the pull request of `t`.
@@ -927,6 +951,9 @@ impl BunshnApp {
             let bar = div().flex().flex_wrap().gap(px(8.)).pt(px(8.));
             body = body.child(bar.text_size(px(text::MD)).children(fix).children(next));
         }
+        if let Some(takes) = d.and_then(|d| self.pull_takes(t, d)) {
+            body = body.child(takes.pt(px(6.)).text_color(pal.muted_fg));
+        }
         body.into_any_element()
     }
 
@@ -1017,7 +1044,9 @@ impl BunshnApp {
                 d.child(self.fix_button(key, &t.id, failed, cx))
             })
             .children(next);
-        Some(line.into_any_element())
+        let takes = d.and_then(|d| self.pull_takes(t, d));
+        let takes = takes.map(|d| d.px_3().pb(px(8.)).text_color(pal.muted_fg));
+        Some(div().child(line).children(takes).into_any_element())
     }
 
     /// The Log tab: whose log it is, and its end.
@@ -1086,7 +1115,7 @@ mod tests {
     use super::{
         CheckCounts, CheckRun, CheckState, LOOK, MergeHow, MergeMethod, MergeState, Offer, PrInfo,
         PrState, PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge,
-        deletes, offer, says,
+        deletes, offer, says, takes,
     };
     use crate::drawn::{self, working};
 
@@ -1356,7 +1385,19 @@ mod tests {
                 assert!(label.chars().count() as f32 * 6.2 <= width - 80., "{label}");
                 assert!(label.contains("delete bun") && label.ends_with("ings?"));
             }
-            d.merge.as_mut().unwrap().keeps = Some("not made by Bunshn".into());
+            // So are the folders that go with the worktree.
+            let m = d.merge.as_mut().unwrap();
+            m.removes = vec!["target/".into(), "web/node_modules/".into()];
+            assert_eq!(takes(&how, m), None, "it has no worktree");
+            let gone = MergeHow {
+                remove_worktree: true,
+                ..how
+            };
+            assert_eq!(
+                takes(&gone, m).unwrap(),
+                "Then removes the worktree with target/, web/node_modules/"
+            );
+            m.keeps = Some("not made by Bunshn".into());
             let how = app.pull.how.of(&d, &app.threads[0]).unwrap();
             assert_eq!((deletes(&how), how.delete_branch), (String::new(), None));
         });

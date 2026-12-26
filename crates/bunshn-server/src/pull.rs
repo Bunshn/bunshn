@@ -22,7 +22,7 @@ use crate::{
     forge::{self, Account, Body},
     git::{self, LOCAL, NETWORK},
     lookup, stash,
-    store::{Store, Tidy, bad, lock},
+    store::{Store, Tidy, bad, lock, now_ms},
     workspace::{self, Hosts},
 };
 
@@ -658,6 +658,8 @@ impl Repo {
     }
 }
 
+/// How long a host may take to merge what it was told to, before that is over.
+const MERGING: Duration = Duration::from_secs(60 * 60);
 const RULE: &str = "A rule of the repository blocks it";
 const MOVED: &str = "The remote is another repository now than the one of this pull request";
 const NOT_YOU: &str = "You cannot merge here";
@@ -939,6 +941,7 @@ fn look_at(
             Ok(mut m) => {
                 m.branch = branch_of(&v).unwrap_or_default();
                 m.keeps = keeps(store, thread_id, &v, &details.base)?;
+                m.removes = removes(store, thread_id)?;
                 details.merge = Some(m);
             }
             Err(Miss::Failed(why)) => return Err(bad(why)),
@@ -953,7 +956,11 @@ fn look_at(
     let auto = details.merge.as_ref().map(|m| m.auto == Some(true));
     let over = match store.tidy_of(thread_id).and_then(|t| t.merging) {
         // The host works on it, whatever it says of merging by itself, but not on newer commits.
-        Some(at) => details.state == PrState::Open && at != details.head,
+        // Nor for ever: no host says that it gave up, such as when a queue drops it.
+        Some((at, since)) => {
+            details.state == PrState::Open
+                && (at != details.head || now_ms() - since > MERGING.as_millis() as i64)
+        }
         None => auto == Some(false),
     };
     if details.state == PrState::Closed || over {
@@ -1258,7 +1265,7 @@ fn merge(
     all_pushed(store, id, &v, head)?;
     if !repo.merge(&v, head, how.method)? {
         // It takes its time, such as in a queue: a later look finds it merged, and tidies up.
-        let merging = Some(head.to_owned());
+        let merging = Some((head.to_owned(), now_ms()));
         lock(store).set_tidy(id, Some(&Tidy { how, merging }))?;
         return Ok((d, v));
     }
@@ -1359,8 +1366,54 @@ fn delete_local(project: &Path, branch: &str, tip: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What git ignores in the worktree at `path`, and would be gone with it: files, and whole folders.
-/// Not the files that `project` has just the same.
+/// Folders that tools make again: only these go with a worktree though git ignores them. Any other
+/// may hold what is nowhere else, such as data or keys.
+const BUILT: &[&str] = &[
+    "target",
+    "node_modules",
+    "build",
+    "dist",
+    "out",
+    "obj",
+    "coverage",
+    "__pycache__",
+    ".gradle",
+    ".kotlin",
+    ".cxx",
+    ".dart_tool",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".venv",
+    "venv",
+];
+
+/// The folders that would go with the worktree of the thread, for the user to see before.
+fn removes(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+    const MOST: usize = 50;
+    let ctx = lock(store).ctx(id)?;
+    let Workspace::Worktree { path, .. } = &ctx.thread.workspace else {
+        return Ok(Vec::new());
+    };
+    // One that cannot be read is not removed either.
+    let all = ignored(Path::new(path), Path::new(&ctx.project_path)).unwrap_or_default();
+    Ok(match all {
+        (stays, built) if stays.is_empty() => {
+            let names = built.iter().take(MOST);
+            names.map(|n| text(&json!(n), 80)).collect()
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// What git ignores in the worktree at `path`: what keeps it, and the folders of build output that
+/// go with it. Not the files that `project` has just the same.
 fn ignored(path: &Path, project: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let args = [
         "ls-files",
@@ -1376,9 +1429,13 @@ fn ignored(path: &Path, project: &Path) -> anyhow::Result<(Vec<String>, Vec<Stri
     }
     let main = stash::top(project)?;
     let all = git::paths(&out.stdout);
-    let (folders, mut files): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| p.ends_with('/'));
-    files.retain(|f| !same_file(&path.join(f), &main.join(f)));
-    Ok((files, folders))
+    let built = |p: &String| {
+        let folder = p.strip_suffix('/').and_then(|p| p.rsplit('/').next());
+        folder.is_some_and(|name| BUILT.contains(&name))
+    };
+    let (built, mut stays): (Vec<_>, Vec<_>) = all.into_iter().partition(built);
+    stays.retain(|f| !same_file(&path.join(f), &main.join(f)));
+    Ok((stays, built))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -1475,10 +1532,10 @@ impl Core {
                     let keeps = keeps(store, &of, &asked, &base)?;
                     let tip = worktree.filter(|_| how.remove_worktree).map(|path| {
                         let tip = merged_tip(&path, &name, &head)?;
-                        let (files, folders) = ignored(&path, &cwd).map_err(workspace::git_err)?;
-                        match files.is_empty() {
+                        let (stays, folders) = ignored(&path, &cwd).map_err(workspace::git_err)?;
+                        match stays.is_empty() {
                             true => Ok((tip, folders)),
-                            false => Err(bad(format!("git ignores {} in it", few(&files)))),
+                            false => Err(bad(format!("git ignores {} in it", few(&stays)))),
                         }
                     });
                     // The host may have merged it long after it was asked to.

@@ -8113,6 +8113,7 @@ type Routes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, 
 struct Merging {
     server: Server,
     rig: Rig,
+    data: PathBuf,
     dir: PathBuf,
     /// The remote.
     bare: PathBuf,
@@ -8236,6 +8237,7 @@ impl Merging {
         let mut m = Merging {
             server,
             rig,
+            data,
             dir,
             bare,
             worktree,
@@ -14905,6 +14907,7 @@ async fn a_worktree_with_ignored_files_of_its_own_stays() {
     std::fs::write(m.worktree.join("same.env"), "A=1\n").unwrap();
     std::fs::create_dir(m.worktree.join("target")).unwrap();
     std::fs::write(m.worktree.join("target/x"), "x").unwrap();
+    assert_eq!(m.look().await.removes, ["target/"], "said before");
     m.merge().await.unwrap();
     assert!(!m.worktree.exists());
     let note = m.note().await;
@@ -14912,5 +14915,56 @@ async fn a_worktree_with_ignored_files_of_its_own_stays() {
         note.ends_with("removed the worktree with target/"),
         "{note}"
     );
+    m.server.shutdown().await;
+}
+
+/// Git names a folder when it ignores all that is in it: only build output is no loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_with_an_ignored_folder_that_is_no_build_output_stays() {
+    for file in ["data/users.db", ".secrets/key", "config/deep/my.env"] {
+        let mut m = Merging::new(ForgeKind::GitHub).await;
+        let ignore = "*.env\ndata/\n.secrets/\ntarget/\n";
+        std::fs::write(m.dir.join(".git/info/exclude"), ignore).unwrap();
+        for file in ["target/x", file] {
+            let at = m.worktree.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, "only here").unwrap();
+        }
+        assert!(m.look().await.removes.is_empty(), "{file}");
+        m.merge().await.unwrap();
+        assert!(m.worktree.join(file).exists() && m.worktree.join("target/x").exists());
+        let (note, folder) = (m.note().await, file.split('/').next().unwrap());
+        assert!(
+            note.contains(&format!("The worktree stays: git ignores {folder}/")),
+            "{note}"
+        );
+        m.server.shutdown().await;
+    }
+}
+
+/// A host that drops a merge, such as from a queue, does not say so: what was ticked for it does
+/// not wait for a merge by hand much later.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_to_tidy_up_after_a_merge_that_never_ends_is_forgotten() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    m.set("PUT $PULL/merge", serde_json::json!({"merged": false}));
+    m.merge().await.unwrap();
+    let db = rusqlite::Connection::open(m.data.join("bunshn.db")).unwrap();
+    let kept = |db: &rusqlite::Connection| -> Option<String> {
+        let sql = "SELECT pr_tidy FROM threads WHERE pr_tidy IS NOT NULL";
+        db.query_row(sql, [], |r| r.get(0)).ok()
+    };
+    m.look().await;
+    let mut tidy: serde_json::Value = serde_json::from_str(&kept(&db).unwrap()).unwrap();
+    let since = tidy["merging"][1].as_i64().unwrap();
+    tidy["merging"][1] = (since - 2 * 60 * 60 * 1000).into();
+    let sql = "UPDATE threads SET pr_tidy = ?1 WHERE pr_tidy IS NOT NULL";
+    db.execute(sql, [tidy.to_string()]).unwrap();
+    m.look().await;
+    assert_eq!(kept(&db), None);
+    let merged = serde_json::json!({"state": "closed", "merged_at": "2026-01-31T10:00:00Z"});
+    m.github("clean", merged);
+    assert_eq!(pull_request(&mut m.rig).await.state, PrState::Merged);
+    assert!(m.on_remote() && m.worktree.exists());
     m.server.shutdown().await;
 }

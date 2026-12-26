@@ -131,9 +131,9 @@ impl ThreadCtx {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Tidy {
     pub how: MergeHow,
-    /// The commit that the host was told to merge, when it still was at it. Otherwise it merges by
-    /// itself once all is ready.
-    pub merging: Option<String>,
+    /// The commit that the host was told to merge, when it still was at it, and since when.
+    /// Otherwise it merges by itself once all is ready.
+    pub merging: Option<(String, i64)>,
 }
 
 /// Which turns of a thread are undone.
