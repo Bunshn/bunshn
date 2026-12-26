@@ -15,6 +15,7 @@ Set-Location (Join-Path $PSScriptRoot '..')
 $programs = 'bunshn-server', 'bunshn-desktop'
 $exe = $IsWindows ? '.exe' : ''
 $cargo = Join-Path $HOME ".cargo/bin/cargo$exe"  # plain `cargo` may be a broken shim
+if ($IsMacOS -and -not (Test-Path $cargo)) { $cargo = 'cargo' }  # the CI Mac has it elsewhere
 & $cargo build --release --locked ($programs | ForEach-Object { '-p', $_, '--bin', $_ })
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

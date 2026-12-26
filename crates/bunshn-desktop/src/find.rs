@@ -794,7 +794,7 @@ mod tests {
             let chat = app.read(cx).chat_focus.clone();
             window.focus(&chat, cx);
         });
-        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_keystrokes(crate::keymap::keys(crate::keymap::Cmd::Find));
         draw(cx);
         assert!(app.read_with(cx, |app, _| app.find.open));
         assert!(cx.update(|window, cx| {

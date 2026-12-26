@@ -2,7 +2,7 @@
 
 The protocol between `bunshn-server` and its clients (the desktop, the `bunshn-server mcp` shim, the `drive` example). Every type lives in `crates/bunshn-protocol` (`lib.rs`, `frame.rs`); the client side is `crates/bunshn-client`, the server side `serve_connection` in `crates/bunshn-server/src/lib.rs` and the SSH proxy in `stdio.rs`.
 
-Current version: `PROTOCOL_VERSION = 17`.
+Current version: `PROTOCOL_VERSION = 23`.
 
 ## Transports
 
@@ -50,12 +50,12 @@ enum ServerMsg {
 
 1. The client sends `Hello` as its first frame. The server waits up to 10 s for it, counted from the first packet. Until the token is checked a connection may send 4 KiB, and at most 64 connections may be at this point (this machine's own are always let in). There is never more than the one stream, and no datagrams.
 2. The server checks, in this order:
-   - not a `Hello`, or no frame in time: close code `BAD_HELLO` (3), reason `expected hello`;
+   - not a `Hello`: close code `BAD_HELLO` (3), reason `expected hello`; no frame in time (10 s): `HELLO_LATE` (5);
    - `protocol_version != PROTOCOL_VERSION`: close code `VERSION_MISMATCH` (2), reason from `version_mismatch()`, e.g. "Server speaks protocol 3, this app 2: update this app". Version comes first, so an old client with a stale token is told to update, not to re-pair;
    - the token is none of: the local token (`pairing.json`, new each server start, from loopback only), an unused pairing code (`PAIR_CODE_PREFIX`, 5 minutes, one connection) or a paired device's unexpired token: close code `UNAUTHORIZED` (1), reason `bad token`. Tokens compare in constant time; device tokens are stored hashed. A client on another machine sends `PairToken` after every hello and keeps the answer.
 3. The server sends `Welcome`. `seq` is the event log head. Then either:
    - **Replay** (`snapshot: None`): the missed events follow as `Event` frames, oldest first. Chosen when `last_seq` is at most the head, no more than 5,000 events behind, and every event after it is still stored (the log keeps the newest 20,000) and decodes.
-   - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations and queued prompts. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
+   - **Snapshot** (`snapshot: Some`): otherwise, including a first connect (`last_seq: None`). `Snapshot` holds projects, threads, automations, queued prompts, the threads a usage limit stops (`limited`) and whether they go on by themselves (`auto_resume`), and stashes. Timelines are fetched per thread (`GetTimeline`, `GetTimelinePage`).
 
    Both carry `unsent`: what every message box holds that is not sent: its text and its attached files. Changes to it are not in the log, so a replay cannot bring them.
 
@@ -86,8 +86,9 @@ The client (`bunshn_client::handshake`) reads the `Welcome` strictly. If it cann
 | 0 | none | Normal close (`bye`, `shutdown`, `probe`). |
 | 1 | `UNAUTHORIZED` | Wrong token. |
 | 2 | `VERSION_MISMATCH` | Other protocol version. Servers before protocol 3 send no versions in the reason. |
-| 3 | `BAD_HELLO` | First frame missing, late or neither `Hello` nor `Update`; or a second `Hello`. |
+| 3 | `BAD_HELLO` | First frame neither `Hello` nor `Update`; or a second `Hello`. |
 | 4 | `LAGGED` | The client fell more than 1,024 events, or 1,024 changes of unsent text and scratchpad pages, behind the live broadcast. It reconnects with its `last_seq` and gets a replay or a snapshot. |
+| 5 | `HELLO_LATE` | No first frame in time; the client may try again. Since protocol 18; `BAD_HELLO` before. |
 
 ## Connect and a turn with an approval
 
@@ -151,7 +152,7 @@ postcard has no field names or tags, so a change in position changes meaning.
   - A client that cannot decode a server message skips it. If it is a `Response`, `response_id()` still reads its id and the request ends with `Internal`, "the server's reply is from a newer Bunshn".
   - A server that cannot decode a client frame stops reading and the connection ends. So a client must not send a request variant an older server lacks.
   - Old stored events that no longer decode make `attach` fall back to a snapshot.
-- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.handoff`, inside the snapshot lists; v17: the phone sends `Follow` unasked, which an older server cannot decode; v18: `Project.path` may be empty). Server and client must then match exactly; the handshake refuses any other version.
+- **Bump `PROTOCOL_VERSION`** for a breaking change: anything other than an append, or a change in what an existing field means (v3: `TimelinePage` turn numbers now count from the page start, so an existing field changed meaning; v4: every token expires and remote clients must pair with a code and send `PairToken`, so an older client can no longer connect remotely; v5: `Thread.pinned_at` and `Project.single_thread` are appends, but they sit inside the `Welcome` snapshot lists, so an older client cannot read a snapshot at all; v6: `Welcome` gained `unsent`, so a newer client cannot read an older `Welcome`, and clients send `SetUnsent` unasked, which an older server cannot decode; v7: clients send `GetScratch` for each thread they open, which an older server cannot decode; v8: `Thread.tools` and `PermissionMode::Auto` are appends inside the snapshot lists; v9: `Project.folders`, v10: `Project.steering`, both inside the snapshot lists; v11: the commit dialog sends `GetDiff{Uncommitted}` each time it opens, which an older server cannot decode; v12: clients send `Search` and `FindInThread` as the user types, which an older server cannot decode; v13: clients send `FindFiles` while an `@` word is typed, which an older server cannot decode; v14: `Unsent.files`, inside `Welcome.unsent`; v15: `ThreadOrigin::Side` is an append inside the snapshot lists; v16: `Thread.handoff`, inside the snapshot lists; v17: the phone sends `Follow` unasked, which an older server cannot decode; v18: `Thread.unread_at`, inside the snapshot lists, and `MessageTo::Answer`, inside `Welcome.unsent`; v19: clients send `PlanLimits` for each thread they open, which an older server cannot decode; v20: `Snapshot.limited` and `Snapshot.auto_resume`, inside `Welcome`; v21: `Snapshot.stashes`, inside `Welcome`; v22: `PrInfo.checks`, inside the snapshot lists; v23: `PullRequestDetails.merge`, in an answer that clients ask for unasked; v25: `Project.path` may be empty; v24 was left for a branch not merged yet). Server and client must then match exactly; the handshake refuses any other version.
 - Since protocol 1, `ServerMsg::Response` (variant 1) and `ProtoError` must not change: the `--stdio` refusal relies on every version decoding them. `Welcome` must stay variant 0 with `server_version` then `protocol_version` first, for `welcome_protocol()`.
 
 ### Golden bytes
@@ -189,6 +190,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
 | `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
+| `MarkRead{thread_id}` | `Ok` | `ThreadUpdated`, if the thread was unread. Since protocol 18. The user has the thread on screen: clears `Thread.unread_at`, which the end of a turn sets (not for sub-threads and side chats) and a new turn clears |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
 | `SetProjectFolders{project_id, folders}` | `Ok` | `ProjectUpdated`. Sets `Project.folders`, the folders its agents work in beside `path`. A new one must be a full path to a folder that exists; none may hold another one or the project's own. In a project without a folder the first one becomes `path`: new threads start there, those that are there keep their own folder and may work in it too. Running agents get them with their next turn |
 | `RenameProject{project_id, name}` | `Ok` | `ProjectUpdated`, and `ThreadUpdated` when the default thread still had the project's name: it is renamed too. The folder keeps its name. Refused for "No project" |
@@ -205,7 +207,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `GetMessages{thread_id}` | `Messages` | none |
 | `GetTimeline{thread_id}` | `Timeline` | none |
 | `GetTimelinePage{thread_id, before, limit}` | `TimelinePage{timeline, more, users_before}` | none |
-| `Search{query}` | `Search(SearchResults{threads, more, indexing})` | none. Looks through the user's and the agents' messages, titles, PRs (number and title), branches and project names of all threads, archived ones too. Every word must be there, at the start of a word and in any case; words in `"quotes"` are one phrase of whole words. `threads` has the newest matches first, at most 50 threads, each with the part of the thread that matches (`about`) and up to 3 messages; a `Snippet` is one line without its Markdown, with its matches as byte ranges of its `text`. `more`: there are more than these. `indexing`: older messages are still being indexed after an upgrade. |
+| `Search{query}` | `Search(SearchResults{threads, more, indexing})` | none. Looks through the user's and the agents' messages, titles, PRs (number and title), branches and project names of all threads, archived ones too. Every word must be there, at the start of a word and in any case; words in `"quotes"` are one phrase of whole words. In a title, PR, branch or project name a word may also be inside another, and the signs between words do not count (`entry-point` finds "Entry point"). `threads` has the newest matches first, at most 50 threads, each with the part of the thread that matches (`about`) and up to 3 messages; a `Snippet` is one line without its Markdown, with its matches as byte ranges of its `text`. `more`: there are more than these. `indexing`: older messages are still being indexed after an upgrade. |
 | `FindInThread{thread_id, text, before}` | `Found(Vec<FoundMessage{id, count}>)` | none. The messages in which `text` stands literally, in any case, oldest first, with the number of times; `before` limits it to those before that message, as a client looks through the page it has itself. `bunshn_client::find` has the same rules. |
 | `Overview{since}` | `Overview` | none |
 
@@ -216,7 +218,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SendPrompt{thread_id, text}` | `Ok` | `MessageAppended` (User), `TurnStarted`, `ThreadUpdated` (Working), then the turn's events |
 | `QueuePrompt{thread_id, text}` | `Ok` | Idle: `QueueChanged` (added), `QueueChanged` (taken), then the `SendPrompt` events; busy: `QueueChanged` |
 | `CancelQueuedPrompt{thread_id, id}` | `Ok` (`NotFound` once sent) | `QueueChanged` |
-| `SetUnsent(Unsent{to, text, setup, files})` | `Ok` | `UnsentChanged` (ephemeral). Keeps what is typed and attached in a message box for the next start and the user's other devices; neither `text` nor `files` forgets it. Each of `files` is `UnsentFile{at, name, size}`, where `at` is `FileAt::Upload(id)`, or `Message(path)` for a file of a message that is edited or sent again; at most `MAX_UNSENT_FILES` (20: two devices that were apart may both have attached 10, and a message still takes 10). `to` is `Thread(id)`, or a thread that does not exist yet: `New(project_id)`, `Child(Spawn(parent_id))` or `Child(Fork(parent_id, before_user_message))`. `setup` is what that thread will start with (harness, model, permission mode, effort, worktree and its base). At most `MAX_UNSENT` (256 KiB), and 8 MiB for all boxes together, so that a `Welcome` always fits in a frame. Deleted with its thread or project. `SendPrompt`, `QueuePrompt` and `StartThread` empty the box that has their text and files |
+| `SetUnsent(Unsent{to, text, setup, files})` | `Ok` | `UnsentChanged` (ephemeral). Keeps what is typed and attached in a message box for the next start and the user's other devices; neither `text` nor `files` forgets it. Each of `files` is `UnsentFile{at, name, size}`, where `at` is `FileAt::Upload(id)`, or `Message(path)` for a file of a message that is edited or sent again; at most `MAX_UNSENT_FILES` (20: two devices that were apart may both have attached 10, and a message still takes 10). `to` is `Thread(id)`, or a thread that does not exist yet: `New(project_id)`, `Child(Spawn(parent_id))` or `Child(Fork(parent_id, before_user_message))`; or `Answer(thread_id, approval_id)` (since protocol 18), what is filled in on the card of an agent's question but not submitted: `text` is then a JSON `Vec<HalfAnswer{picks, typed}>`, one for each question (for a permission a single one, without picks: what to say with a no), refused with `NotFound` when that question does not wait, and gone (without an `UnsentChanged`) when it is answered. `setup` is what that thread will start with (harness, model, permission mode, effort, worktree and its base). At most `MAX_UNSENT` (256 KiB), and 8 MiB for all boxes together, so that a `Welcome` always fits in a frame. Deleted with its thread or project. `SendPrompt`, `QueuePrompt` and `StartThread` empty the box that has their text and files |
 | `StartThread(Unsent{to, text, setup, files})` | `Thread` | Sends a thread's first message in one step: makes the thread when `to` is a new one (`ThreadCreated`, titled from the text), gives it `setup` (`ThreadUpdated`), makes its worktree, then the `SendPrompt` events. On an error the new thread is deleted again (`ThreadDeleted`) and the text stays unsent. For `Thread(id)` only the worktree of `setup` counts. `files` is not read: use `StartWithFiles`. `Child(Side(parent_id))` (protocol 15) makes a side chat (`ThreadOrigin::Side`): a thread with the conversation so far that has no agent tools, may not change files without asking, and never reports to its parent |
 | `Interrupt{thread_id}` | `Ok` | The turn ends: `TurnCompleted` and what follows it |
 | `AnswerApproval{approval_id, decision, message}` | `Ok` | `ApprovalResolved`, `ThreadUpdated` (Working, or NeedsYou while others wait) |
@@ -277,9 +279,24 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 | `MergeIntoParent{thread_id}` | `Merge(Merged{commit, files} \| NothingToMerge \| Conflicts(files))` | `GitStatusChanged` for the sub-thread and its parent after a merge. `git merge` of the sub-thread's branch into what its parent has checked out. An error when either checkout has a working thread, the sub-thread has uncommitted changes, the parent is detached, merging or rebasing, or git refuses; nothing is changed then (v10) |
 | `Push{thread_id}` | `Ok` | `GitStatusChanged` |
 | `CreatePullRequest{thread_id, title, body, base, draft}` | `PullRequest{url, number}` | `PullRequestCreated`, `ThreadUpdated`; none when the reply is only a compare link to open |
+| `ListBranchesDetailed{thread_id}` | `BranchList` | none. The branches with their last commit, what holds each (`BranchHolder`), what a pull, an update from the base and a push would bring, and why nothing can be switched now (`busy`). From the last fetch (v21, as are the branch and stash requests below) |
+| `Fetch{thread_id}` | `BranchList` | none. `git fetch` of the remotes, at most once a minute, never asking for a password. `fetch_error` says why it failed |
+| `SwitchBranch{thread_id, to, stash}` | `Sync(Done \| Blocked(files) \| Conflicts(files))` | `MessageAppended` (System note) for the thread, `ThreadUpdated` and `GitStatusChanged` for all threads of the checkout, `StashesChanged`. `to`: `Local`, `Remote` (makes the local branch) or `New` (from here). `Blocked` names uncommitted files in the way and changes nothing; with `stash` they are put away first. Refused while a thread of the checkout works, during a merge or rebase, and for a branch checked out elsewhere |
+| `Pull{thread_id, stash}` | `Sync` | as above. Merges the upstream; what was stashed comes back right after. On `Conflicts` nothing is changed |
+| `UpdateFromBase{thread_id, stash}` | `Sync` | as `Pull`, with the branch this one came from |
+| `RestoreStash{thread_id, id}` | `Sync` | `StashesChanged`, `GitStatusChanged`, a note. On `Conflicts` no file is touched and the stash stays |
+| `StashToBranch{thread_id, id}` | `Branches`, with the new one | `StashesChanged`, a note. A commit on a new branch, started where the stash was taken |
+| `DropStash{thread_id, id}` | `Ok` | `StashesChanged` |
+| `DeleteThreadStashed{thread_id, stashes}`, `RemoveProjectStashed{project_id, stashes}` | `Ok` | as `DeleteThread` and `RemoveProject`, which are refused while there are stashes. `StashFate`: `KeepAsBranch` or `Delete` |
+| `GetPullRequest{thread_id}` | `PullRequestDetails` | `ThreadUpdated` when its state or `CheckCounts` changed. Asks the host now: title, base, the commit it has, draft, the checks, failed ones first, and in `merge` the ways its repository allows and what is in the way. `missing` says which sign-in or right is lacking. The server asks by itself every 5 minutes for open ones while a client is connected |
+| `GetCheckLog{thread_id, log}` | `CheckLog` | none. `log` is a `CheckRun.log`. The last 64 KB as plain text; `None` when the host has none |
+| `PrepareCheckFix{thread_id}` | `CheckFix{text, files}` | none. A message about the checks that fail now, with the ends of up to three logs kept as uploads. Nothing is sent and no message box is changed: the client puts it into one |
+| `MergePullRequest{thread_id, head, how}` | `PullRequestDetails` | `ThreadUpdated`, `MessageAppended` (System note). Merges at the host, only the commit `head` that the user saw, and only when no check fails or runs, nothing blocks it (`PullRequestDetails.merge`) and nothing is left to push. `how`: the method, whether to remove the worktree then, and what the user was shown: the base, and the branch to delete, if any. Refused when the server would merge into another base or not delete that branch by now. Only a branch that Bunshn made goes, never the default one (`MergeState.branch`, and why it stays in `keeps`). Neither goes when it holds something that was not merged, nor the worktree with ignored files of its own, nor with an ignored folder that is no build output (`merge.removes` names those that are, before); the note says what stays and why. Still `Open` in the answer: the host needs more time. Agents have no tool for this |
+| `SetAutoMerge{thread_id, head, how}` | `PullRequestDetails` | `ThreadUpdated`. Has the host merge it once it is ready (GitHub, GitLab; `merge.auto` is `Some`), or no longer (`None`). `how` is refused as above. The server tidies up when it sees the merge |
+| `MarkPullRequestReady{thread_id}` | `PullRequestDetails` | none. It is no draft any more |
 | `GenerateCommitMessage{thread_id}` | `CommitMessage` | none. A one-shot call to the thread's harness, else another installed one |
 
-Scopes of `GetDiff`, `RevertFile` and `RevertHunk`: `Turn(turn_id)` and `Thread` compare checkpoints and need no git repository. `Uncommitted` compares the files with `HEAD`, untracked ones included, and `Base(branch)` with the point where the branch left `branch` (`None`: the default branch). These two cover only the thread's own checkout, and a file reverted in them is no longer in the diff.
+Scopes of `GetDiff`, `RevertFile` and `RevertHunk`: `Turn(turn_id)` and `Thread` compare checkpoints and need no git repository. `Uncommitted` compares the files with `HEAD`, untracked ones included, and `Base(branch)` with the point where the branch left `branch` (`None`: the default branch). These two cover only the thread's own checkout, and a file reverted in them is no longer in the diff. `Stash(id)` is what a stash holds; nothing can be reverted in it.
 
 Comments on lines are not a message of their own: they are a block at the end of a prompt's text (and of `Unsent.text`), written and read by `bunshn_client::review`. A client that does not know it shows it as text.
 
@@ -369,6 +386,11 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PreviewHandoff{thread_id}` | `Handoff` | none. What the agent would get with the next message; an error unless `Thread.handoff` is set. Asks git for the changed files, so it runs out of band (v16) |
 | `SetHandoff{thread_id, empty}` | `Ok` | `ThreadUpdated`. Whether the agent takes the conversation along or starts empty. Idle threads only (v16) |
 | `GetHandoff{thread_id, id}` | `Handoff` | none. What an agent got, byte for byte (v16) |
+| `PlanLimits{provider, again, start}` | `PlanLimits(AccountLimits)` | `PlanLimitsChanged` (ephemeral), when the harness was asked. How much of its plan the harness's account has used: `state` is `Unknown(reason)`, `None` (an API key or own provider: nothing to use up) or `Known` windows, `used` in tenths of a percent. A reading under 5 minutes old is answered from memory; `again` asks anew, at most every 10 seconds. `start: false` asks only a harness that runs already. A failed reading replaces the last one: a client never shows an old number, and treats one read over 10 minutes ago, or past its reset, as unknown (`bunshn_client::limits`). `now` is the server's clock (v19) |
+| `ResumeAtReset{thread_id}` | `Ok`; an error unless a usage limit stops the thread and its reset is known | `LimitStopChanged`. The server sends the thread "[Bunshn] Continue where you left off." one minute after the reset, whether or not a client is connected; its queue waits until then and follows (v20) |
+| `CancelResume{thread_id}` | `Ok` | `LimitStopChanged`. The thread stays stopped (v20) |
+| `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v20) |
+| `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now, goes on after the reset if that is less than a day away (v20) |
 
 ### Events
 
@@ -383,7 +405,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `TurnStarted{thread_id, turn_id}` | A turn began. |
 | `ToolCallStarted{thread_id, call_id, name, input_summary, input_json}` | `input_json` is cut when very large. |
 | `ToolCallFinished{thread_id, call_id, ok, output_excerpt}` | Output cut to about 4 KB. |
-| `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. |
+| `ApprovalRequested{thread_id, approval_id, tool_name, input_summary, input_json, call_id}` | The agent waits for the user. The id is a UUID v7: ids sort by when they were made, and say when. |
 | `QuestionAsked{thread_id, approval_id, questions}` | Follows its `ApprovalRequested` when the agent asks questions. |
 | `ProjectUpdated(Project)` | A project's settings changed (`single_thread`, `folders`, `steering`). |
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
@@ -397,7 +419,10 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `AutomationSaved(Automation)` | Created, edited or run. |
 | `AutomationDeleted{id}` | Removed. |
 | `QueueChanged{thread_id, prompts}` | The thread's whole queue, oldest first. |
+| `LimitStopChanged{thread_id, stop}` | A usage limit stops the thread, a plan to go on was made or dropped, or (`stop: None`) the thread moved on. `LimitStop{name, resets_at, resume_at, held, tries}`: `name` is empty when the harness did not say which limit; `held` means that the harness waits by itself and its turn still runs; `tries` counts the times it went on in vain, and after three Bunshn no longer goes on by itself (v20). |
+| `AutoResumeChanged{on}` | See `SetAutoResume` (v20). |
 | `HandedOver{thread_id, handoff}` | An agent got the conversation from Bunshn (v16). Comes after the user's message, and right before a `MessageAppended` (System, `message_id` = `HANDOFF` + its id) that says the same in words. |
+| `StashesChanged{project_id, stashes}` | All stashes of the project's threads. |
 
 ### Ephemeral events
 
@@ -414,3 +439,4 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RunChanged{thread_id, run}` | A command of the thread's agent started, wrote a new last line (at most one event a second) or ended. |
 | `RunRemoved{thread_id, id}` | It is off the list: a user removed it, newer ones took its place, or its thread was closed. |
 | `RunOutput{thread_id, id, offset, data}` | As `TerminalOutput`, for a command that somebody has opened since it started. |
+| `PlanLimitsChanged(AccountLimits)` | A harness was asked how much of its plan is used, as `Request::PlanLimits` answers (v19). |

@@ -1,8 +1,10 @@
 //! What is typed but not sent, for every chat. The server keeps it, so a message begun on the
 //! computer can be finished here and the other way round (`bunshn_client::unsent` has the rules).
 
+use std::time::Instant;
+
 use bunshn_client::unsent::{all, both};
-use bunshn_protocol::{FileAt, MessageTo, Request, Thread, Unsent};
+use bunshn_protocol::{FileAt, MessageTo, Request, Thread, ThreadId, ThreadStatus, Unsent};
 
 use crate::log::Log;
 use crate::model::State;
@@ -41,6 +43,9 @@ impl State {
         if self.open.as_ref() == Some(&u.to) {
             self.refilled += 1;
         }
+        if let MessageTo::Answer(..) = u.to {
+            self.filled += 1;
+        }
         self.unsent.insert(u.to.clone(), u);
     }
 
@@ -62,10 +67,10 @@ impl State {
         saves.collect()
     }
 
-    /// What is typed that the server does not have.
-    pub fn texts_only_here(&self) -> Vec<Unsent> {
-        let texts = self.unsent.keys().map(|to| self.typed(to));
-        texts.filter(|u| self.saved.only_here(u)).collect()
+    /// Something typed that the server does not have.
+    pub fn only_here(&self) -> bool {
+        let mut texts = self.unsent.keys().map(|to| self.typed(to));
+        texts.any(|u| self.saved.only_here(&u))
     }
 
     /// The server has a new text for a message box, from this phone or another device. `apart`:
@@ -73,6 +78,12 @@ impl State {
     pub fn unsent_changed(&mut self, theirs: Unsent, apart: bool) {
         let now = self.typed(&theirs.to);
         if let Some(u) = self.saved.arrived(&now, theirs, apart) {
+            // The user has not seen yet what its buttons do now.
+            if let MessageTo::Answer(_, id) = &u.to
+                && self.has_card(id)
+            {
+                self.moved = Some(Instant::now());
+            }
             self.put(u);
         }
     }
@@ -82,6 +93,12 @@ impl State {
         for theirs in self.saved.listed(list, |_| true) {
             self.unsent_changed(theirs, true);
         }
+        // Answered while the phone was away.
+        let asks = |t: &ThreadId| {
+            let t = self.threads.iter().find(|x| x.id == *t);
+            t.is_none_or(|t| t.status == ThreadStatus::NeedsYou)
+        };
+        (self.unsent).retain(|to, _| !matches!(to, MessageTo::Answer(t, _) if !asks(t)));
     }
 
     /// The message `u` made the thread `t`. If the new thread is still on screen, its chat goes

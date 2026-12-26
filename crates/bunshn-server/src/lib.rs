@@ -4,6 +4,7 @@ mod acp;
 mod acp_adapter;
 mod attachments;
 mod automation;
+mod branches;
 mod checkpoint;
 mod claude;
 mod code;
@@ -28,13 +29,18 @@ pub mod mcp;
 mod oauth;
 mod opencode;
 mod opencode_http;
+mod plan;
 mod polish;
+pub mod port;
 mod provider;
+mod pull;
+mod resume;
 mod review;
 mod runs;
 mod search;
 mod shared;
 mod speak;
+mod stash;
 pub mod stdio;
 mod store;
 #[cfg(test)]
@@ -119,6 +125,10 @@ pub struct Timeouts {
     pub stop_grace: Duration,
     /// How long a connection has to say hello.
     pub hello: Duration,
+    /// How soon a harness is asked again for the limits of its plan when the user wants that.
+    pub limits_again: Duration,
+    /// How often what is due is looked for.
+    pub tick: Duration,
 }
 
 impl Default for Timeouts {
@@ -127,6 +137,8 @@ impl Default for Timeouts {
             report_hold: Duration::from_secs(10 * 60),
             stop_grace: acp_adapter::CANCEL_GRACE,
             hello: HELLO_TIMEOUT,
+            limits_again: Duration::from_secs(10),
+            tick: Duration::from_secs(20),
         }
     }
 }
@@ -135,8 +147,12 @@ impl Default for Timeouts {
 enum IfRestarting {
     /// Queued at the back; `user`: the user wrote it.
     Queue { user: bool },
-    /// It came from the queue: back to its place.
-    PutBack(bunshn_protocol::QueuedPrompt),
+    /// It came from the queue: back to its place. With it, whether it answers a question
+    /// (`Store::pop_prompt`).
+    PutBack(bunshn_protocol::QueuedPrompt, bool),
+    /// The plan it came from stays in the store (`resume.rs`), which is asked whether it still
+    /// stands.
+    Resume,
 }
 
 pub struct Server {
@@ -168,6 +184,7 @@ struct Core {
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
     code: Arc<code::CodeIndex>,
     defaults: defaults::Defaults,
+    plans: plan::Plans,
     commands: Arc<commands::Commands>,
     updates: update::Updates,
     /// The connections past their hello, in connect order. Open pull requests are polled only
@@ -279,18 +296,35 @@ impl Core {
                 return Err(crate::store::bad("there is nothing to compact yet"));
             }
         }
-        // A prompt answers (and closes) Codex's open async question.
-        self.codex.dismiss_question(&thread_id);
+        // A prompt of the user answers (and closes) Codex's open async question. No other may: it
+        // waits in the queue.
+        let user = match &keep {
+            IfRestarting::Queue { user } => *user,
+            IfRestarting::PutBack(prompt, _) => prompt.user,
+            IfRestarting::Resume => false,
+        };
+        if user {
+            self.codex.dismiss_question(&thread_id);
+        } else if self.codex.asks(&thread_id) {
+            return Err(bad("the agent waits for the user's answer"));
+        }
         if commands::is_clear(&text) {
             return self.clear_context(&thread_id, &text).await;
         }
         let (mut ctx, turn_id) = {
             let mut store = lock(&self.store);
             // Kept for the server that starts after the update.
+            if matches!(keep, IfRestarting::Resume) {
+                if store.restarting {
+                    return Err(bad("Bunshn is restarting to update"));
+                }
+                store.may_resume(&thread_id)?;
+            }
             if store.restarting {
                 return match keep {
                     IfRestarting::Queue { user } => store.queue_prompt(&thread_id, &text, user),
-                    IfRestarting::PutBack(prompt) => store.requeue(&prompt),
+                    IfRestarting::PutBack(prompt, answer) => store.requeue(&prompt, answer),
+                    IfRestarting::Resume => Ok(()),
                 };
             }
             let begun = if compact {
@@ -383,6 +417,7 @@ impl Core {
 
     /// Stop the thread's running turn, also one whose agent does not have its prompt yet.
     async fn stop_turn(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        self.cancel_resume(thread_id);
         let provider = lock(&self.store).ctx(thread_id)?.thread.provider;
         if let Some(stopped) = lock(&self.starting).get_mut(thread_id) {
             *stopped = true;
@@ -603,7 +638,7 @@ impl Core {
                 let p = lock(&self.store).take_queued(&thread_id, id)?;
                 let sent = self.steer(&thread_id, p.text.clone(), p.user).await;
                 if sent.is_err() {
-                    lock(&self.store).requeue(&p)?;
+                    lock(&self.store).requeue(&p, false)?;
                 }
                 sent.map(|()| Response::Ok)
             }
@@ -688,6 +723,29 @@ impl Core {
                 self.run_automation(a, None).await;
                 Ok(Response::Ok)
             }
+            Request::CancelResume { thread_id } => {
+                self.cancel_resume(&thread_id);
+                Ok(Response::Ok)
+            }
+            Request::GoOn {
+                thread_id,
+                provider,
+            } => {
+                if let Some(provider) = provider {
+                    let switch = Request::SetThreadProvider {
+                        thread_id: thread_id.clone(),
+                        provider,
+                        model: None,
+                    };
+                    Box::pin(self.handle(switch)).await?;
+                }
+                // The words are Bunshn's: the threads below keep their count.
+                lock(&self.store).user_sent_on(&thread_id)?;
+                let keep = IfRestarting::Queue { user: false };
+                self.start_prompt(thread_id, resume::GO_ON.to_owned(), keep)
+                    .await?;
+                Ok(Response::Ok)
+            }
             Request::Interrupt { thread_id } => {
                 self.stop_turn(&thread_id).await?;
                 Ok(Response::Ok)
@@ -713,9 +771,16 @@ impl Core {
                         .answer_approval(&approval_id, decision, message)
                         .await?
                 } else if self.codex.has_approval(&approval_id) {
-                    self.codex
+                    let asked = self.codex.asker(&approval_id);
+                    let left = self
+                        .codex
                         .answer_approval(&approval_id, decision, message)
-                        .await?
+                        .await?;
+                    // No turn will end to send what waited for the answer.
+                    if let (Some(thread_id), None) = (asked, &left) {
+                        self.send_queued(&thread_id).await;
+                    }
+                    left
                 } else if self.grok.has_approval(&approval_id) {
                     self.grok
                         .answer_approval(&approval_id, decision, message)
@@ -750,7 +815,7 @@ impl Core {
                     if let Some((thread_id, text)) =
                         self.codex.answer_question(&approval_id, answers).await?
                     {
-                        self.send_prompt(thread_id, text).await?;
+                        self.send_or_queue(&thread_id, text).await?;
                     }
                 } else {
                     self.claude.answer_question(&approval_id, answers)?;
@@ -767,7 +832,7 @@ impl Core {
                         .map_err(internal_err)?,
                     Provider::Grok => self.grok.list_agents(&ctx).await.map_err(internal_err)?,
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
                             .await?
                             .agents,
                         None,
@@ -789,7 +854,7 @@ impl Core {
                         (self.codex.list_models().await.map_err(internal_err)?, None)
                     }
                     Provider::ClaudeCode => (
-                        self.listing(Provider::ClaudeCode, ctx.project_path)
+                        self.listing(Provider::ClaudeCode, ctx.listing_dir())
                             .await?
                             .models,
                         None,
@@ -816,6 +881,13 @@ impl Core {
                 self.defaults.store(provider, m.clone());
                 Ok(reply(m))
             }
+            Request::PlanLimits {
+                provider,
+                again,
+                start,
+            } => Ok(Response::PlanLimits(
+                self.plan_limits(provider, again, start).await,
+            )),
             Request::ListCommands {
                 project_id,
                 provider,
@@ -997,11 +1069,58 @@ impl Core {
             Request::Run { thread_id, id, op } => self.terminals.runs.act(&thread_id, id, op),
             Request::DeleteThread { thread_id } => {
                 let doomed = lock(&self.store).doom_thread(&thread_id)?;
-                self.delete(doomed).await
+                self.delete_stashed(doomed, None).await
             }
             Request::RemoveProject { project_id } => {
                 let doomed = lock(&self.store).doom_project(&project_id)?;
-                self.delete(doomed).await
+                self.delete_stashed(doomed, None).await
+            }
+            Request::DeleteThreadStashed { thread_id, stashes } => {
+                let doomed = lock(&self.store).doom_thread(&thread_id)?;
+                self.delete_stashed(doomed, Some(stashes)).await
+            }
+            Request::RemoveProjectStashed {
+                project_id,
+                stashes,
+            } => {
+                let doomed = lock(&self.store).doom_project(&project_id)?;
+                self.delete_stashed(doomed, Some(stashes)).await
+            }
+            req @ (Request::ListBranchesDetailed { .. }
+            | Request::Fetch { .. }
+            | Request::SwitchBranch { .. }
+            | Request::Pull { .. }
+            | Request::UpdateFromBase { .. }
+            | Request::RestoreStash { .. }
+            | Request::StashToBranch { .. }
+            | Request::DropStash { .. }) => self.branch_request(req).await,
+            Request::GetPullRequest { thread_id } => self.look_at_pull(thread_id).await,
+            Request::MergePullRequest {
+                thread_id,
+                head,
+                how,
+            } => self.merge_pull(thread_id, head, how).await,
+            Request::SetAutoMerge {
+                thread_id,
+                head,
+                how,
+            } => self.set_auto_merge(thread_id, head, how).await,
+            Request::MarkPullRequestReady { thread_id } => {
+                let (id, host) = (thread_id.clone(), self.pr.hosts.clone());
+                self.blocking_ok(move |s| pull::mark_ready(s, &host, &id))
+                    .await?;
+                self.look_at_pull(thread_id).await
+            }
+            Request::GetCheckLog { thread_id, log } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::log(s, &host, &thread_id, &log))
+                    .await
+                    .map(Response::CheckLog)
+            }
+            Request::PrepareCheckFix { thread_id } => {
+                let host = self.pr.hosts.clone();
+                self.blocking_ok(move |s| pull::prepare_fix(s, &host, &thread_id))
+                    .await
             }
             Request::GetDiff { thread_id, scope } => {
                 self.blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread_id, &scope))
@@ -1179,6 +1298,28 @@ impl Core {
             .ok_or_else(|| internal(format!("no executable for {provider:?}")))
     }
 
+    /// [`Self::delete`], once it is settled what becomes of the threads' stashes. Without `fate`
+    /// it is refused if there are any.
+    async fn delete_stashed(
+        &self,
+        doomed: store::Doomed,
+        fate: Option<bunshn_protocol::StashFate>,
+    ) -> Result<Response, ProtoError> {
+        if doomed.stashes.is_empty() {
+            return self.delete(doomed).await;
+        }
+        let store = self.store.clone();
+        let settled =
+            tokio::task::spawn_blocking(move || match branches::settle(&store, &doomed, fate) {
+                Ok(()) => Ok(doomed),
+                Err(e) => {
+                    lock(&store).release_doomed(&doomed);
+                    Err(e)
+                }
+            });
+        self.delete(settled.await.map_err(internal)??).await
+    }
+
     /// Delete held threads: stop their agents and shells, remove their worktrees (and `bunshn/`
     /// branches) and, with no project, their folder, then their rows and checkpoints. The project
     /// folder itself is never touched.
@@ -1211,6 +1352,7 @@ impl Core {
                 return Err(bad(format!("{e:#}")));
             }
             lock(&store).delete_rows(&doomed)?;
+            branches::forget(&store, &doomed);
             search::tend(Arc::downgrade(&store));
             for id in &doomed.ids {
                 let _ = std::fs::remove_dir_all(attachments::thread_dir(&data_dir, id));
@@ -1432,6 +1574,9 @@ impl Server {
                 config.data_dir.display()
             );
         }
+        if port::taken(config.addr) {
+            return Err(port::taken_error(config.addr));
+        }
         let id = identity::load_or_create(&config.data_dir)?;
         let db = config.data_dir.join("bunshn.db");
         let had_db = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0);
@@ -1448,6 +1593,11 @@ impl Server {
                 Ok((known, drafts)) => attachments::sweep(&config.data_dir, &known, &drafts),
                 Err(e) => eprintln!("attachments not cleared: {}", e.message),
             }
+        }
+
+        {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || branches::recover(&store)).await?;
         }
 
         #[allow(deprecated)] // shortcut: same as bunshn_client::ring_provider
@@ -1467,7 +1617,12 @@ impl Server {
         let mut server_config =
             ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         server_config.transport_config(Arc::new(transport));
-        let endpoint = Endpoint::server(server_config, config.addr)?;
+        let endpoint = Endpoint::server(server_config, config.addr).map_err(|e| {
+            match e.kind() == std::io::ErrorKind::AddrInUse {
+                true => port::taken_error(config.addr),
+                false => e.into(),
+            }
+        })?;
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
         let token = Arc::<str>::from(id.token);
@@ -1485,19 +1640,21 @@ impl Server {
         ];
         let core = Arc::new(Core {
             pr: workspace::PrTools {
-                clients: forge::default_clients()
-                    .into_iter()
-                    .chain(
-                        config
-                            .forge_clients
-                            .into_iter()
-                            .map(|(host, kind, id)| forge::Client { host, kind, id }),
-                    )
-                    .collect(),
+                hosts: workspace::Hosts {
+                    clients: forge::default_clients()
+                        .into_iter()
+                        .chain(
+                            config
+                                .forge_clients
+                                .into_iter()
+                                .map(|(host, kind, id)| forge::Client { host, kind, id }),
+                        )
+                        .collect(),
+                    github_api: config
+                        .github_api
+                        .unwrap_or_else(|| "https://api.github.com".to_owned()),
+                },
                 pending: Mutex::default(),
-                github_api: config
-                    .github_api
-                    .unwrap_or_else(|| "https://api.github.com".to_owned()),
             },
             claude: ClaudeAdapter::new(store.clone(), Some(claude_bin.clone())),
             opencode: if config.opencode_acp {
@@ -1524,6 +1681,7 @@ impl Server {
             starting: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
+            plans: Default::default(),
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
@@ -1592,6 +1750,11 @@ impl Server {
     pub async fn end_unused_agents(&self, time: Duration) {
         let before = store::now_ms() - time.as_millis() as i64;
         self.core.end_unused(before).await;
+    }
+
+    /// Whether an agent waits for `thread` in `wait_thread`; for tests, which act once it does.
+    pub fn is_waited_on(&self, thread: &ThreadId) -> bool {
+        self.core.auto.is_waited_on(thread)
     }
 
     /// Stop accepting and close all connections.
@@ -1743,7 +1906,12 @@ async fn serve_connection(
                 drop(stranger);
                 return update::answer(&core, &conn, send, ask).await;
             }
-            _ => {
+            // Not the same as a wrong one: the client, or this computer, was only slow.
+            Err(_) => {
+                conn.close(close::HELLO_LATE.into(), b"the connection was too slow");
+                return Ok(());
+            }
+            Ok(_) => {
                 conn.close(close::BAD_HELLO.into(), b"expected hello");
                 return Ok(());
             }
@@ -1961,7 +2129,8 @@ impl Follows {
             | EphemeralEvent::ScratchChanged { .. }
             | EphemeralEvent::ScratchDeleted { .. }
             | EphemeralEvent::Shown { .. }
-            | EphemeralEvent::RestartToUpdate => true,
+            | EphemeralEvent::RestartToUpdate
+            | EphemeralEvent::PlanLimitsChanged(_) => true,
         }
     }
 }
@@ -2014,6 +2183,7 @@ fn lane(req: &Request) -> Lane {
         | Request::ListCommands { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
+        | Request::PlanLimits { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
         | Request::PreviewHandoff { .. }
@@ -2023,6 +2193,12 @@ fn lane(req: &Request) -> Lane {
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
         | Request::RemoveProject { .. }
+        | Request::RemoveProjectStashed { .. }
+        | Request::ListBranchesDetailed { .. }
+        | Request::Fetch { .. }
+        | Request::GetPullRequest { .. }
+        | Request::GetCheckLog { .. }
+        | Request::PrepareCheckFix { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
         | Request::AnswerQuestion { .. }
@@ -2032,6 +2208,9 @@ fn lane(req: &Request) -> Lane {
         | Request::MergeIntoParent { .. }
         | Request::Push { .. }
         | Request::CreatePullRequest { .. }
+        | Request::MergePullRequest { .. }
+        | Request::SetAutoMerge { .. }
+        | Request::MarkPullRequestReady { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
         Request::SendPrompt { .. }
         | Request::QueuePrompt { .. }
@@ -2042,6 +2221,7 @@ fn lane(req: &Request) -> Lane {
         | Request::EditQueuedPrompt { .. }
         | Request::MoveQueuedPrompt { .. }
         | Request::Interrupt { .. }
+        | Request::GoOn { .. }
         | Request::CreateWorktree { .. }
         | Request::RemoveWorktree { .. }
         | Request::RevertFile { .. }
@@ -2050,6 +2230,13 @@ fn lane(req: &Request) -> Lane {
         | Request::ClearContext { .. }
         | Request::RestartAgent { .. }
         | Request::DeleteThread { .. }
+        | Request::DeleteThreadStashed { .. }
+        | Request::SwitchBranch { .. }
+        | Request::Pull { .. }
+        | Request::UpdateFromBase { .. }
+        | Request::RestoreStash { .. }
+        | Request::StashToBranch { .. }
+        | Request::DropStash { .. }
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }
@@ -2322,13 +2509,13 @@ mod tests {
             let thread = p.default_thread_id;
             st.queue_prompt(&thread, "[Bunshn] report", false).unwrap();
             st.queue_prompt(&thread, "mine", true).unwrap();
-            let popped = st.pop_prompt(&thread).unwrap().unwrap();
+            let (popped, _) = st.pop_prompt(&thread, false).unwrap().unwrap();
             // The update starts between the queue being read and the prompt being sent.
             st.restarting = true;
             (thread, popped)
         };
         let text = popped.text.clone();
-        let keep = IfRestarting::PutBack(popped);
+        let keep = IfRestarting::PutBack(popped, false);
         server.core.start_prompt(thread, text, keep).await.unwrap();
         let queue: Vec<(String, bool)> = {
             let st = lock(&server.core.store);
@@ -2343,6 +2530,65 @@ mod tests {
             queue,
             [("[Bunshn] report".into(), false), ("mine".into(), true)]
         );
+        server.shutdown().await;
+    }
+
+    /// An agent's message began a turn between the user's answer closing a question of Codex and
+    /// being sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_that_finds_a_turn_goes_next() {
+        let dir = temp::temp_dir("answer-queued");
+        let none = Some(dir.join("no-agent"));
+        let server = Server::start(Config {
+            data_dir: dir.join("data"),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            claude_bin: none.clone(),
+            opencode_bin: none.clone(),
+            opencode_acp: true,
+            codex_bin: none.clone(),
+            grok_bin: none.clone(),
+            github_api: Some(String::new()),
+            forge_clients: Vec::new(),
+            mcp_bin: none.clone(),
+            lsp_bin: none,
+            timeouts: Default::default(),
+        })
+        .await
+        .unwrap();
+        let thread = {
+            let mut st = lock(&server.core.store);
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = st.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let thread = p.default_thread_id;
+            st.begin_turn(&thread, "from an agent").unwrap();
+            st.queue_prompt(&thread, "another", false).unwrap();
+            st.queue_prompt(&thread, "for later", true).unwrap();
+            thread
+        };
+        let answer = "Which?: Blue".to_owned();
+        server.core.send_or_queue(&thread, answer).await.unwrap();
+        {
+            let mut st = lock(&server.core.store);
+            // The turn that came first fails: what the user queued is held, but not the answer.
+            st.hold_queue(&thread, true).unwrap();
+            let (next, answer) = st.pop_prompt(&thread, false).unwrap().unwrap();
+            assert_eq!((&*next.text, next.user), ("Which?: Blue", true));
+            // Not sent after all, it is still that.
+            st.requeue(&next, answer).unwrap();
+            assert!(st.has_queued(&thread));
+            let mut order = Vec::new();
+            while let Some((p, _)) = st.pop_prompt(&thread, false).unwrap() {
+                order.push(p.text);
+            }
+            assert_eq!(order, ["Which?: Blue", "another"]);
+            assert!(st.queue_held(&thread) && !st.has_queued(&thread));
+        }
+        // An answer is something the user wrote: what was held may go after it.
+        let again = "Which?: Red".to_owned();
+        server.core.send_or_queue(&thread, again).await.unwrap();
+        assert!(!lock(&server.core.store).queue_held(&thread));
         server.shutdown().await;
     }
 

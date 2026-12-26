@@ -87,6 +87,10 @@ struct SessionState {
     compacted: Option<Option<u64>>,
     /// Our control requests that wait for their answer.
     asks: HashMap<String, oneshot::Sender<Value>>,
+    /// The usage limit that refused the last model call: its name, and when it resets (Unix ms).
+    limit: Option<(String, Option<i64>)>,
+    /// Claude waits for that reset itself, in the open turn.
+    waits: bool,
 }
 
 impl SessionState {
@@ -97,6 +101,8 @@ impl SessionState {
         self.usage = None;
         self.woke = None;
         self.compacted = None;
+        self.limit = None;
+        self.waits = false;
     }
 
     /// Whether the open turn has its reply and only waits for background agents.
@@ -114,6 +120,19 @@ impl SessionState {
             ThreadStatus::Idle
         }
     }
+}
+
+/// A usage limit as Claude names it, and its reset, from Unix seconds.
+fn limit_of(kind: &Value, resets: &Value) -> (String, Option<i64>) {
+    let name = match kind.as_str().unwrap_or_default() {
+        "five_hour" => "5-hour",
+        "seven_day" => "7-day",
+        "seven_day_opus" => "7-day Opus",
+        "seven_day_sonnet" => "7-day Sonnet",
+        _ => "",
+    };
+    let at = resets.as_f64().map(|s| (s * 1000.) as i64);
+    (name.to_owned(), at)
 }
 
 struct Session {
@@ -313,9 +332,13 @@ impl ClaudeAdapter {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                s.state().heard = now_ms();
                 match serde_json::from_str::<Value>(&line) {
-                    Ok(v) => this.handle_line(&s, &v),
+                    // Not a sign of life of the thread: it would keep the process.
+                    Ok(v) if is_usage(&v) => this.handle_line(&s, &v),
+                    Ok(v) => {
+                        s.state().heard = now_ms();
+                        this.handle_line(&s, &v);
+                    }
                     Err(e) => eprintln!("claude: unparseable line ({e}): {line:.120}"),
                 }
             }
@@ -353,6 +376,25 @@ impl ClaudeAdapter {
             .map_err(|_| anyhow::anyhow!("Claude did not say which tools it has"))?
             .map_err(|_| anyhow::anyhow!("Claude stopped"))?;
         Ok(parse_tool_servers(&answer["response"]))
+    }
+
+    /// `get_usage` of a Claude that runs for some thread; `None` when none does. It costs
+    /// nothing, and a working Claude answers too.
+    pub async fn usage(&self) -> Option<anyhow::Result<Value>> {
+        let (tx, answer) = oneshot::channel();
+        {
+            let threads = lock(&self.0.threads);
+            let s = threads.values().find_map(|t| t.session.as_ref())?;
+            let id = format!("{USAGE}{}", uuid::Uuid::new_v4());
+            s.state().asks.insert(id.clone(), tx);
+            s.send(json!({"type": "control_request", "request_id": id,
+                "request": {"subtype": "get_usage"}}));
+        }
+        Some(match tokio::time::timeout(ASK_TIMEOUT, answer).await {
+            Ok(Ok(r)) => crate::plan::claude_answer(&r),
+            Ok(Err(_)) => Err(anyhow::anyhow!("Claude Code stopped")),
+            Err(_) => Err(anyhow::anyhow!("no answer")),
+        })
     }
 
     fn emit(&self, thread_id: &ThreadId, status: Option<ThreadStatus>, events: Vec<Event>) {
@@ -477,6 +519,9 @@ impl ClaudeAdapter {
             return;
         };
         st.interrupting = false;
+        let stopped = (st.limit.take())
+            .filter(|_| error.as_deref().is_some_and(|e| e != "interrupted"))
+            .map(|(name, at)| crate::resume::stopped(&s.thread_id, name, at, false));
         let mut events = self.deny_all_pending(&mut st);
         // The process ended in the middle of a reply: keep what it said so far.
         let text = std::mem::take(&mut st.said);
@@ -495,6 +540,7 @@ impl ClaudeAdapter {
             error,
             usage: st.usage.take(),
         });
+        events.extend(stopped);
         drop(st);
         self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
     }
@@ -660,6 +706,25 @@ impl ClaudeAdapter {
                 self.background_changed(s, &v["tasks"]);
             }
             Some("system") if v["subtype"] == "task_notification" => self.task_ended(s, v),
+            Some("rate_limit_event") => {
+                let info = &v["rate_limit_info"];
+                if info["status"] == "rejected" {
+                    s.state().limit = Some(limit_of(&info["rateLimitType"], &info["resetsAt"]));
+                }
+            }
+            // It waits for a limit to reset. The field that says so has no documented name.
+            Some("system") if v["subtype"] == "api_retry" => {
+                let wait = v.as_object().into_iter().flat_map(|o| o.values());
+                if let Some(w) = wait.into_iter().find(|w| w["resets_at"].is_number()) {
+                    let (name, at) = limit_of(&w["rate_limit_type"], &w["resets_at"]);
+                    let mut st = s.state();
+                    if st.turn.is_some() && !std::mem::replace(&mut st.waits, true) {
+                        drop(st);
+                        let held = crate::resume::stopped(thread_id, name, at, true);
+                        self.emit(thread_id, None, vec![held]);
+                    }
+                }
+            }
             // What became of a prompt: ours, named by its turn, or one Claude gave itself.
             Some("command_lifecycle") => {
                 let mut st = s.state();
@@ -701,6 +766,16 @@ impl ClaudeAdapter {
                         st.said.clear();
                         if let Some(id) = ev["message"]["id"].as_str() {
                             st.stream_message = id.to_owned();
+                        }
+                        // The model answers again.
+                        st.limit = None;
+                        if std::mem::take(&mut st.waits) {
+                            drop(st);
+                            let over = Event::LimitStopChanged {
+                                thread_id: thread_id.clone(),
+                                stop: None,
+                            };
+                            self.emit(thread_id, None, vec![over]);
                         }
                     }
                     // An empty delta still opens the "Thinking…" row when the summary is omitted.
@@ -753,6 +828,8 @@ impl ClaudeAdapter {
                     _ => {}
                 }
             }
+            // Not the model's words but Claude's, for a limit that the thread's card tells of.
+            Some("assistant") if v["error"].is_string() && s.state().limit.is_some() => {}
             Some("assistant") if !nested => {
                 let message_id = v["message"]["id"].as_str().map(str::to_owned);
                 let mut events = Vec::new();
@@ -1474,6 +1551,14 @@ fn parse_tool_servers(v: &Value) -> Vec<ToolServer> {
         error: s["error"].as_str().map(str::to_owned),
     })
     .collect()
+}
+
+/// Begins the id of our `get_usage` requests.
+const USAGE: &str = "bunshn-usage-";
+
+fn is_usage(v: &Value) -> bool {
+    let id = v["response"]["request_id"].as_str();
+    v["type"] == "control_response" && id.is_some_and(|id| id.starts_with(USAGE))
 }
 
 fn allow_response(request_id: &str, input: &Value) -> Value {

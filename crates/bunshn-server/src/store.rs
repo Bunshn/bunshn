@@ -12,13 +12,13 @@ use std::{
 
 use anyhow::Result;
 use bunshn_protocol::{
-    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, ChildOf, DiffScope,
-    Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, MAX_FRAME, MAX_SCRATCH,
-    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, Message, MessageTo,
-    ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project, ProjectId, ProtoError,
-    Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage, Snapshot, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Unsent, UnsentFile, Usage, Wait, Workspace,
+    AgentAccess, Approval, ApprovalId, Automation, COMPACTED, CONTEXT_CLEARED, CheckCounts,
+    ChildOf, DiffScope, Effort, EphemeralEvent, ErrorCode, Event, FileAt, GitStatus, LimitWindow,
+    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
+    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, PermissionMode, PrInfo, PrState, Project,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Role, STEERED, ScratchPage,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -87,6 +87,9 @@ pub struct ThreadCtx {
     pub thread: Thread,
     /// The directory the agent runs in: the thread's worktree, else the project directory.
     pub cwd: String,
+    /// The project's own folder. For a thread in a folder of its own that is `cwd`, also when the
+    /// project has got one since: it is then among `folders`. So the repository of `cwd` is always
+    /// the one here.
     pub project_path: String,
     /// Where the files attached to the thread's prompts are; its agent may read them.
     pub attachments: String,
@@ -113,6 +116,17 @@ impl ThreadCtx {
         self.folders.iter().filter(there).cloned().collect()
     }
 
+    /// Where to ask Claude what it offers. All threads with a folder of their own have one place
+    /// for that, as each new one would start a Claude to ask.
+    pub fn listing_dir(&self) -> String {
+        let own = matches!(self.thread.workspace, Workspace::Folder { .. });
+        let all = Path::new(&self.cwd).parent().filter(|_| own);
+        all.map_or_else(
+            || self.project_path.clone(),
+            |p| p.to_string_lossy().into_owned(),
+        )
+    }
+
     /// The checkpoint target for this thread's work tree.
     pub fn target(&self) -> Target {
         Target {
@@ -134,16 +148,37 @@ impl ThreadCtx {
     }
 }
 
+/// What to tidy up once a pull request is merged.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Tidy {
+    pub how: MergeHow,
+    /// The commit that the host was told to merge, when it still was at it, and since when.
+    /// Otherwise it merges by itself once all is ready.
+    pub merging: Option<(String, i64)>,
+}
+
+/// Which turns of a thread are undone.
+#[derive(Clone, Copy)]
+pub enum Undo<'a> {
+    Only(&'a TurnId),
+    /// This one and all later ones that were not undone yet.
+    From(&'a TurnId),
+    All,
+}
+
 /// Threads checked and held for deletion, and what to clean up outside the database.
 pub struct Doomed {
     /// Children before parents.
     pub ids: Vec<ThreadId>,
     /// (project id, thread id) of each, for its checkpoint refs and index.
     pub checkpoints: Vec<(String, String)>,
-    /// (project path, worktree path, branch) of worktrees no other thread uses.
+    /// (project path, worktree path, branch) of worktrees no other thread uses. The branch is
+    /// empty when the worktree was switched to another than the one made for it.
     pub worktrees: Vec<(String, String, String)>,
     /// The folders of threads with no project.
     pub folders: Vec<String>,
+    /// Their stashes.
+    pub stashes: Vec<Stash>,
     /// Set when the whole project goes.
     pub project: Option<Project>,
 }
@@ -246,6 +281,9 @@ CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auto_turns(thread_id TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_hold(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS limit_readings(
+    provider TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, used INTEGER NOT NULL,
+    resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS unsent(
     box TEXT PRIMARY KEY, thread_id TEXT, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scratch(
@@ -256,6 +294,14 @@ CREATE TABLE IF NOT EXISTS handoffs(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, info TEXT NOT NULL,
     json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS fork_base(thread_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stashes(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, thread_id TEXT NOT NULL, branch TEXT NOT NULL,
+    worktree TEXT, created_at INTEGER NOT NULL, files INTEGER NOT NULL,
+    conflicts TEXT NOT NULL DEFAULT '[]', state INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS moves(
+    thread_id TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL,
+    turn INTEGER NOT NULL, switched INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
 ";
 
 /// Columns added after M0, for databases created before them.
@@ -292,12 +338,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "effort", "INTEGER"),
     // 1 when the user queued the prompt (`Request::QueuePrompt`).
     ("prompt_queue", "user", "INTEGER NOT NULL DEFAULT 0"),
+    // 1 for the user's answer to a question of the agent: a failed turn does not hold it back.
+    ("prompt_queue", "answer", "INTEGER NOT NULL DEFAULT 0"),
     // Its place, once the queue was reordered; NULL is the order they came in (`seq`).
     ("prompt_queue", "ord", "INTEGER"),
     // An agent question approval's `Vec<Question>` (postcard).
     ("approvals", "questions", "BLOB"),
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
+    ("threads", "unread_at", "INTEGER"),
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
@@ -315,10 +364,21 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "tools", "TEXT"),
     // `handoff::Pending` as JSON while the agent has yet to get the conversation.
     ("threads", "handoff", "TEXT"),
+    // What `base_for`, the branch of its worktree or pull request, was started from or goes to.
+    ("threads", "base_branch", "TEXT"),
+    ("threads", "base_for", "TEXT"),
+    // 1 once its worktree was switched to another branch: that is not Bunshn's to delete.
+    ("threads", "switched", "INTEGER NOT NULL DEFAULT 0"),
+    // The branch the turn began on.
+    ("turns", "branch", "TEXT"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // The pull request's title, for the search.
     ("threads", "pr_title", "TEXT NOT NULL DEFAULT ''"),
+    // `CheckCounts` as JSON; NULL when it has no checks.
+    ("threads", "pr_checks", "TEXT"),
+    // `Tidy` as JSON: what to tidy up when the host has merged it.
+    ("threads", "pr_tidy", "TEXT"),
     // Where a paired device last connected from, and when it was last here (Unix seconds).
     ("devices", "addr", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("devices", "seen", "INTEGER NOT NULL DEFAULT 0"),
@@ -536,6 +596,8 @@ fn project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 }
 
 fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    let checks: Option<String> = r.get(27)?;
+    let checks = checks.and_then(|c| serde_json::from_str(&c).ok());
     Ok(Thread {
         id: ThreadId(r.get(0)?),
         project_id: ProjectId(r.get(1)?),
@@ -565,6 +627,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
                 Some(2) => PrState::Closed,
                 _ => PrState::Open,
             },
+            checks,
         }),
         agent: r.get(17)?,
         agent_access: r.get::<_, Option<i64>>(18)?.map(access_from_i),
@@ -581,13 +644,14 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
             .get::<_, Option<String>>(25)?
             .and_then(|p| Pending::read(&p))
             .map(|p| p.reason),
+        unread_at: r.get(26)?,
     })
 }
 
 const THREAD_COLS: &str = "id, project_id, title, status, created_at, updated_at, provider, model, \
      permission_mode, parent_id, origin, workspace_path, workspace_branch, branch, pr_url, \
      pr_number, pr_state, agent, agent_access, auto_continue, archived, settled_at, effort, \
-     pinned_at, tools, handoff";
+     pinned_at, tools, handoff, unread_at, pr_checks";
 
 /// A project without a folder has its id for a path in the table, where each must be another.
 const PROJECT_COLS: &str = "id, CASE WHEN path = id THEN '' ELSE path END, name, \
@@ -641,6 +705,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS threads_parent ON threads(parent_id);",
         )?;
         crate::search::set_up(&db)?;
+        crate::resume::set_up(&db)?;
         let (bus, _) = broadcast::channel(1024);
         let (eph, _) = broadcast::channel(1024);
         let (kept_bus, _) = broadcast::channel(1024);
@@ -695,6 +760,9 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         self.mutate(|tx, events| {
             tx.execute("DELETE FROM approvals", []).map_err(internal)?;
+            // The answers begun to them.
+            tx.execute("DELETE FROM unsent WHERE box LIKE '{\"Answer\":%'", [])
+                .map_err(internal)?;
             // MCP tokens of threads deleted before deletion took them along.
             tx.execute(
                 "DELETE FROM config WHERE key LIKE 'mcp:%' AND value NOT IN (SELECT id FROM threads)",
@@ -775,6 +843,9 @@ impl Store {
             threads,
             automations,
             queued,
+            limited: self.limit_stops().map_err(|e| anyhow::anyhow!(e.message))?,
+            auto_resume: self.auto_resume(),
+            stashes: stashes_of(&self.db, None)?,
         })
     }
 
@@ -896,6 +967,15 @@ impl Store {
             | MessageTo::Child(ChildOf::Spawn(t) | ChildOf::Fork(t, _) | ChildOf::Side(t)) => {
                 self.thread_exists(t)
             }
+            // Emptied after the answer: nothing is wrong with that.
+            MessageTo::Answer(t, _) if u.is_empty() => self.thread_exists(t),
+            MessageTo::Answer(t, a) => self
+                .db
+                .prepare("SELECT 1 FROM approvals WHERE approval_id = ?1 AND thread_id = ?2")
+                .and_then(|mut s| s.exists([&a.0, &t.0]))
+                .map_err(internal)?
+                .then_some(())
+                .ok_or_else(|| not_found("question")),
         }?;
         let key = box_key(&u.to)?;
         let json = serde_json::to_string(&u).map_err(internal)?;
@@ -1147,6 +1227,49 @@ impl Store {
         })
     }
 
+    /// Keep a reading of an account's limits, for eight days, and say when each will be full at
+    /// the pace so far: only once a tenth of its window has passed and it was read three times.
+    pub fn pace(
+        &self,
+        provider: Provider,
+        windows: &mut [LimitWindow],
+        now: i64,
+    ) -> anyhow::Result<()> {
+        /// Harnesses give the time of the same reset with some seconds of difference.
+        const SAME: i64 = 5 * 60_000;
+        let key = crate::defaults::key(provider);
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM limit_readings WHERE at < ?1",
+            [now - 8 * 86_400_000],
+        )?;
+        for w in windows {
+            tx.execute(
+                "INSERT INTO limit_readings(provider, name, at, used, resets_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![key, w.short, now, w.used, w.resets_at],
+            )?;
+            let (Some(resets), Some(minutes)) = (w.resets_at, w.minutes) else {
+                continue;
+            };
+            let read: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM limit_readings
+                 WHERE provider = ?1 AND name = ?2 AND ABS(resets_at - ?3) < ?4",
+                params![key, w.short, resets, SAME],
+                |r| r.get(0),
+            )?;
+            let length = i64::from(minutes) * 60_000;
+            let start = resets - length;
+            let passed = now - start;
+            if read >= 3 && w.used > 0 && !w.full && passed * 10 >= length {
+                let full = start + passed.saturating_mul(1000) / i64::from(w.used);
+                w.full_at = (full > now && full < resets).then_some(full);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
         let _ = self.eph.send(event);
@@ -1243,6 +1366,7 @@ impl Store {
             } => self.archive_thread(&thread_id, archived),
             Request::SettleThread { thread_id, settled } => self.settle_thread(&thread_id, settled),
             Request::PinThread { thread_id, pinned } => self.pin_thread(&thread_id, pinned),
+            Request::MarkRead { thread_id } => self.mark_read(&thread_id),
             Request::SetUnsent(u) => self.set_unsent(u),
             Request::GetScratch { thread_id } => self.scratch(&thread_id).map(Response::Scratch),
             Request::SetScratch {
@@ -1267,6 +1391,14 @@ impl Store {
                 self.set_steering(&project_id, &text)
             }
             Request::SetAutoArchive { days } => self.set_auto_archive(days),
+            Request::ResumeAtReset { thread_id } => {
+                self.plan_resume(&thread_id)?;
+                Ok(Response::Ok)
+            }
+            Request::SetAutoResume { on } => {
+                self.set_auto_resume(on)?;
+                Ok(Response::Ok)
+            }
             Request::Orchestrator => self.orchestrator().map(Response::Thread),
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::GetTurns { thread_id } => self
@@ -1326,6 +1458,9 @@ impl Store {
             | Request::Follow { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
+            | Request::CancelResume { .. }
+            | Request::GoOn { .. }
             | Request::ListCommands { .. }
             | Request::PolishText { .. }
             | Request::Transcribe { .. }
@@ -1354,6 +1489,22 @@ impl Store {
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
             | Request::DeleteThread { .. }
+            | Request::DeleteThreadStashed { .. }
+            | Request::RemoveProjectStashed { .. }
+            | Request::ListBranchesDetailed { .. }
+            | Request::Fetch { .. }
+            | Request::SwitchBranch { .. }
+            | Request::Pull { .. }
+            | Request::UpdateFromBase { .. }
+            | Request::RestoreStash { .. }
+            | Request::StashToBranch { .. }
+            | Request::DropStash { .. }
+            | Request::GetPullRequest { .. }
+            | Request::GetCheckLog { .. }
+            | Request::PrepareCheckFix { .. }
+            | Request::MergePullRequest { .. }
+            | Request::SetAutoMerge { .. }
+            | Request::MarkPullRequestReady { .. }
             | Request::Upload { .. }
             | Request::ReadAttached { .. }
             | Request::StartWithFiles { .. }
@@ -1412,11 +1563,7 @@ impl Store {
 
     /// A project without a folder.
     fn new_project(&mut self, name: &str) -> Result<Response, ProtoError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(bad("name is empty"));
-        }
-        self.insert_project(name.to_owned(), None)
+        self.insert_project(project_name(name)?, None)
     }
 
     fn insert_project(
@@ -1556,8 +1703,8 @@ impl Store {
             }
             let sql = if beside {
                 "UPDATE threads SET parent_id = ?2, origin = ?3, rewind_note = ?4,
-                    (workspace_path, workspace_branch, branch, agent, tools) =
-                    (SELECT workspace_path, workspace_branch, branch, agent, tools
+                    (workspace_path, workspace_branch, switched, branch, agent, tools) =
+                    (SELECT workspace_path, workspace_branch, switched, branch, agent, tools
                      FROM threads WHERE id = ?2)
                  WHERE id = ?1"
             } else {
@@ -1663,6 +1810,11 @@ impl Store {
         if let Err(e) = paid {
             eprintln!("auto-continue: {e}");
         }
+    }
+
+    /// Have the automation runner see `ended`, the end of a turn, once more.
+    pub fn end_again(&self, ended: Event) {
+        let _ = self.ends.send(ended);
     }
 
     /// The automation runner's receiver of turn ends and approval requests; taken once.
@@ -2107,6 +2259,8 @@ impl Store {
                 params![thread_id.0, provider_to_i(provider), model, reads],
             )
             .map_err(internal)?;
+            // That limit is the other harness's.
+            crate::resume::clear(tx, events, &thread_id)?;
             if switch.apply(tx, &thread_id).map_err(internal)? {
                 // The chat says it once the agent gets the conversation, or need not.
                 touch(tx, events, &thread_id)?;
@@ -2130,6 +2284,7 @@ impl Store {
             return Err(bad("a turn is already in progress"));
         }
         self.mutate(|tx, events| {
+            crate::resume::clear(tx, events, thread_id)?;
             tx.execute(
                 "UPDATE threads SET session_id = NULL, timers = NULL, rewind_note = NULL,
                                     handoff = NULL
@@ -2157,21 +2312,24 @@ impl Store {
     }
 
     pub fn ctx(&self, thread_id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
-        self.db
+        let ctx = self
+            .db
             .query_row(
-                "SELECT t.id, t.project_id, t.title, t.status, t.created_at, t.updated_at, t.provider,
-                        t.model, t.permission_mode, t.parent_id, t.origin, t.workspace_path,
-                        t.workspace_branch, t.branch, t.pr_url, t.pr_number, t.pr_state, t.agent,
-                        t.agent_access, t.auto_continue, t.archived, t.settled_at, t.effort,
-                        t.pinned_at, t.tools, t.handoff,
-                        CASE WHEN p.path = p.id THEN '' ELSE p.path END,
-                        t.session_id, t.rewind_note, p.folders,
-                        t.session_dir, p.default_thread_id
-                 FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                &format!(
+                    "SELECT {}, t.session_id, t.rewind_note, t.session_dir,
+                            CASE WHEN p.path = p.id THEN '' ELSE p.path END AS project_path,
+                            p.folders AS project_folders, p.default_thread_id AS main_thread
+                     FROM threads t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                    THREAD_COLS
+                        .split(", ")
+                        .map(|c| format!("t.{c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 [&thread_id.0],
                 |r| {
                     let thread = thread_row(r)?;
-                    let project_path: String = r.get(26)?;
+                    let project_path: String = r.get("project_path")?;
                     // Not across projects: a thread that may reach them all, such as the
                     // orchestrator, starts threads that see only their own project.
                     let beside = |parent: &&ThreadId| {
@@ -2189,20 +2347,21 @@ impl Store {
                         Workspace::Worktree { path, .. } | Workspace::Folder { path } => path,
                         Workspace::Main => &project_path,
                     };
-                    let mut folders = folder_list(&r.get::<_, String>(29)?);
-                    let in_project = r.get::<_, Option<String>>(31)? != Some(String::new());
+                    let mut folders = folder_list(&r.get::<_, String>("project_folders")?);
+                    let main: Option<String> = r.get("main_thread")?;
+                    // "No project" has no main thread. Its path is that of all their folders.
+                    let in_project = main.is_none_or(|id| !id.is_empty());
                     let own = matches!(thread.workspace, Workspace::Folder { .. });
                     if own && in_project && !project_path.is_empty() {
                         // The project got its folder after the thread started.
                         folders.insert(0, project_path.clone());
                     }
-                    let project_path = match project_path.is_empty() {
-                        true => cwd.clone(),
-                        false => project_path.clone(),
-                    };
+                    let project_path = if own { cwd } else { &project_path }.clone();
                     Ok(ThreadCtx {
                         parent_attachments,
-                        session_dir: r.get::<_, Option<_>>(30)?.unwrap_or_else(|| cwd.clone()),
+                        session_dir: r
+                            .get::<_, Option<_>>("session_dir")?
+                            .unwrap_or_else(|| cwd.clone()),
                         cwd: cwd.clone(),
                         attachments: attachments::thread_dir(&self.data_dir, thread_id)
                             .to_string_lossy()
@@ -2210,15 +2369,20 @@ impl Store {
                         thread,
                         project_path,
                         folders,
-                        session_id: r.get(27)?,
+                        session_id: r.get("session_id")?,
                         asked: String::new(),
-                        rewind_note: r.get(28)?,
+                        rewind_note: r.get("rewind_note")?,
                     })
                 },
             )
             .optional()
             .map_err(internal)?
-            .ok_or_else(|| not_found("thread"))
+            .ok_or_else(|| not_found("thread"))?;
+        // An empty path would be the server's own folder to git and to a harness.
+        if ctx.cwd.is_empty() {
+            return Err(bad("this thread has no folder to work in"));
+        }
+        Ok(ctx)
     }
 
     /// The folder that a message box writes for: its thread's, its parent's or its project's.
@@ -2265,6 +2429,7 @@ impl Store {
         }
         let turn_id = TurnId(new_id());
         self.mutate(|tx, events| {
+            crate::resume::began(tx, events, thread_id, text)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -2424,10 +2589,10 @@ impl Store {
         self.checkpoints.clone()
     }
 
-    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str) {
+    pub fn set_turn_before(&mut self, turn_id: &TurnId, commit: &str, branch: Option<&str>) {
         let res = self.db.execute(
-            "UPDATE turns SET before_commit = ?2 WHERE turn_id = ?1",
-            params![turn_id.0, commit],
+            "UPDATE turns SET before_commit = ?2, branch = ?3 WHERE turn_id = ?1",
+            params![turn_id.0, commit, branch],
         );
         if let Err(e) = res {
             eprintln!("checkpoint: recording before snapshot: {e}");
@@ -2463,6 +2628,10 @@ impl Store {
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
         self.mutate(|tx, events| {
+            let limited = |e: &Event| matches!(e, Event::LimitStopChanged { stop: Some(_), .. });
+            if !tail.iter().any(limited) {
+                crate::resume::clear(tx, events, thread_id)?;
+            }
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
                                   additions = ?6, deletions = ?7, usage = ?8
@@ -2644,7 +2813,7 @@ impl Store {
                     to.ok_or_else(|| bad("no checkpoints in this thread"))?,
                 )
             }
-            DiffScope::Uncommitted | DiffScope::Base(_) => {
+            DiffScope::Uncommitted | DiffScope::Base(_) | DiffScope::Stash(_) => {
                 return Err(internal("a git scope has no checkpoints"));
             }
         };
@@ -2711,17 +2880,15 @@ impl Store {
         }
         // Worktrees share the project's other folders.
         let shares = !ctx.folders.is_empty();
-        let busy_beside = self.threads()?.iter().any(|t| {
-            t.project_id == me.project_id
-                && (shares || t.workspace == me.workspace)
-                && t.status != ThreadStatus::Idle
-        });
-        if busy_beside {
+        let mut beside = self.threads()?;
+        beside.retain(|t| t.project_id == me.project_id && (shares || t.workspace == me.workspace));
+        if beside.iter().any(|t| t.status != ThreadStatus::Idle) {
             return Err(bad("another thread is working in this checkout"));
         }
-        if !self.held.insert(thread_id.clone()) {
+        if beside.iter().any(|t| self.held.contains(&t.id)) {
             return Err(bad("the checkout is already being changed"));
         }
+        self.held.insert(thread_id.clone());
         Ok(())
     }
 
@@ -2767,6 +2934,314 @@ impl Store {
         Ok(())
     }
 
+    /// [`Self::hold`] for the checkout alone, not the project's other folders. Says which thread
+    /// is at work there.
+    pub fn hold_checkout(&mut self, thread_id: &ThreadId) -> Result<(), ProtoError> {
+        for t in self.checkout_threads(thread_id)? {
+            if self.held.contains(&t.id) {
+                return Err(bad("the checkout is already being changed"));
+            }
+            if t.status != ThreadStatus::Idle {
+                return Err(bad(if t.id == *thread_id {
+                    "a turn is in progress; try again after it".to_owned()
+                } else {
+                    format!("\"{}\" is working in this checkout", t.title)
+                }));
+            }
+        }
+        self.held.insert(thread_id.clone());
+        Ok(())
+    }
+
+    /// The threads that work in the same checkout as this one, itself included.
+    pub fn checkout_threads(&self, thread_id: &ThreadId) -> Result<Vec<Thread>, ProtoError> {
+        let me = self.ctx(thread_id)?.thread;
+        let mut all = self.threads()?;
+        all.retain(|t| t.project_id == me.project_id && t.workspace == me.workspace);
+        Ok(all)
+    }
+
+    /// The checkout of `thread_id` went from commit `old` to `new`, on `branch` now. For all
+    /// threads there: a worktree's recorded branch follows, and the diff of the whole thread
+    /// leaves out what came this way.
+    pub fn checkout_moved(
+        &mut self,
+        thread_id: &ThreadId,
+        branch: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        switched: bool,
+    ) -> Result<(), ProtoError> {
+        let threads = self.checkout_threads(thread_id)?;
+        self.mutate(|tx, events| {
+            for t in &threads {
+                tx.execute(
+                    "UPDATE threads SET branch = ?2,
+                        switched = switched OR (workspace_path IS NOT NULL AND workspace_branch <> ?2),
+                        workspace_branch = CASE WHEN workspace_path IS NULL THEN NULL ELSE ?2 END
+                     WHERE id = ?1",
+                    params![t.id.0, branch],
+                )
+                .map_err(internal)?;
+                if let (Some(old), Some(new)) = (old, new)
+                    && old != new
+                {
+                    tx.execute(
+                        "INSERT INTO moves(thread_id, old, new, turn, switched)
+                         SELECT ?1, ?2, ?3, MAX(rowid), ?4 FROM turns WHERE thread_id = ?1
+                         HAVING MAX(rowid) IS NOT NULL",
+                        params![t.id.0, old, new, switched],
+                    )
+                    .map_err(internal)?;
+                }
+                let now = thread_by_id(tx, &t.id)?;
+                if now != *t {
+                    append(tx, events, Event::ThreadUpdated(now))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn moves(&self, thread_id: &ThreadId) -> Result<Vec<(String, String)>, ProtoError> {
+        self.db
+            .prepare("SELECT DISTINCT old, new FROM moves WHERE thread_id = ?1")
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// (before, after) of the thread's turns that changed files and were not undone.
+    pub fn live_turns(&self, thread_id: &ThreadId) -> Result<Vec<(String, String)>, ProtoError> {
+        let turns = self.turn_commits(thread_id)?.into_iter();
+        Ok(turns
+            .filter(|t| !t.3)
+            .filter_map(|t| t.1.zip(t.2))
+            .collect())
+    }
+
+    /// Tell the agents of the checkout, in front of their next prompt. One that has not run yet
+    /// finds things as they are.
+    pub fn tell_agents(&mut self, thread_id: &ThreadId, note: &str) -> Result<(), ProtoError> {
+        for t in self.checkout_threads(thread_id)? {
+            add_note(&self.db, &t.id, note).map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    /// What `branch`, checked out where this thread works, was started from or goes to.
+    pub fn base_of(&self, thread_id: &ThreadId, branch: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT o.base_branch FROM threads t JOIN threads o
+                    ON o.project_id = t.project_id AND o.workspace_path IS t.workspace_path
+                 WHERE t.id = ?1 AND o.base_for = ?2 AND o.base_branch IS NOT NULL
+                 ORDER BY o.id = t.id DESC LIMIT 1",
+                [&thread_id.0, branch],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn set_base(&self, thread_id: &ThreadId, branch: &str, base: &str) {
+        let set = "UPDATE threads SET base_branch = ?3, base_for = ?2 WHERE id = ?1";
+        if let Err(e) = self.db.execute(set, [&thread_id.0, branch, base]) {
+            eprintln!("git: failed to store the base branch: {e}");
+        }
+    }
+
+    /// The latest turns of the other threads in this checkout that changed files: the thread, and
+    /// the commits before and after. Newest first.
+    pub fn turns_beside(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<(ThreadId, String, String)>, ProtoError> {
+        self.db
+            .prepare(
+                "SELECT o.id, u.before_commit, u.after_commit FROM threads t
+                 JOIN threads o ON o.project_id = t.project_id
+                    AND o.workspace_path IS t.workspace_path
+                 JOIN turns u ON u.thread_id = o.id
+                 WHERE t.id = ?1 AND u.files_changed > 0 AND u.reverted = 0
+                    AND u.before_commit IS NOT NULL AND u.after_commit IS NOT NULL
+                 ORDER BY u.rowid DESC LIMIT 200",
+            )
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0], |r| {
+                    Ok((ThreadId(r.get(0)?), r.get(1)?, r.get(2)?))
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Undoing turns must not put one branch's files on another: refused when the user has
+    /// switched since, unless all that is undone was done on the branch that is there now.
+    pub fn check_branch(
+        &self,
+        thread_id: &ThreadId,
+        undo: Undo<'_>,
+        now: Option<&str>,
+    ) -> Result<(), ProtoError> {
+        let (which, turn_id) = match undo {
+            Undo::Only(id) => ("t.turn_id = ?2", id.0.as_str()),
+            Undo::From(id) => (
+                "t.reverted = 0
+                 AND t.rowid >= (SELECT rowid FROM turns WHERE turn_id = ?2)",
+                id.0.as_str(),
+            ),
+            Undo::All => ("t.reverted = 0 AND ?2 = ''", ""),
+        };
+        // Without a checkpoint there is nothing to undo.
+        let sql = format!(
+            "SELECT t.branch, EXISTS (SELECT 1 FROM moves m WHERE m.thread_id = t.thread_id
+                                      AND m.switched = 1 AND m.turn >= t.rowid)
+             FROM turns t
+             WHERE t.thread_id = ?1 AND t.before_commit IS NOT NULL AND {which} ORDER BY t.rowid"
+        );
+        let turns: Vec<(Option<String>, bool)> = self
+            .db
+            .prepare(&sql)
+            .and_then(|mut s| {
+                s.query_map([&thread_id.0, turn_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(internal)?;
+        if !turns.iter().any(|(_, followed)| *followed) {
+            return Ok(());
+        }
+        // Older than this record, or on a detached HEAD.
+        if turns.iter().any(|(on, followed)| on.is_none() && *followed) {
+            return Err(bad(
+                "this checkout was switched since, and it is not known which branch that work \
+                 was done on",
+            ));
+        }
+        let on: Vec<String> = turns.into_iter().filter_map(|t| t.0).collect();
+        match on.first() {
+            Some(first) if Some(first.as_str()) != now => {
+                Err(bad(format!("Switch back to {first} first")))
+            }
+            _ if on.iter().any(|b| Some(b.as_str()) != now) => Err(bad(
+                "the thread worked on another branch since; only turns after the last switch can \
+                 be undone",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every stash of these threads, in whatever project and state: also one that is not whole,
+    /// which holds the only copy of the files it took.
+    fn stashes_of_threads(&self, ids: &[ThreadId]) -> Result<Vec<Stash>, ProtoError> {
+        let sql = format!("SELECT {STASH_COLS} FROM stashes ORDER BY created_at, id");
+        let mut all: Vec<Stash> = self
+            .db
+            .prepare(&sql)
+            .and_then(|mut s| s.query_map([], stash_row)?.collect())
+            .map_err(internal)?;
+        all.retain(|s| ids.contains(&s.thread_id));
+        Ok(all)
+    }
+
+    /// Every stash of a project that is whole, oldest first.
+    pub fn stashes(&self, project_id: &ProjectId) -> Result<Vec<Stash>, ProtoError> {
+        stashes_of(&self.db, Some(project_id)).map_err(internal)
+    }
+
+    /// Whether the thread's worktree was switched to another branch than the one made for it: what
+    /// is checked out there is then not known to be Bunshn's to delete.
+    pub fn switched(&self, thread_id: &ThreadId) -> Result<bool, ProtoError> {
+        let switched = "SELECT switched FROM threads WHERE id = ?1";
+        self.db
+            .query_row(switched, [&thread_id.0], |r| r.get(0))
+            .map_err(internal)
+    }
+
+    /// One a crash cut off: its state too.
+    pub fn unfinished_stashes(&self) -> Result<Vec<(Stash, StashState)>, ProtoError> {
+        self.db
+            .prepare(&format!(
+                "SELECT {STASH_COLS}, state FROM stashes WHERE state <> 0 ORDER BY created_at"
+            ))
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    let state = match r.get::<_, i64>(8)? {
+                        1 => StashState::PuttingAway,
+                        _ => StashState::BringingBack,
+                    };
+                    Ok((stash_row(r)?, state))
+                })?
+                .collect()
+            })
+            .map_err(internal)
+    }
+
+    /// Record a stash whose files are still to be taken out of the checkout. Nobody hears of it
+    /// before it is [`StashState::Kept`].
+    pub fn add_stash(&self, s: &Stash) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "INSERT INTO stashes(id, project_id, thread_id, branch, worktree, created_at,
+                                     files, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                params![
+                    s.id,
+                    s.project_id.0,
+                    s.thread_id.0,
+                    s.branch,
+                    s.worktree,
+                    s.created_at,
+                    s.files
+                ],
+            )
+            .map(drop)
+            .map_err(internal)
+    }
+
+    pub fn set_stash(
+        &mut self,
+        id: &str,
+        state: StashState,
+        conflicts: &[String],
+    ) -> Result<(), ProtoError> {
+        let conflicts = serde_json::to_string(conflicts).map_err(internal)?;
+        self.db
+            .execute(
+                "UPDATE stashes SET state = ?2, conflicts = ?3 WHERE id = ?1",
+                params![id, state as i64, conflicts],
+            )
+            .map_err(internal)?;
+        if state != StashState::Kept {
+            return Ok(());
+        }
+        let project =
+            self.db
+                .query_row("SELECT project_id FROM stashes WHERE id = ?1", [id], |r| {
+                    Ok(ProjectId(r.get(0)?))
+                });
+        self.tell_stashes(&project.map_err(internal)?)
+    }
+
+    pub fn delete_stash(&mut self, project_id: &ProjectId, id: &str) -> Result<(), ProtoError> {
+        self.db
+            .execute("DELETE FROM stashes WHERE id = ?1", [id])
+            .map_err(internal)?;
+        self.tell_stashes(project_id)
+    }
+
+    pub fn tell_stashes(&mut self, project_id: &ProjectId) -> Result<(), ProtoError> {
+        let stashes = self.stashes(project_id)?;
+        self.mutate(|tx, events| {
+            let project_id = project_id.clone();
+            let ev = Event::StashesChanged {
+                project_id,
+                stashes,
+            };
+            append(tx, events, ev)
+        })
+    }
+
     pub fn release(&mut self, thread_id: &ThreadId) {
         self.held.remove(thread_id);
     }
@@ -2792,12 +3267,14 @@ impl Store {
             )
             .map_err(internal)?;
             tx.execute(
-                "UPDATE threads SET rewind_note = ?2 WHERE id = ?1",
+                "UPDATE threads SET rewind_note = COALESCE(rewind_note || char(10), '') || ?2
+                 WHERE id = ?1",
                 params![thread_id.0, format!(
                     "Note: the workspace was rewound to before turn {n}; files changed after that point were reverted."
                 )],
             )
             .map_err(internal)?;
+            crate::resume::clear(tx, events, thread_id)?;
             record(
                 tx,
                 events,
@@ -2885,6 +3362,7 @@ impl Store {
             let (path, branch) = worktree.unzip();
             tx.execute(
                 "UPDATE threads SET workspace_path = ?2, workspace_branch = ?3, branch = ?3,
+                                    switched = 0,
                                     session_id = iif(?4, session_id, NULL),
                                     timers = iif(?4, timers, NULL), session_dir = ?5
                  WHERE id = ?1",
@@ -2968,7 +3446,8 @@ impl Store {
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4
+                "UPDATE threads SET pr_url = ?2, pr_number = ?3, pr_state = 0, pr_title = ?4,
+                 pr_checks = NULL, pr_tidy = NULL
                  WHERE id = ?1",
                 params![thread_id.0, url, number.map(|n| n as i64), title],
             )
@@ -2983,13 +3462,14 @@ impl Store {
         })
     }
 
-    /// Store a polled pull request's title and state; when the state changed, broadcast
-    /// `ThreadUpdated`.
+    /// Store a polled pull request's title, state and checks; when the state or the checks
+    /// changed, broadcast `ThreadUpdated`.
     pub fn set_pr_state(
         &mut self,
         thread_id: &ThreadId,
         state: PrState,
         title: &str,
+        checks: Option<CheckCounts>,
     ) -> Result<(), ProtoError> {
         self.db
             .execute(
@@ -2997,8 +3477,10 @@ impl Store {
                 params![thread_id.0, title],
             )
             .map_err(internal)?;
-        let pr = self.ctx(thread_id)?.thread.pr;
-        if pr.is_none_or(|p| p.state == state) {
+        let Some(pr) = self.ctx(thread_id)?.thread.pr else {
+            return Ok(());
+        };
+        if (pr.state, pr.checks) == (state, checks) {
             return Ok(());
         }
         let n = match state {
@@ -3007,13 +3489,48 @@ impl Store {
             PrState::Closed => 2,
         };
         self.mutate(|tx, events| {
+            let json = checks.map(|c| serde_json::to_string(&c)).transpose();
             tx.execute(
-                "UPDATE threads SET pr_state = ?2 WHERE id = ?1",
-                params![thread_id.0, n],
+                "UPDATE threads SET pr_state = ?2, pr_checks = ?3 WHERE id = ?1",
+                params![thread_id.0, n, json.map_err(internal)?],
             )
             .map_err(internal)?;
-            touch(tx, events, thread_id)
+            if pr.state != state {
+                return touch(tx, events, thread_id);
+            }
+            // A check that ends is no news of the thread: it keeps its place in the lists.
+            let thread = thread_by_id(tx, thread_id)?;
+            append(tx, events, Event::ThreadUpdated(thread))
         })
+    }
+
+    /// What to tidy up once the host has merged the thread's pull request.
+    pub fn set_tidy(&self, thread_id: &ThreadId, tidy: Option<&Tidy>) -> Result<(), ProtoError> {
+        let json = tidy.map(|h| serde_json::to_string(&h)).transpose();
+        self.db
+            .execute(
+                "UPDATE threads SET pr_tidy = ?2 WHERE id = ?1",
+                params![thread_id.0, json.map_err(internal)?],
+            )
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    /// The same, for the one that does it now.
+    pub fn take_tidy(&self, thread_id: &ThreadId) -> Result<Option<MergeHow>, ProtoError> {
+        let tidy = self.tidy_of(thread_id);
+        if tidy.is_some() {
+            self.set_tidy(thread_id, None)?;
+        }
+        Ok(tidy.map(|t| t.how))
+    }
+
+    pub fn tidy_of(&self, thread_id: &ThreadId) -> Option<Tidy> {
+        let sql = "SELECT pr_tidy FROM threads WHERE id = ?1";
+        let json: Option<String> = (self.db)
+            .query_row(sql, [&thread_id.0], |r| r.get(0))
+            .ok()?;
+        serde_json::from_str(&json?).ok()
     }
 
     /// The thread's session is `session_id`, open in the folder `dir`.
@@ -3249,6 +3766,9 @@ impl Store {
                 )
                 .map_err(internal)?;
                 append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                if archived {
+                    crate::resume::clear(tx, events, &id)?;
+                }
             }
             Ok(Response::Ok)
         })
@@ -3309,10 +3829,11 @@ impl Store {
             .and_then(|mut s| s.query_map([key], |r| Ok(ThreadId(r.get(0)?)))?.collect())
             .map_err(internal)?;
         let mut doomed = Doomed {
-            ids,
             checkpoints: Vec::new(),
             worktrees: Vec::new(),
             folders: Vec::new(),
+            stashes: self.stashes_of_threads(&ids)?,
+            ids,
             project,
         };
         let threads = self.threads()?;
@@ -3338,9 +3859,13 @@ impl Store {
                 Workspace::Worktree { path, branch }
                     if !shared && !doomed.worktrees.iter().any(|w| &w.1 == path) =>
                 {
+                    let branch = match self.switched(&t.id)? {
+                        true => String::new(),
+                        false => branch.clone(),
+                    };
                     doomed
                         .worktrees
-                        .push((ctx.project_path.clone(), path.clone(), branch.clone()));
+                        .push((ctx.project_path.clone(), path.clone(), branch));
                 }
                 Workspace::Folder { path } if !shared && !doomed.folders.contains(path) => {
                     doomed.folders.push(path.clone());
@@ -3401,10 +3926,13 @@ impl Store {
                     "prompt_queue",
                     "auto_turns",
                     "queue_hold",
+                    "limit_stops",
                     "unsent",
                     "scratch",
                     "handoffs",
                     "fork_base",
+                    "moves",
+                    "stashes",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
@@ -3503,6 +4031,24 @@ impl Store {
             .is_ok_and(|r| r.is_some())
     }
 
+    /// The user has seen what the thread's agent did.
+    fn mark_read(&mut self, thread_id: &ThreadId) -> Result<Response, ProtoError> {
+        self.thread_exists(thread_id)?;
+        self.mutate(|tx, events| {
+            let changed = tx
+                .execute(
+                    "UPDATE threads SET unread_at = NULL WHERE id = ?1 AND unread_at IS NOT NULL",
+                    [&thread_id.0],
+                )
+                .map_err(internal)?;
+            if changed > 0 {
+                let read = Event::ThreadUpdated(thread_by_id(tx, thread_id)?);
+                append(tx, events, read)?;
+            }
+            Ok(Response::Ok)
+        })
+    }
+
     /// Pin or unpin a thread. Pinning again keeps the first pin time, and so its place.
     fn pin_thread(&mut self, thread_id: &ThreadId, pinned: bool) -> Result<Response, ProtoError> {
         self.thread_exists(thread_id)?;
@@ -3531,16 +4077,13 @@ impl Store {
         project_id: &ProjectId,
         name: &str,
     ) -> Result<Response, ProtoError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(bad("name is empty"));
-        }
+        let name = project_name(name)?;
         let mut project = self
             .projects()?
             .into_iter()
             .find(|p| p.id == *project_id && p.main_thread().is_some())
             .ok_or_else(|| not_found("project"))?;
-        let old = std::mem::replace(&mut project.name, name.to_owned());
+        let old = std::mem::replace(&mut project.name, name.clone());
         let main = project.default_thread_id.clone();
         self.mutate(|tx, events| {
             tx.execute(
@@ -3747,6 +4290,9 @@ impl Store {
                     .map_err(internal)?;
                 if changed > 0 {
                     append(tx, events, Event::ThreadUpdated(thread_by_id(tx, &id)?))?;
+                }
+                if settled {
+                    crate::resume::clear(tx, events, &id)?;
                 }
             }
             Ok(Response::Ok)
@@ -4067,8 +4613,16 @@ impl Store {
     }
 
     /// Put a popped prompt back, at the front.
-    pub fn requeue(&mut self, p: &QueuedPrompt) -> Result<(), ProtoError> {
-        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user)
+    /// `answer`: as `pop_prompt` said.
+    pub fn requeue(&mut self, p: &QueuedPrompt, answer: bool) -> Result<(), ProtoError> {
+        self.put_first(&p.thread_id, Some(p.id), &p.text, p.user, answer)
+    }
+
+    /// Queue the user's answer to a question of the agent, ahead of the rest.
+    pub fn queue_answer(&mut self, thread: &ThreadId, text: &str) -> Result<(), ProtoError> {
+        self.put_first(thread, None, text, true, true)?;
+        self.sent(MessageTo::Thread(thread.clone()), text);
+        Ok(())
     }
 
     /// Queue `text` for `thread` ahead of the rest.
@@ -4078,7 +4632,7 @@ impl Store {
         text: &str,
         user: bool,
     ) -> Result<(), ProtoError> {
-        self.put_first(thread, None, text, user)?;
+        self.put_first(thread, None, text, user, false)?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
     }
@@ -4089,12 +4643,14 @@ impl Store {
         id: Option<i64>,
         text: &str,
         user: bool,
+        answer: bool,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
             tx.execute(
-                "INSERT INTO prompt_queue(seq, thread_id, text, user, ord) VALUES (?1, ?2, ?3, ?4,
+                "INSERT INTO prompt_queue(seq, thread_id, text, user, answer, ord)
+                 VALUES (?1, ?2, ?3, ?4, ?5,
                  (SELECT MIN(COALESCE(ord, seq)) - 1 FROM prompt_queue WHERE thread_id = ?2))",
-                params![id, thread.0, text, user],
+                params![id, thread.0, text, user, answer],
             )
             .map_err(internal)?;
             queue_changed(tx, events, thread)
@@ -4171,20 +4727,36 @@ impl Store {
     }
 
     /// Take `thread`'s next queued prompt, skipping the user's while the queue is held.
-    pub fn pop_prompt(&mut self, thread: &ThreadId) -> Result<Option<QueuedPrompt>, ProtoError> {
+    /// `users`: only one of the user, whatever is before it. With it, whether it is the user's answer
+    /// to a question: a failed turn does not hold that.
+    pub fn pop_prompt(
+        &mut self,
+        thread: &ThreadId,
+        users: bool,
+    ) -> Result<Option<(QueuedPrompt, bool)>, ProtoError> {
+        // After a usage limit the thread goes on first.
+        if self.resume_planned(thread) {
+            return Ok(None);
+        }
         let held = self.queue_held(thread);
         self.mutate(|tx, events| {
+            let answers: Vec<i64> = tx
+                .prepare_cached("SELECT seq FROM prompt_queue WHERE thread_id = ?1 AND answer")
+                .and_then(|mut s| s.query_map([&thread.0], |r| r.get(0))?.collect())
+                .map_err(internal)?;
+            let answer = |p: &QueuedPrompt| answers.contains(&p.id);
             let Some(p) = queue_of(tx, Some(thread))
                 .map_err(internal)?
                 .into_iter()
-                .find(|p| !(held && p.user))
+                .find(|p| if p.user { !held || answer(p) } else { !users })
             else {
                 return Ok(None);
             };
+            let answer = answer(&p);
             tx.execute("DELETE FROM prompt_queue WHERE seq = ?1", [p.id])
                 .map_err(internal)?;
             queue_changed(tx, events, thread)?;
-            Ok(Some(p))
+            Ok(Some((p, answer)))
         })
     }
 
@@ -4207,7 +4779,7 @@ impl Store {
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
         self.db
             .prepare_cached(
-                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND
+                "SELECT 1 FROM prompt_queue q WHERE thread_id = ?1 AND NOT (user AND NOT answer AND
                  EXISTS (SELECT 1 FROM queue_hold h WHERE h.thread_id = q.thread_id))",
             )
             .and_then(|mut s| s.exists([&thread.0]))
@@ -4266,25 +4838,58 @@ impl Store {
             .map_err(internal)
     }
 
-    /// The user wrote to `thread`: its automatic-turn budget starts again, and prompts held
-    /// after a failed turn run once a turn ends well.
-    pub fn user_wrote(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// The user wrote to `thread`: its automatic-turn budget and those of all sub-threads below
+    /// it start again, and the rest of [`Self::user_sent_on`]. Forks and side chats, and what is
+    /// below them, are conversations of their own and keep theirs. Only for the user's own
+    /// words, never for what an agent, an automation or Bunshn wrote.
+    pub fn user_wrote(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id
+                    WHERE t.origin IS NOT ?2 AND t.origin IS NOT ?3)
+                 DELETE FROM auto_turns WHERE thread_id IN (SELECT id FROM tree)",
+                params![
+                    thread.0,
+                    origin_to_i(ThreadOrigin::Fork),
+                    origin_to_i(ThreadOrigin::Side)
+                ],
+            )
+            .map_err(internal)?;
+        self.user_sent_on(thread)
+    }
+
+    /// The user has `thread` go on with words that are not theirs (a queued prompt of an agent,
+    /// "Go on"): its own budget starts again, and prompts held after a failed turn run once a
+    /// turn ends well. What was planned after a usage limit is off.
+    pub fn user_sent_on(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        // A harness that waits for the reset itself still does.
+        if self.limit_stop(thread).is_some_and(|s| !s.held) {
+            self.mutate(|tx, events| crate::resume::clear(tx, events, thread))?;
+        }
         self.db
             .execute("DELETE FROM auto_turns WHERE thread_id = ?1", [&thread.0])
             .map_err(internal)?;
         self.hold_queue(thread, false)
     }
 
+    pub fn auto_spent(&self, thread: &ThreadId) -> bool {
+        (self.auto_turns(thread)).is_ok_and(|n| n.unwrap_or(0) >= MAX_AUTO_TURNS)
+    }
+
     /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
-    pub fn charge_auto(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// Returns the count with this one.
+    pub fn charge_auto(&self, thread: &ThreadId) -> Result<u32, ProtoError> {
         let n = self.auto_turns(thread)?.unwrap_or(0);
         if n >= MAX_AUTO_TURNS {
             return Err(bad(format!(
                 "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
-                 wrote to it; it takes no more until they do"
+                 wrote to it or to a thread above it; it takes no more until they write in \
+                 either"
             )));
         }
-        self.set_auto_turns(thread, n + 1)
+        self.set_auto_turns(thread, n + 1)?;
+        Ok(n + 1)
     }
 
     /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
@@ -4384,6 +4989,7 @@ fn insert_thread_row(
         pinned_at: None,
         tools: None,
         handoff: None,
+        unread_at: None,
     };
     tx.execute(
         "INSERT INTO threads(id, project_id, title, status, created_at, updated_at, provider, model,
@@ -4402,6 +5008,65 @@ fn insert_thread_row(
     )
     .map_err(internal)?;
     Ok(thread)
+}
+
+/// Where a stash is on its way. A server that stopped half way goes on from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StashState {
+    Kept = 0,
+    /// Its files may still be in the checkout, whole or in part.
+    PuttingAway = 1,
+    /// They may be back already.
+    BringingBack = 2,
+}
+
+const STASH_COLS: &str =
+    "id, project_id, thread_id, branch, worktree, created_at, files, conflicts";
+
+fn stash_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stash> {
+    let conflicts: String = r.get(7)?;
+    Ok(Stash {
+        id: r.get(0)?,
+        project_id: ProjectId(r.get(1)?),
+        thread_id: ThreadId(r.get(2)?),
+        branch: r.get(3)?,
+        worktree: r.get(4)?,
+        created_at: r.get(5)?,
+        files: r.get(6)?,
+        conflicts: serde_json::from_str(&conflicts).unwrap_or_default(),
+    })
+}
+
+/// A name the user or an agent gives a project: one line, and not a long one.
+fn project_name(name: &str) -> Result<String, ProtoError> {
+    const MAX: usize = 120;
+    let name = name.replace(char::is_control, " ");
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(MAX).collect();
+    match name.trim_end() {
+        "" => Err(bad("name is empty")),
+        name => Ok(name.to_owned()),
+    }
+}
+
+fn stashes_of(db: &Connection, project: Option<&ProjectId>) -> rusqlite::Result<Vec<Stash>> {
+    db.prepare(&format!(
+        "SELECT {STASH_COLS} FROM stashes
+         WHERE state <> 1 AND (?1 IS NULL OR project_id = ?1) ORDER BY created_at, id"
+    ))?
+    .query_map([project.map(|p| &p.0)], stash_row)?
+    .collect()
+}
+
+/// Add `note` to what the thread's agent is told in front of its next prompt.
+fn add_note(db: &Connection, thread_id: &ThreadId, note: &str) -> rusqlite::Result<usize> {
+    // Of very many, the first are dropped.
+    db.execute(
+        "UPDATE threads SET rewind_note =
+            substr(COALESCE(rewind_note || char(10), '') || ?2, -4000)
+         WHERE id = ?1 AND session_id IS NOT NULL",
+        params![thread_id.0, note],
+    )
 }
 
 fn thread_by_id(tx: &Transaction<'_>, id: &ThreadId) -> Result<Thread, ProtoError> {
@@ -4483,6 +5148,9 @@ pub(crate) fn record(
     events: &mut Vec<SeqEvent>,
     event: Event,
 ) -> Result<(), ProtoError> {
+    if let Event::LimitStopChanged { thread_id, stop } = event {
+        return crate::resume::reported(tx, events, &thread_id, stop);
+    }
     match &event {
         Event::MessageAppended {
             thread_id,
@@ -4525,6 +5193,7 @@ pub(crate) fn record(
                 params![thread_id.0, call_id, ok, output_excerpt, now_ms()],
             )
             .map_err(internal)?;
+            crate::resume::progress(tx, thread_id)?;
         }
         Event::ApprovalRequested {
             thread_id,
@@ -4571,7 +5240,38 @@ pub(crate) fn record(
             )
             .map_err(internal)?;
         }
-        Event::ApprovalResolved { approval_id, .. } => {
+        // `set_status` broadcasts both.
+        Event::TurnStarted { thread_id, .. } => {
+            tx.execute(
+                "UPDATE threads SET unread_at = NULL WHERE id = ?1",
+                [&thread_id.0],
+            )
+            .map_err(internal)?;
+        }
+        Event::TurnCompleted {
+            thread_id,
+            turn_id,
+            ok,
+            error,
+            usage,
+        } => {
+            crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
+                .map_err(internal)?;
+            tx.execute(
+                "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND (origin IS NULL OR origin = ?3)",
+                params![thread_id.0, now_ms(), origin_to_i(ThreadOrigin::Fork)],
+            )
+            .map_err(internal)?;
+        }
+        Event::ApprovalResolved {
+            approval_id,
+            thread_id,
+            ..
+        } => {
+            // The clients drop it with the card.
+            let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+            tx.execute("DELETE FROM unsent WHERE box = ?1", [box_key(&begun)?])
+                .map_err(internal)?;
             tx.execute(
                 "DELETE FROM approvals WHERE approval_id = ?1",
                 [&approval_id.0],
@@ -4583,20 +5283,12 @@ pub(crate) fn record(
             )
             .map_err(internal)?;
         }
-        Event::TurnCompleted {
-            thread_id,
-            turn_id,
-            ok,
-            error,
-            usage,
-        } => crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
-            .map_err(internal)?,
         _ => {}
     }
     append(tx, events, event)
 }
 
-fn append(
+pub(crate) fn append(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
     event: Event,
@@ -4693,6 +5385,90 @@ mod tests {
         assert_eq!(s.head().unwrap(), head, "the newest event stays");
         let a = s.attach(Some(head - MAX_REPLAY - 1)).unwrap();
         assert!(a.snapshot.is_some());
+    }
+
+    #[test]
+    fn checks_that_stand_as_before_are_no_news() {
+        let dir = crate::temp::temp_dir("checks");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        s.set_pr(&t, "https://example.com/1", Some(1), "One")
+            .unwrap();
+        let checks = CheckCounts {
+            failed: 1,
+            running: 0,
+            passed: 2,
+        };
+        let mut looked = || {
+            s.set_pr_state(&t, PrState::Open, "One", Some(checks))
+                .unwrap();
+            s.head().unwrap()
+        };
+        let first = looked();
+        assert_eq!(looked(), first, "nothing changed");
+        assert_eq!(s.ctx(&t).unwrap().thread.pr.unwrap().checks, Some(checks));
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        let pr = listed.into_iter().find(|x| x.id == t).unwrap().pr.unwrap();
+        assert_eq!(pr.checks, Some(checks));
+    }
+
+    #[test]
+    fn a_thread_that_finished_is_unread_until_it_is_looked_at() {
+        let dir = crate::temp::temp_dir("unread");
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let fork = s
+            .child_thread(&t, ThreadOrigin::Spawn, "Kid".into(), None, None, false)
+            .unwrap();
+        let Response::Thread(kid) = fork else {
+            panic!("thread")
+        };
+        let unread = |s: &Store, t: &ThreadId| s.ctx(t).unwrap().thread.unread_at;
+        let run = |s: &mut Store, t: &ThreadId| {
+            let (_, turn) = s.begin_turn(t, "go").unwrap();
+            assert_eq!(unread(s, t), None);
+            let end = Event::TurnCompleted {
+                thread_id: t.clone(),
+                turn_id: turn.clone(),
+                ok: true,
+                error: None,
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            s.finish_turn(t, &turn, true, None, (0, 0, 0), None, idle, vec![end])
+                .unwrap();
+        };
+        run(&mut s, &t);
+        run(&mut s, &kid.id);
+        assert!(unread(&s, &t).is_some());
+        // A sub-thread reports to its parent.
+        assert_eq!(unread(&s, &kid.id), None);
+        // Also after a restart.
+        drop(s);
+        let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let mut events = s.attach(None).unwrap().live;
+        let listed = s.attach(None).unwrap().snapshot.unwrap().threads;
+        assert!(listed.iter().any(|x| x.id == t && x.unread_at.is_some()));
+        for _ in 0..2 {
+            let thread_id = t.clone();
+            s.handle(Request::MarkRead { thread_id }).unwrap();
+        }
+        assert_eq!(unread(&s, &t), None);
+        // The other devices hear of it, once.
+        let said = events.try_recv().unwrap().1;
+        assert!(matches!(said, Event::ThreadUpdated(x) if x.id == t && x.unread_at.is_none()));
+        assert!(events.try_recv().is_err());
+        run(&mut s, &t);
+        s.begin_turn(&t, "more").unwrap();
+        assert_eq!(unread(&s, &t), None);
     }
 
     #[test]
@@ -4885,6 +5661,8 @@ mod tests {
         };
         s.hold(&t).unwrap();
         assert!(s.hold(&t).is_err());
+        // Nor may another thread there change it as well.
+        assert!(s.hold(&other.id).is_err());
         // Same checkout (the project's main one): neither thread may start a turn.
         assert!(s.begin_turn(&t, "x").is_err());
         assert!(s.begin_turn(&other.id, "x").is_err());
@@ -5425,7 +6203,7 @@ mod tests {
                 _ => None,
             }
         };
-        assert_eq!(make("  "), None);
+        assert_eq!((make("  "), make("\u{1b}\n")), (None, None));
         // Two of them, of one name.
         let (p, q) = (make(" Trip ").unwrap(), make("Trip").unwrap());
         assert_eq!((p.name.as_str(), p.folder()), ("Trip", None));
@@ -5470,8 +6248,40 @@ mod tests {
         assert_eq!(new.workspace, Workspace::Main);
         assert_eq!(s.ctx(&new.id).unwrap().cwd, a);
         // Those that are there keep their own, and may work in the project's too.
-        own(&s, &t);
-        assert_eq!(s.ctx(&t).unwrap().folders, [a.clone(), b]);
+        let its = own(&s, &t);
+        let ctx = s.ctx(&t).unwrap();
+        assert_eq!((ctx.folders, ctx.project_path), (vec![a.clone(), b], its));
+        // "No project" has a path too, which holds the folders of all threads.
+        let none = s.projects().unwrap().pop().unwrap();
+        assert!(none.main_thread().is_none() && !none.path.is_empty());
+        let loose = s.new_top_thread(&none.id, "Loose".into()).unwrap().id;
+        let its = own(&s, &loose);
+        let ctx = s.ctx(&loose).unwrap();
+        assert_eq!((ctx.folders, ctx.project_path), (vec![], its));
+        // Each value is that of its own column.
+        let columns =
+            "UPDATE threads SET session_id = 'sid', rewind_note = 'note', session_dir = 'sdir'
+                   WHERE id = ?1";
+        s.db.execute(columns, [&t.0]).unwrap();
+        let ctx = s.ctx(&t).unwrap();
+        assert_eq!(
+            (ctx.session_id.as_deref(), ctx.rewind_note.as_deref()),
+            (Some("sid"), Some("note"))
+        );
+        assert_eq!(ctx.session_dir, "sdir");
+        // One without any folder is refused, not run where the server happens to be.
+        let lost = "UPDATE threads SET workspace_path = NULL WHERE id = ?1";
+        s.db.execute(lost, [&q.default_thread_id.0]).unwrap();
+        assert!(s.ctx(&q.default_thread_id).is_err());
+        // A name is one short line.
+        let long = format!("Trip\n to\u{7} {}", "x".repeat(500));
+        let rename = Request::RenameProject {
+            project_id: p.id.clone(),
+            name: long,
+        };
+        s.handle(rename).unwrap();
+        let name = s.projects().unwrap().remove(0).name;
+        assert!(name.starts_with("Trip to xxx") && name.chars().count() == 120);
         // No other project can have the same.
         assert!(s.handle(set(&q.id, &[&a])).is_err());
         assert_eq!(s.projects().unwrap()[1].folder(), None);
@@ -5702,18 +6512,18 @@ mod tests {
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
         assert!(s.queue_held(&a) && s.has_queued(&a));
-        let two = s.pop_prompt(&a).unwrap().unwrap();
+        let two = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((two.text.as_str(), two.user), ("two", false));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a));
         s.hold_queue(&a, false).unwrap();
         assert!(s.has_queued(&a));
-        let one = s.pop_prompt(&a).unwrap().unwrap();
+        let one = s.pop_prompt(&a, false).unwrap().unwrap().0;
         assert_eq!((one.text.as_str(), one.user), ("one", true));
         // A prompt put back goes before the rest, with its id.
-        s.requeue(&one).unwrap();
-        assert_eq!(s.pop_prompt(&a).unwrap(), Some(one));
-        assert_eq!(s.pop_prompt(&a).unwrap(), None);
+        s.requeue(&one, false).unwrap();
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), Some((one, false)));
+        assert_eq!(s.pop_prompt(&a, false).unwrap(), None);
         assert!(!s.has_queued(&a) && s.has_queued(&b));
         let other = s.snapshot().unwrap().queued.remove(0);
         assert!(s.cancel_queued(&a, other.id).is_err());
@@ -5740,5 +6550,73 @@ mod tests {
             from = next;
         }
         assert_eq!(sent, MAX_AUTO_TURNS);
+    }
+
+    #[test]
+    fn the_user_writing_resets_the_threads_below_only() {
+        let dir = crate::temp::temp_dir("store");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let top = p.default_thread_id;
+        let spawn = |s: &mut Store, parent: &ThreadId| {
+            let req = Request::SpawnThread {
+                parent_id: parent.clone(),
+                title: "c".into(),
+                worktree: false,
+                base: None,
+            };
+            let Response::Thread(t) = s.handle(req).unwrap() else {
+                panic!("thread")
+            };
+            t.id
+        };
+        let child = spawn(&mut s, &top);
+        let sibling = spawn(&mut s, &top);
+        let grandchild = spawn(&mut s, &child);
+        let all = [&top, &child, &sibling, &grandchild];
+        let spend = |s: &Store| {
+            for t in all {
+                while s.charge_auto(t).is_ok() {}
+            }
+        };
+        let open = |s: &Store| all.map(|t| s.auto_turns(t).unwrap().is_none());
+
+        spend(&s);
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        assert!(all.iter().all(|t| s.charge_auto(t).is_err()), "a restart");
+        s.user_wrote(&grandchild).unwrap();
+        assert_eq!(open(&s), [false, false, false, true]);
+        spend(&s);
+        s.user_wrote(&sibling).unwrap();
+        assert_eq!(open(&s), [false, false, true, false]);
+        spend(&s);
+        s.user_wrote(&child).unwrap();
+        assert_eq!(open(&s), [false, true, false, true]);
+        spend(&s);
+        s.user_sent_on(&top).unwrap();
+        assert_eq!(open(&s), [true, false, false, false]);
+        spend(&s);
+        s.user_wrote(&top).unwrap();
+        assert_eq!(open(&s), [true; 4]);
+        assert_eq!(s.charge_auto(&grandchild).unwrap(), 1);
+
+        // Not through a fork or a side chat, but from one down.
+        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+            s.db.execute(
+                "UPDATE threads SET origin = ?2 WHERE id = ?1",
+                params![child.0, origin_to_i(origin)],
+            )
+            .unwrap();
+            spend(&s);
+            s.user_wrote(&top).unwrap();
+            assert_eq!(open(&s), [true, false, true, false], "{origin:?}");
+            s.user_wrote(&child).unwrap();
+            assert_eq!(open(&s), [true; 4], "{origin:?}");
+        }
     }
 }

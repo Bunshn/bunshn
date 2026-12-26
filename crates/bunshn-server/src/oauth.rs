@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     forge::quote,
     http::{base64, encode},
-    shared::{Fail, curl, local_only, odd},
+    shared::{Fail, Refusal, curl, local_only, odd},
     store::now_ms,
 };
 
@@ -288,7 +288,10 @@ impl Flow {
 impl Grant {
     /// `None` when only the user can sign in again.
     pub async fn renew(&self) -> Result<Grant, Fail> {
-        let refresh = self.refresh.as_deref().ok_or(Fail::SignIn(None))?;
+        let refresh = self
+            .refresh
+            .as_deref()
+            .ok_or(Fail::SignIn(Refusal::default()))?;
         let fields = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
         self.ask(&fields).await
     }
@@ -319,7 +322,7 @@ impl Grant {
         let life = &got["expires_in"];
         let life = life.as_i64().or_else(|| life.as_str()?.parse().ok());
         Ok(Grant {
-            access: access.ok_or(Fail::SignIn(None))?,
+            access: access.ok_or(Fail::SignIn(Refusal::default()))?,
             refresh: text(&got["refresh_token"]).or_else(|| self.refresh.clone()),
             expires: life.map(|s| now_ms().saturating_add(s.saturating_mul(1000))),
             ..self.clone()

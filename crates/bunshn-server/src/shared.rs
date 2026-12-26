@@ -230,11 +230,19 @@ pub fn names(defs: &Defs) -> Vec<String> {
 }
 
 pub enum Fail {
-    /// It wants a key or a sign-in, or another one: its `WWW-Authenticate` header.
-    SignIn(Option<String>),
+    /// It wants a key or a sign-in, or another one.
+    SignIn(Refusal),
     /// It did not get the call: trying again does no harm.
     Gone,
     Other(String),
+}
+
+#[derive(Default)]
+pub struct Refusal {
+    /// Its `WWW-Authenticate` header.
+    wants: Option<String>,
+    /// The sign-in that was sent. Another call may have renewed it since.
+    sent: Option<String>,
 }
 
 impl Fail {
@@ -372,7 +380,7 @@ const UNSAFE: &str = "a key would travel unprotected to an http address; use htt
 impl Link {
     fn open(def: &Def, cwd: &Path) -> Result<Link, Fail> {
         if !def.missing().is_empty() || def.locked() {
-            return Err(Fail::SignIn(None));
+            return Err(Fail::SignIn(Refusal::default()));
         }
         let other = |e: String| Fail::Other(e);
         let keys = def.keys.iter().map(|(k, v)| (k.clone(), expand(v)));
@@ -476,13 +484,6 @@ impl Link {
         }
     }
 
-    fn token(&self) -> Option<String> {
-        match &self.way {
-            Way::Web { token, .. } => lock(token).clone(),
-            Way::Local { .. } => None,
-        }
-    }
-
     fn ended(&self) -> bool {
         match &self.way {
             Way::Local { pipe, .. } => pipe.ended.load(Ordering::SeqCst),
@@ -557,7 +558,8 @@ impl Link {
         };
         use crate::forge::quote;
         let known = lock(session).clone();
-        let token = lock(token).clone().map(|t| format!("Bearer {t}"));
+        let sent = lock(token).clone();
+        let token = sent.as_ref().map(|t| format!("Bearer {t}"));
         let mut cfg = vec![
             format!("url = {}", quote(url)),
             format!("data = {}", quote(&msg.to_string())),
@@ -574,7 +576,10 @@ impl Link {
                 return Err(Fail::Other(why.into()));
             }
             200..300 => {}
-            401 | 403 => return Err(Fail::SignIn(answer.wants)),
+            401 | 403 => {
+                let wants = answer.wants;
+                return Err(Fail::SignIn(Refusal { wants, sent }));
+            }
             // It has forgotten the session, and so did nothing.
             404 if known.is_some() => {
                 ended.store(true, Ordering::SeqCst);
@@ -633,8 +638,7 @@ pub async fn curl(request: Vec<String>, limit: Duration) -> Result<Answer, Fail>
     cfg.extend(request);
     let cfg = cfg.join("\n") + "\n";
     let ran = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-K", "-"]);
+        let cmd = crate::checkpoint::system_curl()?;
         let limit = limit + Duration::from_secs(5);
         crate::checkpoint::run_with(cmd, Some(cfg.as_bytes()), limit)
     });
@@ -995,7 +999,7 @@ impl Shared {
                 d.def.tools = Some(tools);
             }
             Err(Fail::SignIn(_)) if !d.def.missing().is_empty() => needs = ToolNeeds::Key,
-            Err(Fail::SignIn(wants)) if url.as_deref().is_some_and(safe) => {
+            Err(Fail::SignIn(Refusal { wants, .. })) if url.as_deref().is_some_and(safe) => {
                 let url = url.as_deref().unwrap_or_default();
                 d.site = oauth::discover(url, wants.as_deref()).await;
                 needs = match d.site {
@@ -1378,14 +1382,11 @@ impl Shared {
             match link.0.ask("tools/call", params.clone(), CALL).await {
                 Err(Fail::Gone) if tries == 1 => {}
                 // Refused, so it did not run.
-                Err(e @ Fail::SignIn(_)) => {
-                    let token = link.0.token().filter(|_| tries == 1);
-                    if token.is_none() {
-                        return Err(failed(self.fault(&key.0, e)));
-                    }
-                    let again = self.renewed(&key.0, token).await;
+                Err(Fail::SignIn(Refusal { sent: Some(t), .. })) if tries == 1 => {
+                    let again = self.renewed(&key.0, Some(t)).await;
                     again.map_err(|e| failed(self.fault(&key.0, e)))?;
                 }
+                Err(e @ Fail::SignIn(_)) => return Err(failed(self.fault(&key.0, e))),
                 done => break done.map_err(failed)?,
             }
         };
@@ -1992,7 +1993,7 @@ mod tests {
             for name in ["lost_key", "lost_grant"] {
                 assert!(matches!(
                     Link::open(&defs[name], &data),
-                    Err(Fail::SignIn(None))
+                    Err(Fail::SignIn(_))
                 ));
             }
             assert!(shared.renew("lost_grant", None).await.is_ok());

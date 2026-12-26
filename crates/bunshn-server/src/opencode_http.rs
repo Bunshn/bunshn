@@ -46,6 +46,17 @@ struct Tool {
     finished: bool,
 }
 
+/// Whether an error is a limit of the account's plan or budget ("provider.go-limit"), not one that
+/// passes within a minute.
+fn usage_limit(error: &Value) -> bool {
+    error["type"].as_str().is_some_and(|t| {
+        t.starts_with("provider.")
+            && t.ends_with("-limit")
+            && !t.contains("rate")
+            && !t.contains("context")
+    })
+}
+
 #[derive(Default)]
 struct St {
     /// The permission mode the agent is in, and the one the server was started for.
@@ -58,6 +69,9 @@ struct St {
     turn: Option<TurnId>,
     /// A step of the turn has started, so its prompt was read: the next one steers.
     stepped: bool,
+    /// The last step failed at a usage limit; `waits`: OpenCode tries again by itself.
+    limit: bool,
+    waits: bool,
     /// Messages that steer the turn and that the agent has not read yet, by their id.
     steers: Vec<String>,
     /// The turn compacts the conversation.
@@ -397,6 +411,13 @@ impl OpenCodeHttp {
         if let Err(e) = crate::checkpoint::emit(&self.0.store, thread_id, status, events) {
             eprintln!("{NAME}: failed to record events: {}", e.message);
         }
+    }
+
+    /// The server of some thread, if one runs.
+    pub fn running(&self) -> Option<Endpoint> {
+        let threads = lock(&self.0.threads);
+        let s = threads.values().find_map(|t| t.session.as_ref())?;
+        Some(s.ep.clone())
     }
 
     fn thread_state<R>(&self, id: &ThreadId, f: impl FnOnce(&mut ThreadState) -> R) -> R {
@@ -852,6 +873,7 @@ impl OpenCodeHttp {
             st.steers.clear();
             st.compacting = is_compact(&text);
             st.error = None;
+            (st.limit, st.waits) = (false, false);
             let sub = st
                 .agents
                 .iter()
@@ -947,6 +969,15 @@ impl OpenCodeHttp {
             error,
             usage: Some(usage),
         });
+        // Which limit, and when it resets, its account says.
+        if std::mem::take(&mut st.limit) && !ok && !interrupted {
+            events.push(crate::resume::stopped(
+                &s.thread_id,
+                String::new(),
+                None,
+                false,
+            ));
+        }
         drop(st);
         self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
     }
@@ -1132,6 +1163,13 @@ impl OpenCodeHttp {
             }
             "session.step.started" if is_root => {
                 st.stepped = true;
+                st.limit = false;
+                if std::mem::take(&mut st.waits) {
+                    events.push(Event::LimitStopChanged {
+                        thread_id: thread_id.clone(),
+                        stop: None,
+                    });
+                }
                 if let (Some(p), Some(m)) =
                     (d["model"]["providerID"].as_str(), d["model"]["id"].as_str())
                 {
@@ -1158,7 +1196,18 @@ impl OpenCodeHttp {
             "session.step.failed" if is_root => {
                 if d["error"]["type"] != "aborted" {
                     st.error = d["error"]["message"].as_str().map(str::to_owned);
+                    st.limit = usage_limit(&d["error"]);
                 }
+            }
+            "session.retry.scheduled" if is_root && usage_limit(&d["error"]) => {
+                st.waits = true;
+                let at = &d["at"];
+                let at = at.as_i64().or_else(|| {
+                    let at = chrono::DateTime::parse_from_rfc3339(at.as_str()?).ok()?;
+                    Some(at.timestamp_millis())
+                });
+                let name = String::new();
+                events.push(crate::resume::stopped(thread_id, name, at, true));
             }
             "permission.asked" => {
                 events.extend(flush_msg(&mut st, thread_id));
@@ -1209,6 +1258,7 @@ impl OpenCodeHttp {
                 return;
             }
             "session.execution.interrupted" | "session.execution.failed" if is_root => {
+                st.limit |= usage_limit(&d["error"]);
                 drop(st);
                 self.emit(thread_id, None, events);
                 let reason = d["error"]["message"]

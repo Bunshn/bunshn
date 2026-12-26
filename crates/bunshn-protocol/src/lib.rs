@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -36,6 +36,24 @@ pub const ALPN: &[u8] = b"bunshn/1";
 /// A running server holds an exclusive lock on this file in its data dir, so one data dir has at
 /// most one server and a client can tell at once whether one is running.
 pub const SERVER_LOCK: &str = "server.lock";
+/// The folder in a client's data dir with what no server has yet (`bunshn_client::here`). An
+/// update keeps a copy of it, as of the database.
+pub const UNSENT_HERE: &str = "unsent-here";
+/// Beside it: the names of the folders that undoing an update set aside, one a line, until the
+/// client has told the user.
+pub const UNSENT_UNDONE: &str = "unsent-here.undone";
+
+/// Where `UNSENT_HERE` goes when it must make room and nothing may be lost: a name that is free.
+pub fn unsent_aside(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let mut n = 1;
+    loop {
+        let aside = data_dir.join(format!("{UNSENT_HERE}-unread-{n}"));
+        if !aside.exists() {
+            return aside;
+        }
+        n += 1;
+    }
+}
 
 /// Application close codes used when the server rejects a connection.
 pub mod close {
@@ -43,6 +61,8 @@ pub mod close {
     pub const VERSION_MISMATCH: u32 = 2;
     pub const BAD_HELLO: u32 = 3;
     pub const LAGGED: u32 = 4;
+    /// No hello in time; before protocol 18 that was `BAD_HELLO` too.
+    pub const HELLO_LATE: u32 = 5;
 }
 
 /// Why a server of protocol `server` refuses a client of protocol `client`, in words for the
@@ -71,7 +91,7 @@ pub struct ApprovalId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
-    /// Empty for a project without a folder (v18): each of its threads has one of its own
+    /// Empty for a project without a folder (v25): each of its threads has one of its own
     /// ([`Workspace::Folder`]). See [`Self::folder`].
     pub path: String,
     pub name: String,
@@ -236,6 +256,10 @@ pub struct Thread {
     /// message: why (`Request::PreviewHandoff`). `None` once the agent has answered (appended,
     /// v16).
     pub handoff: Option<HandoffReason>,
+    /// When its agent finished without the user having looked since (`Request::MarkRead`), Unix
+    /// milliseconds. A new turn clears it. Always `None` for sub-threads and side chats: they
+    /// report to their parent (appended, v18).
+    pub unread_at: Option<i64>,
 }
 
 /// Why an agent gets the conversation from Bunshn.
@@ -506,6 +530,116 @@ pub struct PrInfo {
     pub url: String,
     pub number: Option<u64>,
     pub state: PrState,
+    /// How its checks stand; `None` when it has none, or they cannot be seen (appended, v22).
+    #[serde(default)]
+    pub checks: Option<CheckCounts>,
+}
+
+/// How many checks of a pull request ended how. Skipped ones are left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    pub failed: u32,
+    pub running: u32,
+    pub passed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CheckState {
+    Failed,
+    Running,
+    Passed,
+    /// Did not have to run, or may fail.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRun {
+    /// For `Request::GetCheckLog`; `None` when the host gives no log of it.
+    pub log: Option<String>,
+    pub name: String,
+    pub state: CheckState,
+    /// Unix milliseconds.
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Its page on the web.
+    pub url: Option<String>,
+}
+
+/// A thread's pull request as its host has it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestDetails {
+    pub url: String,
+    pub number: Option<u64>,
+    pub state: PrState,
+    pub draft: bool,
+    pub title: String,
+    /// The branch it goes into.
+    pub base: String,
+    /// The commit the host has, which the checks are about.
+    pub head: String,
+    /// Failed ones first, then running, passed and skipped.
+    pub checks: Vec<CheckRun>,
+    /// Why it, or some of its checks, cannot be seen: something to put right in the Git settings.
+    pub missing: Option<String>,
+    /// How it can be merged; `None` once it is closed, or when that cannot be seen (appended, v23).
+    pub merge: Option<MergeState>,
+}
+
+/// Whether and how a host merges a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MergeState {
+    /// The ways its repository allows.
+    pub methods: Vec<MergeMethod>,
+    /// How many commits it has, where the host says.
+    pub commits: Option<u32>,
+    /// What else than its checks is in the way, in a few words.
+    pub blocked: Option<String>,
+    /// The base has to come into its branch first: they conflict, or a rule asks for it.
+    pub update: bool,
+    /// Whether the host will merge it once it is ready; `None` when that cannot be asked of it now.
+    pub auto: Option<bool>,
+    /// Its branch.
+    pub branch: String,
+    /// Why Bunshn does not delete that branch after the merge, in a few words. `None`: Bunshn made
+    /// it, and deletes it if asked.
+    pub keeps: Option<String>,
+    /// The folders of build output, which git ignores, that go with the thread's worktree. Empty
+    /// also when it stays because of something else that git ignores in it.
+    pub removes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeMethod {
+    Squash,
+    Merge,
+    /// The commits one by one, without a merge commit.
+    Rebase,
+}
+
+/// How to merge a pull request, and what to tidy up once it is merged: what the user was shown and
+/// said yes to. The server refuses it when it would do something else by now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHow {
+    pub method: MergeMethod,
+    /// The branch it goes into (`PullRequestDetails::base`).
+    pub base: String,
+    /// Its branch (`MergeState::branch`), if that is to be deleted: on the remote, and here when its
+    /// worktree goes too. Only one that Bunshn made (`MergeState::keeps`).
+    pub delete_branch: Option<String>,
+    /// Only one that is clean and holds nothing that was not merged.
+    pub remove_worktree: bool,
+}
+
+impl PullRequestDetails {
+    pub fn counts(&self) -> Option<CheckCounts> {
+        let n = |s| self.checks.iter().filter(|c| c.state == s).count() as u32;
+        let counts = CheckCounts {
+            failed: n(CheckState::Failed),
+            running: n(CheckState::Running),
+            passed: n(CheckState::Passed),
+        };
+        (counts != CheckCounts::default()).then_some(counts)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -515,6 +649,28 @@ pub struct Snapshot {
     pub automations: Vec<Automation>,
     /// Every thread's queued prompts, oldest first.
     pub queued: Vec<QueuedPrompt>,
+    /// The threads a usage limit stops (appended, v20).
+    pub limited: Vec<LimitStop>,
+    /// `Request::SetAutoResume` (appended, v20).
+    pub auto_resume: bool,
+    /// Every stash there is, oldest first (appended, v21).
+    pub stashes: Vec<Stash>,
+}
+
+/// A usage limit of the harness's account stops a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitStop {
+    pub thread_id: ThreadId,
+    /// "5-hour", "7-day Fable"; empty when the harness did not say.
+    pub name: String,
+    /// Unix ms.
+    pub resets_at: Option<i64>,
+    /// When the server goes on with the thread (Unix ms); `None`: once the user says so.
+    pub resume_at: Option<i64>,
+    /// The harness itself waits for the reset, with the turn still open.
+    pub held: bool,
+    /// How often in a row the server went on without getting anywhere.
+    pub tries: u32,
 }
 
 /// A prompt waiting for its thread's running turn to end.
@@ -734,6 +890,21 @@ pub enum MessageTo {
     New(ProjectId),
     /// A new sub-thread or fork.
     Child(ChildOf),
+    /// The question of a thread's agent that waits for the user, by its approval: what is picked
+    /// and typed on its card but not submitted. `Unsent.text` is then a `Vec<HalfAnswer>` as
+    /// JSON, one for each question, or one without picks for a permission: what to say
+    /// with a no. Without files and setup. Gone once the question is answered
+    /// (appended, v18).
+    Answer(ThreadId, ApprovalId),
+}
+
+/// What is filled in for one question of an agent, not submitted yet (`MessageTo::Answer`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HalfAnswer {
+    /// The labels of the picked options.
+    pub picks: Vec<String>,
+    /// What is typed instead of a pick, or beside it.
+    pub typed: String,
 }
 
 impl MessageTo {
@@ -741,6 +912,7 @@ impl MessageTo {
     pub fn thread(&self) -> Option<&ThreadId> {
         match self {
             MessageTo::Thread(id)
+            | MessageTo::Answer(id, _)
             | MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _) | ChildOf::Side(id)) => {
                 Some(id)
             }
@@ -1564,11 +1736,238 @@ pub enum Request {
     WatchTerminal {
         thread_id: ThreadId,
     },
+    /// The user has the thread on screen: clears `Thread.unread_at` for all their devices.
+    /// Broadcast as `ThreadUpdated` if it was set; responds `Ok` (appended, v18).
+    MarkRead {
+        thread_id: ThreadId,
+    },
+    /// How much of its plan the account of this harness has used. The server asks the harness when
+    /// its last reading is older than five minutes, or with `again` (at most every ten seconds).
+    /// Without `start` it asks only a harness that runs already, and else answers with what it
+    /// has. Responds `PlanLimits`, also when the harness could not say (appended, v19).
+    PlanLimits {
+        provider: Provider,
+        again: bool,
+        start: bool,
+    },
+    /// Go on with a thread that a usage limit stopped a minute after the limit resets (`LimitStop`).
+    /// The server does it, also with no client connected. Responds `Ok` (appended, v20).
+    ResumeAtReset {
+        thread_id: ThreadId,
+    },
+    /// Take that back. Responds `Ok` (appended, v20).
+    CancelResume {
+        thread_id: ThreadId,
+    },
+    /// Tell the idle thread's agent now to go on where it left off; with `provider`, that
+    /// harness's, which gets the conversation (`SetThreadProvider`). Responds `Ok` (appended, v20).
+    GoOn {
+        thread_id: ThreadId,
+        provider: Option<Provider>,
+    },
+    /// Go on after every reset that is less than a day away, without asking. Off at first.
+    /// Responds `Ok` (appended, v20).
+    SetAutoResume {
+        on: bool,
+    },
+    // Branches and stashes (appended together, v21).
+    /// The branches the thread's checkout can switch to, and how far it is from its remote and
+    /// its base, as of the last fetch. Responds `BranchList`.
+    ListBranchesDetailed {
+        thread_id: ThreadId,
+    },
+    /// Fetch first, unless that was done less than a minute ago. Responds `BranchList`, with
+    /// `fetch_error` when the remote could not be reached.
+    Fetch {
+        thread_id: ThreadId,
+    },
+    /// Switch the thread's checkout to another branch. Changed files go along when git can carry
+    /// them; else nothing is done and `Sync(Blocked)` names those in the way, unless `stash` puts
+    /// all changes away first. What was stashed on that branch comes back. Responds `Sync`.
+    SwitchBranch {
+        thread_id: ThreadId,
+        to: SwitchTo,
+        stash: bool,
+    },
+    /// Bring in what the branch's remote has, as of the last fetch. Responds `Sync`.
+    Pull {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Merge the newest base (`BranchList::base`), as of the last fetch. Responds `Sync`.
+    UpdateFromBase {
+        thread_id: ThreadId,
+        stash: bool,
+    },
+    /// Bring a stash back into this thread's checkout, on whichever branch that is. Responds
+    /// `Sync`: `Conflicts` when files have changed since, and nothing was touched.
+    RestoreStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Turn a stash into a commit on a new branch, made where it was taken. Responds `Branches`
+    /// with its name.
+    StashToBranch {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// Delete a stash for good. Responds `Ok`.
+    DropStash {
+        thread_id: ThreadId,
+        id: String,
+    },
+    /// `DeleteThread` for a thread that has stashes, or whose sub-threads do: without this it is
+    /// refused. Responds `Ok`.
+    DeleteThreadStashed {
+        thread_id: ThreadId,
+        stashes: StashFate,
+    },
+    /// The same for `RemoveProject`.
+    RemoveProjectStashed {
+        project_id: ProjectId,
+        stashes: StashFate,
+    },
+    /// Ask the host about the thread's pull request and its checks. Responds
+    /// `PullRequestDetails`, and `Thread.pr` follows (appended, v22).
+    GetPullRequest {
+        thread_id: ThreadId,
+    },
+    /// The end of a check's log (`CheckRun::log`). Responds `CheckLog`.
+    GetCheckLog {
+        thread_id: ThreadId,
+        log: String,
+    },
+    /// Get a message for the agent ready about the checks that fail now, with the end of up to
+    /// [`MAX_CHECK_LOGS`] logs kept as uploads. Sends nothing. Responds `CheckFix`.
+    PrepareCheckFix {
+        thread_id: ThreadId,
+    },
+    /// Merge the thread's pull request, if `head` is still its commit and nothing is in the way.
+    /// A line in the chat says what was tidied up. For a person's press only: agents have no tool
+    /// for it. Responds `PullRequestDetails` (appended, v23, as the next two).
+    MergePullRequest {
+        thread_id: ThreadId,
+        head: String,
+        how: MergeHow,
+    },
+    /// Have the host merge it once it is ready, or no longer (`None`). Responds
+    /// `PullRequestDetails`.
+    SetAutoMerge {
+        thread_id: ThreadId,
+        head: String,
+        how: Option<MergeHow>,
+    },
+    /// It is no draft any more. Responds `PullRequestDetails`.
+    MarkPullRequestReady {
+        thread_id: ThreadId,
+    },
     /// A project without a folder. Its threads each work in an empty one of their own. Responds
-    /// `Project`; events as for `AddProject` (appended, v18).
+    /// `Project`; events as for `AddProject` (appended, v25).
     NewProject {
         name: String,
     },
+}
+
+/// The most of a check's log that is read, from its end.
+pub const MAX_CHECK_LOG: usize = 64 * 1024;
+/// The most logs that `Request::PrepareCheckFix` attaches.
+pub const MAX_CHECK_LOGS: usize = 3;
+
+/// What `Request::SwitchBranch` switches to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchTo {
+    Local(String),
+    /// One of a remote, such as `origin/x`: gets a local branch that follows it.
+    Remote(String),
+    /// A new one, from where the checkout is.
+    New(String),
+}
+
+/// What becomes of the stashes of a thread that is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StashFate {
+    KeepAsBranch,
+    Delete,
+}
+
+/// Uncommitted changes that Bunshn put away: all of a checkout, for one thread and one branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stash {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub thread_id: ThreadId,
+    /// Where it was taken.
+    pub branch: String,
+    /// The worktree it was taken in; `None` for the project's own checkout, which all threads
+    /// without a worktree share: it is theirs as well.
+    pub worktree: Option<String>,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    pub files: u32,
+    /// The files that kept it from coming back, the last time that was tried.
+    pub conflicts: Vec<String>,
+}
+
+/// The branches of a checkout, for its menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchList {
+    /// `None` while HEAD is detached.
+    pub current: Option<String>,
+    /// No commits yet: only a new branch can be made.
+    pub empty: bool,
+    /// `merge` or `rebase` while one is under way: nothing can be switched or updated then.
+    pub busy: Option<String>,
+    /// The last changed first.
+    pub branches: Vec<BranchInfo>,
+    /// The remote the branch is pushed to and pulled from.
+    pub remote: Option<String>,
+    /// Commits the remote has and this branch lacks.
+    pub behind: u32,
+    /// Commits that are on no remote yet.
+    pub ahead: u32,
+    /// What `UpdateFromBase` merges, and how many commits that has more.
+    pub base: Option<String>,
+    pub base_behind: u32,
+    /// Why the remote could not be reached.
+    pub fetch_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    /// `origin/x` for one that only the remote has.
+    pub name: String,
+    pub remote: bool,
+    /// Its last commit, Unix milliseconds.
+    pub at: i64,
+    /// Checked out elsewhere: git allows a branch in one checkout only.
+    pub held: Option<BranchHolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchHolder {
+    /// The worktree of this thread.
+    Thread(ThreadId),
+    /// The project's own checkout.
+    Local,
+    /// A worktree no thread has.
+    Folder(String),
+}
+
+/// How a switch, pull, update or the return of a stash ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncOutcome {
+    Done,
+    /// These changed files are in the way; nothing was done.
+    Blocked(Vec<InTheWay>),
+    /// These files conflict; nothing was done.
+    Conflicts(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InTheWay {
+    pub file: DirtyFile,
+    /// Another thread of this checkout whose turn changed it last.
+    pub thread: Option<ThreadId>,
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1734,6 +2133,9 @@ impl Request {
             | Request::PreviewHandoff { thread_id }
             | Request::SetHandoff { thread_id, .. }
             | Request::GetHandoff { thread_id, .. }
+            | Request::ResumeAtReset { thread_id }
+            | Request::CancelResume { thread_id }
+            | Request::GoOn { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1766,6 +2168,7 @@ impl Request {
             | Request::QueuePrompt { thread_id, .. }
             | Request::CancelQueuedPrompt { thread_id, .. }
             | Request::PinThread { thread_id, .. }
+            | Request::MarkRead { thread_id }
             | Request::GetScratch { thread_id }
             | Request::SetScratch { thread_id, .. }
             | Request::DeleteScratch { thread_id, .. }
@@ -1773,7 +2176,22 @@ impl Request {
             | Request::Run { thread_id, .. }
             | Request::ClearContext { thread_id }
             | Request::RestartAgent { thread_id }
-            | Request::ListToolServers { thread_id, .. } => Some(thread_id),
+            | Request::ListToolServers { thread_id, .. }
+            | Request::ListBranchesDetailed { thread_id }
+            | Request::Fetch { thread_id }
+            | Request::SwitchBranch { thread_id, .. }
+            | Request::Pull { thread_id, .. }
+            | Request::UpdateFromBase { thread_id, .. }
+            | Request::RestoreStash { thread_id, .. }
+            | Request::StashToBranch { thread_id, .. }
+            | Request::DropStash { thread_id, .. }
+            | Request::GetPullRequest { thread_id }
+            | Request::GetCheckLog { thread_id, .. }
+            | Request::PrepareCheckFix { thread_id }
+            | Request::MergePullRequest { thread_id, .. }
+            | Request::SetAutoMerge { thread_id, .. }
+            | Request::MarkPullRequestReady { thread_id }
+            | Request::DeleteThreadStashed { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -1795,9 +2213,12 @@ impl Request {
             | Request::Orchestrator
             | Request::SetAutoArchive { .. }
             | Request::HarnessDefault { .. }
+            | Request::PlanLimits { .. }
+            | Request::SetAutoResume { .. }
             | Request::ListCommands { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
+            | Request::RemoveProjectStashed { .. }
             | Request::SetProjectSingleThread { .. }
             | Request::SetProjectFolders { .. }
             | Request::RenameProject { .. }
@@ -1945,6 +2366,19 @@ pub enum Response {
     Paths(Vec<String>),
     /// (appended, v16)
     Handoff(Handoff),
+    /// (appended, v19)
+    PlanLimits(AccountLimits),
+    /// Appended, v21, as `Sync`.
+    BranchList(BranchList),
+    Sync(SyncOutcome),
+    /// Appended, v22, as the next two.
+    PullRequestDetails(PullRequestDetails),
+    /// Plain text; `None` when the host has no log of that check.
+    CheckLog(Option<String>),
+    CheckFix {
+        text: String,
+        files: Vec<UnsentFile>,
+    },
 }
 
 /// What `Request::Search` found.
@@ -2257,6 +2691,21 @@ pub enum Event {
         thread_id: ThreadId,
         handoff: HandedOver,
     },
+    /// A usage limit stops the thread, or what is planned for it changed; `None`: it no longer
+    /// does. Comes after the `TurnCompleted` it ended (appended, v20).
+    LimitStopChanged {
+        thread_id: ThreadId,
+        stop: Option<LimitStop>,
+    },
+    /// `Request::SetAutoResume` (appended, v20).
+    AutoResumeChanged {
+        on: bool,
+    },
+    /// All stashes of a project now, oldest first (appended, v21).
+    StashesChanged {
+        project_id: ProjectId,
+        stashes: Vec<Stash>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2341,6 +2790,51 @@ pub enum EphemeralEvent {
     /// A remote ask updates this computer: the desktop app that started the server restarts.
     /// Sent to this machine's own connections only; older clients elsewhere cannot read it.
     RestartToUpdate,
+    /// A harness was asked how much of its plan is used (appended, v19).
+    PlanLimitsChanged(AccountLimits),
+}
+
+/// How much of its plan the account that a harness is signed in to has used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    pub provider: Provider,
+    /// The harness's name for the plan ("max").
+    pub plan: Option<String>,
+    pub state: LimitState,
+    /// When the harness was asked, in Unix ms of the server's clock; 0 when it never was.
+    pub read_at: i64,
+    /// The server's clock when it sent this, for a client whose clock differs.
+    pub now: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitState {
+    /// The harness did not say, and why; empty when it was not asked yet.
+    Unknown(String),
+    /// There is no plan to use up: an API key, or a provider of the user's own.
+    None,
+    Known(Vec<LimitWindow>),
+}
+
+/// One limit of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// "5h", "7d Fable".
+    pub short: String,
+    /// "5-hour", "7 days, Fable".
+    pub long: String,
+    /// Used, in tenths of a percent. Can be over 1000.
+    pub used: u32,
+    /// The harness says that it is used up.
+    pub full: bool,
+    pub resets_at: Option<i64>,
+    /// How long the window is, when that is known.
+    pub minutes: Option<u32>,
+    /// The models it counts for, as the harness names them; one that ends with `/` stands for
+    /// all models of that provider. Empty: every model.
+    pub models: Vec<String>,
+    /// When it will be full at the pace so far, if that is before the reset.
+    pub full_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2479,6 +2973,9 @@ pub enum DiffScope {
     /// Where the checked-out branch left this one, to the work tree as it is now. `None`: the
     /// repository's default branch.
     Base(Option<String>),
+    /// What a stash holds, by its id. Only to look at: nothing in it can be reverted (appended,
+    /// v21).
+    Stash(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

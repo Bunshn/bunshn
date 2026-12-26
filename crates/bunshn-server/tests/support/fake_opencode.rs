@@ -146,6 +146,31 @@ impl Fake {
             self.emit("session.execution.succeeded", json!({"sessionID": s}));
             return;
         }
+        if text.contains("[limit]") || text.contains("[waits]") {
+            let error = json!({"type": "provider.go-limit", "message": "OpenCode Go usage limit"});
+            self.emit(
+                "session.step.failed",
+                json!({"sessionID": s, "error": error}),
+            );
+            if text.contains("[limit]") {
+                self.emit(
+                    "session.execution.failed",
+                    json!({"sessionID": s, "error": error}),
+                );
+                return;
+            }
+            let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 3_600_000;
+            self.emit(
+                "session.retry.scheduled",
+                json!({"sessionID": s, "assistantMessageID": "msg_1", "attempt": 1, "at": at,
+                    "error": error}),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            self.emit(
+                "session.step.started",
+                json!({"sessionID": s, "agent": "build", "assistantMessageID": "msg_1"}),
+            );
+        }
         if text.contains("[fail]") {
             self.emit(
                 "session.step.failed",
@@ -285,6 +310,12 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 {"id": "title", "name": "title", "mode": "primary", "hidden": true},
                 {"id": "explorer", "name": "explorer", "mode": "subagent", "hidden": false}]});
             respond(&mut s, 200, &agents).await
+        }
+        ("GET", ["experimental", "usage", "limits"]) => {
+            match common::usage("opencode", "usage_limits.json") {
+                Some(u) => respond(&mut s, 200, &u).await,
+                None => respond(&mut s, 500, &json!({"error": "no usage"})).await,
+            }
         }
         ("GET", ["mcp"]) => {
             let list = json!({"data": [
