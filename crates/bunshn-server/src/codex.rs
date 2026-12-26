@@ -135,6 +135,8 @@ struct Run {
     waiting: Option<(ApprovalId, Vec<Question>)>,
     usage: Option<Usage>,
     error: Option<String>,
+    /// A usage limit is why it fails.
+    limited: bool,
     /// The turn compacts the conversation; Codex names it only in `turn/started`.
     compacting: bool,
     /// Codex turns that ignored their interrupt and were given up; their late events are dropped.
@@ -142,6 +144,9 @@ struct Run {
     /// Commands that went on when their turn ended, such as a development server.
     left: HashMap<String, String>,
 }
+
+/// `codexErrorInfo` of an error that is a usage limit.
+const LIMIT_REACHED: &str = "usageLimitExceeded";
 
 struct Inner {
     store: Arc<Mutex<Store>>,
@@ -239,6 +244,13 @@ impl CodexAdapter {
         });
         *slot = Some(p.clone());
         Ok(p)
+    }
+
+    /// The app-server if one runs. Does not count as use of it, so it is not kept for this.
+    pub async fn running(&self) -> Option<Arc<AcpProcess>> {
+        let slot = self.0.proc.lock().await;
+        let p = slot.as_ref().filter(|p| !p.rpc.is_closed())?;
+        Some(p.rpc.clone())
     }
 
     /// Ask the app-server for something it has at hand.
@@ -434,6 +446,7 @@ impl CodexAdapter {
             r.codex_turn = None;
             r.usage = None;
             r.error = None;
+            r.limited = false;
             r.compacting = is_compact(&text);
             r.interrupting = std::mem::take(&mut r.interrupt_requested);
             r.interrupting
@@ -606,6 +619,15 @@ impl CodexAdapter {
             error,
             usage: r.usage.take(),
         });
+        // When it resets Codex does not say here.
+        if !ok && !interrupting && std::mem::take(&mut r.limited) {
+            events.push(crate::resume::stopped(
+                thread_id,
+                String::new(),
+                None,
+                false,
+            ));
+        }
         let asked = std::mem::take(&mut r.asked);
         let mut status = ThreadStatus::Idle;
         if ok && !asked.is_empty() {
@@ -762,6 +784,9 @@ impl CodexAdapter {
                         .is_none_or(|t| Some(t) == turn["id"].as_str())
             });
             if matches {
+                if turn["error"]["codexErrorInfo"] == LIMIT_REACHED {
+                    self.run(thread_id, |r| r.limited = true);
+                }
                 let error = turn["error"]["message"].as_str().map(str::to_owned);
                 self.finish(
                     thread_id,
@@ -908,6 +933,7 @@ impl CodexAdapter {
             }
             "error" if !p["willRetry"].as_bool().unwrap_or(false) => {
                 r.error = p["error"]["message"].as_str().map(str::to_owned);
+                r.limited = p["error"]["codexErrorInfo"] == LIMIT_REACHED;
             }
             // The server gave up on a request (the turn ended or was interrupted).
             "serverRequest/resolved" => {
@@ -1023,6 +1049,19 @@ impl CodexAdapter {
     ) -> Result<Option<(ThreadId, String)>, ProtoError> {
         self.resolve(approval_id, ApprovalDecision::AllowOnce, Some(answers))
             .await
+    }
+
+    /// The thread has an open async question: its turn is over, and it waits for the user.
+    pub fn asks(&self, thread_id: &ThreadId) -> bool {
+        let runs = lock(&self.0.runs);
+        runs.get(thread_id).is_some_and(|r| r.waiting.is_some())
+    }
+
+    /// The thread whose open async question this is.
+    pub fn asker(&self, approval_id: &ApprovalId) -> Option<ThreadId> {
+        let runs = lock(&self.0.runs);
+        let its = |r: &Run| r.waiting.as_ref().is_some_and(|(id, _)| id == approval_id);
+        runs.iter().find(|(_, r)| its(r)).map(|(id, _)| id.clone())
     }
 
     /// Close the thread's open async question (the user wrote a prompt instead).

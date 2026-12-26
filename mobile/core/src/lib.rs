@@ -19,6 +19,7 @@ mod net;
 mod review;
 mod scan;
 mod setup;
+mod strip;
 mod unsent;
 mod update;
 mod usage;
@@ -35,19 +36,21 @@ use std::{
 };
 
 use attach::{At, Picked};
+use bunshn_client::asks::{Asked, Tree};
+use bunshn_client::here::{Here, Opened, Store, Text};
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
-use bunshn_client::unsent::{both, message_request, unattached};
+use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
-    MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing, ProjectId,
-    ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId, ThreadStatus, Unsent,
-    UpdateAsk,
+    HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX, Pairing,
+    ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, Thread, ThreadId,
+    ThreadStatus, Unsent, UpdateAsk,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
 use list::{ListRow, Menu};
-use log::{Log, Row};
+use log::Row;
 use model::{Diagram, DiagramKind, State};
 use net::{Net, NetMsg};
 use review::StepView;
@@ -67,7 +70,7 @@ const ELSEWHERE: &str = "That was said for another computer";
 pub trait Listener: Send + Sync {
     /// Something `Core` shows has changed: read it again.
     fn changed(&self);
-    /// Worth a notification unless its thread is `Core::on_screen`. From any computer the phone is
+    /// Worth a notification, unless the open chat shows it (`Core::reach`). From any computer the phone is
     /// paired with. One that asks something is known by `Alert::key`; `Core::place` says where it
     /// goes.
     fn attention(&self, alert: Alert);
@@ -160,7 +163,12 @@ impl From<ThreadStatus> for Status {
 pub enum ListItem {
     /// Heads the threads of a project. `id` is for `Core::new_thread` and
     /// `Core::project_folders`.
-    Project { id: String, name: String },
+    Project {
+        id: String,
+        name: String,
+        /// How many of its threads ask something.
+        asking: u32,
+    },
     /// A new thread, written but not sent: the start of its text. `key` is for
     /// `Core::open_unsent`.
     Unsent { key: String, text: String },
@@ -179,6 +187,8 @@ pub enum ListItem {
         depth: u32,
         /// Sub-threads that are not listed, as none of them is busy.
         folded: u32,
+        /// How many threads below it ask something.
+        asking: u32,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -291,6 +301,10 @@ enum Pending {
     Answer,
     /// A no that says what to do instead: that goes into the message box if the no does not arrive.
     Denied(Unsent),
+    /// An answer given in the sheet: the request comes back with this if it does not arrive.
+    Below(Asked, Vec<HalfAnswer>),
+    /// All that a thread asks, for the sheet.
+    Read(ThreadId),
     /// A staged file, as the original or smaller.
     Upload(u64, bool),
     /// What a thread asks (`State::asked`).
@@ -336,8 +350,14 @@ struct Inner {
     pending: HashMap<u64, Pending>,
     /// The chats whose text this connection was told to send; `None` before it was.
     followed: Option<Vec<ThreadId>>,
+    /// The open chat is on the screen.
+    looking: bool,
     /// `save` will run within a second.
     saving: bool,
+    /// What no computer has yet, on the phone's own disk; `None` in tests.
+    store: Option<Store>,
+    /// The last list it was given, of all computers, and how many there were.
+    here: (Here, u64),
     pair_error: String,
     error: String,
     hold: Option<Hold>,
@@ -389,6 +409,22 @@ impl Inner {
         self.state.show(to);
         self.error.clear();
         self.load(false);
+        self.read();
+    }
+
+    /// The user looks at the open chat: its thread is not unread any more, on their other devices
+    /// too. Not while the app shows something else, or the phone is in a pocket (`Core::reading`).
+    fn read(&mut self) {
+        if let Some(MessageTo::Thread(id)) = &self.state.open
+            && self.looking
+            && self.state.conn == Link::Online
+            && let Some(t) = self.state.threads.iter_mut().find(|t| t.id == *id)
+            // Asked once; the computer's word follows.
+            && t.unread_at.take().is_some()
+        {
+            let thread_id = id.clone();
+            self.request(Request::MarkRead { thread_id }, Pending::Other);
+        }
     }
 
     /// Get the chats of the open thread and its sub-threads: those that are not here yet, or, after
@@ -450,43 +486,52 @@ impl Inner {
 
     /// Answer what an agent asks. It is gone from the screen at once; if the connection goes too,
     /// it comes back with the next one.
-    fn answer(&mut self, id: String, req: impl FnOnce(ApprovalId, Approval) -> Request) {
+    /// `said`: what goes back into its sheet then.
+    fn answer(
+        &mut self,
+        id: String,
+        said: Vec<HalfAnswer>,
+        req: impl FnOnce(ApprovalId, Approval) -> Request,
+    ) {
         let id = ApprovalId(id);
         if self.state.conn != Link::Online {
             return;
         }
-        let asks = |log: &mut Log| {
-            let at = log.asks.iter().position(|a| a.approval_id == id)?;
-            Some(log.asks.remove(at))
-        };
-        // What is kept does not say all that a yes would allow.
-        let mut logs = self.state.logs.values_mut().filter(|log| !log.kept);
-        if let Some(a) = logs.find_map(asks) {
+        if let Some((a, sheet)) = self.take_ask(&id) {
             let thread = a.thread_id.clone();
-            let req = req(id, a);
+            let begun = MessageTo::Answer(thread.clone(), id.clone());
+            let req = req(id.clone(), a);
             let what = match &req {
+                _ if sheet => Pending::Below((thread, Some(id)), said),
                 Request::AnswerApproval {
                     message: Some(text),
                     ..
-                } => Pending::Denied(Unsent {
-                    text: text.clone(),
-                    ..Unsent::nothing(MessageTo::Thread(thread))
-                }),
+                } => {
+                    // The words are not on the card any more: they go with this.
+                    self.state
+                        .unsent
+                        .insert(begun.clone(), Unsent::nothing(begun));
+                    Pending::Denied(Unsent {
+                        text: text.clone(),
+                        ..Unsent::nothing(MessageTo::Thread(thread))
+                    })
+                }
                 _ => Pending::Answer,
             };
             self.request(req, what);
+            self.read_sheet();
         }
     }
 
     /// Give the server every text it does not have yet.
     fn save(&mut self) {
         self.saving = false;
+        self.keep_here();
         if self.state.conn == Link::Online {
             for req in self.state.unsaved() {
                 self.request(req, Pending::Other);
             }
         }
-        self.state.keep_texts();
     }
 
     /// Send what waits for its files, if they are there; let go of files that are sent.
@@ -505,7 +550,109 @@ impl Inner {
         });
         let held: Vec<_> = held.cloned().collect();
         self.state.tidy(&held);
-        self.state.keep_texts();
+    }
+
+    /// Write down what the computer cannot have now (`bunshn_client::here`), and what others are
+    /// still to have.
+    fn keep_here(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let (last, version) = &mut self.here;
+        let mut texts = last.texts.clone();
+        texts.retain(|t| t.env != self.computer && self.computers.get(&t.env).is_some());
+        let mut boxes: Vec<_> = self.state.unsent.keys().collect();
+        boxes.sort_by_cached_key(|to| key(to));
+        for to in boxes {
+            // What is on the disk stays there until the computer says that it has it.
+            let mut listed = last.texts.iter();
+            let listed = listed.any(|t| t.env == self.computer && t.now.to == *to);
+            let away = listed || self.state.conn != Link::Online;
+            if let Some((now, had)) = self.state.saved.keep(self.state.typed(to), away) {
+                let env = self.computer.clone();
+                texts.push(Text { env, now, had });
+            }
+        }
+        let here = Here {
+            texts,
+            files: Vec::new(),
+        };
+        if here != *last || store.failed() {
+            *version += 1;
+            store.write(*version, &here, &[]);
+            *last = here;
+        }
+    }
+
+    /// Delete what was typed here for a computer.
+    fn drop_here(&mut self, computer: &str) {
+        let (here, version) = &mut self.here;
+        let had = here.texts.len();
+        here.texts.retain(|t| t.env != computer);
+        if let Some(store) = &self.store
+            && here.texts.len() != had
+        {
+            *version += 1;
+            store.write(*version, here, &[]);
+        }
+    }
+
+    /// Take over the texts that a test build kept in files of its own (`attach::old_texts`). Says
+    /// what is to be told to the user.
+    fn take_old_texts(&mut self, dir: &Path) -> Option<String> {
+        // Without a store they wait for the next start.
+        let store = self.store.as_ref()?;
+        let (here, version) = &mut self.here;
+        let (mut read, mut lost) = (Vec::new(), false);
+        for computer in &self.computers.list {
+            let env = id_of(&computer.pairing);
+            let files = attach::store(dir, &env);
+            let Some((texts, whole)) = attach::old_texts(&files) else {
+                continue;
+            };
+            read.push(files);
+            lost |= !whole;
+            for old in texts.into_iter().filter(|u| !u.is_empty()) {
+                let mut its = here.texts.iter_mut();
+                match its.find(|t| t.env == env && t.now.to == old.to) {
+                    // Both are only here: neither may be lost, and none is there twice.
+                    Some(t) => {
+                        if old.text.contains(&t.now.text) {
+                            t.now.text = old.text;
+                        } else if !t.now.text.contains(&old.text) {
+                            t.now.text = both(&old.text, &t.now.text);
+                        }
+                        t.now.files = all(&old.files, &t.now.files);
+                    }
+                    // What the computer had was not kept: the connect puts the two together.
+                    None => here.texts.push(Text {
+                        env: env.clone(),
+                        had: Unsent::nothing(old.to.clone()),
+                        now: old,
+                    }),
+                }
+            }
+        }
+        if read.is_empty() {
+            return None;
+        }
+        *version += 1;
+        store.write(*version, here, &[]);
+        // Else they are read again at the next start.
+        if !store.failed() {
+            read.iter().for_each(|files| attach::drop_old_texts(files));
+        }
+        let why = "Some of what you had typed without a connection could not be read and is lost.";
+        lost.then(|| why.to_owned())
+    }
+
+    /// Take up what `computer` was not given before, for its next connect to settle.
+    fn take_here(&mut self) {
+        let texts = self.here.0.texts.iter();
+        for t in texts.filter(|t| t.env == self.computer) {
+            self.state.saved.restore(t.had.clone());
+            self.state.unsent.insert(t.now.to.clone(), t.now.clone());
+        }
     }
 
     /// The first message of a new thread, while it is on its way.
@@ -621,10 +768,18 @@ impl Inner {
                 Pending::Sent(u) => self.sent(u, None),
                 // Twice is better than lost.
                 Pending::Unqueued(u) | Pending::Denied(u) => self.state.restore(u),
+                Pending::Below(asked, said) => {
+                    let why = "The connection was lost, so this may not have been answered.";
+                    if let Some(why) = self.state.put_back(asked, said, why) {
+                        self.error = why;
+                    }
+                }
                 Pending::Upload(id, _) => self.state.restage(id, |s| s.at = At::Waiting),
                 _ => {}
             }
         }
+        self.state.answering.clear();
+        self.unread();
     }
 }
 
@@ -704,6 +859,9 @@ fn connect(
     me.computer = id_of(&pairing);
     me.address = computers::host(&pairing.addr).to_owned();
     kept::open(inner, listener, dir, me);
+    // After it: what was typed here is newer than what the computer had then.
+    me.take_here();
+    me.state.off = me.computers.quiet(&me.computer);
     me.state.open_store(attach::store(dir, &me.computer));
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
@@ -725,6 +883,17 @@ fn connect(
 }
 
 impl Core {
+    /// Give the server what is typed in a second, once for all that is typed until then.
+    fn save_soon(&self, me: &mut Inner) {
+        if !std::mem::replace(&mut me.saving, true) {
+            let inner = self.inner.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                lock(&inner).save();
+            });
+        }
+    }
+
     fn open_child(&self, child: ChildOf) {
         lock(&self.inner).open(MessageTo::Child(child));
         self.listener.changed();
@@ -988,6 +1157,7 @@ fn on_net(
                     look(inner, listener, me);
                 }
                 me.hang_up();
+                me.keep_here();
             }
             NetMsg::Paired(pairing) => {
                 me.computers.put(pairing);
@@ -1051,6 +1221,7 @@ fn on_net(
             }
             NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 me.state.unsent_changed(u, false);
+                me.keep_here();
             }
             NetMsg::Ephemeral(e) => {
                 if !me.state.apply_ephemeral(e) {
@@ -1130,6 +1301,13 @@ fn on_net(
                     (Pending::Asks(id), Ok(Response::TimelinePage { timeline, .. })) => {
                         news.extend(me.state.asked(id, Some(&timeline.approvals)));
                     }
+                    (Pending::Read(thread), reply) => me.have_read(&thread, reply),
+                    (Pending::Below(asked, said), Err(e)) => {
+                        if let Some(why) = me.state.put_back(asked, said, &e.message) {
+                            me.error = why;
+                        }
+                        me.save();
+                    }
                     (Pending::Asks(id), _) => news.extend(me.state.asked(id, None)),
                     (Pending::Commands(project, provider), reply) => {
                         let list = match reply {
@@ -1160,8 +1338,10 @@ fn on_net(
                 me.request(watch::open_asks(id.clone()), Pending::Asks(id));
             }
         }
+        me.read_sheet();
         me.settle();
         upload(inner, me);
+        me.read();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1330,9 +1510,14 @@ impl Core {
         {
             let mut me = lock(&core.inner);
             me.computers = Computers::load(&core.dir);
+            let Opened { store, here, note } = Store::open(&core.dir);
+            (me.store, me.here.0) = (store, here);
+            let old = me.take_old_texts(&core.dir);
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
+            let notes: Vec<_> = note.into_iter().chain(old).collect();
+            me.error = notes.join("\n");
         }
         core
     }
@@ -1454,6 +1639,14 @@ impl Core {
         me.watches.values().for_each(Watch::wake);
     }
 
+    /// Whether the open chat is on the screen: not while the app shows its settings, say, or is
+    /// behind another one.
+    pub fn reading(&self, on: bool) {
+        let mut me = lock(&self.inner);
+        me.looking = on;
+        me.read();
+    }
+
     /// The phone has a network (`up`), or has lost the last one.
     pub fn network(&self, up: bool) {
         let me = lock(&self.inner);
@@ -1536,6 +1729,7 @@ impl Core {
                     None => me.disconnect(),
                 }
             }
+            me.keep_here();
         }
         self.listener.changed();
         // Nothing that it asks can be answered from here any more.
@@ -1547,10 +1741,13 @@ impl Core {
         let now = now_ms();
         let me = lock(&self.inner);
         let rows = me.state.list(by_project, settled, archived);
+        let tree = Tree::new(&me.state.threads);
+        let marks = tree.marks();
         let rows = rows.into_iter().map(|row| match row {
             ListRow::Project(p) => ListItem::Project {
                 id: p.id.0.clone(),
                 name: p.name.clone(),
+                asking: tree.asking_in(&p.id),
             },
             ListRow::Settled => ListItem::Settled,
             ListRow::Archived => ListItem::Archived,
@@ -1580,6 +1777,7 @@ impl Core {
                 archived: t.archived,
                 depth: depth.min(2),
                 folded,
+                asking: marks.get(&t.id).copied().unwrap_or(0),
             },
         });
         rows.collect()
@@ -1715,13 +1913,26 @@ impl Core {
             return;
         };
         me.state.type_text(to, text);
-        if !std::mem::replace(&mut me.saving, true) {
-            let inner = self.inner.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(1));
-                lock(&inner).save();
-            });
-        }
+        self.save_soon(&mut me);
+    }
+
+    /// The card of what an agent asks has this now, not submitted: for each question the options
+    /// picked and what is typed, or for a permission (`Ask::instead`) no picks and one text. Kept as
+    /// unsent text is.
+    pub fn fill(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
+        let mut me = lock(&self.inner);
+        let read = me.state.reading.iter().filter_map(|open| open.asks());
+        let mut asks = me.state.logs.values().flat_map(|log| &log.asks).chain(read);
+        let Some(a) = asks.find(|a| a.approval_id.0 == id) else {
+            return;
+        };
+        let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
+        let half = picked.into_iter().zip(typed);
+        let half: Vec<_> = half
+            .map(|(picks, typed)| HalfAnswer { picks, typed })
+            .collect();
+        me.state.unsent.insert(to.clone(), unsent_answer(to, &half));
+        self.save_soon(&mut me);
     }
 
     /// What is in the open chat's message box.
@@ -1811,7 +2022,9 @@ impl Core {
     pub fn asking(&self) -> Vec<String> {
         let me = lock(&self.inner);
         let asks = me.state.logs.values().flat_map(|log| &log.asks);
-        asks.map(|a| a.approval_id.0.clone()).collect()
+        let read = me.state.reading.as_ref().and_then(|o| o.read.ask.as_ref());
+        let all = asks.chain(read);
+        all.map(|a| a.approval_id.0.clone()).collect()
     }
 
     /// Whether the open thread's agent has not ended its turn.
@@ -1828,11 +2041,15 @@ impl Core {
         let on_way = |p: &Pending| {
             matches!(
                 p,
-                Pending::Sent(_) | Pending::Answer | Pending::Unqueued(_) | Pending::Denied(_)
+                Pending::Sent(_)
+                    | Pending::Answer
+                    | Pending::Below(..)
+                    | Pending::Unqueued(_)
+                    | Pending::Denied(_)
             )
         };
         let waits = !me.state.waits.is_empty();
-        me.pending.values().any(on_way) || waits || !me.state.texts_only_here().is_empty()
+        me.pending.values().any(on_way) || waits || me.state.only_here()
     }
 
     /// Get the messages before the first one shown.
@@ -1870,11 +2087,6 @@ impl Core {
             away: kept && step.ok.is_some(),
             ..StepView::new(step, &at)
         })
-    }
-
-    /// The open chat is that of this thread, or has its card.
-    pub fn on_screen(&self, thread_id: String) -> bool {
-        lock(&self.inner).state.on_screen(&ThreadId(thread_id))
     }
 
     /// "Working for 2m 5s", "" when the open thread does not work.
@@ -2053,7 +2265,7 @@ impl Core {
 
     /// Answer a permission that an agent asks for (`chat::Ask`).
     pub fn answer(&self, id: String, answer: Answer) {
-        lock(&self.inner).answer(id, |approval_id, _| Request::AnswerApproval {
+        lock(&self.inner).answer(id, Vec::new(), |approval_id, _| Request::AnswerApproval {
             approval_id,
             decision: match answer {
                 Answer::Once => ApprovalDecision::AllowOnce,
@@ -2068,7 +2280,11 @@ impl Core {
     /// Say no to what an agent asks for, and what it should do instead.
     pub fn deny(&self, id: String, instead: String) {
         let instead = instead.trim().to_owned();
-        lock(&self.inner).answer(id, |approval_id, _| Request::AnswerApproval {
+        let said = vec![HalfAnswer {
+            picks: Vec::new(),
+            typed: instead.clone(),
+        }];
+        lock(&self.inner).answer(id, said, |approval_id, _| Request::AnswerApproval {
             approval_id,
             decision: ApprovalDecision::Deny,
             message: Some(instead).filter(|m| !m.is_empty()),
@@ -2079,7 +2295,7 @@ impl Core {
     /// Allow what an agent asks for once, with a key for each of `Ask::keys`, "" for none. They go
     /// to the computer alone: nothing here keeps them.
     pub fn allow_with_keys(&self, id: String, typed: Vec<String>) {
-        lock(&self.inner).answer(id, |approval_id, a| Request::AllowWithKeys {
+        lock(&self.inner).answer(id, Vec::new(), |approval_id, a| Request::AllowWithKeys {
             approval_id,
             keys: chat::keys(&a, typed),
         });
@@ -2088,7 +2304,11 @@ impl Core {
 
     /// Answer an agent's questions: for each, the options picked and what was typed under them.
     pub fn reply(&self, id: String, picked: Vec<Vec<String>>, typed: Vec<String>) {
-        lock(&self.inner).answer(id, |approval_id, a| Request::AnswerQuestion {
+        let half = picked.iter().cloned().zip(typed.iter().cloned());
+        let said = half
+            .map(|(picks, typed)| HalfAnswer { picks, typed })
+            .collect();
+        lock(&self.inner).answer(id, said, |approval_id, a| Request::AnswerQuestion {
             approval_id,
             answers: chat::answers(&a, picked, &typed),
         });
@@ -2268,10 +2488,13 @@ mod tests {
     use crate::chat::{Ask, Card, Detail, Item};
     use crate::computers::tests::{folder, pairing};
     use crate::model::tests::{msg, project, thread, tid};
+    use crate::strip::{Reach, Sheet};
+    use bunshn_client::asks::{self, Reading};
     use bunshn_protocol::{
         DiffScope, ErrorCode, PermissionMode, ProjectId, Role, Snapshot, ThreadSetup, Timeline,
         TurnId,
     };
+    use std::time::Instant;
 
     mod git;
     mod kept;
@@ -2929,6 +3152,14 @@ mod tests {
             }
         }
 
+        /// It has its folder for what no computer has, as the app does.
+        fn keeps(&self) {
+            let mut me = lock(&self.core.inner);
+            let Opened { store, here, .. } = Store::open(&self.core.dir);
+            assert!(store.is_some());
+            (me.store, me.here.0) = (store, here);
+        }
+
         fn attach(&self, files: Vec<Picked>) {
             let computer = lock(&self.core.inner).computer.clone();
             self.core.attach(computer, self.chat().key, files);
@@ -3014,6 +3245,7 @@ mod tests {
     #[test]
     fn picked_files_wait_for_the_computer_also_over_a_restart() {
         let phone = Phone::new(vec![]);
+        phone.keeps();
         phone.core.open("a".into());
         phone.hear(gone());
         phone.core.typed("both of".into());
@@ -3033,11 +3265,15 @@ mod tests {
             phone.core.dir.clone(),
             lock(&phone.core.inner).computer.clone(),
         );
+        lock(&phone.core.inner).store = None;
         let again = Phone::new(vec![]);
         again.hear(gone());
-        lock(&again.core.inner)
-            .state
-            .open_store(attach::store(&dir, &computer));
+        {
+            let mut me = lock(&again.core.inner);
+            me.here.0 = Store::open(&dir).here;
+            me.take_here();
+            me.state.open_store(attach::store(&dir, &computer));
+        }
         again.core.open("a".into());
         assert_eq!(again.core.text(), "both of");
         again.hear(NetMsg::Online(None, vec![]));
@@ -3929,25 +4165,156 @@ mod tests {
     }
 
     #[test]
+    fn text_typed_without_a_connection_outlives_the_app() {
+        // As it is on the disk, while the app has the folder.
+        let list = |phone: &Phone| -> Vec<Text> {
+            let list = phone.core.dir.join(bunshn_protocol::UNSENT_HERE);
+            let list = std::fs::read(list.join("list.json")).unwrap_or_default();
+            type Lists = (Vec<(String, Unsent, Unsent)>, Vec<()>);
+            let (texts, _): Lists = serde_json::from_slice(&list).unwrap_or_default();
+            let text = |(env, now, had)| Text { env, now, had };
+            texts.into_iter().map(text).collect()
+        };
+        let phone = Phone::new(vec![text(to("a"), "half")]);
+        phone.keeps();
+        phone.core.open("a".into());
+        phone.core.typed("half a".into());
+        phone.core.save();
+        assert_eq!(list(&phone), [], "a computer that answers has it");
+        let theirs = text(to("a"), "half a");
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(
+            theirs.clone(),
+        )));
+        phone.hear(gone());
+        phone.core.typed("half a day".into());
+        phone.core.save();
+        assert_eq!(list(&phone)[0].now, text(to("a"), "half a day"));
+
+        // The next start, with the same folder.
+        lock(&phone.core.inner).store = None;
+        let next = Phone::new(vec![]);
+        let _ = std::fs::remove_dir_all(&next.core.dir);
+        std::fs::rename(&phone.core.dir, &next.core.dir).unwrap();
+        next.keeps();
+        {
+            let mut me = lock(&next.core.inner);
+            me.state = State::default();
+            me.take_here();
+            // What another computer is to have waits for that one.
+            let mut other = me.here.0.texts[0].clone();
+            other.env = "bb".repeat(32);
+            me.computers.put(pairing("bb", "t"));
+            me.here.0.texts.push(other);
+        }
+        next.asked();
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads: vec![thread("a", "p", 2)],
+            ..Default::default()
+        };
+        next.hear(NetMsg::Online(Some(snapshot), vec![theirs]));
+        next.core.open("a".into());
+        assert_eq!(next.core.text(), "half a day");
+        let now = text(to("a"), "half a day");
+        assert!(next.asked().0.contains(&Request::SetUnsent(now.clone())));
+        assert_eq!(
+            list(&next).len(),
+            2,
+            "the computer has not said that it has it"
+        );
+        next.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(now)));
+        let left: Vec<_> = list(&next).into_iter().map(|t| t.env).collect();
+        assert_eq!(left, ["bb".repeat(32)]);
+        // Forgotten, it gets nothing any more.
+        next.core.forget("bb".repeat(32));
+        assert_eq!(list(&next), []);
+        lock(&next.core.inner).store = None;
+    }
+
+    #[test]
+    fn texts_of_a_test_build_are_taken_over_once() {
+        let phone = Phone::new(vec![]);
+        phone.keeps();
+        let mut me = lock(&phone.core.inner);
+        let dir = &phone.core.dir;
+        me.computers.put(pairing("aa", "t"));
+        me.computers.put(pairing("bb", "t"));
+        let file = |computer: &str| {
+            let store = attach::store(dir, &computer.repeat(32));
+            std::fs::create_dir_all(&store).unwrap();
+            store.join("texts.json")
+        };
+        let json = |u: &[Unsent]| serde_json::to_string(u).unwrap();
+        let draft = text(to("a"), "half a day");
+        std::fs::write(file("aa"), json(std::slice::from_ref(&draft))).unwrap();
+        // One entry of the other is not a text; the rest of it still counts.
+        let other = text(to("b"), "for the other");
+        let damaged = json(std::slice::from_ref(&other)).replacen('[', "[7,", 1);
+        std::fs::write(file("bb"), damaged).unwrap();
+        // Something of the same box is here already.
+        let newer = Text {
+            env: "bb".repeat(32),
+            now: text(to("b"), "newer"),
+            had: Unsent::nothing(to("b")),
+        };
+        me.here.0.texts.push(newer);
+        // A photo that waits is not touched.
+        let photo = attach::store(dir, &"aa".repeat(32)).join("5");
+        std::fs::create_dir_all(&photo).unwrap();
+
+        // While the list cannot be written, the files stay for the next start.
+        let blocked = dir.join(bunshn_protocol::UNSENT_HERE).join("list.json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(me.take_old_texts(dir).is_some_and(|e| e.contains("lost")));
+        assert!(file("aa").exists() && file("bb").exists());
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(me.take_old_texts(dir).is_some());
+        assert!(!file("aa").exists() && !file("bb").exists() && photo.exists());
+        assert_eq!(me.take_old_texts(dir), None);
+
+        // They are on the disk as what no computer has, each once.
+        me.store = None;
+        let found = Store::open(dir).here.texts;
+        let found: Vec<_> = found.iter().map(|t| (&t.env[..2], &*t.now.text)).collect();
+        assert_eq!(
+            found,
+            [("bb", "for the other\nnewer"), ("aa", "half a day")]
+        );
+
+        // And the computer gets its own.
+        me.take_here();
+        drop(me);
+        phone.asked();
+        phone.hear(NetMsg::Online(None, vec![text(to("a"), "half")]));
+        phone.core.open("a".into());
+        assert_eq!(phone.core.text(), "half a day");
+        assert!(phone.asked().0.contains(&Request::SetUnsent(draft)));
+
+        // Cut off in the middle: nothing of it can be read, and it does not come up again.
+        let mut me = lock(&phone.core.inner);
+        me.store = Store::open(dir).store;
+        std::fs::write(file("aa"), "[{\"to\":{\"Thr").unwrap();
+        assert!(me.take_old_texts(dir).is_some_and(|e| e.contains("lost")));
+        assert!(!file("aa").exists());
+        assert_eq!(me.take_old_texts(dir), None);
+    }
+
+    #[test]
     fn a_sub_thread_asks_in_its_parents_chat() {
         let phone = waiting(vec![wants(
             "Bash",
             r#"{"command":"cd /Shop && cargo bench"}"#,
         )]);
         assert_eq!(phone.card().status, Status::NeedsYou);
-        let here = ["a", "kid", "b"].map(|id| phone.core.on_screen(id.into()));
-        assert_eq!(here, [true, true, false]);
+        let reach = ["a", "kid", "b"].map(|id| phone.core.reach(id.into()));
+        assert_eq!(reach, [Reach::Here, Reach::Strip, Reach::Notify]);
         let ask = phone.ask();
         let lines: Vec<_> = ask.lines.iter().map(|l| &*l.text).collect();
         assert_eq!(lines, ["/Shop", "$ cd /Shop && cargo bench"]);
         // Without a connection an answer would be lost: nothing happens.
         phone.hear(gone());
         phone.core.answer("ap".into(), Answer::Always);
-        let closed = Ask {
-            closed: true,
-            ..ask.clone()
-        };
-        assert_eq!(phone.ask(), closed);
+        assert_eq!(phone.ask(), ask);
         phone.hear(NetMsg::Online(None, vec![]));
         phone.asked();
         assert_eq!(phone.core.asking(), ["ap"]);
@@ -4018,6 +4385,224 @@ mod tests {
             answers: answers.to_vec(),
         };
         assert_eq!(phone.asked().0, [answer]);
+    }
+
+    #[test]
+    fn an_answer_that_is_begun_is_kept_and_shared() {
+        let question = |multi_select| bunshn_protocol::Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: vec![],
+            multi_select,
+            allow_other: true,
+        };
+        let phone = waiting(vec![
+            wants("AskUserQuestion", "{}"),
+            Event::QuestionAsked {
+                thread_id: tid("kid"),
+                approval_id: ApprovalId("ap".into()),
+                questions: vec![question(false), question(true)],
+            },
+        ]);
+        let core = &phone.core;
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let half = |picks: &[&str], typed: &str| HalfAnswer {
+            picks: picks.iter().map(|p| (*p).to_owned()).collect(),
+            typed: typed.into(),
+        };
+        let filled = |phone: &Phone| {
+            let questions = phone.ask().questions.into_iter();
+            let half = questions.map(|q| HalfAnswer {
+                picks: q.picked,
+                typed: q.typed,
+            });
+            half.collect::<Vec<_>>()
+        };
+        let before = phone.ask().filled;
+        let here = [half(&["1"], ""), half(&["2", "3"], "or fo")];
+        let (picked, typed) = here
+            .iter()
+            .map(|h| (h.picks.clone(), h.typed.clone()))
+            .unzip();
+        core.fill("ap".into(), picked, typed);
+        core.save();
+        let kept = unsent_answer(to.clone(), &here);
+        assert_eq!(phone.asked().0, [Request::SetUnsent(kept.clone())]);
+        assert_eq!(
+            (filled(&phone), phone.ask().filled),
+            (here.to_vec(), before)
+        );
+        // It is no new thread in the list.
+        let rows = core.threads(false, false, false);
+        assert!(!rows.iter().any(|r| matches!(r, ListItem::Unsent { .. })));
+        // The computer goes on with it.
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(kept)));
+        let there = [half(&["1"], ""), half(&["2"], "or four")];
+        let theirs = unsent_answer(to.clone(), &there);
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(theirs)));
+        assert_eq!(filled(&phone), there);
+        assert!(phone.ask().filled > before);
+        // Answered: nothing of it stays.
+        phone.hear(NetMsg::Event(Event::ApprovalResolved {
+            thread_id: tid("kid"),
+            approval_id: ApprovalId("ap".into()),
+            decision: ApprovalDecision::AllowOnce,
+        }));
+        assert!(!lock(&core.inner).state.unsent.contains_key(&to));
+    }
+
+    /// Its buttons do something else now, or are where the field was: no press is for them yet.
+    #[test]
+    fn what_another_device_fills_in_is_not_answered_unread() {
+        let half = |id: &str, thread: &str, typed: &str| {
+            let to = MessageTo::Answer(tid(thread), ApprovalId(id.into()));
+            let half = HalfAnswer {
+                picks: vec![],
+                typed: typed.into(),
+            };
+            NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(unsent_answer(to, &[half])))
+        };
+        let answers = |phone: &Phone| {
+            let asked = phone.asked().0.into_iter();
+            let answer = |r: &Request| {
+                matches!(
+                    r,
+                    Request::AnswerApproval { .. } | Request::AnswerQuestion { .. }
+                )
+            };
+            asked.filter(answer).count()
+        };
+        // The words under a permission are cleared: "Allow once" is where the field was.
+        let phone = waiting(vec![wants("Bash", r#"{"command":"ls"}"#)]);
+        phone.hear(half("ap", "kid", "use git"));
+        phone.rest();
+        phone.hear(half("other", "kid", "x"));
+        assert_eq!(phone.core.rest(), 0, "that card is not here");
+        phone.hear(half("ap", "kid", ""));
+        assert_eq!(phone.ask().instead, "");
+        assert!(phone.core.rest() > 0);
+        phone.core.answer("ap".into(), Answer::Once);
+        assert_eq!(answers(&phone), 0);
+        phone.rest();
+        phone.core.answer("ap".into(), Answer::Once);
+        assert_eq!(answers(&phone), 1);
+
+        // A pick comes to a question.
+        let question = bunshn_protocol::Question {
+            header: "Size".into(),
+            question: "Which size?".into(),
+            options: vec![],
+            multi_select: false,
+            allow_other: true,
+        };
+        let phone = waiting(vec![
+            wants("AskUserQuestion", "{}"),
+            Event::QuestionAsked {
+                thread_id: tid("kid"),
+                approval_id: ApprovalId("ap".into()),
+                questions: vec![question],
+            },
+        ]);
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let large = HalfAnswer {
+            picks: vec!["large".into()],
+            typed: String::new(),
+        };
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(
+            unsent_answer(to, &[large]),
+        )));
+        let submit = || {
+            let picked = phone.ask().questions[0].picked.clone();
+            phone.core.reply("ap".into(), vec![picked], vec!["".into()]);
+            answers(&phone)
+        };
+        assert_eq!(submit(), 0);
+        phone.rest();
+        assert_eq!(submit(), 1);
+
+        // The same in the sheet, whose buttons look it.
+        let phone = deep();
+        phone.core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.hear(half("1", "emu", "use the other"));
+        phone.rest();
+        assert!(phone.sheet().live);
+        phone.hear(half("1", "emu", ""));
+        phone.rests("1");
+    }
+
+    #[test]
+    fn a_thread_is_read_when_the_user_looks_at_it() {
+        let phone = Phone::new(vec![]);
+        let finished = |phone: &Phone| {
+            let t = Thread {
+                unread_at: Some(5),
+                ..thread("a", "p", 2)
+            };
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+        };
+        let read = |phone: &Phone| {
+            let asked = phone.asked().0.into_iter();
+            asked
+                .filter(|r| matches!(r, Request::MarkRead { .. }))
+                .count()
+        };
+        finished(&phone);
+        assert_eq!(read(&phone), 0);
+        phone.core.open("a".into());
+        assert_eq!(read(&phone), 0, "it is not on the screen yet");
+        phone.core.reading(true);
+        assert_eq!(read(&phone), 1);
+        // It finishes again, with the phone in a pocket: the connection stays, and so does "unread",
+        // also when the app comes back to its settings.
+        phone.core.reading(false);
+        finished(&phone);
+        phone.core.wake();
+        assert_eq!(read(&phone), 0);
+        phone.core.reading(true);
+        assert_eq!(read(&phone), 1);
+        // And in front of the user.
+        finished(&phone);
+        assert_eq!(read(&phone), 1);
+    }
+
+    #[test]
+    fn what_to_do_instead_is_kept_with_the_card() {
+        let phone = waiting(vec![wants("Bash", r#"{"command":"ls"}"#)]);
+        let core = &phone.core;
+        let to = MessageTo::Answer(tid("kid"), ApprovalId("ap".into()));
+        let half = |typed: &str| {
+            let half = HalfAnswer {
+                picks: vec![],
+                typed: typed.into(),
+            };
+            unsent_answer(to.clone(), &[half])
+        };
+        phone.asked();
+        core.fill("ap".into(), vec![vec![]], vec!["use git ls-fi".into()]);
+        core.save();
+        assert_eq!(phone.asked().0, [Request::SetUnsent(half("use git ls-fi"))]);
+        assert_eq!(phone.ask().instead, "use git ls-fi");
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(half(
+            "use git ls-fi",
+        ))));
+        // The next start has it from the computer, as another phone does.
+        let before = phone.ask().filled;
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(half(
+            "use git ls-files",
+        ))));
+        assert_eq!(phone.ask().instead, "use git ls-files");
+        assert!(phone.ask().filled > before);
+        phone.rest();
+        // A no that does not arrive gives the words to the message box, once.
+        core.deny("ap".into(), "use git ls-files".into());
+        phone.hear(gone());
+        let state = &lock(&core.inner).state;
+        assert_eq!(
+            state.typed(&MessageTo::Thread(tid("kid"))).text,
+            "use git ls-files"
+        );
+        assert!(state.typed(&to).is_empty());
     }
 
     #[test]
@@ -5202,5 +5787,553 @@ mod tests {
         core.switch_to(b.clone());
         let me = lock(&core.inner);
         assert_eq!(me.watches.keys().collect::<Vec<_>>(), [&"aa".repeat(32)]);
+    }
+
+    /// The chat of "a" is open. "build" is under it, and "emu" under that: it asks "1". "desk", also
+    /// under "a", asks "2" and "3" later on.
+    fn deep() -> Phone {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        for (id, parent) in [("build", "a"), ("emu", "build"), ("desk", "a")] {
+            let mut t = thread(id, "p", 3);
+            t.parent_id = Some(tid(parent));
+            phone.hear(NetMsg::Event(Event::ThreadCreated(t)));
+        }
+        phone.wait("desk", "a", &[("2", "make"), ("3", "make all")]);
+        phone.wait("emu", "build", &[("1", "adb install")]);
+        phone.asked();
+        phone
+    }
+
+    impl Phone {
+        fn wait(&self, id: &str, parent: &str, asks: &[(&str, &str)]) {
+            for (ask, command) in asks {
+                self.hear(NetMsg::Event(wants_of(id, ask, command)));
+            }
+            let mut t = thread(id, "p", 3);
+            t.parent_id = Some(tid(parent));
+            t.status = ThreadStatus::NeedsYou;
+            self.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+        }
+
+        /// The computer says what a thread asks, in full.
+        fn say(&self, thread: &str, asks: &[(&str, &str)]) {
+            let (asked, id) = self.asked();
+            assert_eq!(asked, [watch::open_asks(tid(thread))]);
+            let asks = asks.iter().map(|(id, c)| wants_of(thread, id, c));
+            self.hear(NetMsg::Response(id, Ok(page(asks.collect()))));
+        }
+
+        fn sheet(&self) -> Sheet {
+            self.core.sheet().unwrap()
+        }
+
+        /// Request `id` has just come up: a press answers nothing until it was there for a second.
+        fn rests(&self, id: &str) {
+            let sheet = self.sheet();
+            assert!(sheet.loaded && !sheet.live && sheet.quiet > 0);
+            assert_eq!(sheet.id, id);
+            self.core.answer(id.into(), Answer::Once);
+            assert_eq!(self.asked().0, []);
+            self.rest();
+            assert!(self.sheet().live);
+        }
+
+        /// The buttons of the sheet are on again.
+        fn rest(&self) {
+            let mut me = lock(&self.core.inner);
+            me.state.moved = None;
+            let Some(open) = me.state.reading.as_mut() else {
+                return;
+            };
+            let read = &open.read;
+            let then = Instant::now().checked_sub(asks::QUIET).unwrap();
+            let mut rested = Reading::new((read.thread.clone(), read.id.clone()), then);
+            if let Some(a) = &read.ask {
+                rested.loaded(std::slice::from_ref(a), then);
+            }
+            open.read = rested;
+        }
+    }
+
+    fn over(thread: &str, id: &str, decision: ApprovalDecision) -> NetMsg {
+        NetMsg::Event(Event::ApprovalResolved {
+            approval_id: ApprovalId(id.into()),
+            decision,
+            thread_id: tid(thread),
+        })
+    }
+
+    #[test]
+    fn what_a_grandchild_asks_reaches_the_top() {
+        let phone = deep();
+        let core = &phone.core;
+        let strip = core.strip().unwrap();
+        assert_eq!(strip.path, ["build", "emu"]);
+        assert_eq!(strip.what, "Run command?  adb install");
+        assert_eq!(strip.count, 3);
+        // The card between the two is not done.
+        let cards: Vec<_> = phone.items().into_iter().collect();
+        let card = |id: &str| {
+            let its = cards.iter().find_map(|i| match i {
+                Item::SubThread { card } if card.thread_id == id => Some(card.clone()),
+                _ => None,
+            });
+            its.unwrap()
+        };
+        let build = card("build");
+        assert_eq!((&*build.below, build.asking), ("emu", 1));
+        assert!(!build.done && build.ask.is_none());
+        // The oldest of its own.
+        assert_eq!(card("desk").ask.unwrap().id, "2");
+
+        // Nothing can be answered before all of it is here, whatever is kept for alerts.
+        core.show_ask(Some("build".into()));
+        let sheet = phone.sheet();
+        assert_eq!(sheet.path, ["Shop", "a", "build", "emu"]);
+        assert!(!sheet.loaded && !sheet.live && core.sheet_ask().is_none());
+        core.answer("1".into(), Answer::Once);
+        let read = watch::open_asks(tid("emu"));
+        let (asked, id) = phone.asked();
+        assert_eq!(asked, [read]);
+        let all = page(vec![wants_of("emu", "1", "adb install app.apk")]);
+        phone.hear(NetMsg::Response(id, Ok(all)));
+        phone.rests("1");
+        let sheet = phone.sheet();
+        assert_eq!(
+            (sheet.at, sheet.count, sheet.next),
+            (1, 3, vec!["desk".to_owned()])
+        );
+        let ask = core.sheet_ask().unwrap();
+        assert!(ask.lines.iter().any(|l| l.text == "$ adb install app.apk"));
+
+        // The answer names that request, for good or once, and leaves the others alone.
+        core.answer("1".into(), Answer::Always);
+        let (asked, _) = phone.asked();
+        let always = Request::AnswerApproval {
+            approval_id: ApprovalId("1".into()),
+            decision: ApprovalDecision::AllowAlways,
+            message: None,
+        };
+        assert_eq!(asked, [always, watch::open_asks(tid("desk"))]);
+        let sheet = phone.sheet();
+        assert_eq!((&*sheet.id, sheet.at, sheet.count), ("2", 1, 2));
+        assert_eq!(core.strip().unwrap().path, ["desk"]);
+    }
+
+    #[test]
+    fn a_second_press_answers_nothing() {
+        let phone = deep();
+        let core = &phone.core;
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+        core.answer("1".into(), Answer::Once);
+        let id = phone.asked().1;
+        let all = [("2", "make"), ("3", "make all")].map(|(id, c)| wants_of("desk", id, c));
+        phone.hear(NetMsg::Response(id, Ok(page(all.to_vec()))));
+        phone.rests("2");
+        core.answer("2".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 2);
+
+        // On a card the next one comes up in the same place too.
+        let phone = deep();
+        phone.core.answer("2".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+        phone.core.answer("3".into(), Answer::Once);
+        assert_eq!(phone.asked().0, []);
+        assert!(phone.core.rest() > 0);
+        phone.rest();
+        assert_eq!(phone.core.rest(), 0);
+        phone.core.answer("3".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+    }
+
+    /// The sheet goes, and a card of the chat is where it was: the open thread's own, or that of a
+    /// thread right under it.
+    #[test]
+    fn a_sheet_that_closes_leaves_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        phone.hear(NetMsg::Event(wants_of("a", "9", "ls")));
+        let mut a = thread("a", "p", 3);
+        a.status = ThreadStatus::NeedsYou;
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(a)));
+        phone.asked();
+        // Closed.
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        core.close_ask();
+        for id in ["9", "2"] {
+            core.answer(id.into(), Answer::Once);
+            assert_eq!(phone.asked().0, []);
+        }
+        // The last one below is answered: nothing comes up after it.
+        for id in ["2", "3"] {
+            phone.hear(over("desk", id, ApprovalDecision::AllowOnce));
+        }
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+        core.answer("1".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+        assert!(core.sheet().is_none());
+        core.answer("9".into(), Answer::Once);
+        assert_eq!(phone.asked().0, []);
+        phone.rest();
+        core.answer("9".into(), Answer::Once);
+        assert_eq!(phone.asked().0.len(), 1);
+    }
+
+    /// The user is in a chat by now that does not show the request.
+    #[test]
+    fn a_failed_answer_is_told_in_another_chat() {
+        for lost in [false, true] {
+            let phone = deep();
+            let core = &phone.core;
+            core.show_ask(None);
+            phone.say("emu", &[("1", "adb install")]);
+            phone.rest();
+            core.answer("1".into(), Answer::Once);
+            let id = phone.asked().1 - 1;
+            core.open("b".into());
+            assert_eq!(phone.chat().error, "");
+            let (code, message) = (ErrorCode::Internal, "disk full".to_owned());
+            phone.hear(match lost {
+                true => gone(),
+                false => NetMsg::Response(id, Err(ProtoError { code, message })),
+            });
+            let error = phone.chat().error;
+            let why = if lost {
+                "connection was lost"
+            } else {
+                "disk full"
+            };
+            assert!(error.contains("emu") && error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_begun_in_the_sheet_is_kept_and_shared() {
+        let phone = deep();
+        let core = &phone.core;
+        let to = MessageTo::Answer(tid("emu"), ApprovalId("1".into()));
+        let half = |typed: &str| {
+            let half = HalfAnswer {
+                picks: vec![],
+                typed: typed.into(),
+            };
+            unsent_answer(to.clone(), &[half])
+        };
+        let instead = || core.sheet_ask().unwrap().instead;
+        let type_in = |text: &str| core.fill("1".into(), vec![vec![]], vec![text.into()]);
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.asked();
+        type_in("use the ot");
+        core.save();
+        assert_eq!(phone.asked().0, [Request::SetUnsent(half("use the ot"))]);
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(half(
+            "use the ot",
+        ))));
+        let before = phone.sheet().filled;
+        let theirs = half("use the other");
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(theirs)));
+        assert_eq!(instead(), "use the other");
+        assert!(phone.sheet().filled > before);
+        // An answer that does not arrive leaves it there, and only there.
+        phone.rest();
+        core.deny("1".into(), "use the other".into());
+        core.open("b".into());
+        phone.hear(gone());
+        let kept = |to: &MessageTo| lock(&core.inner).state.typed(to).text;
+        assert_eq!(kept(&to), half("use the other").text);
+        assert_eq!(kept(&MessageTo::Thread(tid("emu"))), "");
+        // Over, it can still be read, but nothing more of it is kept.
+        phone.hear(NetMsg::Online(None, vec![half("use the other")]));
+        core.open("a".into());
+        phone.asked();
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        assert_eq!(instead(), "use the other");
+        phone.hear(over("emu", "1", ApprovalDecision::AllowOnce));
+        assert_eq!(phone.sheet().over, "Allowed elsewhere");
+        assert_eq!(instead(), "use the other");
+        type_in("use the other one");
+        assert_eq!(kept(&to), "");
+    }
+
+    #[test]
+    fn the_arrows_bring_up_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+        let desk = [("2", "make"), ("3", "make all")];
+        core.next_ask(false);
+        phone.say("desk", &desk);
+        phone.rests("2");
+        core.next_ask(true);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+    }
+
+    #[test]
+    fn the_strip_brings_up_nothing_to_press_yet() {
+        let phone = deep();
+        let core = &phone.core;
+        for _ in 0..2 {
+            core.show_ask(None);
+            phone.say("emu", &[("1", "adb install")]);
+            phone.rests("1");
+            // Closed, and opened again.
+            core.close_ask();
+        }
+    }
+
+    #[test]
+    fn a_notification_brings_up_nothing_to_press_yet() {
+        let phone = deep();
+        phone.core.open_ask("emu".into(), "1".into());
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rests("1");
+    }
+
+    #[test]
+    fn the_request_that_is_read_stays() {
+        let phone = deep();
+        let core = &phone.core;
+        core.show_ask(None);
+        core.next_ask(false);
+        core.next_ask(true);
+        core.next_ask(false);
+        phone.asked();
+        assert_eq!(phone.sheet().id, "2");
+        // An older one comes to be known.
+        phone.wait("build", "a", &[("0", "ls")]);
+        let sheet = phone.sheet();
+        assert_eq!((&*sheet.id, sheet.at, sheet.count), ("2", 3, 4));
+        // Answered elsewhere, it says so, and the next one waits for the user.
+        phone.hear(over("desk", "2", ApprovalDecision::AllowOnce));
+        let sheet = phone.sheet();
+        assert_eq!(
+            (&*sheet.id, &*sheet.over, sheet.at),
+            ("2", "Allowed elsewhere", 0)
+        );
+        assert!(!sheet.live);
+        core.answer("2".into(), Answer::Once);
+        assert_eq!(phone.asked().0, []);
+        core.next_ask(false);
+        assert_eq!(phone.sheet().id, "0");
+        core.close_ask();
+        assert!(core.sheet().is_none() && core.sheet_ask().is_none());
+    }
+
+    #[test]
+    fn an_answer_that_does_not_arrive_comes_back() {
+        let phone = deep();
+        let core = &phone.core;
+        core.show_ask(None);
+        phone.say("emu", &[("1", "adb install")]);
+        phone.rest();
+        core.deny("1".into(), " use the other one ".into());
+        // The first of two requests: what the next one says is asked for too.
+        let read = phone.asked().1;
+        let desk = [("2", "make"), ("3", "make all")].map(|(id, c)| wants_of("desk", id, c));
+        phone.hear(NetMsg::Response(read, Ok(page(desk.to_vec()))));
+        phone.rest();
+        let (code, message) = (ErrorCode::Internal, "disk full".to_owned());
+        phone.hear(NetMsg::Response(
+            read - 1,
+            Err(ProtoError { code, message }),
+        ));
+        // The next one is read by now: it stays as it is, and says so.
+        let sheet = phone.sheet();
+        assert_eq!((&*sheet.id, &*sheet.why, sheet.at), ("2", "", 2));
+        assert!(sheet.live && sheet.failed.contains("emu"));
+        assert!(sheet.failed.ends_with("disk full"));
+        // The words are with the request they were for.
+        core.next_ask(true);
+        let sheet = phone.sheet();
+        assert_eq!(sheet.failed, "");
+        assert_eq!((&*sheet.id, &*sheet.why), ("1", "disk full"));
+        assert!(!sheet.live, "it is loaded again first");
+        phone.say("emu", &[("1", "adb install")]);
+        assert_eq!(core.sheet_ask().unwrap().instead, "use the other one");
+        phone.rest();
+        core.answer("1".into(), Answer::Once);
+        // The same with the connection. Then it turns out that it was answered after all.
+        phone.asked();
+        phone.hear(gone());
+        let sheet = phone.sheet();
+        assert_eq!(sheet.id, "2");
+        assert!(!sheet.live && sheet.failed.contains("connection"));
+        core.next_ask(true);
+        let sheet = phone.sheet();
+        assert_eq!(sheet.id, "1");
+        assert!(!sheet.live && sheet.why.contains("connection"));
+        phone.hear(NetMsg::Online(None, vec![]));
+        let (asked, id) = phone.asked();
+        assert_eq!(asked.last(), Some(&watch::open_asks(tid("emu"))));
+        phone.hear(NetMsg::Response(id, Ok(page(vec![]))));
+        assert_eq!(phone.sheet().over, "No longer needed");
+    }
+
+    /// The switch of the project is off: as before, only the thread itself and its parent's card.
+    #[test]
+    fn a_project_can_keep_its_requests_down() {
+        let phone = deep();
+        let core = &phone.core;
+        assert!(core.shows_above("p".into()));
+        core.show_above("p".into(), false);
+        assert!(!core.shows_above("p".into()));
+        assert!(core.strip().is_none());
+        let cards = phone.items().into_iter().filter_map(|i| match i {
+            Item::SubThread { card } => Some((card.asking, card.ask.is_some())),
+            _ => None,
+        });
+        assert!(cards.eq([(0, false), (0, true)]));
+        // Marks and notifications stay; only the thread itself holds one back.
+        let marks = core.threads(true, false, false).into_iter();
+        let marks: Vec<_> = marks
+            .filter_map(|i| match i {
+                ListItem::Project { asking, .. } | ListItem::Thread { asking, .. } => Some(asking),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks[..2], [2, 2]);
+        assert_eq!(core.reach("emu".into()), Reach::Notify);
+        assert_eq!(core.reach("desk".into()), Reach::Notify);
+        core.open_ask("emu".into(), "1".into());
+        assert_eq!(phone.chat().thread_id, "emu");
+        assert!(core.sheet().is_none());
+        // It is kept.
+        let kept = Computers::load(&core.dir);
+        assert_eq!(kept.quiet(&"aa".repeat(32)).len(), 1);
+        core.show_above("p".into(), true);
+        assert!(
+            Computers::load(&core.dir)
+                .quiet(&"aa".repeat(32))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_tapped_notification_opens_the_top_with_its_request() {
+        let phone = deep();
+        let core = &phone.core;
+        core.open("b".into());
+        phone.asked();
+        core.open_ask("emu".into(), "1".into());
+        assert_eq!(phone.chat().thread_id, "a");
+        assert_eq!(phone.sheet().id, "1");
+        let (asked, _) = phone.asked();
+        assert!(asked.contains(&watch::open_asks(tid("emu"))));
+        // The thread that asks opens over the one it is read in, however far down it is.
+        core.open("emu".into());
+        assert!(core.sheet().is_none());
+        core.leave();
+        assert_eq!(phone.chat().thread_id, "a");
+
+        // The app has just been started: the computer sends its threads first.
+        let threads = lock(&core.inner).state.threads.clone();
+        let phone = Phone::new(vec![]);
+        lock(&phone.core.inner).state = State::default();
+        phone.core.open_ask("emu".into(), "1".into());
+        assert!(phone.core.chat(Detail::ShowAll).is_none());
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            threads,
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(snapshot), vec![]));
+        assert_eq!(phone.chat().thread_id, "a");
+        assert_eq!(phone.sheet().id, "1");
+    }
+
+    /// The strip shows it, but nobody looks at the phone all the time.
+    #[test]
+    fn the_phone_is_heard_with_the_top_open() {
+        let phone = deep();
+        let core = &phone.core;
+        let told = phone.told.4.lock().unwrap();
+        assert!(told.iter().any(|a| a.thread_id == "emu" && a.needs_you));
+        assert_eq!(core.reach("emu".into()), Reach::Strip);
+        assert_eq!(core.reach("desk".into()), Reach::Strip);
+        core.open("emu".into());
+        assert_eq!(core.reach("emu".into()), Reach::Here);
+        core.open("b".into());
+        assert_eq!(core.reach("emu".into()), Reach::Notify);
+    }
+
+    /// It says where the thread is, and that changes nothing about what it may allow.
+    #[test]
+    fn an_alert_has_the_way_to_its_thread() {
+        let phone = deep();
+        let mut told = phone.told.4.lock().unwrap().clone();
+        told.retain(|a| a.needs_you);
+        let emu = told.iter().find(|a| a.thread_id == "emu").unwrap();
+        assert_eq!((&*emu.path, &*emu.title), ("Shop › a › build", "emu"));
+        let ask = |at: &str, name: &str| {
+            let phone = Phone::new(vec![]);
+            let mut t = thread(at, "p", 3);
+            let mut up = thread("up", "p", 3);
+            up.title = name.repeat(300);
+            if at != "a" {
+                phone.hear(NetMsg::Event(Event::ThreadCreated(up)));
+                t.parent_id = Some(tid("up"));
+                phone.hear(NetMsg::Event(Event::ThreadCreated(t.clone())));
+            }
+            phone.hear(NetMsg::Event(wants_of(at, "1", "rm -r build && make")));
+            t.status = ThreadStatus::NeedsYou;
+            phone.hear(NetMsg::Event(Event::ThreadUpdated(t)));
+            let alert = phone.told.4.lock().unwrap().pop().unwrap();
+            assert!(alert.path.chars().count() < 60, "{}", alert.path);
+            alert.ask.unwrap()
+        };
+        assert_eq!(ask("a", ""), ask("far", "x"));
+        assert!(ask("far", "x").allow);
+    }
+
+    #[test]
+    fn a_settled_thread_that_asks_is_in_its_place() {
+        let phone = Phone::new(vec![]);
+        let listed = || {
+            let rows = phone.core.threads(false, false, false).into_iter();
+            let rows = rows.map(|i| match i {
+                ListItem::Thread { id, .. } => id,
+                other => format!("{other:?}"),
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let mut b = thread("b", "p", 1);
+        b.settled_at = Some(1);
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(b.clone())));
+        assert_eq!(listed(), ["a", "Settled"]);
+        b.status = ThreadStatus::NeedsYou;
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(b)));
+        assert_eq!(listed(), ["a", "b"]);
+    }
+
+    #[test]
+    fn another_computer_that_asks_is_named() {
+        let (phone, [_, b]) = two();
+        let core = &phone.core;
+        let (net, _requests, _) = Net::queue();
+        let watch = Watch::new(net, 7);
+        lock(&core.inner).watches.insert(b.clone(), watch);
+        core.rename_computer(b.clone(), "Laptop".into());
+        assert_eq!(core.others_need(), "");
+        let mut far = thread("far", "q", 1);
+        far.status = ThreadStatus::NeedsYou;
+        let all = Snapshot {
+            projects: vec![project("q", "Far")],
+            threads: vec![far],
+            ..Default::default()
+        };
+        let hear = |msg| watch::on_watch(&core.inner, &core.listener, &core.dir, 7, &b, msg);
+        hear(NetMsg::Online(Some(all), vec![]));
+        assert_eq!(core.others_need(), "Laptop needs you");
     }
 }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.bunshn.desktop</string>
+	<key>CFBundleName</key>
+	<string>Bunshn</string>
+	<key>CFBundleExecutable</key>
+	<string>bunshn-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>bunshn</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@OLDEST@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- What macOS shows when it asks. It asks in Bunshn's name for its agents too. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Bunshn connects to your other computers that run Bunshn. Its agents may also use your network.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>A project or an agent uses files in this folder.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>A project or an agent uses files in this folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>A project or an agent uses files in this folder.</string>
+</dict>
+</plist>

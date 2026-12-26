@@ -26,10 +26,15 @@ pub enum Cmd {
     Find,
     NextNeeding,
     SideChat,
+    OpenEditor,
 }
 
 /// `(command, gpui keystroke, label)`. A command may appear twice; the first label is shown.
-pub const KEYMAP: &[(Cmd, &str, &str)] = &[
+pub const KEYMAP: Table = if cfg!(target_os = "macos") { MAC } else { PC };
+
+type Table = &'static [(Cmd, &'static str, &'static str)];
+
+const PC: Table = &[
     (Cmd::NewThread, "ctrl-n", "Ctrl+N"),
     (Cmd::Palette, "ctrl-k", "Ctrl+K"),
     (Cmd::Palette, "ctrl-p", "Ctrl+P"),
@@ -51,12 +56,47 @@ pub const KEYMAP: &[(Cmd, &str, &str)] = &[
     (Cmd::Find, "ctrl-f", "Ctrl+F"),
     (Cmd::NextNeeding, "ctrl-shift-n", "Ctrl+Shift+N"),
     (Cmd::SideChat, "ctrl-shift-b", "Ctrl+Shift+B"),
-    // Cmd on macOS (Super elsewhere, where the OS usually keeps these).
+    (Cmd::OpenEditor, "ctrl-shift-e", "Ctrl+Shift+E"),
+    // Super, where the OS usually keeps these.
     (Cmd::ZoomIn, "cmd-=", "Cmd+="),
     (Cmd::ZoomIn, "cmd-+", "Cmd++"),
     (Cmd::ZoomOut, "cmd--", "Cmd+-"),
     (Cmd::ZoomReset, "cmd-0", "Cmd+0"),
 ];
+
+/// Ctrl stays free for the shell.
+const MAC: Table = &[
+    (Cmd::NewThread, "cmd-n", "Cmd+N"),
+    (Cmd::Palette, "cmd-k", "Cmd+K"),
+    (Cmd::Palette, "cmd-p", "Cmd+P"),
+    (Cmd::Settings, "cmd-,", "Cmd+,"),
+    (Cmd::ToggleTheme, "cmd-shift-l", "Cmd+Shift+L"),
+    (Cmd::ToggleSidebar, "cmd-b", "Cmd+B"),
+    (Cmd::ToggleDetails, "cmd-shift-d", "Cmd+Shift+D"),
+    (Cmd::ToggleDiff, "cmd-shift-g", "Cmd+Shift+G"),
+    (Cmd::ToggleTerminal, "cmd-j", "Cmd+J"),
+    // Cmd+` is the system's, for the windows of an app.
+    (Cmd::ToggleTerminal, "ctrl-`", "Ctrl+`"),
+    (Cmd::Dictate, "cmd-shift-space", "Cmd+Shift+Space"),
+    (Cmd::ZoomIn, "cmd-=", "Cmd+="),
+    (Cmd::ZoomIn, "cmd-+", "Cmd++"),
+    (Cmd::ZoomOut, "cmd--", "Cmd+-"),
+    (Cmd::ZoomReset, "cmd-0", "Cmd+0"),
+    (Cmd::Overview, "cmd-shift-o", "Cmd+Shift+O"),
+    (Cmd::Stop, "cmd-.", "Cmd+."),
+    (Cmd::PickModel, "cmd-shift-m", "Cmd+Shift+M"),
+    (Cmd::Find, "cmd-f", "Cmd+F"),
+    (Cmd::NextNeeding, "cmd-shift-n", "Cmd+Shift+N"),
+    (Cmd::SideChat, "cmd-shift-b", "Cmd+Shift+B"),
+    (Cmd::OpenEditor, "cmd-shift-e", "Cmd+Shift+E"),
+];
+
+/// The key that sends the other way (`flow.rs`); gpui-kit binds it.
+pub const OTHER_ENTER: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
 
 actions!(
     bunshn,
@@ -78,13 +118,21 @@ actions!(
         PickModel,
         Find,
         NextNeeding,
-        SideChat
+        SideChat,
+        OpenEditor
     ]
 );
 
 /// The label of a command's shortcut, if it has one.
 pub fn hint(cmd: Cmd) -> Option<&'static str> {
     KEYMAP.iter().find(|(c, ..)| *c == cmd).map(|(.., l)| *l)
+}
+
+/// The keys of a command, for tests.
+#[cfg(test)]
+pub fn keys(cmd: Cmd) -> &'static str {
+    let found = KEYMAP.iter().find(|(c, ..)| *c == cmd);
+    found.map(|(_, k, _)| *k).unwrap()
 }
 
 /// Keys a shell needs (readline's Ctrl+N/P/B/K/F): inside the terminal they go to the shell.
@@ -111,6 +159,7 @@ fn binding(cmd: Cmd, keys: &'static str) -> KeyBinding {
         Cmd::Find => KeyBinding::new(keys, Find, ctx),
         Cmd::NextNeeding => KeyBinding::new(keys, NextNeeding, ctx),
         Cmd::SideChat => KeyBinding::new(keys, SideChat, ctx),
+        Cmd::OpenEditor => KeyBinding::new(keys, OpenEditor, ctx),
     }
 }
 
@@ -141,7 +190,8 @@ pub fn handlers(root: Div, cx: &mut Context<BunshnApp>) -> Div {
     let root = on::<PickModel>(root, Cmd::PickModel, cx);
     let root = on::<Find>(root, Cmd::Find, cx);
     let root = on::<NextNeeding>(root, Cmd::NextNeeding, cx);
-    on::<SideChat>(root, Cmd::SideChat, cx)
+    let root = on::<SideChat>(root, Cmd::SideChat, cx);
+    on::<OpenEditor>(root, Cmd::OpenEditor, cx)
 }
 
 #[cfg(test)]
@@ -149,8 +199,15 @@ mod tests {
     // gpui-kit's glob import has its own `test` attribute.
     #[core::prelude::v1::test]
     fn every_shortcut_parses() {
-        for (_, keys, _) in super::KEYMAP {
+        for (_, keys, _) in super::PC.iter().chain(super::MAC) {
             assert!(gpui_kit::Keystroke::parse(keys).is_ok(), "{keys}");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_mac_has_every_command() {
+        for (cmd, ..) in super::PC {
+            assert!(super::MAC.iter().any(|(c, ..)| c == cmd), "{cmd:?}");
         }
     }
 }

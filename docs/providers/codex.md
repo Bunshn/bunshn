@@ -48,6 +48,7 @@ Notifications (all carry `threadId`; the adapter routes by it):
 | `turn/plan/updated {plan:[{step,status}]}` | `PlanUpdated` (not observed yet) |
 | `thread/tokenUsage/updated {tokenUsage:{last,total,modelContextWindow}}` | `last` is one model call; their sum is the turn's `Usage` (input = `inputTokens` + `cacheWriteInputTokens`; cost unknown, 0). Context: the latest `last.totalTokens` of `modelContextWindow` |
 | `error {error:{message}, willRetry}` | the turn's error text when not retried |
+| `error.codexErrorInfo: "usageLimitExceeded"` | the thread is stopped by a usage limit; which one and its reset come from `account/rateLimits/read` (from the schema, not from a real limit) |
 | `serverRequest/resolved {requestId}` | an approval still open for that request is resolved as denied |
 | `item/reasoning/summaryTextDelta` / `item/reasoning/textDelta {itemId, delta}` | `ReasoningDelta` (not verified live) |
 | `userMessage`/`reasoning` items, `thread/status/changed`, `turn/diff/updated`, `item/commandExecution/outputDelta`, other `item/reasoning/*` | ignored |
@@ -91,6 +92,13 @@ If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn gives
 - A typed deny reply reaches the model only after the turn it was typed in (see Approvals).
 - `requestUserInput`, `turn/plan/updated` and the reasoning deltas are handled but were not seen from a real Codex.
 - Real run before deferral: in `real_codex_smoke` (Default mode) the first `Set-Content` failed with "Access … denied" (read-only sandbox); the model retried "with elevated write access", Bunshn approved, the item completed ok with empty output, but `bunshn.txt` did not exist afterwards. The earlier hand probe (same mode, but no per-turn `sandboxPolicy`) did create the file. Suspect: the per-turn `sandboxPolicy {type:"readOnly"}` keeps the escalated command sandboxed on Windows. To check when Codex is available again: drop `sandboxPolicy` from `turn/start` unless the mode changed, or pass the escalation through.
+
+## Plan limits
+
+`account/rateLimits/read` (0.180.0, tried live) answers `rateLimits` and `rateLimitsByLimitId`, each with `primary` and `secondary` `{usedPercent, windowDurationMins, resetsAt}` (seconds), `planType` and `rateLimitReachedType`. A bucket other than `codex` is a quota of one model (from the schema, not seen). Recorded in `tests/fixtures/codex/rate_limits.json`.
+
+- Without a plan it is an error; `account/read` then says `account: null` (signed out) or `type: "apiKey"`.
+- The shared app-server is asked if it runs, which does not count as use of it. Else one is started for the question, about a second.
 
 ## Not used
 

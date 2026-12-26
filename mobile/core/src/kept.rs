@@ -1,7 +1,7 @@
 //! Chats kept on this phone, to be read without the computer: for each computer the list of its
 //! threads, with how far the phone had followed its log, and a file of text for each chat. A
 //! cache: what does not fit is thrown away, and what the computer says always wins. Texts that
-//! were typed here and not sent are not part of it (`attach::store`).
+//! were typed here and not sent are not part of it (`bunshn_client::here`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -439,7 +439,7 @@ fn back(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, conn: u64, what
     }
     match what {
         Back::Read(id, page) => {
-            me.have_read(id, page);
+            me.kept_read(id, page);
             draw_new_diagrams(me, inner, listener);
             drop(guard);
             listener.changed();
@@ -522,7 +522,7 @@ impl Inner {
         all
     }
 
-    fn have_read(&mut self, id: ThreadId, page: Option<Page>) {
+    fn kept_read(&mut self, id: ThreadId, page: Option<Page>) {
         self.kept.reading.remove(&id);
         let Some(log) = self.state.logs.get(&id) else {
             return;
@@ -719,7 +719,7 @@ impl Inner {
                 projects: self.state.projects.clone(),
                 threads: self.state.threads.clone(),
                 queued: self.state.queued.clone(),
-                automations: Vec::new(),
+                ..Default::default()
             };
             self.state.take(same);
         }
@@ -747,8 +747,11 @@ impl Inner {
         self.kept.clear(false);
         let _ = fs::remove_dir_all(&self.state.store);
         let store = std::mem::take(&mut self.state.store);
+        let off = std::mem::take(&mut self.state.off);
         self.state = State::default();
-        self.state.store = store;
+        (self.state.store, self.state.off) = (store, off);
+        let computer = self.computer.clone();
+        self.drop_here(&computer);
         self.kept.at = 0;
         // What was said for it is not written down any more.
         self.until_online.clear();
@@ -816,6 +819,7 @@ impl State {
 /// Delete all that is on this phone of a computer.
 pub fn delete(me: &mut Inner, dir: &Path, computer: &str) {
     let _ = fs::remove_dir_all(attach::store(dir, computer));
+    me.drop_here(computer);
     let chats = home(dir, computer);
     me.kept.disk.run(move || _ = fs::remove_dir_all(chats));
 }
@@ -883,10 +887,9 @@ impl Core {
         let me = lock(&self.inner);
         let store = attach::store(&self.dir, &id);
         let here = me.computer == id
-            && (!me.state.texts_only_here().is_empty()
-                || !me.until_online.is_empty()
-                || me.hold.is_some());
-        here || attach::holds(&store)
+            && (me.state.only_here() || !me.until_online.is_empty() || me.hold.is_some());
+        let typed = me.here.0.texts.iter().any(|t| t.env == id);
+        here || typed || attach::holds(&store)
     }
 }
 

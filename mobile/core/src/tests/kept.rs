@@ -63,6 +63,7 @@ impl Phone {
     fn stop(self) -> PathBuf {
         self.core.save();
         self.settled();
+        lock(&self.core.inner).store = None;
         let dir = folder();
         fs::remove_dir(&dir).unwrap();
         fs::rename(&self.core.dir, &dir).unwrap();
@@ -136,9 +137,38 @@ fn snapshot(ids: &[&str]) -> Snapshot {
     }
 }
 
+/// The app starts, as `connect` does it.
+fn start(dir: PathBuf) -> Phone {
+    let phone = Phone::start(dir);
+    phone.keeps();
+    lock(&phone.core.inner).take_here();
+    phone
+}
+
+/// The texts on the disk that no computer has, and whose they are.
+fn only_here(phone: &Phone) -> Vec<(String, String)> {
+    let list = phone.core.dir.join(bunshn_protocol::UNSENT_HERE);
+    let list = fs::read(list.join("list.json")).unwrap_or(b"[[],[]]".into());
+    type Lists = (Vec<(String, Unsent, Unsent)>, Vec<()>);
+    let (texts, _): Lists = serde_json::from_slice(&list).unwrap();
+    let text = |(env, now, _): (String, Unsent, _)| (env[..2].to_owned(), now.text);
+    texts.into_iter().map(text).collect()
+}
+
+/// Something is typed for another computer, which is not there.
+fn typed_for_bb(phone: &Phone) {
+    let mut me = lock(&phone.core.inner);
+    me.computers.put(pairing("bb", "t"));
+    me.here.0.texts.push(bunshn_client::here::Text {
+        env: "bb".repeat(32),
+        now: text(to("a"), "for the other"),
+        had: Unsent::nothing(to("a")),
+    });
+}
+
 /// Up to event 10, with the chats of these threads opened and read.
 fn read(ids: &[&str]) -> Phone {
-    let phone = Phone::start(folder());
+    let phone = start(folder());
     phone.at(10, 10);
     phone.hear(NetMsg::Online(Some(snapshot(&["a", "b", "c"])), vec![]));
     for id in ids {
@@ -160,7 +190,7 @@ fn edit_list(dir: &Path, change: impl Fn(&mut serde_json::Value)) {
 
 #[test]
 fn threads_and_opened_chats_are_there_without_the_computer() {
-    let phone = Phone::start(read(&["a"]).stop());
+    let phone = start(read(&["a"]).stop());
     assert_eq!(phone.titles().len(), 3);
     assert!(phone.core.saved_at().is_some());
     phone.hear(gone());
@@ -179,7 +209,7 @@ fn threads_and_opened_chats_are_there_without_the_computer() {
 
 #[test]
 fn only_what_is_new_is_loaded() {
-    let phone = Phone::start(read(&["a", "b"]).stop());
+    let phone = start(read(&["a", "b"]).stop());
     assert_eq!(lock(&phone.core.inner).kept.heard, 10);
     phone.at(10, 12);
     phone.hear(NetMsg::Online(None, vec![]));
@@ -232,7 +262,7 @@ fn a_thread_that_ends_its_turn_is_kept_without_being_opened() {
     phone.event(13, ended("b"));
     phone.fetch();
     assert_eq!(phone.answered("done b"), ["b"]);
-    let phone = Phone::start(phone.stop());
+    let phone = start(phone.stop());
     phone.core.open("b".into());
     phone.settled();
     assert_eq!(phone.says(), ["done b"]);
@@ -248,7 +278,7 @@ fn what_a_thread_is_at_is_only_said_with_the_computer() {
     phone.event(11, Event::ThreadUpdated(works));
     phone.event(12, Event::ThreadUpdated(asks));
     phone.answered("");
-    let phone = Phone::start(Phone::start(phone.stop()).stop());
+    let phone = start(start(phone.stop()).stop());
     let idle = |(_, s): &(String, Status)| *s == Status::Idle;
     assert!(phone.titles().iter().all(idle));
     phone.told.2.lock().unwrap().clear();
@@ -307,7 +337,7 @@ fn only_text_is_kept_and_an_old_ask_has_no_answer() {
     phone.hear(NetMsg::Response(id, Ok(page_of(t.clone()))));
     phone.answered("");
     assert!(!phone.core.step("Bash".into()).unwrap().away);
-    let phone = Phone::start(phone.stop());
+    let phone = start(phone.stop());
     let file = format!("chats/{}/t-a.json", "aa".repeat(32));
     let kept = fs::read_to_string(phone.core.dir.join(file)).unwrap();
     assert!(kept.contains("cargo test") && kept.contains("/a.rs"));
@@ -347,7 +377,7 @@ fn chats_are_kept_for_14_days_also_while_the_computer_is_away() {
         list["chats"]["b"]["stale"] = true.into();
         list["chats"]["b"]["at"] = (now - 15 * DAY).into();
     });
-    let phone = Phone::start(dir);
+    let phone = start(dir);
     assert_eq!(phone.files(), ["list.json", "t-a.json"]);
     // Two days later, without a start in between.
     lock(&phone.core.inner).kept.age(2 * DAY);
@@ -357,7 +387,7 @@ fn chats_are_kept_for_14_days_also_while_the_computer_is_away() {
 
     let dir = read(&["a"]).stop();
     edit_list(&dir, |list| list["at"] = (now - 15 * DAY).into());
-    let phone = Phone::start(dir);
+    let phone = start(dir);
     assert!(phone.files().is_empty() && phone.titles().is_empty());
 }
 
@@ -436,7 +466,7 @@ fn switched_off_the_chats_go_and_what_was_not_sent_stays() {
     assert!(phone.files().is_empty() && !phone.core.keeps_chats());
     phone.hear(NetMsg::Online(None, vec![]));
     phone.hear(gone());
-    let phone = Phone::start(phone.stop());
+    let phone = start(phone.stop());
     assert!(phone.files().is_empty() && phone.titles().is_empty());
     assert!(phone.core.has_unsent(id));
     phone.core.open("a".into());
@@ -470,30 +500,42 @@ fn a_computer_that_is_forgotten_leaves_nothing() {
     phone.core.open("a".into());
     phone.hear(gone());
     phone.core.typed("not sent".into());
+    typed_for_bb(&phone);
     phone.core.save();
+    let others = ("bb".to_owned(), "for the other".to_owned());
+    let both = [others.clone(), ("aa".into(), "not sent".into())];
+    assert_eq!(only_here(&phone), both);
     phone.core.forget("aa".repeat(32));
     phone.core.save();
     assert!(phone.files().is_empty());
+    assert_eq!(only_here(&phone), [others]);
     assert!(!phone.core.has_unsent("aa".repeat(32)));
 }
 
 #[test]
 fn a_phone_that_the_computer_removed_deletes_its_chats() {
-    let phone = Phone::start(read(&["a"]).stop());
+    let phone = start(read(&["a"]).stop());
     phone.core.open("a".into());
     phone.core.typed("not sent".into());
+    typed_for_bb(&phone);
+    lock(&phone.core.inner).state.off = [ProjectId("p".into())].into();
     phone.core.save();
     // Once may be a token that was swapped at this moment.
     phone.hear(NetMsg::Offline(Link::Unknown));
-    assert_eq!(phone.files().len(), 2);
+    assert_eq!((phone.files().len(), only_here(&phone).len()), (2, 2));
     phone.hear(NetMsg::Offline(Link::Unknown));
     assert!(phone.files().is_empty() && phone.titles().is_empty());
     assert_eq!(phone.core.link(), Link::Unknown);
     assert!(!phone.core.has_unsent("aa".repeat(32)));
     phone.core.save();
     assert!(phone.files().is_empty());
-    // Paired again, it needs the whole list.
+    assert_eq!(
+        only_here(&phone),
+        [("bb".to_owned(), "for the other".to_owned())]
+    );
     let me = lock(&phone.core.inner);
+    assert!(me.state.off.contains(&ProjectId("p".into())));
+    // Paired again, it needs the whole list.
     let at = &me.net.as_ref().unwrap().at;
     assert_eq!(at.heard.load(Ordering::Relaxed), 0);
 }
@@ -521,7 +563,7 @@ fn what_does_not_fit_is_thrown_away() {
     for change in [&old as &dyn Fn(&mut serde_json::Value), &broken] {
         let dir = read(&["a"]).stop();
         edit_list(&dir, change);
-        let phone = Phone::start(dir);
+        let phone = start(dir);
         assert!(phone.files().is_empty() && phone.titles().is_empty());
         assert_eq!(lock(&phone.core.inner).kept.heard, 0);
     }
@@ -529,7 +571,7 @@ fn what_does_not_fit_is_thrown_away() {
     let dir = read(&["a", "b"]).stop();
     let home = dir.join("chats").join("aa".repeat(32));
     fs::write(home.join("t-a.json"), "{half").unwrap();
-    let phone = Phone::start(dir);
+    let phone = start(dir);
     phone.hear(NetMsg::Online(None, vec![]));
     phone.core.open("a".into());
     phone.settled();
@@ -548,7 +590,8 @@ fn an_id_that_is_no_file_name_is_not_kept() {
     }
     phone.core.save();
     assert_eq!(phone.files(), ["list.json"]);
-    assert_eq!(fs::read_dir(&phone.core.dir).unwrap().count(), 1);
+    // The chats, and the lock of the drafts.
+    assert_eq!(fs::read_dir(&phone.core.dir).unwrap().count(), 2);
 }
 
 #[test]
@@ -563,7 +606,7 @@ fn drafts_are_there_with_their_files_and_do_not_double() {
     phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(
         draft.clone(),
     )));
-    let phone = Phone::start(phone.stop());
+    let phone = start(phone.stop());
     phone.hear(gone());
     phone.core.open("a".into());
     assert_eq!(phone.core.text(), "look at");
@@ -594,9 +637,47 @@ fn turns_are_kept_with_their_page() {
         };
         phone.hear(NetMsg::Response(id, Ok(reply)));
     }
-    let phone = Phone::start(phone.stop());
+    let phone = start(phone.stop());
     phone.core.open("a".into());
     phone.settled();
     let changed = |i: &Item| matches!(i, Item::Changed { files: 5, .. });
     assert!(phone.items().iter().any(changed));
+}
+
+#[test]
+fn another_computer_that_removed_this_phone_takes_its_drafts_along() {
+    let phone = read(&[]);
+    typed_for_bb(&phone);
+    phone.core.open("a".into());
+    phone.hear(gone());
+    phone.core.typed("not sent".into());
+    phone.core.save();
+    let bb = "bb".repeat(32);
+    assert!(phone.core.has_unsent(bb.clone()));
+    let mut me = lock(&phone.core.inner);
+    crate::kept::delete(&mut me, &phone.core.dir, &bb);
+    drop(me);
+    assert_eq!(only_here(&phone), [("aa".into(), "not sent".into())]);
+    assert!(!phone.core.has_unsent(bb));
+}
+
+#[test]
+fn a_draft_typed_since_the_list_was_kept_is_there_once() {
+    let phone = read(&["a"]);
+    phone.core.open("a".into());
+    // The kept list has the beginning, as the computer does.
+    phone.hear(NetMsg::Ephemeral(EphemeralEvent::UnsentChanged(text(
+        to("a"),
+        "half",
+    ))));
+    let phone = start(phone.stop());
+    phone.hear(gone());
+    phone.core.open("a".into());
+    assert_eq!(phone.core.text(), "half");
+    phone.core.typed("half a day".into());
+    let phone = start(phone.stop());
+    phone.core.open("a".into());
+    assert_eq!(phone.core.text(), "half a day");
+    phone.hear(NetMsg::Online(None, vec![text(to("a"), "half")]));
+    assert_eq!(phone.core.text(), "half a day");
 }

@@ -134,6 +134,10 @@ pub struct Env {
         Option<bunshn_protocol::ModelInfo>,
         Option<String>,
     )>,
+    /// The last reading of each harness's plan there.
+    pub limits: Vec<bunshn_client::limits::Reading>,
+    /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).
+    pub auto_resume: bool,
 }
 
 impl Env {
@@ -154,6 +158,10 @@ impl Env {
     pub fn has(&self, p: bunshn_protocol::Provider) -> Option<bool> {
         let list = self.harnesses.as_ref()?;
         Some(list.iter().any(|h| h.provider == p && h.version.is_some()))
+    }
+
+    pub fn reading(&self, p: bunshn_protocol::Provider) -> Option<&bunshn_client::limits::Reading> {
+        self.limits.iter().find(|r| r.limits.provider == p)
     }
 
     pub fn connected(&self) -> bool {

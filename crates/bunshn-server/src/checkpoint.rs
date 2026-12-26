@@ -22,7 +22,7 @@ use bunshn_protocol::{
 
 use crate::{
     review,
-    store::{Store, ThreadCtx, bad, internal, lock},
+    store::{Store, ThreadCtx, Undo, bad, internal, lock},
 };
 
 /// Upper bound for one git command (the first snapshot of a large tree is the slow one).
@@ -41,7 +41,7 @@ const SEED: &str = ".bunshn-seed";
 const MAX_FILE_LINES: usize = 2000;
 pub(crate) const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-const IDENT: [(&str, &str); 4] = [
+pub(crate) const IDENT: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "Bunshn"),
     ("GIT_AUTHOR_EMAIL", "bunshn@localhost"),
     ("GIT_COMMITTER_NAME", "Bunshn"),
@@ -282,6 +282,14 @@ fn run(cmd: Command, stdin: Option<&[u8]>) -> Result<Output> {
 /// when it is done in time, such as a credential daemon, stays.
 pub(crate) fn run_with(cmd: Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Output> {
     spawn_collect(cmd, stdin, timeout, true)
+}
+
+/// The system's `curl`, to take its settings on stdin. They hold keys and sign-in details, so never
+/// one that a folder in `PATH` puts before it.
+pub(crate) fn system_curl() -> Result<Command> {
+    let mut cmd = Command::new(bunshn_update::system_program("curl")?);
+    cmd.args(["-K", "-"]);
+    Ok(cmd)
 }
 
 /// [`run_with`] for a harness: nothing it started outlives it.
@@ -751,10 +759,51 @@ impl Checkpoints {
     }
 
     /// Keep the thread's work tree as it is, about to be changed, see `Repo::keep`.
-    fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
+    pub fn keep(&self, target: &Target, thread_id: &ThreadId) -> Result<()> {
         let lock = self.lock_for(&target.project_id);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.repo(target)?.keep(thread_id, 0).map(drop)
+    }
+
+    /// The files that changed between each two snapshots (before, after) of the project, in the
+    /// same order. Not those of its other folders.
+    pub fn changed_between(
+        &self,
+        project_id: &str,
+        pairs: &[(&str, &str)],
+    ) -> Result<Vec<Vec<String>>> {
+        let mut all = vec![Vec::new(); pairs.len()];
+        let Some(repo) = self.existing(project_id, "none") else {
+            return Ok(all);
+        };
+        let ask: String = (pairs.iter())
+            .map(|(before, after)| format!("{after} {before}\n"))
+            .collect();
+        let args = [
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+        ];
+        let out = repo.git(&args, Some(ask.as_bytes()))?;
+        if !out.ok {
+            bail!("git diff-tree: {}", out.stderr.trim());
+        }
+        // The files of a pair come after its `after`.
+        let mut of = None;
+        for name in crate::git::paths(&out.stdout) {
+            match pairs.iter().position(|(_, after)| *after == name) {
+                Some(n) => of = Some(n),
+                None => {
+                    if let Some(n) = of {
+                        all[n].push(name);
+                    }
+                }
+            }
+        }
+        Ok(all)
     }
 
     /// Restore to `commit` the files the thread's `turns` (before, after; no after = up to now)
@@ -1075,6 +1124,11 @@ fn checkout(
     thread_id: &ThreadId,
     scope: &DiffScope,
 ) -> Result<Option<Target>, ProtoError> {
+    if matches!(scope, DiffScope::Stash(_)) {
+        return Err(bad(
+            "a stash can only be looked at here; bring it back first",
+        ));
+    }
     if !matches!(scope, DiffScope::Uncommitted | DiffScope::Base(_)) {
         return Ok(None);
     }
@@ -1095,14 +1149,23 @@ pub fn get_diff(
     thread_id: &ThreadId,
     scope: &DiffScope,
 ) -> Result<Response, ProtoError> {
+    if let DiffScope::Stash(id) = scope {
+        return crate::branches::diff(store, thread_id, id).map(Response::Diff);
+    }
     if let Some(target) = checkout(store, thread_id, scope)? {
         let files = review::diff(&target.path, scope).map_err(refused)?;
         return Ok(Response::Diff(files));
     }
     let r = range(store, thread_id, scope)?;
-    Ok(Response::Diff(
-        cp.diff(&r.target, &r.from, &r.to).map_err(internal)?,
-    ))
+    let mut files = cp.diff(&r.target, &r.from, &r.to).map_err(internal)?;
+    if *scope == DiffScope::Thread {
+        let brought = crate::branches::brought(store, cp, thread_id, &r.target);
+        let brought = brought.map_err(internal)?;
+        files.retain(|f| {
+            !brought.contains(&f.path) || f.old_path.as_ref().is_some_and(|p| !brought.contains(p))
+        });
+    }
+    Ok(Response::Diff(files))
 }
 
 pub fn revert_file(
@@ -1129,6 +1192,7 @@ pub fn revert_file(
         Some((n, _)) => format!("{}/{rel}", crate::files::slashed(&r.target.folders[n])),
     };
     held(store, thread_id, || {
+        same_branch(store, thread_id, scope)?;
         cp.revert_file(&r.target, thread_id, &r.from, &clean)
             .map_err(internal)
     })?;
@@ -1145,6 +1209,30 @@ fn held(
     let done = work();
     lock(store).release(thread_id);
     done
+}
+
+/// [`Store::check_branch`] for a scope of the checkpoints. Only while the checkout is held: a
+/// switch could come in between.
+fn same_branch(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    scope: &DiffScope,
+) -> Result<(), ProtoError> {
+    let undo = match scope {
+        DiffScope::Turn(id) => Undo::Only(id),
+        _ => Undo::All,
+    };
+    check_branch(store, thread_id, undo)
+}
+
+fn check_branch(
+    store: &Mutex<Store>,
+    thread_id: &ThreadId,
+    undo: Undo<'_>,
+) -> Result<(), ProtoError> {
+    let checkout = lock(store).ctx(thread_id)?.cwd;
+    let now = crate::git::current_branch(Path::new(&checkout));
+    lock(store).check_branch(thread_id, undo, now.as_deref())
 }
 
 fn reverted(
@@ -1180,6 +1268,7 @@ pub fn revert_hunk(
     }
     let r = range(store, thread_id, scope)?;
     held(store, thread_id, || {
+        same_branch(store, thread_id, scope)?;
         cp.revert_hunk(&r.target, thread_id, &r.from, &r.to, path, old_path, hunk)
             .map_err(refused)
     })?;
@@ -1192,18 +1281,14 @@ pub fn rewind(
     thread_id: &ThreadId,
     turn_id: &TurnId,
 ) -> Result<Response, ProtoError> {
-    let (target, commit, turns) = {
-        let mut s = lock(store);
-        let found = s.rewind_target(thread_id, turn_id)?;
-        s.hold(thread_id)?;
-        found
-    };
-    let res = cp
-        .rewind(&target, thread_id, &commit, &turns)
-        .map_err(internal)
-        .and_then(|()| lock(store).finish_rewind(thread_id, turn_id));
-    lock(store).release(thread_id);
-    res.map(|()| Response::Ok)
+    held(store, thread_id, || {
+        let (target, commit, turns) = lock(store).rewind_target(thread_id, turn_id)?;
+        check_branch(store, thread_id, Undo::From(turn_id))?;
+        cp.rewind(&target, thread_id, &commit, &turns)
+            .map_err(internal)?;
+        lock(store).finish_rewind(thread_id, turn_id)
+    })?;
+    Ok(Response::Ok)
 }
 
 /// Snapshot the work tree as it is before the turn. A failure is logged and the turn runs without
@@ -1214,8 +1299,9 @@ pub fn snapshot_before(store: &Mutex<Store>, ctx: &ThreadCtx, turn_id: &TurnId) 
         return;
     }
     let cp = lock(store).checkpoints();
+    let branch = crate::git::current_branch(Path::new(&ctx.cwd));
     match cp.snapshot(&ctx.target(), &ctx.thread.id, turn_id, "before") {
-        Ok(commit) => lock(store).set_turn_before(turn_id, &commit),
+        Ok(commit) => lock(store).set_turn_before(turn_id, &commit, branch.as_deref()),
         Err(e) => eprintln!("checkpoint: before snapshot failed: {e:#}"),
     }
 }
@@ -1315,7 +1401,10 @@ fn finish_turn(
     ) {
         eprintln!("checkpoint: recording turn: {}", e.message);
     }
-    s.report_to_parent(thread_id, ok);
+    // After a usage limit it may go on by itself (`Core::turn_ended`).
+    if s.limit_stop(thread_id).is_none() {
+        s.report_to_parent(thread_id, ok);
+    }
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);
     if let (Some(cp), Some(target)) = (&cp, &target) {
@@ -1329,6 +1418,11 @@ mod tests {
 
     use super::*;
     use crate::temp::temp_dir as tmp;
+
+    #[test]
+    fn curl_is_not_looked_up_in_path() {
+        assert!(Path::new(system_curl().unwrap().get_program()).is_absolute());
+    }
 
     fn snap(cp: &Checkpoints, t: &Target, which: &str) -> String {
         cp.snapshot(t, &ThreadId("th".into()), &TurnId(which.into()), which)

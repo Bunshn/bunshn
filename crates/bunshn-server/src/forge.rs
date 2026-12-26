@@ -8,7 +8,6 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::Command,
     sync::{Mutex, PoisonError},
     time::Duration,
 };
@@ -18,7 +17,10 @@ use bunshn_protocol::{DeviceCode, Forge, ForgeKind, PrState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{checkpoint::run_with, git, vault};
+use crate::{
+    checkpoint::{run_with, system_curl},
+    git, vault,
+};
 
 const FILE: &str = "forges.json";
 
@@ -372,8 +374,8 @@ fn curl_config(url: &str, auth: Option<&Account>, body: &Body) -> String {
 /// Send a request: the HTTP status and the JSON body (`Null` when it is not JSON). `None` when
 /// curl is missing or the host cannot be reached.
 fn http(cwd: &Path, url: &str, auth: Option<&Account>, body: Body) -> Option<(u16, Value)> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-K", "-"]).current_dir(cwd);
+    let mut cmd = system_curl().ok()?;
+    cmd.current_dir(cwd);
     let out = run_with(
         cmd,
         Some(curl_config(url, auth, &body).as_bytes()),

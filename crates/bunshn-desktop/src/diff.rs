@@ -37,6 +37,8 @@ pub struct DiffPanel {
     pub view: View,
     /// The branch picked for `View::Base`; `None` is the repository's default branch.
     pub base: Option<String>,
+    /// The one `View::Stash` shows.
+    pub stash: Option<String>,
     /// A turn picked by hand (or from the timeline); `None` follows the latest live turn.
     pub picked: Option<TurnId>,
     pub files: Vec<FileDiff>,
@@ -69,6 +71,8 @@ pub enum View {
     Thread,
     Uncommitted,
     Base,
+    /// `DiffPanel::stash`; only to look at.
+    Stash,
 }
 
 impl View {
@@ -145,6 +149,7 @@ impl DiffPanel {
         Self {
             view: View::Turn,
             base: None,
+            stash: None,
             picked: None,
             files: Vec::new(),
             scope: None,
@@ -388,6 +393,7 @@ impl BunshnApp {
                 .map(|t| DiffScope::Turn(t.turn_id.clone())),
             View::Uncommitted => Some(DiffScope::Uncommitted),
             View::Base => Some(DiffScope::Base(self.diff.base.clone())),
+            View::Stash => self.diff.stash.clone().map(DiffScope::Stash),
         }
     }
 
@@ -502,6 +508,26 @@ impl BunshnApp {
                 self.fetch_branches(window, cx);
             }
             cx.notify();
+        }
+    }
+
+    /// Show what a stash holds.
+    pub(crate) fn show_stash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff.view = View::Stash;
+        self.diff.stash = Some(id);
+        self.diff.forget_reverts();
+        self.clear_diff();
+        self.set_panel_tab(PanelTab::Diff, window, cx);
+        self.refresh_diff(cx);
+    }
+
+    /// The stash that was shown is gone.
+    pub(crate) fn leave_stash_diff(&mut self, cx: &mut Context<Self>) {
+        self.diff.stash = None;
+        if self.diff.view == View::Stash {
+            self.diff.view = View::Uncommitted;
+            self.clear_diff();
+            self.refresh_diff(cx);
         }
     }
 
@@ -812,8 +838,20 @@ impl BunshnApp {
                     app.drag_line(at, cx);
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                    let comment = app.diff.files.get(at.file).and_then(|f| at.comment(f));
+                    let line = (at.file, at.hunk, at.to);
+                    app.diff_line_menu(line, comment, ev.position, window, cx)
+                }),
+            )
             .when(open, |d| {
                 d.child(div().absolute().inset_0().bg(pal.primary.opacity(0.16)))
+            })
+            .when(self.menu_line() == Some((at.file, at.hunk, at.to)), |d| {
+                let edge = div().absolute().inset_0().border_1();
+                d.child(edge.border_color(pal.primary))
             })
             .when(said, |d| {
                 d.child(
@@ -972,6 +1010,7 @@ impl BunshnApp {
             View::Thread => "All changes",
             View::Uncommitted => "Uncommitted",
             View::Base => "Against",
+            View::Stash => "Stashed",
         };
         Button::new("diff-scope")
             .outline()
@@ -1089,6 +1128,7 @@ impl BunshnApp {
 
         let viewed = self.diff_turn();
         let can_revert = self.idle()
+            && self.diff.view != View::Stash
             && self
                 .diff
                 .files
@@ -1394,6 +1434,22 @@ impl BunshnApp {
         }
     }
 
+    /// Whether a hunk is there to take back.
+    pub(crate) fn can_undo(&self, i: usize, j: usize) -> bool {
+        let Some(f) = self.diff.files.get(i) else {
+            return false;
+        };
+        let Some(h) = f.hunks.get(j) else {
+            return false;
+        };
+        // The end of a cut diff can be half a hunk.
+        let cut = f.truncated && j + 1 == f.hunks.len();
+        let key = (f.path.clone(), h.old_start, h.new_start);
+        !cut && self.diff.view != View::Stash
+            && !self.diff.is_reverted(&f.path)
+            && !self.diff.undone.contains(&key)
+    }
+
     /// The button that takes a hunk back, or that it was.
     fn render_undo_hunk(
         &self,
@@ -1407,9 +1463,7 @@ impl BunshnApp {
         if self.diff.undone.contains(&key) {
             return Some(reverted_tag(&palette(cx)).into_any_element());
         }
-        // The end of a cut diff can be half a hunk.
-        let cut = f.truncated && j + 1 == f.hunks.len();
-        if cut || self.diff.is_reverted(&f.path) {
+        if !self.can_undo(i, j) {
             return None;
         }
         let row = i as u64 * 100_000 + j as u64;

@@ -17,6 +17,7 @@ use bunshn_protocol::{EphemeralEvent, Request, Response, RunOp, Thread, ThreadId
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, ThemeMode,
     button::{Button, ButtonVariants as _},
+    input::{Copy, Paste},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -737,6 +738,7 @@ impl BunshnApp {
             | EphemeralEvent::Shown { .. }
             | EphemeralEvent::RunChanged { .. }
             | EphemeralEvent::RunRemoved { .. }
+            | EphemeralEvent::PlanLimitsChanged(_)
             | EphemeralEvent::RestartToUpdate => return,
         }
         cx.notify();
@@ -882,19 +884,21 @@ impl BunshnApp {
         };
         let over = self.term_over().is_some();
         let ks = &ev.keystroke;
-        let copy_keys = ks.modifiers.control && ks.key == "c";
-        if copy_keys
-            && let Some(v) = self.terms.get_mut(&at)
+        let mac = cfg!(target_os = "macos");
+        // On a Mac, Cmd copies and pastes (`mac.rs`) and never types; Ctrl is the shell's.
+        if mac && ks.modifiers.platform {
+            return;
+        }
+        let ctrl = ks.modifiers.control && !mac;
+        if ctrl
+            && ks.key == "c"
+            && let Some(v) = self.terms.get(&at)
             && (ks.modifiers.shift || v.selected_text().is_some())
         {
             // Ctrl+Shift+C always copies; plain Ctrl+C copies only with a selection, as
             // Windows Terminal does, and otherwise interrupts.
-            if let Some(text) = v.selected_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-            v.clear_selection();
+            self.term_copy(cx);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         let Some(v) = self.terms.get(&at).filter(|_| !over) else {
@@ -904,23 +908,46 @@ impl BunshnApp {
             cx.stop_propagation();
             return;
         };
-        let mode = v.mode();
-        let bytes = if ks.modifiers.control && ks.modifiers.shift && ks.key == "v" {
-            cx.read_from_clipboard()
-                .and_then(|c| c.text())
-                .map(|t| paste_bytes(&t, mode.contains(TermMode::BRACKETED_PASTE)))
-        } else {
-            key_bytes(ks, mode.contains(TermMode::APP_CURSOR))
-        };
-        if let Some(b) = bytes {
+        if ctrl && ks.modifiers.shift && ks.key == "v" {
+            self.term_paste(cx);
             cx.stop_propagation();
-            // Typing returns to the live screen and drops the selection.
-            if let Some(v) = self.terms.get_mut(&at) {
-                v.term.scroll_display(Scroll::Bottom);
-                v.clear_selection();
-            }
-            self.term_send(at, b, cx);
-            cx.notify();
+        } else if let Some(b) = key_bytes(ks, v.mode().contains(TermMode::APP_CURSOR)) {
+            cx.stop_propagation();
+            self.term_type(at, b, cx);
+        }
+    }
+
+    /// Typing returns to the live screen and drops the selection.
+    fn term_type(&mut self, at: TermId, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Some(v) = self.terms.get_mut(&at) {
+            v.term.scroll_display(Scroll::Bottom);
+            v.clear_selection();
+        }
+        self.term_send(at, bytes, cx);
+        cx.notify();
+    }
+
+    fn term_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.term_at().and_then(|at| self.terms.get_mut(&at)) else {
+            return;
+        };
+        if let Some(text) = v.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        v.clear_selection();
+        cx.notify();
+    }
+
+    fn term_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.term_at().filter(|_| self.term_over().is_none()) else {
+            return;
+        };
+        let Some(v) = self.terms.get(&at) else {
+            return;
+        };
+        let bracketed = v.mode().contains(TermMode::BRACKETED_PASTE);
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.term_type(at, paste_bytes(&text, bracketed), cx);
         }
     }
 
@@ -1056,6 +1083,8 @@ impl BunshnApp {
             .line_height(px(LINE_H))
             .cursor_text()
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| app.term_key(ev, cx)))
+            .on_action(cx.listener(|app, _: &Copy, _, cx| app.term_copy(cx)))
+            .on_action(cx.listener(|app, _: &Paste, _, cx| app.term_paste(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, ev: &MouseDownEvent, window, cx| {

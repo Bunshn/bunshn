@@ -1,11 +1,12 @@
 //! What the chat screen draws.
 
+use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
     Permit, Text, TextKind, error_text, fmt_secs, permit, run_summary, shorten,
 };
 use bunshn_protocol::{
-    Approval, ChildReport, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId, ThreadStatus,
-    TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, ThreadId,
+    ThreadStatus, TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -135,6 +136,11 @@ pub struct Card {
     /// The question its finished reply ends with, to be shown whole after `line`.
     pub question: String,
     pub ask: Option<Ask>,
+    /// The thread further down that has waited longest for the user: `Core::show_ask` opens what
+    /// it asks. "" if there is none.
+    pub below: String,
+    /// How many of those ask.
+    pub asking: u32,
 }
 
 /// What an agent asks before it goes on: a permission (`Core::answer`), or the answers to its
@@ -151,8 +157,12 @@ pub struct Ask {
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
     pub questions: Vec<Question>,
-    /// It cannot be answered now: the computer is away, or this is what was kept of it.
+    /// This is what was kept of it, so it cannot be answered.
     pub closed: bool,
+    /// What is typed under a permission, to say with a no (`Core::deny`).
+    pub instead: String,
+    /// Goes up when `questions` or `instead` have what was not filled in here (`Core::fill`).
+    pub filled: u32,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -178,6 +188,9 @@ pub struct Question {
     pub multi: bool,
     /// An answer of one's own is allowed.
     pub other: bool,
+    /// The options picked and what is typed so far, here or on another device.
+    pub picked: Vec<String>,
+    pub typed: String,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -401,7 +414,7 @@ impl Inner {
             last(Item::Failed { why, again });
         }
         for a in &log.asks {
-            let ask = self.state.ask(a, log);
+            let ask = self.state.ask_in(a, log);
             last(Item::Asks { ask });
         }
         sum_up(&mut items);
@@ -517,11 +530,11 @@ pub(crate) fn shown(text: &str) -> String {
 }
 
 impl State {
-    /// What `log`'s agent asks, as it can be answered now.
-    fn ask(&self, a: &Approval, log: &Log) -> Ask {
+    /// What `log`'s agent asks. What is kept of it does not say all that a yes would allow.
+    fn ask_in(&self, a: &Approval, log: &Log) -> Ask {
         Ask {
-            closed: log.kept || self.conn != Link::Online,
-            ..Ask::new(a, &self.place(&a.thread_id))
+            closed: log.kept,
+            ..self.ask(a)
         }
     }
 
@@ -595,7 +608,7 @@ impl State {
         let t = self.thread(id)?;
         let log = self.logs.get(id);
         let status: Status = t.status.into();
-        let ask = log.and_then(|log| log.asks.last());
+        let ask = log.and_then(|log| log.asks.first());
         let ask = ask.filter(|_| status == Status::NeedsYou);
         let failed = status == Status::Idle && log.is_some_and(|log| log.failed.is_some());
         let (line, question) = match log {
@@ -603,23 +616,45 @@ impl State {
             _ => Default::default(),
         };
         let replied = !line.is_empty() || !question.is_empty();
+        let (below, asking) = self.below(id);
         Some(Card {
             thread_id: id.0.clone(),
             title: t.title.clone(),
             status,
             failed,
-            done: replied || log.is_some_and(Log::went_well),
+            done: asking == 0 && (replied || log.is_some_and(Log::went_well)),
             when: self.turn_time(id),
             asked: log.map_or(String::new(), Log::asked),
             steps: log.map_or(String::new(), |log| run_summary(&log.done())),
             line,
             question,
-            ask: ask.and_then(|a| Some(self.ask(a, log?))),
+            ask: ask.and_then(|a| Some(self.ask_in(a, log?))),
+            below,
+            asking,
         })
+    }
+
+    /// What an agent asks, with the answers begun to it.
+    pub fn ask(&self, a: &Approval) -> Ask {
+        let mut ask = Ask::new(a, &self.place(&a.thread_id));
+        let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
+        let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
+        ask.fill(begun);
+        ask.filled = self.filled;
+        ask
     }
 }
 
 impl Ask {
+    pub fn fill(&mut self, begun: Vec<HalfAnswer>) {
+        if self.questions.is_empty() {
+            self.instead = begun.first().map_or(String::new(), |h| h.typed.clone());
+        }
+        for (q, half) in self.questions.iter_mut().zip(begun) {
+            (q.picked, q.typed) = (half.picks, half.typed);
+        }
+    }
+
     pub fn new(a: &Approval, at: &Place) -> Self {
         let label = |id: &str| at.label(id);
         let permit = match a.questions.is_empty() {
@@ -632,6 +667,8 @@ impl Ask {
             options: q.options.iter().map(choice).collect(),
             multi: q.multi_select,
             other: q.allow_other || q.options.is_empty(),
+            picked: Vec::new(),
+            typed: String::new(),
         };
         Ask {
             closed: false,
@@ -640,6 +677,8 @@ impl Ask {
             title: permit.title,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
+            instead: String::new(),
+            filled: 0,
         }
     }
 }
