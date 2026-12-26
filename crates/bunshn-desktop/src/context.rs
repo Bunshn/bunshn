@@ -360,7 +360,9 @@ impl BunshnApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            // Only a title from outside is cut: a heading stays whole beside a
+                            // long summary.
+                            .when(key == "pull", |d| d.min_w_0())
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
