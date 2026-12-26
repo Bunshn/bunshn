@@ -533,7 +533,7 @@ impl State {
     /// What `log`'s agent asks. What is kept of it does not say all that a yes would allow.
     fn ask_in(&self, a: &Approval, log: &Log) -> Ask {
         Ask {
-            closed: log.kept,
+            closed: log.is_old(&a.approval_id),
             ..self.ask(a)
         }
     }
