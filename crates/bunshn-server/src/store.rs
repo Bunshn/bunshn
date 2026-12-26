@@ -3919,6 +3919,17 @@ impl Store {
         res
     }
 
+    /// The thread belongs to no project: it is in "No project", or one of the orchestrator's.
+    pub fn no_project(&self, thread: &Thread) -> Result<bool, ProtoError> {
+        let none = "SELECT 1 FROM projects WHERE id = ?1 AND default_thread_id = ''";
+        let found = self
+            .db
+            .query_row(none, [&thread.project_id.0], |_| Ok(()))
+            .optional()
+            .map_err(internal)?;
+        Ok(thread.projectless() || found.is_some())
+    }
+
     fn is_default(&self, thread_id: &ThreadId) -> Result<bool, ProtoError> {
         self.db
             .query_row(
@@ -4794,9 +4805,31 @@ impl Store {
             .map_err(internal)
     }
 
-    /// The user wrote to `thread`: its automatic-turn budget starts again, and prompts held
-    /// after a failed turn run once a turn ends well. What was planned after a usage limit is off.
+    /// The user wrote to `thread`: its automatic-turn budget and those of all sub-threads below
+    /// it start again, and the rest of [`Self::user_sent_on`]. Forks and side chats, and what is
+    /// below them, are conversations of their own and keep theirs. Only for the user's own
+    /// words, never for what an agent, an automation or Bunshn wrote.
     pub fn user_wrote(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.db
+            .execute(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT ?1 UNION SELECT t.id FROM threads t JOIN tree ON t.parent_id = tree.id
+                    WHERE t.origin IS NOT ?2 AND t.origin IS NOT ?3)
+                 DELETE FROM auto_turns WHERE thread_id IN (SELECT id FROM tree)",
+                params![
+                    thread.0,
+                    origin_to_i(ThreadOrigin::Fork),
+                    origin_to_i(ThreadOrigin::Side)
+                ],
+            )
+            .map_err(internal)?;
+        self.user_sent_on(thread)
+    }
+
+    /// The user has `thread` go on with words that are not theirs (a queued prompt of an agent,
+    /// "Go on"): its own budget starts again, and prompts held after a failed turn run once a
+    /// turn ends well. What was planned after a usage limit is off.
+    pub fn user_sent_on(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
         // A harness that waits for the reset itself still does.
         if self.limit_stop(thread).is_some_and(|s| !s.held) {
             self.mutate(|tx, events| crate::resume::clear(tx, events, thread))?;
@@ -4812,15 +4845,18 @@ impl Store {
     }
 
     /// Count one automatic prompt against `thread`, or refuse it once the budget is spent.
-    pub fn charge_auto(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+    /// Returns the count with this one.
+    pub fn charge_auto(&self, thread: &ThreadId) -> Result<u32, ProtoError> {
         let n = self.auto_turns(thread)?.unwrap_or(0);
         if n >= MAX_AUTO_TURNS {
             return Err(bad(format!(
                 "{MAX_AUTO_TURNS} automatic prompts reached this thread since the user last \
-                 wrote to it; it takes no more until they do"
+                 wrote to it or to a thread above it; it takes no more until they write in \
+                 either"
             )));
         }
-        self.set_auto_turns(thread, n + 1)
+        self.set_auto_turns(thread, n + 1)?;
+        Ok(n + 1)
     }
 
     /// A thread an automation made because of `from` starts with `from`'s spent budget, so a
@@ -6373,5 +6409,73 @@ mod tests {
             from = next;
         }
         assert_eq!(sent, MAX_AUTO_TURNS);
+    }
+
+    #[test]
+    fn the_user_writing_resets_the_threads_below_only() {
+        let dir = crate::temp::temp_dir("store");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let top = p.default_thread_id;
+        let spawn = |s: &mut Store, parent: &ThreadId| {
+            let req = Request::SpawnThread {
+                parent_id: parent.clone(),
+                title: "c".into(),
+                worktree: false,
+                base: None,
+            };
+            let Response::Thread(t) = s.handle(req).unwrap() else {
+                panic!("thread")
+            };
+            t.id
+        };
+        let child = spawn(&mut s, &top);
+        let sibling = spawn(&mut s, &top);
+        let grandchild = spawn(&mut s, &child);
+        let all = [&top, &child, &sibling, &grandchild];
+        let spend = |s: &Store| {
+            for t in all {
+                while s.charge_auto(t).is_ok() {}
+            }
+        };
+        let open = |s: &Store| all.map(|t| s.auto_turns(t).unwrap().is_none());
+
+        spend(&s);
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        assert!(all.iter().all(|t| s.charge_auto(t).is_err()), "a restart");
+        s.user_wrote(&grandchild).unwrap();
+        assert_eq!(open(&s), [false, false, false, true]);
+        spend(&s);
+        s.user_wrote(&sibling).unwrap();
+        assert_eq!(open(&s), [false, false, true, false]);
+        spend(&s);
+        s.user_wrote(&child).unwrap();
+        assert_eq!(open(&s), [false, true, false, true]);
+        spend(&s);
+        s.user_sent_on(&top).unwrap();
+        assert_eq!(open(&s), [true, false, false, false]);
+        spend(&s);
+        s.user_wrote(&top).unwrap();
+        assert_eq!(open(&s), [true; 4]);
+        assert_eq!(s.charge_auto(&grandchild).unwrap(), 1);
+
+        // Not through a fork or a side chat, but from one down.
+        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+            s.db.execute(
+                "UPDATE threads SET origin = ?2 WHERE id = ?1",
+                params![child.0, origin_to_i(origin)],
+            )
+            .unwrap();
+            spend(&s);
+            s.user_wrote(&top).unwrap();
+            assert_eq!(open(&s), [true, false, true, false], "{origin:?}");
+            s.user_wrote(&child).unwrap();
+            assert_eq!(open(&s), [true; 4], "{origin:?}");
+        }
     }
 }

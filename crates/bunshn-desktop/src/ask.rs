@@ -321,7 +321,22 @@ mod tests {
             (there[0].typed, there[1].picks) = ("half an".into(), Vec::new());
             app.unsent_changed(answer(to.clone(), &there), false, window, cx);
             assert_eq!(half(app, cx), there);
-            for c in all {
+            // Nothing is sent before the user can have seen it.
+            let sent = || {
+                let all = std::iter::from_fn(|| asked.try_recv().ok());
+                let all: Vec<_> = all.collect();
+                let submits =
+                    |c: &&crate::net::Cmd| matches!(c.req, Request::AnswerQuestion { .. });
+                (all.iter().filter(submits).count(), all)
+            };
+            app.submit_question(approval_id.clone(), cx);
+            let early = sent();
+            assert_eq!(early.0, 0);
+            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            app.submit_question(approval_id.clone(), cx);
+            let later = sent();
+            assert_eq!(later.0, 1);
+            for c in all.into_iter().chain(early.1).chain(later.1) {
                 let _ = c.reply.try_send(Err("test over".into()));
             }
         });

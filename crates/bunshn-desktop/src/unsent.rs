@@ -423,7 +423,15 @@ impl BunshnApp {
         let now = self.typed_all(&theirs.to, cx);
         if let Some(mut u) = self.unsent.saved.arrived(&now, theirs, apart) {
             u.text = self.review.leave_out_draft(&u.to, u.text, cx);
+            let card = match &u.to {
+                MessageTo::Answer(_, id) => self.has_question(id),
+                _ => false,
+            };
             self.put(u, window, cx);
+            // The user has not seen yet what Submit would send now.
+            if card {
+                self.moved(cx);
+            }
         }
     }
 

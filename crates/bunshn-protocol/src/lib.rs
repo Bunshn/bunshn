@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -103,7 +103,7 @@ pub struct Project {
     /// The user's standing instructions for the project's agents, put before the prompts of its
     /// threads (not slash commands); empty is none.
     pub steering: String,
-    /// The commands the user saved, in their order (appended, v24).
+    /// The commands the user saved, in their order (appended, v25).
     pub actions: Vec<ProjectAction>,
 }
 
@@ -847,7 +847,7 @@ pub struct Run {
     /// The last line it has written that is not blank.
     pub last_line: String,
     /// The name of the project's action that the user started with it; `None`: a command of the
-    /// agent (appended, v24).
+    /// agent (appended, v25).
     pub action: Option<String>,
 }
 
@@ -1874,7 +1874,7 @@ pub enum Request {
     MarkPullRequestReady {
         thread_id: ThreadId,
     },
-    /// Replace the actions of a project. Responds `Ok` (appended, v24, as the next three).
+    /// Replace the actions of a project. Responds `Ok` (appended, v25, as the next three).
     SetProjectActions {
         project_id: ProjectId,
         actions: Vec<ProjectAction>,
@@ -2413,7 +2413,7 @@ pub enum Response {
         text: String,
         files: Vec<UnsentFile>,
     },
-    /// The files that offer something, each with what it offers (appended, v24).
+    /// The files that offer something, each with what it offers (appended, v25).
     ActionSuggestions(Vec<SuggestedActions>),
 }
 

@@ -1,6 +1,8 @@
 //! What is typed but not sent, for every chat. The server keeps it, so a message begun on the
 //! computer can be finished here and the other way round (`bunshn_client::unsent` has the rules).
 
+use std::time::Instant;
+
 use bunshn_client::unsent::{all, both};
 use bunshn_protocol::{FileAt, MessageTo, Request, Thread, ThreadId, ThreadStatus, Unsent};
 
@@ -76,6 +78,12 @@ impl State {
     pub fn unsent_changed(&mut self, theirs: Unsent, apart: bool) {
         let now = self.typed(&theirs.to);
         if let Some(u) = self.saved.arrived(&now, theirs, apart) {
+            // The user has not seen yet what its buttons do now.
+            if let MessageTo::Answer(_, id) = &u.to
+                && self.has_card(id)
+            {
+                self.moved = Some(Instant::now());
+            }
             self.put(u);
         }
     }
