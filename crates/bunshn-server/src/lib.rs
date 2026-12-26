@@ -16,11 +16,13 @@ mod folders;
 mod forge;
 mod git;
 mod grok;
+mod handoff;
 mod harness;
 mod http;
 mod identity;
 mod job;
 mod limits;
+mod lookup;
 mod lsp;
 pub mod mcp;
 mod oauth;
@@ -45,7 +47,7 @@ pub mod vault;
 mod workspace;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -55,9 +57,9 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
-    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, ThreadId,
-    ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
+    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, TerminalOf,
+    ThreadId, ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -310,7 +312,12 @@ impl Core {
         let command = text.starts_with('/');
         ctx.asked = text.clone();
         let text = match &ctx.rewind_note {
-            Some(note) if !compact => format!("{note}\n\n{text}"),
+            // It waits for a prompt that can carry it.
+            Some(note) if command => {
+                lock(&self.store).keep_rewind_note(&thread_id, Some(note));
+                text
+            }
+            Some(note) => format!("{note}\n\n{text}"),
             _ => text,
         };
         // Every prompt but a compact or a slash command carries the delegate rule and the
@@ -538,12 +545,19 @@ impl Core {
             }
             Request::ClearContext { thread_id } => {
                 let ctx = lock(&self.store).ctx(&thread_id)?;
-                if ctx.session_id.is_none() && ctx.rewind_note.is_none() {
+                let nothing = ctx.rewind_note.is_none() && ctx.thread.handoff.is_none();
+                if ctx.session_id.is_none() && nothing {
                     return Err(bad("the agent already starts fresh"));
                 }
                 self.clear_context(&thread_id, "").await?;
                 self.send_queued(&thread_id).await;
                 Ok(Response::Ok)
+            }
+            Request::PreviewHandoff { thread_id } => {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || handoff::preview(&store, &thread_id))
+                    .await
+                    .map_err(internal)?
             }
             Request::RestartAgent { thread_id } => {
                 self.restart_agent(&thread_id).await?;
@@ -938,6 +952,18 @@ impl Core {
                     fresh,
                 })
             }
+            Request::WatchTerminal { thread_id } => {
+                let watched = self.terminals.watch(&thread_id);
+                let (scrollback, end, (cols, rows)) = watched.map_err(|e| bad(e.to_string()))?;
+                Ok(Response::RunOpened {
+                    scrollback,
+                    end,
+                    cols,
+                    rows,
+                })
+            }
+            // About one connection, which sees to it.
+            Request::Follow { .. } => Err(bad("only a connection can follow")),
             Request::TerminalInput { thread_id, data } => {
                 self.terminals
                     .input(&thread_id, data)
@@ -1301,6 +1327,27 @@ impl Core {
         self.opencode.end_session(id).await;
         self.codex.end_session(id).await;
         self.grok.end_session(id).await;
+    }
+
+    /// Take the thread's session, if it has one, along to the project's own folder, where the
+    /// thread is about to go. False when that has to wait for the next turn.
+    async fn move_session(&self, id: &bunshn_protocol::ThreadId) -> bool {
+        let Ok(mut ctx) = lock(&self.store).ctx(id) else {
+            return false;
+        };
+        if ctx.session_id.is_none() {
+            return false;
+        }
+        ctx.cwd = ctx.project_path.clone();
+        let moved = match ctx.thread.provider {
+            Provider::ClaudeCode => self.claude.move_session(&ctx).await,
+            Provider::OpenCode => self.opencode.move_session(&ctx).await,
+            Provider::Codex => self.codex.move_session(&ctx).await,
+            Provider::Grok => self.grok.move_session(&ctx).await,
+        };
+        moved
+            .inspect_err(|e| eprintln!("moving a session: {e:#}"))
+            .is_ok()
     }
 
     /// See `ProviderAdapter::end_unused`.
@@ -1769,6 +1816,8 @@ async fn serve_connection(
     let mut ephemeral = attach.ephemeral;
     let mut kept = attach.kept_changes;
     let mut last_sent = attach.head;
+    let mut follows: Option<Follows> = None;
+    let wants = |f: &Option<Follows>, e: &EphemeralEvent| f.as_ref().is_none_or(|f| f.wants(e));
     loop {
         let (id, result) = tokio::select! {
             msg = req_rx.recv() => {
@@ -1796,6 +1845,13 @@ async fn serve_connection(
                     continue;
                 }
                 let result = match req {
+                    Request::Follow { threads, terminals } => {
+                        follows = Some(Follows {
+                            threads: threads.into_iter().collect(),
+                            terminals: terminals.into_iter().collect(),
+                        });
+                        Ok(Response::Ok)
+                    }
                     Request::PairToken => pair_token(&core, &who, &client_token),
                     // Every client's address, and who may connect.
                     Request::ListClients | Request::RemoveDevice { .. }
@@ -1810,6 +1866,7 @@ async fn serve_connection(
             Some(done) = done_rx.recv() => done,
             ev = ephemeral.recv() => {
                 match ev {
+                    Ok(event) if !wants(&follows, &event) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Deltas are best-effort; the final message covers anything dropped.
                     Err(RecvError::Lagged(_)) => {}
@@ -1820,7 +1877,8 @@ async fn serve_connection(
             change = kept.recv() => {
                 match change {
                     // Only the app on this machine restarts: nothing for a paired device.
-                    Ok(bunshn_protocol::EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
+                    Ok(EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
+                    Ok(event) if !wants(&follows, &event) => {}
                     Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
                     // Nothing covers a missed change, as with `live` below.
                     Err(RecvError::Lagged(_)) => {
@@ -1867,6 +1925,37 @@ async fn serve_connection(
             }
         }
         send.write_all(&response_frame(id, result)?).await?;
+    }
+}
+
+/// What a connection has asked for with `Request::Follow`.
+struct Follows {
+    threads: HashSet<ThreadId>,
+    terminals: HashSet<TerminalOf>,
+}
+
+impl Follows {
+    fn wants(&self, e: &EphemeralEvent) -> bool {
+        let terminal = |thread_id: &ThreadId, run| {
+            self.terminals.contains(&TerminalOf {
+                thread_id: thread_id.clone(),
+                run,
+            })
+        };
+        match e {
+            EphemeralEvent::TextDelta { thread_id, .. }
+            | EphemeralEvent::ReasoningDelta { thread_id, .. }
+            | EphemeralEvent::RunChanged { thread_id, .. }
+            | EphemeralEvent::RunRemoved { thread_id, .. } => self.threads.contains(thread_id),
+            EphemeralEvent::TerminalOutput { thread_id, .. } => terminal(thread_id, None),
+            EphemeralEvent::RunOutput { thread_id, id, .. } => terminal(thread_id, Some(*id)),
+            EphemeralEvent::TerminalExited { .. }
+            | EphemeralEvent::UnsentChanged(_)
+            | EphemeralEvent::ScratchChanged { .. }
+            | EphemeralEvent::ScratchDeleted { .. }
+            | EphemeralEvent::Shown { .. }
+            | EphemeralEvent::RestartToUpdate => true,
+        }
     }
 }
 
@@ -1920,6 +2009,7 @@ fn lane(req: &Request) -> Lane {
         | Request::HarnessDefault { .. }
         // Only reads, and git can take long.
         | Request::GetDiff { .. }
+        | Request::PreviewHandoff { .. }
         | Request::GenerateCommitMessage { .. }
         | Request::StartThread(_)
         | Request::StartWithFiles { .. }
@@ -1956,6 +2046,7 @@ fn lane(req: &Request) -> Lane {
         // In order with the prompts they apply to, and they can wait for an agent to end.
         | Request::SetThreadOptions { .. }
         | Request::SetThreadProvider { .. }
+        | Request::SetHandoff { .. }
         | Request::SetThreadAgent { .. }
         | Request::SetThreadEffort { .. }
         | Request::SetAgentAccess { .. } => Lane::Work,
@@ -1971,6 +2062,46 @@ fn lane(req: &Request) -> Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_hears_only_what_it_follows() {
+        let id = |s: &str| ThreadId(s.into());
+        let follows = Follows {
+            threads: HashSet::from([id("a")]),
+            terminals: HashSet::from([TerminalOf {
+                thread_id: id("b"),
+                run: Some(7),
+            }]),
+        };
+        let text = |t: &str| EphemeralEvent::TextDelta {
+            thread_id: id(t),
+            message_id: "m".into(),
+            text: "x".into(),
+        };
+        let run = |t: &str, run| EphemeralEvent::RunOutput {
+            thread_id: id(t),
+            id: run,
+            offset: 0,
+            data: vec![1],
+        };
+        let shell = |t: &str| EphemeralEvent::TerminalOutput {
+            thread_id: id(t),
+            offset: 0,
+            data: vec![1],
+        };
+        let heard = [text("a"), text("b"), run("b", 7), run("b", 8), run("a", 7)];
+        let heard = heard.map(|e| follows.wants(&e));
+        assert_eq!(heard, [true, false, true, false, false]);
+        // A command is not the thread's shell.
+        assert!(!follows.wants(&shell("a")) && !follows.wants(&shell("b")));
+        // What nobody can ask for again comes in any case.
+        let nothing = Follows {
+            threads: HashSet::new(),
+            terminals: HashSet::new(),
+        };
+        let typed = bunshn_protocol::Unsent::nothing(MessageTo::Thread(id("a")));
+        assert!(nothing.wants(&EphemeralEvent::UnsentChanged(typed)));
+    }
 
     /// The runner acts on every turn end and approval, however many events came in before it
     /// could look.

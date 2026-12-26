@@ -26,7 +26,7 @@ OpenCode is shown over HTTP. Over ACP (`opencode acp`) it shares Grok's cells fo
 |---|---|---|---|---|
 | Process | `claude -p` stream-json, one per thread | `codex app-server`, **one for all threads** | `opencode serve` on a private port, one per thread | `grok agent --no-leader stdio`, one per thread |
 | Start / resume | `--session-id` / `--resume` | `thread/start` / `thread/resume` | `POST /api/session` / `GET /api/session/{id}` | `session/new` / `session/load` |
-| Resume fallback | new session, same prompt resent | `thread/start` | new session | `session/new` |
+| Resume fallback (all with the conversation from Bunshn's log, `handoff.rs`) | new session, same prompt resent | `thread/start` | new session | `session/new` |
 | Restart on option change | model, permission, effort, agent | never (all per turn) | model, permission, effort, agent | model, permission, effort, agent |
 | Model | `--model` | `turn/start.model` | session model ref | `model` config option |
 | Effort | `--effort` (all 5 levels) | `turn/start.effort` (max `xhigh`) | nearest model variant | nearest `reasoning_effort` value |

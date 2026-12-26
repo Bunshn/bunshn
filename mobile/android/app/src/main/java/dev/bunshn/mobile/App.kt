@@ -18,18 +18,28 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import java.io.File
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Alert
 import uniffi.bunshn_mobile_core.AlertAsk
 import uniffi.bunshn_mobile_core.Core
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Listener
+import uniffi.bunshn_mobile_core.Picked
 import uniffi.bunshn_mobile_core.Place
 
 /** Holds the Rust core for the life of the process, and turns its calls into state and notifications. */
@@ -66,6 +76,74 @@ class App : Application(), Listener {
     var visible = false
 
     val dictation = Dictation(this)
+
+    private val scope = MainScope()
+
+    /** Picked files that are being copied, for the chat with this key. */
+    val copying = mutableStateMapOf<Job, String>()
+
+    /** What another app shared, until the user picks a thread for it. */
+    var shared by mutableStateOf<Shared?>(null)
+
+    /** Attach what `files` gives to the message box of `chat`. */
+    fun attach(chat: Here, files: suspend () -> List<Picked>) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            holds++
+            try {
+                val picked = files()
+                withContext(Dispatchers.IO) { core.attach(chat.computer, chat.key, picked) }
+            } finally {
+                holds--
+                update.later()
+            }
+        }
+        copying[job] = chat.key
+        job.invokeOnCompletion { scope.launch { copying -= job } }
+        job.start()
+    }
+
+    /** Take what another app shares, and ask where it goes. */
+    fun offer(intent: Intent) {
+        if (core.link() == Link.Unpaired) {
+            return Toast.makeText(this, "Pair with your computer first", Toast.LENGTH_LONG).show()
+        }
+        val uris = sharedFiles(this, intent)
+        val text = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull().orEmpty().take(100_000)
+        if (uris.isEmpty() && text.isBlank()) {
+            return Toast.makeText(this, "Nothing in there can be attached", Toast.LENGTH_LONG).show()
+        }
+        drop()
+        // At once: the other app lets go of them soon.
+        shared = Shared(uris.size, text, scope.async(Dispatchers.IO) { copyIn(this@App, uris) })
+        pairing = false
+        // To the list. The mic is off: it does not outlast a look at another app.
+        while (core.chat(Detail.MINIMAL) != null) core.leave()
+        changed()
+    }
+
+    /** The user tapped a thread of the list: what was shared goes into its message box. */
+    fun placeShared() {
+        val its = shared ?: return
+        val chat = here() ?: return
+        shared = null
+        scope.launch {
+            val files = its.files.await()
+            withContext(Dispatchers.IO) { core.share(chat.computer, chat.key, files, its.text) }
+        }
+    }
+
+    /** Forget what was shared. */
+    fun drop() {
+        val its = shared ?: return
+        shared = null
+        scope.launch { its.files.await().forEach { File(it.path).delete() } }
+    }
+
+    /** The open chat. */
+    fun here(): Here? {
+        val computer = core.computers().find { it.current }?.id ?: return null
+        return core.chat(Detail.MINIMAL)?.let { Here(computer, it.key) }
+    }
 
     /** A pairing link that another app opened: used once the user says so. */
     var offered by mutableStateOf<String?>(null)
@@ -151,6 +229,11 @@ class App : Application(), Listener {
             },
         )
         update = AppUpdate(this)
+        // Copies that an ended app left behind; a photo may still be being taken.
+        scope.launch(Dispatchers.IO) {
+            val old = System.currentTimeMillis() - 24 * 3600_000L
+            for (dir in listOf(PICKED, CAMERA)) File(cacheDir, dir).listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
+        }
         keepLink()
     }
 

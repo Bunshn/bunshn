@@ -27,6 +27,15 @@ fn agent() -> &'static str {
     }
 }
 
+fn sessions() -> std::path::PathBuf {
+    common::shared("fake-acp.sessions")
+}
+
+fn keep(id: &str, cwd: &Value) {
+    let cwd = cwd.as_str().unwrap_or_default();
+    common::append(sessions(), &format!("{id}\t{cwd}"));
+}
+
 fn log(line: &str) {
     common::append("fake-acp.log", line);
 }
@@ -113,7 +122,35 @@ fn main() {
                 ));
                 let mut r = fake.handshake["session_new"].clone();
                 r["sessionId"] = json!(fake.session_id);
+                keep(&fake.session_id, &p["cwd"]);
                 fake.reply(&id, r);
+            }
+            // Grok finds a session only in the folder it was made in.
+            "session/load"
+                if agent() == "grok"
+                    && common::session_dir(&sessions(), p["sessionId"].as_str().unwrap_or(""))
+                        .is_some_and(|dir| p["cwd"] != *dir) =>
+            {
+                log("load from another folder");
+                send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32603, "message": "Session not found"}}));
+            }
+            "_x.ai/session/fork" => {
+                log(&format!("fork {p}"));
+                let from = p["sourceSessionId"].as_str().unwrap_or_default();
+                let known = common::session_dir(&sessions(), from);
+                if known.is_none_or(|dir| p["sourceCwd"] != *dir) || common::forgets(".") {
+                    fake.reply(&id, json!({"error": "session not found"}));
+                    continue;
+                }
+                let new = format!("{from}-copy");
+                keep(&new, &p["newCwd"]);
+                fake.reply(&id, json!({"result": {"newSessionId": new}}));
+            }
+            "session/load" if common::forgets(".") => {
+                log("forgot");
+                send(&json!({"jsonrpc": "2.0", "id": id,
+                                  "error": {"code": -32603, "message": "Session not found"}}));
             }
             "session/load" => {
                 fake.session_id = p["sessionId"].as_str().unwrap_or_default().to_owned();

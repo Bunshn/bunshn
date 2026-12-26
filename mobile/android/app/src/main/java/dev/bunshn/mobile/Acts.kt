@@ -110,9 +110,10 @@ fun Fullness(context: Context, style: TextStyle) = Row(
     Text("${context.percent}%", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style, maxLines = 1)
 }
 
-/** About the open thread: what it used, and the threads that can come from it. */
+/** About the open thread: what it used, the places that belong to it, and the threads that can come
+ * from it. */
 @Composable
-fun ThreadSheet(app: App, chat: Chat, online: Boolean, onClose: () -> Unit) = Sheet(onClose) { close ->
+fun ThreadSheet(app: App, chat: Chat, online: Boolean, onChanges: () -> Unit, onClose: () -> Unit) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
     Text(
@@ -141,18 +142,32 @@ fun ThreadSheet(app: App, chat: Chat, online: Boolean, onClose: () -> Unit) = Sh
         }
     }
     HorizontalDivider(color = colours.outlineVariant)
+    if (chat.changes > 0u) {
+        SheetLine(R.drawable.file_diff, "Changes", opens = true) {
+            onChanges()
+            close()
+        }
+        HorizontalDivider(color = colours.outlineVariant)
+    }
     val act = @Composable { icon: Int, text: String, go: () -> Unit ->
-        Row(
-            Modifier.fillMaxWidth().clickable(online, role = Role.Button) {
-                if (!app.held()) go()
-                close()
-            }.heightIn(min = 46.dp),
-            Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
-        ) {
-            Icon(painterResource(icon), null, Modifier.size(20.dp))
-            Text(text)
+        SheetLine(icon, text, online) {
+            if (!app.held()) go()
+            close()
         }
     }
     act(R.drawable.list_tree, "New sub-thread") { app.core.subThread(chat.threadId) }
     act(R.drawable.git_fork, "Fork thread") { app.core.fork(chat.threadId) }
+}
+
+/** Something to do from a sheet; `opens` a place of its own. */
+@Composable
+fun SheetLine(icon: Int, text: String, enabled: Boolean = true, opens: Boolean = false, onClick: () -> Unit) = Row(
+    Modifier.fillMaxWidth().clickable(enabled, role = Role.Button, onClick = onClick).heightIn(min = 46.dp),
+    Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+) {
+    Icon(painterResource(icon), null, Modifier.size(20.dp))
+    Text(text, Modifier.weight(1f))
+    if (opens) Icon(
+        painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }

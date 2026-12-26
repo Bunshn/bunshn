@@ -148,8 +148,12 @@ flowchart TD
 - **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
   with the conversation so far.
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
-  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its own
-  sub-threads (default), Threads in this project (default for default threads) or All threads.
+  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its
+  sub-threads, and reads its project (default), Threads in this project (default for default
+  threads) or All threads.
+  With the default, an agent can also read the other threads of its project, but not write to them.
+  The chat marks such a step “other thread”: the text goes to the agent as information, not as
+  instructions.
 - **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
   shows that turn: its number and time, what was asked, what was done, then the running step, the
   reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
@@ -203,7 +207,11 @@ sub-threads in any project. It cannot be archived or deleted.
   harness with search, an Effort row (Default, Low, Medium, High, Extra high, Max) and Agent
   and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
   Up/Down/Enter/Esc move through it.
-- **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
+- **Switching harness** mid-thread takes the conversation along. A strip above the message box
+  says what goes to whom; **View** opens the text, and **…** has "Start empty". Until you send,
+  picking the old harness again takes it back. A line in the chat says what the new agent got.
+  The same happens when a harness no longer has the session of a thread (Claude Code deletes
+  old ones after 30 days).
 - **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
 - **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the
@@ -434,7 +442,7 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 | Push | pushes the branch |
 | Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
 | Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
-| Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+| Remove worktree… | the thread returns to the main checkout, and its agent keeps the conversation. Options: Delete branch, Force (discards uncommitted changes) |
 
 **Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
 `post-merge` and the rest): hooks kept in the repository would be those of the branch being

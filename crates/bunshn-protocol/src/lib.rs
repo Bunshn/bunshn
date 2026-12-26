@@ -18,7 +18,7 @@ pub use version::Version;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The system message the server records when `/clear` empties a thread's context: the agent knows
 /// nothing from before it.
@@ -26,6 +26,9 @@ pub const CONTEXT_CLEARED: &str = "Context cleared";
 /// The `message_id` of a user message that steered a running turn (`SteerPrompt`). It starts no
 /// turn: whoever pairs the n-th user message with the n-th turn skips it (appended, v15).
 pub const STEERED: &str = "steer";
+/// Before the number of a handoff (`HandedOver::id`) in the `message_id` of the system message that
+/// says an agent got the conversation. Its text says the same in plain words (appended, v16).
+pub const HANDOFF: &str = "handoff:";
 /// Default QUIC (UDP) listen address.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 /// QUIC ALPN protocol id.
@@ -112,6 +115,16 @@ impl Provider {
     /// (`SteerPrompt`).
     pub fn steers(self) -> bool {
         self != Self::Grok
+    }
+
+    /// What its agent is called in a chat.
+    pub fn agent(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
+            Self::Grok => "Grok",
+        }
     }
 }
 
@@ -212,6 +225,59 @@ pub struct Thread {
     /// limits: `edit`, `shell`, `web`, a Bunshn tool, `server__tool` or `server__*`. Its children
     /// have them too. `None` is no limit.
     pub tools: Option<Vec<String>>,
+    /// The thread's agent does not know the conversation, and gets it from Bunshn with the next
+    /// message: why (`Request::PreviewHandoff`). `None` once the agent has answered (appended,
+    /// v16).
+    pub handoff: Option<HandoffReason>,
+}
+
+/// Why an agent gets the conversation from Bunshn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandoffReason {
+    /// The thread went to another harness.
+    Harness,
+    /// The harness no longer has the thread's session.
+    SessionLost,
+    /// The thread is a fork.
+    Fork,
+    /// The thread's folder changed, and its session could not follow.
+    Folder,
+}
+
+/// An agent got the conversation of a thread from Bunshn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandedOver {
+    /// For `Request::GetHandoff`; 0 in a preview.
+    pub id: i64,
+    /// Whose conversation it was; the same as `to` if the harness did not change.
+    pub from: Provider,
+    pub to: Provider,
+    pub reason: HandoffReason,
+    /// Messages of the conversation; 0 when the user had the agent start empty.
+    pub messages: u32,
+    /// The size of the text, at four characters a token.
+    pub tokens: u32,
+}
+
+/// What an agent got, or is about to get.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    pub info: HandedOver,
+    pub text: String,
+    /// Messages too large for any handoff, cut in the middle.
+    pub shortened: u32,
+    /// Messages that did not fit at all.
+    pub left_out: u32,
+    pub conversation_tokens: u32,
+    pub files: u32,
+    pub files_tokens: u32,
+    pub tasks_done: u32,
+    pub tasks_open: u32,
+    pub tasks_tokens: u32,
+    /// Their names; the text has the paths.
+    pub attachments: Vec<String>,
+    /// Tool calls whose output stayed behind.
+    pub tool_calls: u32,
 }
 
 /// The most characters `Project.steering` holds.
@@ -234,9 +300,10 @@ impl Thread {
 pub enum AgentAccess {
     /// No Bunshn tools.
     Off,
-    /// Its own descendants: spawn children, message, interrupt and wait on them.
+    /// Its own descendants: spawn children, message, interrupt and wait on them. It may also read
+    /// the other threads of its project.
     Tree,
-    /// Any thread in its project.
+    /// Any thread in its project; of a thread without one, as [`Self::Tree`].
     Project,
     /// Any thread in any project, and children in other projects.
     All,
@@ -626,6 +693,15 @@ pub enum RunOp {
     Stop,
     /// Take one that has ended off the list.
     Remove,
+    /// As `Open`, to read only: the terminal keeps its size (appended, v17).
+    Watch,
+}
+
+/// A terminal of a thread: its shell, or that of one of its agent's commands (`Run::id`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminalOf {
+    pub thread_id: ThreadId,
+    pub run: Option<u64>,
 }
 
 /// What a scratchpad page is called: its first line with words, without the Markdown marks.
@@ -772,6 +848,8 @@ pub struct Timeline {
     /// Where the plan first appeared: after the message with this id (0: before any).
     /// `None` from servers that did not record it.
     pub plan_after_message_id: Option<i64>,
+    /// The handoffs that its messages name (`HANDOFF`; appended, v16).
+    pub handoffs: Vec<HandedOver>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1449,6 +1527,36 @@ pub enum Request {
         thread_id: ThreadId,
         id: i64,
     },
+    /// What the thread's agent will get with the next message, while `Thread.handoff` is set.
+    /// Responds `Handoff` (appended, v16).
+    PreviewHandoff {
+        thread_id: ThreadId,
+    },
+    /// Choose what the agent will get. Broadcast as `ThreadUpdated`; responds `Ok` (appended, v16).
+    SetHandoff {
+        thread_id: ThreadId,
+        empty: bool,
+    },
+    /// What an agent got: `id` is `HandedOver::id`. Responds `Handoff` (appended, v16).
+    GetHandoff {
+        thread_id: ThreadId,
+        id: i64,
+    },
+    /// Which live events this connection wants from now on; each one replaces the one before. Of
+    /// `threads`: streamed text and reasoning, and `RunChanged` and `RunRemoved`. Of `terminals`:
+    /// their output. Everything else still comes. Until its first `Follow`, a connection gets all.
+    /// Responds `Ok` (appended, v17).
+    Follow {
+        threads: Vec<ThreadId>,
+        terminals: Vec<TerminalOf>,
+    },
+    /// Read the thread's terminal as it is: this neither starts nor resizes it. A client that
+    /// watches must not answer what programs ask their terminal. Responds `RunOpened`, or
+    /// `BadRequest` when none is open; `TerminalOutput` goes on from there, for a connection that
+    /// follows it (appended, v17).
+    WatchTerminal {
+        thread_id: ThreadId,
+    },
 }
 
 /// What `Request::CommitHunks` takes of one file.
@@ -1611,6 +1719,9 @@ impl Request {
             | Request::EditQueuedPrompt { thread_id, .. }
             | Request::MoveQueuedPrompt { thread_id, .. }
             | Request::SendQueuedNow { thread_id, .. }
+            | Request::PreviewHandoff { thread_id }
+            | Request::SetHandoff { thread_id, .. }
+            | Request::GetHandoff { thread_id, .. }
             | Request::Push { thread_id, .. }
             | Request::CreatePullRequest { thread_id, .. }
             | Request::RemoveWorktree { thread_id, .. }
@@ -1622,6 +1733,7 @@ impl Request {
             | Request::TerminalInput { thread_id, .. }
             | Request::ResizeTerminal { thread_id, .. }
             | Request::CloseTerminal { thread_id, .. }
+            | Request::WatchTerminal { thread_id }
             | Request::ForkThread { thread_id, .. }
             | Request::ListDir { thread_id, .. }
             | Request::ReadFile { thread_id, .. }
@@ -1700,6 +1812,7 @@ impl Request {
             | Request::SetSharedTool { .. }
             | Request::RemoveSharedTool { .. }
             | Request::FindSharedTools
+            | Request::Follow { .. }
             | Request::ListClients => None,
         }
     }
@@ -1817,6 +1930,8 @@ pub enum Response {
     Found(Vec<FoundMessage>),
     /// Relative to the workspace, `/` between folders and at the end of one (v13).
     Paths(Vec<String>),
+    /// (appended, v16)
+    Handoff(Handoff),
 }
 
 /// What `Request::Search` found.
@@ -2122,6 +2237,13 @@ pub enum Event {
     },
     /// A project's settings changed.
     ProjectUpdated(Project),
+    /// The thread's agent got the conversation, or starts empty as the user asked. Comes right
+    /// before the `MessageAppended` that says so in words, in the turn that carries it (appended,
+    /// v16).
+    HandedOver {
+        thread_id: ThreadId,
+        handoff: HandedOver,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

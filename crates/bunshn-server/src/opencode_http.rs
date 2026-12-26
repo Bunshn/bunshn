@@ -560,9 +560,12 @@ impl OpenCodeHttp {
                 .call("GET", &format!("/api/session/{id}"), None)
                 .await
             {
-                Ok(v) => opened = Some(v["data"].clone()),
+                Ok(v) => opened = self.follow(session, ctx, id, v["data"].clone()).await,
                 Err(e) => eprintln!("{NAME}: session {id} not resumable: {e:#}"),
             }
+        }
+        if ctx.session_id.is_some() && opened.is_none() {
+            lock(&self.0.store).lost_session(ctx);
         }
         let current_agent = opened
             .as_ref()
@@ -681,10 +684,43 @@ impl OpenCodeHttp {
             st.model = opened["model"].as_str().map(str::to_owned);
             st.limits = limits;
         }
-        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
+        if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id, &ctx.cwd) {
             eprintln!("{NAME}: failed to store session id: {e}");
         }
         Ok(())
+    }
+
+    /// Session `id`, as the server told of it, once it is in the thread's folder. OpenCode answers
+    /// from any folder, but goes on working in the session's own until told to move, so one that
+    /// does not say it has moved is not used.
+    async fn follow(
+        &self,
+        session: &Session,
+        ctx: &ThreadCtx,
+        id: &str,
+        found: Value,
+    ) -> Option<Value> {
+        let there = |s: &Value| {
+            let dir = s["location"]["directory"].as_str();
+            dir.map(|d| crate::files::same_dir(d, &ctx.cwd))
+        };
+        if there(&found).unwrap_or(ctx.session_dir == ctx.cwd) {
+            return Some(found);
+        }
+        let path = format!("/api/session/{id}");
+        let to = json!({"directory": session.dir});
+        let moved = async {
+            session
+                .call("POST", &format!("{path}/move"), Some(&to))
+                .await?;
+            session.call("GET", &path, None).await
+        };
+        match moved.await {
+            Ok(v) if there(&v["data"]) == Some(true) => return Some(v["data"].clone()),
+            Ok(_) => eprintln!("{NAME}: session {id} stayed in its old folder"),
+            Err(e) => eprintln!("{NAME}: session {id} did not move: {e:#}"),
+        }
+        None
     }
 
     /// The server's agents. Plugins load in the background after the server listens, and
@@ -774,6 +810,7 @@ impl OpenCodeHttp {
                 && s.effort == ctx.thread.effort
                 && s.picked == ctx.thread.agent
                 && s.folders == ctx.extra_folders()
+                && s.dir == ctx.cwd.replace('\\', "/")
             {
                 return Ok(s);
             }
@@ -788,6 +825,10 @@ impl OpenCodeHttp {
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         let started = self.ensure_session(&ctx).await;
+        let text = match started {
+            Ok(_) => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
+            Err(_) => text,
+        };
         let interrupted = self.thread_state(&thread_id, |t| {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
@@ -1450,6 +1491,10 @@ impl ProviderAdapter for OpenCodeHttp {
 
     fn has_approval(&self, approval_id: &ApprovalId) -> bool {
         lock(&self.0.approvals).contains_key(approval_id)
+    }
+
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        self.ensure_session(ctx).await.map(drop)
     }
 
     async fn end_session(&self, thread_id: &ThreadId) {

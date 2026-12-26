@@ -62,10 +62,10 @@ impl State {
         saves.collect()
     }
 
-    /// Something typed that the server does not have.
-    pub fn only_here(&self) -> bool {
+    /// What is typed that the server does not have.
+    pub fn texts_only_here(&self) -> Vec<Unsent> {
         let texts = self.unsent.keys().map(|to| self.typed(to));
-        texts.into_iter().any(|u| self.saved.only_here(&u))
+        texts.filter(|u| self.saved.only_here(u)).collect()
     }
 
     /// The server has a new text for a message box, from this phone or another device. `apart`:
@@ -97,6 +97,7 @@ impl State {
             return false;
         }
         let since = self.typed(&u.to);
+        self.restage_to(&u.to, &to);
         self.put(Unsent::nothing(u.to));
         self.show(to.clone());
         // Until the thread's own chat is there.

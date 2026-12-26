@@ -63,6 +63,7 @@ import java.net.URL
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uniffi.bunshn_mobile_core.Attached
 import uniffi.bunshn_mobile_core.CoreException
 
 /** What a reply points to, opened over the chat: an image or a file. */
@@ -82,7 +83,13 @@ private val bitmaps = object : LruCache<String, Bitmap>(48 shl 20) {
 
 private fun isWeb(src: String) = src.startsWith("http://") || src.startsWith("https://")
 
-private fun name(path: String) = path.substringAfterLast('/').substringAfterLast('\\')
+private fun name(path: String) =
+    path.substringAfterLast('\n').substringAfterLast('/').substringAfterLast('\\')
+
+private const val ATTACHED = "attached:"
+
+/** A file of a message box or of a sent message, as [Peek.image] and the pictures below take it. */
+fun source(file: Attached) = "$ATTACHED${file.id}\n${file.name}"
 
 /** What to tell the user about `e`. */
 fun why(e: Exception) = (e as? CoreException.Failed)?.why ?: e.message ?: "Failed"
@@ -110,9 +117,18 @@ fun Links(content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalUriHandler provides handler, content = content)
 }
 
-private suspend fun load(app: App, src: String): Bitmap {
-    val key = "${Peek.thread}\n$src"
+private fun key(src: String, most: Int) = "${Peek.thread}\n$most\n$src"
+
+/** `most`: the pixels of its longest side, about. */
+private suspend fun load(app: App, src: String, most: Int = 2400): Bitmap {
+    val key = key(src, most)
     bitmaps.get(key)?.let { return it }
+    if (src.startsWith(ATTACHED)) {
+        val bytes = app.core.attachment(src.removePrefix(ATTACHED).substringBefore('\n'))
+        // A photo as it comes from a camera may lie on its side.
+        val photo = withContext(Dispatchers.Default) { runCatching { photo(bytes, most) }.getOrNull() }
+        return (photo ?: error("Not an image the phone can draw")).also { bitmaps.put(key, it) }
+    }
     val bytes = if (isWeb(src)) withContext(Dispatchers.IO) { download(src) } else app.core.image(src)
     val bitmap = withContext(Dispatchers.Default) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -120,7 +136,7 @@ private suspend fun load(app: App, src: String): Bitmap {
         // A photo at full size would not fit in memory.
         val fit = BitmapFactory.Options().apply {
             inSampleSize = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > 2400) inSampleSize *= 2
+            while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > most) inSampleSize *= 2
         }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, fit)
     } ?: error("Not an image the phone can draw")
@@ -149,13 +165,13 @@ private fun download(src: String): ByteArray {
 
 /** The image of `src` (null while loading) and why it failed. */
 @Composable
-private fun image(app: App, src: String): Pair<Bitmap?, String?> {
-    var bitmap by remember(src) { mutableStateOf(bitmaps.get("${Peek.thread}\n$src")) }
+fun image(app: App, src: String, most: Int = 2400): Pair<Bitmap?, String?> {
+    var bitmap by remember(src) { mutableStateOf(bitmaps.get(key(src, most))) }
     var error by remember(src) { mutableStateOf<String?>(null) }
     LaunchedEffect(src) {
         if (bitmap == null) {
             try {
-                bitmap = load(app, src)
+                bitmap = load(app, src, most)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

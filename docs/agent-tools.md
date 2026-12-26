@@ -21,7 +21,11 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 
 | Tool | Does |
 |---|---|
-| `list_threads`, `read_thread` | List and read the threads the caller can see. `read_thread` returns the latest messages (`last`: default 10, at most 50), each cut at 8000 characters. With `message` it returns that one message alone, from the character `offset` (default 0); its `next_offset` is where to go on, `null` at the end |
+| `list_threads` | Lists the threads the caller can act on |
+| `read_thread` | The latest messages (`last`: default 10, at most 50) of a thread, without `thread_id` the caller's own; `before` goes back page by page, `tools: true` adds the tool calls with the 4 KB Bunshn keeps of their output. With `message` that one alone, from the character `offset` ([Look-ups](#look-ups)) |
+| `search_threads` | Up to 20 places where the words of `query` are, in messages and titles of the threads the caller may read, but not in the prompt it works on now: thread, message number, date, excerpt. It uses the search index (`search.rs`) |
+| `read_changes` | The files a thread changed, or the turn that `message` is in; with `file` its diff |
+| `get_attachment` | Copies a `file` attached to a `message` into the caller's own attachments and gives the path |
 | `spawn_thread` | Starts a child (origin `Agent`) with an optional harness and model, then sends it the prompt. `worktree: true` gives the child its own git worktree and `bunshn/<slug>` branch from the caller's HEAD (or the target project's HEAD with `project`), so parallel children do not share files or checkpoint diffs; default false shares the caller's workspace. In the project "No project" the child gets an empty folder of its own. `permission_mode`, `access` and `tools` limit it ([Limits of a child](#limits-of-a-child)) |
 | `send_message` | Sends a prompt to a thread, or queues it while that thread is busy |
 | `interrupt_thread` | Stops the thread's current turn |
@@ -55,6 +59,16 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
 Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, `show`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
+
+### Look-ups
+
+`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`.
+
+- **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
+- **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.
+- **`used the web`** is yes when a tool of the thread, or of one below it, was a web tool, a shared tool or an MCP server other than Bunshn, or a look-up in a thread that had; and when the thread it was forked from had. A search says it for all threads it found, in its first line, because only the start of an output is kept. A shell that reads the web is not seen.
+- **After a compaction** the next prompt tells the agent that it can read the thread back (`READ_BACK`), and a handoff says so too (`LOOK_UP`). Grok does not say when it compacts.
+- **`get_attachment`** gives only files that Bunshn keeps for a thread the caller may read, whatever path a message names.
 
 ### Limits of a child
 
@@ -118,7 +132,7 @@ MCP servers that the user sets up once, in Settings > Tools, for the agents of e
 | Level | Reach |
 |---|---|
 | `Off` | No tools |
-| `Tree` | The thread's own descendants (the default for ordinary threads) |
+| `Tree` | The thread's own descendants (the default for ordinary threads). With the [look-ups](#look-ups) it also reads the other threads of its project; it cannot message, stop, wait on or list them |
 | `Project` | Any thread in its project (the default for the project's default thread) |
 | `All` | Any thread |
 
@@ -126,6 +140,8 @@ Access levels guard against an agent's mistakes, not against a hostile one. The 
 
 Further limits:
 
+- Threads without a project share a hidden one, and have nothing to do with each other: with `Project` access too, each reaches only its own tree and the automations made in it.
+- Side chats, and what is below them, are reached only from inside.
 - No thread may message, interrupt or wait on itself.
 - The existing depth limit (3) and busy-children limit (8) still apply.
 - Loop guard: after 25 automatic prompts to a thread without the user writing to it, further automatic prompts are refused (`automation::MAX_AUTO_TURNS`).
