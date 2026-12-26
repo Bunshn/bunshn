@@ -1144,7 +1144,10 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
             .as_str()
             .or(u["_meta"]["x.ai/tool"]["kind"].as_str())
     {
-        t.name = k.to_owned();
+        // A kind that does not say enough, such as `search`: Grok has a name for the tool too.
+        let own = u["_meta"]["x.ai/tool"]["name"].as_str();
+        let own = own.filter(|n| !n.is_empty() && crate::lookup::is_web(k));
+        t.name = own.unwrap_or(k).to_owned();
     }
     if let Some(title) = u["title"].as_str() {
         t.title = title.to_owned();
@@ -1407,6 +1410,31 @@ impl ProviderAdapter for AcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `search` is a search in files or on the web: the name of the tool tells them apart.
+    #[test]
+    fn a_kind_that_can_be_the_web_gives_way_to_the_name() {
+        for (kind, name, is) in [
+            ("search", "grep", "grep"),
+            ("search", "web_search", "web_search"),
+            ("execute", "run_terminal_command", "execute"),
+            ("search", "", "search"),
+        ] {
+            let mut st = SessionState::default();
+            let tool = Tool {
+                started: false,
+                finished: false,
+                name: String::new(),
+                title: String::new(),
+                input: Value::Null,
+            };
+            st.tools.insert("c".to_owned(), tool);
+            let u = json!({"_meta": {"x.ai/tool": {"kind": kind, "name": name}}});
+            merge_tool(&mut st, "c", &u);
+            merge_tool(&mut st, "c", &json!({"kind": kind}));
+            assert_eq!(st.tools["c"].name, is);
+        }
+    }
 
     #[test]
     fn a_grok_call_is_the_tool_it_names() {

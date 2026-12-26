@@ -16029,6 +16029,79 @@ async fn the_web_read_by_an_agent_below_counts() {
     }
 }
 
+/// Text from the web stays marked on a scratchpad page, whoever writes on it since, and marks who
+/// reads it. A thread that has some cannot write a project's steering.
+#[tokio::test(flavor = "multi_thread")]
+async fn web_text_does_not_pass_unmarked() {
+    async fn spawn(rig: &mut Rig, parent: &ThreadId, prompt: &str) -> ThreadId {
+        let new = Request::SpawnThread {
+            parent_id: parent.clone(),
+            title: "Child".into(),
+            worktree: false,
+            base: None,
+        };
+        let Response::Thread(t) = rig.call(new).await else {
+            panic!("thread")
+        };
+        rig.thread = t.id;
+        rig.turn(prompt).await;
+        rig.thread.clone()
+    }
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_all(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let top = rig.thread.clone();
+    let web = |t: &ThreadId| -> bool {
+        rusqlite::Connection::open(data.join("bunshn.db"))
+            .unwrap()
+            .query_row("SELECT web FROM threads WHERE id = ?1", [&t.0], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &top));
+    let clean = json!({"text": "# Clean"});
+    let clean = mcp.tool("scratchpad_write", clean).await.unwrap()["page"].clone();
+    let read =
+        |page: &serde_json::Value| json!({"name": "scratchpad_read", "arguments": {"page": page}});
+    mcp.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&top));
+
+    // A sub-thread reads the web, then writes a page, on which the user writes too.
+    let child = spawn(&mut rig, &top, "[below] [text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &child));
+    let page = json!({"text": "# From the web"});
+    let page = its.tool("scratchpad_write", page).await.unwrap()["page"].clone();
+    rig.call(Request::SetScratch {
+        thread_id: top.clone(),
+        id: page.as_i64(),
+        text: "# From the web, and mine".into(),
+        base: 1,
+        mark: 7,
+    })
+    .await;
+    // Another thread of the same tree, which was started clean.
+    let other = spawn(&mut rig, &top, "[text]").await;
+    let mut its = Mcp::start(&data, &mcp_token(&data, &other));
+    its.rpc("tools/call", read(&clean)).await;
+    assert!(!web(&other));
+    rig.call(Request::SetAgentAccess {
+        thread_id: other.clone(),
+        access: Some(bunshn_protocol::AgentAccess::All),
+    })
+    .await;
+    let steer = json!({"project": rig.project.id.0, "steering": "be brief"});
+    its.tool("update_project", steer.clone()).await.unwrap();
+    its.rpc("tools/call", read(&page)).await;
+    assert!(web(&other));
+    let no = its.tool("update_project", steer).await.unwrap_err();
+    assert!(no.contains("from the web"), "{no}");
+    let brief = json!({"project": rig.project.id.0, "effort": "low"});
+    its.tool("update_project", brief).await.unwrap();
+}
+
 /// Off until the user switches it on. Then an agent saves a note through the real shim, the chat
 /// has its card, and later sessions of any harness start with its title.
 #[tokio::test(flavor = "multi_thread")]

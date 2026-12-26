@@ -103,16 +103,48 @@ pub(crate) fn used_web(store: &Store, threads: &[Thread], t: &Thread) -> bool {
     false
 }
 
-/// Whether a tool, as its harness calls it, brings in text from outside: the web, or an MCP server
-/// other than Bunshn.
+/// The tools and kinds of tools of the four harnesses that stay on this computer, in lower case
+/// and without `_` and `-`.
+#[rustfmt::skip]
+const LOCAL: &[&str] = &[
+    // Files.
+    "read", "readfile", "write", "edit", "multiedit", "searchreplace", "patch", "applypatch",
+    "notebookedit", "notebookread", "delete", "move", "view", "glob", "grep", "ls", "list",
+    "listdir", "lsp",
+    // Commands. `execute` is also OpenCode's code: see `reaches_out`.
+    "bash", "powershell", "shell", "runterminalcommand", "command", "execute", "bashoutput",
+    "killshell", "killbash", "monitor",
+    // Agents of its own, which are looked at by themselves, and what it keeps for itself.
+    "agent", "task", "subagent", "taskcreate", "taskget", "tasklist", "taskupdate", "taskoutput",
+    "taskstop", "sendmessage", "todowrite", "todoread", "think", "skill", "slashcommand",
+    "toolsearch", "croncreate", "crondelete", "cronlist", "schedulewakeup", "enterworktree",
+    "exitworktree",
+    // The user.
+    "askuserquestion", "question", "enterplanmode", "exitplanmode", "exitplan", "planenter",
+    "planexit", "switchmode",
+];
+
+/// Whether a tool, as its harness calls it, can bring in text from outside: the web, or an MCP
+/// server other than Bunshn. A harness names the tools of its own servers as it likes, so every
+/// tool that is not known counts.
 pub(crate) fn is_web(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
         return own.contains("__");
     }
     let plain = name.to_ascii_lowercase().replace(['_', '-'], "");
-    matches!(plain.as_str(), "webfetch" | "websearch" | "fetch")
-        || name.starts_with("mcp__")
-        || name.contains('.')
+    !LOCAL.contains(&plain.as_str())
+}
+
+/// Whether `execute` with this input is OpenCode's code that calls more than Bunshn's tools. Grok
+/// has a tool of that name for commands.
+fn reaches_out(input_json: &str) -> bool {
+    match serde_json::from_str::<Value>(input_json) {
+        Ok(v) => v["code"].as_str().is_some_and(|code| {
+            code.matches("tools").count() != code.matches("tools.bunshn.").count()
+        }),
+        // Cut at its end.
+        Err(_) => input_json.contains("\"code\":"),
+    }
 }
 
 impl Store {
@@ -151,7 +183,8 @@ impl Store {
             return true;
         }
         // The answer of a look-up says it at its start, which is what is kept.
-        let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%'
+        let sql = "SELECT DISTINCT name, output_excerpt LIKE '%used the web: yes%',
+                       iif(name = 'execute', input_json, NULL)
                    FROM tool_calls WHERE thread_id = ?1";
         let read = || -> rusqlite::Result<bool> {
             let mut stmt = self.db().prepare_cached(sql)?;
@@ -160,7 +193,8 @@ impl Store {
                 let name: String = r.get(0)?;
                 let told = r.get::<_, Option<bool>>(1)?.unwrap_or_default();
                 let own = bunshn_client::words::own_tool(&name).is_some();
-                if is_web(&name) || (told && own) {
+                let code: Option<String> = r.get(2)?;
+                if is_web(&name) || (told && own) || code.is_some_and(|c| reaches_out(&c)) {
                     return Ok(true);
                 }
             }
@@ -847,10 +881,31 @@ mod tests {
             ("mcp__docs__find", true),
             ("docs.find", true),
             ("bunshn.docs__find", true),
+            // Servers set up in Grok and in OpenCode, and Grok's kind of a search on the web.
+            ("docs__find", true),
+            ("docs_find", true),
+            ("search", true),
+            ("ReadMcpResource", true),
+            ("bunshn_read_thread", false),
+            ("TodoWrite", false),
+            ("search_replace", false),
+            ("exit_plan", false),
             ("mcp__bunshn__read_thread", false),
             ("Read", false),
         ] {
             assert_eq!(is_web(name), outside, "{name}");
+        }
+        for (input, outside) in [
+            (r#"{"command":"ls tools"}"#, false),
+            (r#"{"code":"await tools.bunshn.read_thread({})"}"#, false),
+            (r#"{"code":"await tools.docs.find({})"}"#, true),
+            (
+                r#"{"code":"await tools.bunshn.show({}); tools['docs'].find()"}"#,
+                true,
+            ),
+            (r#"{"code":"await tools.bunshn.show({}); aaa"#, true),
+        ] {
+            assert_eq!(reaches_out(input), outside, "{input}");
         }
     }
 

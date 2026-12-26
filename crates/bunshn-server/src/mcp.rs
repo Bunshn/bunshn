@@ -1293,8 +1293,14 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
         Some(t) if t == caller => "you".to_owned(),
         Some(t) => format!("thread {}", t.0),
     };
+    // What the web said on a page, whoever gets text of it has too.
+    let got = |page: i64| match st.scratch_web(page) {
+        true => st.mark_web(caller).map_err(|e| e.message),
+        false => Ok(()),
+    };
     let (text, base) = match (name, page) {
         ("scratchpad_read", Some(p)) => {
+            got(p.id)?;
             let head = format!(
                 "Page {}, version {}, last changed by {}:",
                 p.id,
@@ -1304,6 +1310,7 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
             return Ok(Value::String(format!("{head}\n\n{}", p.text)));
         }
         ("scratchpad_read", None) => {
+            pages.iter().try_for_each(|p| got(p.id))?;
             let list = pages.iter().map(|p| {
                 json!({"page": p.id, "title": page_title(&p.text), "chars": p.text.chars().count(), "version": p.version, "last_changed_by": by(p)})
             });
@@ -1343,6 +1350,7 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
     let id = page.map(|p| p.id);
     let now = st.set_scratch(caller, id, &text, base, None);
     let now = now.map_err(|e| e.message)?;
+    got(now.id)?;
     Ok(json!({"page": now.id, "title": page_title(&now.text), "version": now.version}))
 }
 
@@ -1719,6 +1727,17 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 return Err("managing projects needs All access".into());
             }
             let settings = ProjectSettings::from(args)?;
+            // It goes with every prompt of the project, and no agent sees where it came from.
+            if settings.steering.is_some()
+                && crate::lookup::used_web(&lock(&core.store), &scope.threads, &scope.me)
+            {
+                return Err(
+                    "nothing was changed: this thread has text from the web, so it may \
+                            not write a project's steering. Tell the user what you suggest; they \
+                            can set it in the project's settings"
+                        .into(),
+                );
+            }
             let id = if name == "add_project" {
                 add_project(core, arg_str(args, "path")?).await?
             } else {

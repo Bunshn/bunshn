@@ -41,6 +41,7 @@ fn line(c: &NoteCard, project: &str) -> String {
             let why = match c.why {
                 Some(NoteWaits::AboutYou) => "it is about you, for every project",
                 Some(NoteWaits::Yours) => "you wrote or pinned this note",
+                Some(NoteWaits::Limited) => "this thread may use only some tools",
                 // Not known is no less of a reason.
                 Some(NoteWaits::Web) | None => "this thread has read pages from the web",
             };
@@ -50,6 +51,16 @@ fn line(c: &NoteCard, project: &str) -> String {
         (CardState::Declined, _) => "Undone.".into(),
         (CardState::Past, _) => "This note has changed since.".into(),
     }
+}
+
+/// The files that a note is about: agents get their paths.
+fn files(c: &NoteCard, color: Hsla) -> Option<Div> {
+    (!c.files.is_empty()).then(|| {
+        div()
+            .text_size(px(text::SM))
+            .text_color(color)
+            .child(format!("Files: {}", c.files.join(", ")))
+    })
 }
 
 impl BunshnApp {
@@ -154,6 +165,7 @@ impl BunshnApp {
                     .when(waits && !c.text.is_empty(), |d| {
                         d.child(div().text_size(px(text::MD)).child(c.text.clone()))
                     })
+                    .when(waits, |d| d.children(files(c, pal.muted_fg)))
                     .child(
                         div()
                             .text_size(px(text::SM))
@@ -274,6 +286,7 @@ impl Render for NoteEditor {
             .gap(px(12.))
             .child(Input::new(&self.title))
             .child(Textarea::new(&self.text))
+            .children(files(&self.card, pal.muted_fg))
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()

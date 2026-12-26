@@ -285,6 +285,8 @@ CREATE INDEX IF NOT EXISTS moves_thread ON moves(thread_id);
 
 /// Columns added after M0, for databases created before them.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    // Text from the web can be on the page. Not known of the pages from before.
+    ("scratch", "web", "INTEGER NOT NULL DEFAULT 1"),
     ("projects", "default_thread_id", "TEXT"),
     ("threads", "provider", "INTEGER NOT NULL DEFAULT 0"),
     ("threads", "model", "TEXT"),
@@ -1056,6 +1058,13 @@ impl Store {
             .map_err(internal)
     }
 
+    /// Whether text from the web can be on a page, whoever wrote on it since.
+    pub fn scratch_web(&self, page: i64) -> bool {
+        let sql = "SELECT web FROM scratch WHERE id = ?1";
+        // Not known is not a no.
+        self.db.query_row(sql, [page], |r| r.get(0)).unwrap_or(true)
+    }
+
     /// Write a page of the scratchpad `thread` shares, or a new one, and tell every connection.
     /// Returns it as it is now: untouched when it is not at version `base` any more. `mark` is
     /// the user's (`SetScratch`); without one it is `thread`'s agent that writes. Not an event,
@@ -1096,20 +1105,27 @@ impl Store {
         page.version += 1;
         page.by = mark.is_none().then(|| thread.clone());
         page.mark = mark.unwrap_or(page.mark);
+        let web = id.is_some_and(|id| self.scratch_web(id))
+            || page.by.is_some() && {
+                let threads = self.threads()?;
+                let me = threads.iter().find(|t| t.id == *thread);
+                me.is_none_or(|t| crate::lookup::used_web(self, &threads, t))
+            };
         let top = self.top(thread)?;
         self.db
             .execute(
-                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO scratch(id, thread_id, text, version, by_thread, mark, web)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET text = excluded.text, version = excluded.version,
-                     by_thread = excluded.by_thread, mark = excluded.mark",
+                     by_thread = excluded.by_thread, mark = excluded.mark, web = excluded.web",
                 params![
                     id,
                     top.0,
                     page.text,
                     page.version as i64,
                     page.by.as_ref().map(|t| &t.0),
-                    page.mark as i64
+                    page.mark as i64,
+                    web
                 ],
             )
             .map_err(internal)?;
